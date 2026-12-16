@@ -99,6 +99,9 @@ if [[ "$expected_outputs" == 2 ]]; then
   if [[ "$continuity" == YES_DISPOSABLE_QEMU ]]; then
     client_fixture=(MELANIA_QEMU_PACKAGED_APP_CONTINUITY=YES_DISPOSABLE_QEMU)
     client_budget=125s
+    if [[ -f "$payload/packaged-preview-s3" ]]; then
+      client_fixture+=(MELANIA_QEMU_PACKAGED_APP_WAKE_POINTER=YES_DISPOSABLE_QEMU)
+    fi
   fi
   timeout --signal=TERM --kill-after=3s "$client_budget" \
     env -i PATH=/usr/bin:/bin HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
@@ -106,12 +109,15 @@ if [[ "$expected_outputs" == 2 ]]; then
     "${client_fixture[@]}" "$payload/client" > "$work/client.log" 2>&1 ||
     fail packaged_native_app_failed
   if [[ "$continuity" == YES_DISPOSABLE_QEMU ]]; then
-    awk '
+    wake_pointer=no; [[ ! -f "$payload/packaged-preview-s3" ]] || wake_pointer=yes
+    awk -v wake_pointer="$wake_pointer" '
       /^MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=6$/ {six=NR}
       /^MELANIA_QEMU_PACKAGED_APP_HELD_AFTER_6=true$/ {held=NR; holds++}
       /^MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F9=true$/ {returned=NR; returns++}
+      /^MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_WAKE_POINTER=true$/ {pointer=NR; pointers++}
       /^MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=7$/ {seven=NR}
-      END {exit !(holds==1 && returns==1 && six && six<held && held<returned && returned<seven)}
+      END {exit !(holds==1 && returns==1 && six && six<held && held<returned && returned<seven &&
+                  (wake_pointer=="no" ? pointers==0 : pointers==1 && returned<pointer && pointer<seven))}
     ' "$work/client.log" || fail packaged_original_role_did_not_continue
   fi
   awk -F= '
@@ -142,17 +148,18 @@ awk -v heads="$expected_outputs" '
   /^MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME=true / {panel=NR; panels++}
   /^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true / {desktop=NR; desktops++}
   /^MELANIA_QEMU_DM_PACKAGED_APP_START=true$/ {app=NR; starts++}
-  /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=[1-9][0-9]* generation=[1-9][0-9]* connector=[1-9][0-9]* crtc=[1-9][0-9]* fb=[1-9][0-9]*$/ {
+  /^MELANIA_NATIVE_INSTALLED_SHM_SCANOUT_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
     if (app && !appdone) {
-      split($2, seq, "=")
-      scanouts[seq[2]]=1
+      split($1, v, "=")
+      scanouts[v[2],$2,$3]=1
     }
   }
-  /^MELANIA_NATIVE_RETAINED_SHM_KMS_ACK=[1-9][0-9]*$/ {
+  /^MELANIA_NATIVE_INSTALLED_SHM_KMS_ACK_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
     if (app && !appdone) {
-      split($0, seq, "=")
-      if (!scanouts[seq[2]] || seq[2]+0<=last) invalid++
-      last=seq[2]+0
+      split($1,v,"=")
+      if (!scanouts[v[2],$2,$3] || seen[v[2],$2,$3]++ ||
+          (last_epoch == v[2] && $2+0<=last_seq)) invalid++
+      last_epoch=v[2]; last_seq=$2+0
       appframes++
     }
   }

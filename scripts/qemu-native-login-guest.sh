@@ -77,10 +77,27 @@ if [[ -f "$payload/packaged-preview-lock" && ! -L "$payload/packaged-preview-loc
       "$(cat "$payload/packaged-preview-lock")" == ordinary-lock &&
       "$(cat "$payload/login-workload")" == packaged-preview ]]; then
   ordinary_lock=yes
-  phase_port=/dev/virtio-ports/org.melania.lock-hold
-  modprobe virtio_console
-  for _ in $(seq 1 50); do [[ -c "$phase_port" ]] && break; sleep .1; done
-  [[ -c "$phase_port" ]] || die ordinary_lock_phase_device_missing
+  if [[ -f "$payload/packaged-preview-s3" ]]; then
+    [[ ! -L "$payload/packaged-preview-s3" &&
+       "$(cat "$payload/packaged-preview-s3")" == deep &&
+       "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-s3$' "$payload/SHA256SUMS")" == 1 ]] ||
+      die ordinary_s3_untrusted_payload
+    phase_port=/dev/ttyS1
+    [[ -c "$phase_port" && ! -L "$phase_port" &&
+       "$(stat -c '%u:%t:%T' "$phase_port")" == 0:4:41 ]] ||
+      die ordinary_s3_phase_uart_missing
+    ! systemctl is-active --quiet serial-getty@ttyS1.service ||
+      die ordinary_s3_phase_uart_in_use
+    chmod 0600 "$phase_port" || die ordinary_s3_phase_uart_permissions
+    stty -F "$phase_port" raw -echo clocal -hupcl min 1 time 0 115200 ||
+      die ordinary_s3_phase_uart_setup
+    printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_PHASE_UART=true
+  else
+    phase_port=/dev/virtio-ports/org.melania.lock-hold
+    modprobe virtio_console
+    for _ in $(seq 1 50); do [[ -c "$phase_port" ]] && break; sleep .1; done
+    [[ -c "$phase_port" ]] || die ordinary_lock_phase_device_missing
+  fi
 fi
 bytes=24
 [[ "$graphical" != yes && "$ordinary_lock" != yes ]] || bytes=12
@@ -148,6 +165,27 @@ publish_root_observation() {
   mv -T -- "$base/.root-observation" "$base/$2"
 }
 
+# Current logind can register the PAM user manager separately from the
+# interactive login. Ignore only the positively identified seatless manager
+# in the installed S3 test. Count unknown/failed lookups as candidates.
+interactive_login_candidates() {
+  local id props
+  while read -r id; do
+    if [[ -f "$payload/packaged-preview-s3" ]]; then
+      [[ "$id" =~ ^[A-Za-z0-9]{1,64}$ ]] || return 1
+      if props="$(loginctl show-session "$id" -p Class -p Service -p Seat -p VTNr --all)" &&
+         grep -Fxq 'Class=manager' <<< "$props" &&
+         grep -Fxq 'Service=systemd-user' <<< "$props" &&
+         grep -Fxq 'Seat=' <<< "$props" &&
+         grep -Fxq 'VTNr=0' <<< "$props"; then
+        printf 'MELANIA_QEMU_DM_USER_MANAGER_SEPARATE=%s\n' "$id" >&2
+        continue
+      fi
+    fi
+    printf '%s\n' "$id"
+  done < <(awk -v uid="$uid" '$2==uid {print $1}' "$registry")
+}
+
 if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$workload" == graphical-lock || "$ordinary_lock" == yes ]]; then
   # Pin the old ID from logind, not from a log controlled by the session UID.
   initial_deadline=$((SECONDS+60))
@@ -155,7 +193,9 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
     (( SECONDS < initial_deadline )) || die native_PAM_session_never_observed
     [[ ! -e "$base/greeter/abort" ]] || die fixture_greeter_aborted
     loginctl list-sessions --no-legend > "$registry" || die cannot_query_logind
-    mapfile -t matches < <(awk -v uid="$uid" '$2==uid {print $1}' "$registry")
+    candidates="$(interactive_login_candidates)" || die unexpected_logind_session_identifier
+    matches=()
+    if [[ -n "$candidates" ]]; then mapfile -t matches <<< "$candidates"; fi
     (( ${#matches[@]} <= 1 )) || die ambiguous_native_PAM_session
     if (( ${#matches[@]} == 1 )); then
       old_id="${matches[0]}"
@@ -481,6 +521,71 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       [[ "$(loginctl show-session "$old_id" -p Active --value)" == yes ]] || die ordinary_lock_inactive_session
       [[ "$(cat /sys/class/tty/tty0/active)" == tty1 ]] || die ordinary_lock_wrong_vt
     }
+    # Diagnostic only: this child has no route to a compositor receipt.
+    # Run the installed verifier as the same UID/GID and with the process's
+    # no-new-privileges setting. Print only a bounded outcome, not the input.
+    ordinary_pam_control() {
+      local phase_name=$1 nnp result
+      local -a privilege=()
+      ordinary_live
+      nnp="$(awk '$1 == "NoNewPrivs:" {print $2}' "/proc/$pid/status")"
+      case "$nnp" in
+        0) ;;
+        1) privilege+=(--no-new-privs) ;;
+        *) die ordinary_s3_pam_control_privilege_unknown ;;
+      esac
+      result=not_accepted
+      if python3 - "$base/greeter/secret" "$uid" "$(id -g "$guest")" "${privilege[@]}" <<'PYAUTH'
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+try:
+    password = Path(sys.argv[1]).read_bytes()
+    if not re.fullmatch(rb"[0-9a-f]{24}\n", password):
+        raise ValueError()
+    verifier = "/usr/libexec/melania/pam-verifier"
+    print("MELANIA_QEMU_PAM_CONTROL_BINARY_DIAGNOSTIC=" +
+          ("yes" if b"MELANIA_PAM_FIXTURE_STAGE=entered" in Path(verifier).read_bytes() else "no"))
+    result = subprocess.run(
+        ["/usr/bin/setpriv", "--reuid", sys.argv[2], "--regid", sys.argv[3],
+         "--init-groups", *sys.argv[4:], "--", verifier],
+        input=(24).to_bytes(2, "big") + password[:-1],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        env={}, cwd="/", timeout=4, check=False,
+    )
+    # Do not publish stderr, including unexpected infrastructure errors.
+    authorized = {b"identity", b"lookup", b"frame", b"profile", b"start", b"authenticate", b"account",
+                  b"entered", b"conversation_or_identity", b"account_identity", b"cleanup"}
+    prefix = b"MELANIA_PAM_FIXTURE_STAGE="
+    notes = [line[len(prefix):] for line in result.stderr.splitlines() if line.startswith(prefix)]
+    for note in notes:
+        if note in authorized:
+            print("MELANIA_QEMU_PAM_CONTROL_STAGE=" + note.decode("ascii"))
+    print(f"MELANIA_QEMU_PAM_CONTROL_EXIT={result.returncode}")
+    if result.returncode and not notes:
+        stderr = result.stderr.lower()
+        reason = "no_fixture_stage"
+        if b"glibc_" in stderr or b"error while loading shared libraries" in stderr:
+            reason = "runtime_loader"
+        elif b"setpriv:" in stderr:
+            reason = "setpriv"
+        print("MELANIA_QEMU_PAM_CONTROL_STAGE=" + reason)
+    sys.exit(0 if result.returncode == 0 else 1)
+except subprocess.TimeoutExpired:
+    print("MELANIA_QEMU_PAM_CONTROL_STAGE=timeout")
+    sys.exit(1)
+except (ValueError, OSError, subprocess.SubprocessError):
+    print("MELANIA_QEMU_PAM_CONTROL_STAGE=control_setup")
+    sys.exit(1)
+PYAUTH
+      then
+        result=accepted
+      fi
+      ordinary_live
+      printf 'MELANIA_QEMU_ORDINARY_LOCK_S3_PAM_CONTROL_%s=%s\n' "$phase_name" "$result"
+    }
     ordinary_wait() {
       local f=$1 marker=$2 budget=${3:-25}
       local end=$((SECONDS+budget))
@@ -499,18 +604,118 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
     printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_APP_READY=true
     ordinary_wait "$base/user/client.log" MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F7=true
     printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_APP_FOCUSED=true
-    ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_PROMPT_PRESENTED=true
-    printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_PROMPT_READY=true
-    [[ "$(timeout 25 head -c 1 <&"$phase")" == C ]] && ordinary_live ||
-      die ordinary_lock_credential_phase_invalid
-    read -r credential < "$base/greeter/secret"
-    [[ "$credential" =~ ^[0-9a-f]{24}$ ]] || die ordinary_lock_credential_invalid
-    printf '%s\n' "$credential" >&"$phase"
-    unset credential
-    ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_REJECTED_REARMED=true
-    printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_REJECTED_READY=true
-    ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_DESKTOP_RESTORED=true
-    printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_RESTORED_READY=true
+    awake_s3=no
+    if [[ -e "$payload/packaged-preview-s3-awake" ]]; then
+      [[ -f "$payload/packaged-preview-s3" && -f "$payload/packaged-preview-s3-awake" &&
+         ! -L "$payload/packaged-preview-s3-awake" &&
+         "$(stat -c '%u:%a' "$payload/packaged-preview-s3-awake")" == 0:444 &&
+         "$(cat "$payload/packaged-preview-s3-awake")" == before-lock &&
+         "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-s3-awake$' "$payload/SHA256SUMS")" == 1 ]] ||
+        die ordinary_s3_awake_untrusted_payload
+      ! grep -Fxq MELANIA_NATIVE_INSTALLED_LOCK_PROMPT_PRESENTED=true "$log" ||
+        die ordinary_s3_awake_already_locked
+      awake_s3=yes
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_AWAKE_READY=true
+    else
+      ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_PROMPT_PRESENTED=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_PROMPT_READY=true
+    fi
+    if [[ -e "$payload/packaged-preview-s3" ]]; then
+      [[ -f "$payload/packaged-preview-s3" && ! -L "$payload/packaged-preview-s3" &&
+         "$(stat -c '%u:%a' "$payload/packaged-preview-s3")" == 0:444 &&
+         "$(cat "$payload/packaged-preview-s3")" == deep &&
+         "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-s3$' "$payload/SHA256SUMS")" == 1 ]] ||
+        die ordinary_s3_untrusted_payload
+      ordinary_pam_control BEFORE
+      # The one-use virtio channel is closed before S3. Only
+      # the non-secret control messages cross the legacy UART.
+      credential_port=/dev/virtio-ports/org.melania.wake-credential
+      modprobe virtio_console
+      for _ in $(seq 1 50); do [[ -c "$credential_port" ]] && break; sleep .1; done
+      [[ -c "$credential_port" && "$(stat -Lc '%u' "$credential_port")" == 0 ]] ||
+        die ordinary_s3_credential_port_missing
+      chmod 0600 "$credential_port" || die ordinary_s3_credential_port_permissions
+      exec {credential_fd}<>"$credential_port"
+      [[ "$(timeout 25 head -c 1 <&"$credential_fd")" == C ]] && ordinary_live ||
+        die ordinary_s3_initial_credential_phase_invalid
+      read -r credential < "$base/greeter/secret"
+      [[ "$credential" =~ ^[0-9a-f]{24}$ ]] || die ordinary_lock_credential_invalid
+      printf '%s\n' "$credential" >&"$credential_fd"
+      unset credential
+      exec {credential_fd}>&-
+      [[ "$(timeout 25 head -c 1 <&"$phase")" == S ]] && ordinary_live || die ordinary_s3_wrong_phase
+      grep -qw deep /sys/power/mem_sleep && grep -qw mem /sys/power/state || die ordinary_s3_unsupported
+      printf '%s\n' deep > /sys/power/mem_sleep || die ordinary_s3_mode_failed
+      grep -Fq '[deep]' /sys/power/mem_sleep || die ordinary_s3_wrong_mode
+      counter=/sys/power/suspend_stats/success
+      before="$(cat "$counter")" || die ordinary_s3_no_kernel_counter
+      [[ "$before" =~ ^[0-9]{1,9}$ ]] || die ordinary_s3_bad_kernel_counter
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_ENTER=true
+      # Exercise the real session authority, not a sysfs entry that
+      # bypasses logind's PrepareForSleep and delay inhibitor.
+      busctl --system --timeout=12s call org.freedesktop.login1 /org/freedesktop/login1 \
+        org.freedesktop.login1.Manager Suspend b false || die ordinary_s3_logind_request_failed
+      # The logind request can return before the kernel has suspended.
+      # Require one completed kernel transition, in addition to host QMP.
+      after=$((10#$before + 1))
+      until [[ "$(cat "$counter")" == "$after" ]]; do
+        [[ "${resume_deadline:-}" ]] || resume_deadline=$((SECONDS+75))
+        ((SECONDS < resume_deadline)) || die ordinary_s3_kernel_did_not_return
+        sleep .2
+      done
+      if [[ "$awake_s3" == yes ]]; then
+        ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_SLEEP_AWAKE_INPUT_FENCED=true
+        ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_SLEEP_AWAKE_PROTECTED_RETIREMENT=true
+        printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_AWAKE_PROTECTED_RETIREMENT=true
+      fi
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_RETURNED=true
+    fi
+    if [[ -f "$payload/packaged-preview-s3" ]]; then
+      end=$((SECONDS+12))
+      until grep -Eq '^MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_KEYBOARDS_FENCED=[1-9][0-9]*$' "$log"; do
+        (( SECONDS < end )) && ordinary_live || die ordinary_s3_fresh_keyboard_not_observed
+        sleep .1
+      done
+      ordinary_pam_control AFTER
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_INPUT_FENCED=true
+      # The compositor's own log is not streamed to the host. Relay only
+      # this exact, credential-free receipt while the process is still live.
+      end=$((SECONDS+23))
+      until grep -Fxq 'MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_KEY_OBSERVED=true' "$log" &&
+        grep -Fxq 'MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_KEYBOARD_BOUND=true' "$log"; do
+        (( SECONDS < end )) && ordinary_live || die ordinary_s3_protected_key_not_observed
+        sleep .1
+      done
+      ordinary_live || die ordinary_s3_protected_session_exited
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_PROTECTED_KEY=true
+      ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_READY=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_AUTH_READY=true
+      ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_DENIED_PROTECTED=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_AUTH_DENIED=true
+      ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_RETRY_READY=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_AUTH_RETRY_READY=true
+    fi
+    if [[ -f "$payload/packaged-preview-s3" ]]; then
+      ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_SESSION_RESTORED=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_NORMAL_READY=true
+      [[ "$(timeout 20 head -c 1 <&"$phase")" == R ]] ||
+        die ordinary_s3_original_scanouts_not_observed
+      ordinary_wait "$base/user/client.log" MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F9=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_ORIGINAL_KEY_READY=true
+      ordinary_wait "$base/user/client.log" MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_WAKE_POINTER=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_ORIGINAL_POINTER_READY=true
+    else
+      [[ "$(timeout 25 head -c 1 <&"$phase")" == C ]] && ordinary_live ||
+        die ordinary_lock_credential_phase_invalid
+      read -r credential < "$base/greeter/secret"
+      [[ "$credential" =~ ^[0-9a-f]{24}$ ]] || die ordinary_lock_credential_invalid
+      printf '%s\n' "$credential" >&"$phase"
+      unset credential
+      ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_REJECTED_REARMED=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_REJECTED_READY=true
+      ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_DESKTOP_RESTORED=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_RESTORED_READY=true
+    fi
     exec {phase}>&-
   fi
   retirement_deadline=$((SECONDS+25))

@@ -126,19 +126,27 @@ static bool verify(const char *user, struct credential *secret) {
     if (status != PAM_SUCCESS || pam == NULL) { FIXTURE_STAGE("start"); return false; }
     status = pam_authenticate(pam, PAM_DISALLOW_NULL_AUTHTOK);
     if (status != PAM_SUCCESS) FIXTURE_STAGE("authenticate");
-    if (status == PAM_SUCCESS && (!secret->answered || !same_user(pam, user)))
+    if (status == PAM_SUCCESS && (!secret->answered || !same_user(pam, user))) {
+        FIXTURE_STAGE("conversation_or_identity");
         status = PAM_AUTH_ERR;
+    }
     if (status == PAM_SUCCESS) {
         status = pam_acct_mgmt(pam, PAM_DISALLOW_NULL_AUTHTOK);
         if (status != PAM_SUCCESS) FIXTURE_STAGE("account");
     }
-    if (status == PAM_SUCCESS && !same_user(pam, user)) status = PAM_AUTH_ERR;
+    if (status == PAM_SUCCESS && !same_user(pam, user)) {
+        FIXTURE_STAGE("account_identity");
+        status = PAM_AUTH_ERR;
+    }
     const bool success = status == PAM_SUCCESS;
-    return pam_end(pam, status) == PAM_SUCCESS && success;
+    const int finished = pam_end(pam, status);
+    if (finished != PAM_SUCCESS) FIXTURE_STAGE("cleanup");
+    return finished == PAM_SUCCESS && success;
 }
 
 int main(int argc, char **argv) {
     (void)argv;
+    FIXTURE_STAGE("entered");
     // Never setuid and never accept a requested username. The child
     // supervisor must spawn this under the locked session's ordinary UID.
     const uid_t uid = getuid();

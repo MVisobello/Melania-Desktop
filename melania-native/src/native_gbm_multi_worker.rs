@@ -676,7 +676,7 @@ struct LiveRefresh {
 enum LiveBoundary {
     Geometry(ModeChoice), RefreshBegin(ModeChoice), RefreshDecide,
     Protect(crate::session_lock::QemuLockReviewRequest),
-    InstalledProtect(crate::session_lock::InstalledRenderLock),
+    Installed(crate::session_lock::InstalledRendererRequest),
 }
 
 impl LiveRefresh {
@@ -1663,10 +1663,10 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
     }
     match bootstrap.as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,ActiveScanoutProfile::DisposableQemu,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,None,ActiveScanoutProfile::DisposableQemu,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{
             crate::native_atomic_output_test::with_qemu_secondary_output(
-                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,ActiveScanoutProfile::DisposableQemu,guard))?;
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,None,ActiveScanoutProfile::DisposableQemu,guard))?;
             if let Some(retirement)=retirement {
                 // Both the inner renderer and the outer secondary plane
                 // have restored their own baselines. Prove the original
@@ -1774,7 +1774,7 @@ pub(crate) fn run_installed_shm_with_lock(
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
     ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
     mode_lane:QemuLiveModeLane,
-    installed_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::InstalledRenderLock>>,
+    installed_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::InstalledRendererRequest>>,
     seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
@@ -1783,7 +1783,35 @@ pub(crate) fn run_installed_shm_with_lock(
     }
     // No synthetic output bootstrap, privileged fixture lock channel,
     // disposable display previews or QEMU wake transactions.
-    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,installed_lock,
+    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,installed_lock,None,
+        ActiveScanoutProfile::InstalledSeat,seat_guard)
+}
+
+type InstalledWakeRoute=(
+    crate::native_output_topology::NativeOutputTopology,
+    Vec<crate::native_output_topology::ActiveOutputTiming<drm::control::Mode>>,
+    u32,
+    std::sync::mpsc::SyncSender<crate::session_lock::InstalledWakeCoverage>,
+    std::sync::mpsc::Receiver<crate::session_lock::InstalledWakePromptCommand>,
+);
+
+/// Reacquire protected scanouts. The Unix connection cannot carry frames
+/// until the exact authenticated publication has been consumed.
+#[doc(hidden)]
+pub fn run_installed_protected_wake(
+    stream:UnixStream,card:DrmDeviceFd,
+    gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
+    ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
+    mode_lane:QemuLiveModeLane,expected:InstalledWakeRoute,
+    endpoint:crate::session_lock::InstalledRendererLockEndpoint,
+    seat_guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
+    if mode_lane.0.normal_generation().is_some() ||
+        !installed_renderer_environment_isolated(names.iter().map(|key|key.as_os_str())) {
+        return Err("installed protected wake requires an isolated protected epoch".into());
+    }
+    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,Some(endpoint.0),Some(expected),
         ActiveScanoutProfile::InstalledSeat,seat_guard)
 }
 
@@ -1834,11 +1862,12 @@ fn run_active_multi_shm(
     mut stream:UnixStream,card:DrmDeviceFd,
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
     ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
-    mode_lane:QemuLiveModeLane,
+    mut mode_lane:QemuLiveModeLane,
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     startup_clock:Option<Instant>,
     live_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::QemuLockReviewRequest>>,
-    installed_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::InstalledRenderLock>>,
+    installed_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::InstalledRendererRequest>>,
+    wake_route:Option<InstalledWakeRoute>,
     profile:ActiveScanoutProfile,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
@@ -1932,6 +1961,11 @@ fn run_active_multi_shm(
     } else {None};
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
     profile.check_route_count(topology.active.len())?;
+    if let Some((expected,expected_timings,_,_,_))=wake_route.as_ref() {
+        crate::native_output_topology::verify_unchanged_scanout_epoch(
+            expected,expected_timings,&topology,&timings)?;
+    }
+    let protected_wake=wake_route.is_some();
     let allocations=crate::native_output_probe_plan::plan_initial_page_flip_swapchains(
         &topology,&timings,|mode|crate::outputs::exact_mode_key(&mode),profile.max_buffer_bytes())?;
     let gbm=GbmDevice::new(card.clone())?;
@@ -2306,7 +2340,7 @@ fn run_active_multi_shm(
         };
         // Present and retire the initial background on both heads before
         // exposing any wl_output or accepting an ordinary client commit.
-        let mut black_fronts=if black_boot_probe {
+        let mut black_fronts=if black_boot_probe || protected_wake {
             let (epoch,routes)=flips.prepare_protected_repaint()?;
             Some((epoch,crate::native_protected_scanout::ProtectedScanoutSet::new(1,routes)?))
         } else {
@@ -2319,7 +2353,7 @@ fn run_active_multi_shm(
         let boot_generation=1;
         if flips.render_projected_dirty_outputs(boot_generation,Duration::from_secs(3),|out,fb,_|{
             guard()?;
-            let pass=if black_boot_probe {
+            let pass=if black_boot_probe || protected_wake {
                 if pre_sleep_source.borrow().is_some() || scene.windows().iter().any(|window|window.visible) {
                     return Err("isolated black boot must not access client pixels".into());
                 }
@@ -2374,14 +2408,28 @@ fn run_active_multi_shm(
             if current!=epoch {return Err("protected boot display epoch changed".into());}
             crate::native_protected_scanout::check_current_protected_fronts(&receipts,&live_fronts)?;
             guard()?;
+            if protected_wake {
+                println!("MELANIA_NATIVE_INSTALLED_SLEEP_BLACK_FRONTS={}",receipts.len());
+                crate::native_atomic_output_test::reactivate_protected_wake_cohort(&card,&live_fronts,&mut guard)?;
+                let (reactivated_epoch,reactivated_fronts)=flips.checked_current_fronts()?;
+                if reactivated_epoch!=current || reactivated_fronts!=live_fronts {
+                    return Err("installed protected wake reactivation invalidated a black front".into());
+                }
+                println!("MELANIA_NATIVE_INSTALLED_SLEEP_REACTIVATED={}",reactivated_fronts.len());
+            } else {
             println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_LIVE_FRONTS_VERIFIED=true");
             for receipt in receipts {
                 println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK connector={} crtc={} fb={} generation={}",
                     u32::from(receipt.connector),u32::from(receipt.crtc),u32::from(receipt.framebuffer),receipt.generation);
             }
             println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true");
+            }
         }
-        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
+        if protected_wake {
+            println!("MELANIA_NATIVE_INSTALLED_SLEEP_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
+        } else {
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
+        }
         if let Some(clock)=startup_clock {
             println!("MELANIA_NATIVE_QEMU_STARTUP_BOOT_PROOFS_MS={}",clock.elapsed().as_millis());
         }
@@ -2437,6 +2485,87 @@ fn run_active_multi_shm(
         if let Some(clock)=startup_clock {
             println!("MELANIA_NATIVE_QEMU_STARTUP_READY_SEND_MS={}",clock.elapsed().as_millis());
         }
+        // Shared protected scanout: adapt the prompt to a verified head
+        // without ever handing the drawing path a desktop scene.
+        let paint_protected_prompt=|flips:&mut NativeMultiOutputFlips<'_,_>,
+            renderer:&mut Option<GlesRenderer>,
+            protected_epoch:crate::native_output_dispatch::MultiOutputScanoutEpoch,
+            previous:&[(u32,u32,u32)],primary:u32,
+            plan:&dyn Fn(ScanoutProjection)->Option<crate::native_lock_prompt::PromptPaint>,
+            draw:&mut ProtectedDraw<'_>,guard:&mut dyn FnMut()->Result<(),String>|
+            ->Result<(std::num::NonZeroU64,Vec<crate::native_output_dispatch::MultiOutputFlipReceipt>,
+                Vec<(u32,u32,u32)>),Box<dyn Error>>{
+            guard()?;
+            let frame=crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_LOCK_FRAME)
+                .ok_or("protected prompt generation exhausted")?;
+            let generation=frame.get();
+            let (epoch,routes)=flips.prepare_protected_repaint()?;
+            if epoch!=protected_epoch || routes.len()!=previous.len() ||
+                !routes.iter().any(|(connector,_)|*connector==primary) ||
+                !routes.iter().all(|(connector,crtc)|previous.iter()
+                    .filter(|(old_connector,old_crtc,_)|old_connector==connector && old_crtc==crtc).count()==1)
+            {
+                return Err("protected prompt lost its exact original routes".into());
+            }
+            let mut proof=crate::native_protected_scanout::ProtectedScanoutSet::new(
+                generation,routes.iter().copied())?;
+            let mut painted_primary=false;
+            if flips.render_projected_dirty_outputs(generation,Duration::from_secs(3),|out,fb,_|{
+                guard()?;
+                let head=out.native_head().id;
+                if head==primary {
+                    let prompt=plan(out).ok_or("protected prompt has no supported layout")?;
+                    draw(renderer,RenderPass::ProtectedPrompt(&prompt),out,fb)?;
+                    painted_primary=true;
+                } else {
+                    draw(renderer,RenderPass::ProtectedOpaque,out,fb)?;
+                }
+                let (_,crtc)=routes.iter().find(|(connector,_)|*connector==head)
+                    .ok_or("protected prompt frame lost output route")?;
+                proof.stage(head,*crtc,fb.into())?;
+                guard()
+            })?!=routes.len() || !painted_primary {
+                return Err("protected prompt did not submit every owned head".into());
+            }
+            while !flips.pending_generations().is_empty(){
+                guard()?;
+                flips.check_deadlines(Instant::now())?;
+                if !drm_readable(&card)? {continue;}
+                for receipt in flips.receive_ready()? {proof.record(receipt)?;}
+            }
+            let receipts=proof.finish()?;
+            let (epoch,fronts)=flips.checked_current_fronts()?;
+            if epoch!=protected_epoch || fronts.iter().any(|front|previous.contains(front)) {
+                return Err("protected prompt did not present fresh frames on all original heads".into());
+            }
+            crate::native_protected_scanout::check_current_protected_fronts(&receipts,&fronts)?;
+            guard()?;
+            Ok((frame,receipts,fronts))
+        };
+        let installed_prompt_plan=|out:ScanoutProjection,language,state|{
+            use crate::native_lock_prompt::PromptPaint;
+            let head=out.native_head();
+            let width=i32::try_from(head.physical_width).ok()?;
+            let height=i32::try_from(head.physical_height).ok()?;
+            let scale=u32::from(head.scale.numerator()).checked_mul(1000)?.checked_add(60)?/120;
+            let normal=out.orientation()==crate::native_mode_preview::OutputOrientation::Normal;
+            PromptPaint::new((width,height),normal,scale,language,state)
+        };
+        let wake_protection=if let Some((_,_,primary,report,_))=wake_route.as_ref() {
+            use crate::native_lock_prompt::{PromptLanguage,PromptState};
+            let plan=|out|installed_prompt_plan(out,PromptLanguage::English,PromptState::Resuming);
+            let (frame,receipts,_)=paint_protected_prompt(
+                &mut flips,&mut renderer,current,&live_fronts,*primary,&plan,&mut draw,&mut guard)?;
+
+            let proof=crate::session_lock::InstalledWakeProtection::capture(
+                mode_lane.0,frame,*primary,&receipts,&mut flips)?;
+            guard()?;
+            println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_NOTICE={}",receipts.len());
+            report.try_send(proof.report(*primary))
+                .map_err(|_|"installed wake session abandoned its coverage receipt")?;
+            println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_FRAME_BOUND=true");
+            Some(proof)
+        } else {None};
         ready.send(QemuMultiShmReady{projections:flips.scaled_layout().projections().to_vec(),
             absolute_output_names,modes,viewport,
             isolated_refresh_routing:refresh.as_ref().map(|lane|lane.epoch.routing_revision),
@@ -2444,6 +2573,139 @@ fn run_active_multi_shm(
             live_portrait_connector:half.filter(|head|matches!(head.rendered,RenderedOrientation::PortraitCapable{..}))
                 .map(|head|u32::from(head.connector))})
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
+        if let Some(mut wake_protection)=wake_protection {
+            let (_,_,primary,_,verify)=wake_route.as_ref()
+                .ok_or("installed wake coverage lost its verification channel")?;
+            let mut wake_stage=0u8;
+            let mut wake_replayed=None;
+            let mut replayed_scene=None;
+            let mut normal_offer=None;
+            stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+            let mut stop=[0u8;1];
+            loop {
+                use std::io::Read;
+                guard()?;
+                if let Some(expected)=wake_replayed.as_ref() {
+                    if &flips.checked_current_fronts()?!=expected {
+                        return Err("installed authenticated replay lost its verified fronts".into());
+                    }
+                } else {
+                    wake_protection.verify_live(mode_lane.0,&mut flips)?;
+                }
+                if let Ok(command)=verify.try_recv() {
+                    use crate::native_lock_prompt::{PromptLanguage,PromptState};
+                    use crate::session_lock::InstalledWakePromptCommand::*;
+                    if let StageNormal(offer,reply)=command {
+                        let after=wake_replayed.as_ref()
+                            .filter(|_|wake_stage==4)
+                            .ok_or("installed wake renderer has no verified replay for normal handoff")?;
+                        guard()?;
+                        if &flips.checked_current_fronts()?!=after {
+                            return Err("installed normal handoff lost its restored fronts".into());
+                        }
+                        let ready=offer.confirm(mode_lane.0)?;
+                        normal_offer=Some(ready.normal_ticket());
+                        guard()?;
+                        reply.try_send(ready).map_err(|_|"installed normal handoff was abandoned")?;
+                        wake_stage=5;
+                        continue;
+                    }
+                    if let PublishNormal(publication,committed)=command {
+                        let after=wake_replayed.as_ref().filter(|_|wake_stage==5)
+                            .ok_or("installed wake renderer was not staged for publication")?;
+                        let normal=normal_offer.take()
+                            .ok_or("installed wake renderer lost its proposed normal epoch")?;
+                        guard()?;
+                        if !publication.matches(mode_lane.0,normal) ||
+                            &flips.checked_current_fronts()?!=after {
+                            return Err("installed wake publication lost its lease or exact restored fronts".into());
+                        }
+                        scene=replayed_scene.take().ok_or("installed wake lost its retained desktop scene")?;
+                        mode_lane.0=normal;
+                        guard()?;
+                        committed.try_send(()).map_err(|_|"installed bridge abandoned normal rendering")?;
+                        break;
+                    }
+                    if let Replay(permit,scene,reply)=command {
+                        if wake_stage!=2 || wake_replayed.is_some() || scene.windows().is_empty() {
+                            return Err("installed wake replay has no current authorized scene".into());
+                        }
+                        let frame=crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_LOCK_FRAME)
+                            .ok_or("installed wake replay generation exhausted")?;
+                        let mut paint=permit.begin(&wake_protection,mode_lane.0,frame,&mut flips)?;
+                        for route in &topology.active {
+                            if !flips.invalidate_output(route.connector) {
+                                return Err("installed wake replay lost damage ownership".into());
+                            }
+                        }
+                        if flips.render_projected_dirty_outputs(frame.get(),Duration::from_secs(3),|out,fb,_|{
+                            guard()?;
+                            let connector=out.native_head().id;
+                            let route=topology.active.iter().find(|r|u32::from(r.connector)==connector)
+                                .ok_or("installed wake replay lost an output route")?;
+                            draw(&mut renderer,RenderPass::Desktop(&scene,None,false),out,fb)?;
+                            paint.stage(connector,route.crtc.into(),fb.into())?;
+                            guard()
+                        })?!=topology.active.len() {
+                            return Err("installed wake replay did not queue every output".into());
+                        }
+                        while !flips.pending_generations().is_empty() {
+                            guard()?;
+                            flips.check_deadlines(Instant::now())?;
+                            if !drm_readable(&card)? {continue;}
+                            for receipt in flips.receive_ready()? {paint.record(receipt)?;}
+                        }
+                        guard()?;
+                        let proof=paint.finish(&mut flips)?;
+                        wake_replayed=Some(flips.checked_current_fronts()?);
+                        replayed_scene=Some(scene);
+                        guard()?;
+                        reply.try_send(crate::session_lock::InstalledWakeReplayReceipt::from_verified(proof))
+                            .map_err(|_|"installed wake replay receipt was abandoned")?;
+                        wake_stage=4;
+                        continue;
+                    }
+                    let (language,state)=match (&command,wake_stage) {
+                        (Review(_),0)=>(PromptLanguage::English,PromptState::WakeLocked),
+                        (Ready(it,_),1)|(Retry(it,_),3)=>(if *it {PromptLanguage::Italian} else {PromptLanguage::English},PromptState::Ready),
+                        (Rejected(it,_),2)=>(if *it {PromptLanguage::Italian} else {PromptLanguage::English},PromptState::Rejected),
+                        _=>return Err("installed wake prompt command out of order".into()),
+                    };
+                    let plan=|out|installed_prompt_plan(out,language,state);
+                    let (frame,receipts,_)=paint_protected_prompt(
+                        &mut flips,&mut renderer,current,wake_protection.fronts(),*primary,
+                        &plan,&mut draw,&mut guard)?;
+                    guard()?;
+                    let retry=matches!(&command,Retry(..));
+                    if let Ready(_,reply)|Retry(_,reply)=command {
+                        let (proof,ready)=wake_protection.confirm_ready(frame,*primary,&receipts,&mut flips)?;
+                        wake_protection=proof;
+                        reply.try_send(ready).map_err(|_|"installed wake session lost Ready coverage")?;
+                    } else {
+                        wake_protection=crate::session_lock::InstalledWakeProtection::capture(
+                            mode_lane.0,frame,*primary,&receipts,&mut flips)?;
+                        match command {
+                            Review(reply)=>{
+                                reply.try_send(wake_protection.report(*primary))
+                                    .map_err(|_|"installed wake session lost its final coverage receipt")?;
+                                println!("MELANIA_NATIVE_INSTALLED_SLEEP_LOCKED_FRAME_REPAINTED=true");
+                            },
+                            Rejected(_,reply)=>reply.try_send(())
+                                .map_err(|_|"installed wake session lost denial coverage")?,
+                            Ready(..)|Retry(..)|Replay(..)|StageNormal(..)|PublishNormal(..)=>unreachable!(),
+                        }
+                    }
+                    wake_stage=if retry {2} else {wake_stage+1};
+                }
+                match stream.read(&mut stop) {
+                    Ok(0)=>return Ok(()),
+                    Ok(_)=>return Err("installed protected wake received a frame".into()),
+                    Err(error) if matches!(error.kind(),io::ErrorKind::WouldBlock|
+                        io::ErrorKind::TimedOut|io::ErrorKind::Interrupted)=>{},
+                    Err(error)=>return Err(error.into()),
+                }
+            }
+        }
         // The unbound rotation buffer contributes no evidence to the live
         // KMS receipt. Keep the same fail-closed readback before the first
         // client frame, without putting its GPU waits on the boot deadline.
@@ -2513,72 +2775,6 @@ fn run_active_multi_shm(
             let presentation=frame.finish(flips)?;
             guard()?;
             Ok((generation,presentation))
-        };
-        // Shared protected scanout: adapt the prompt to a verified head
-        // without ever handing the drawing path a desktop scene.
-        let paint_protected_prompt=|flips:&mut NativeMultiOutputFlips<'_,_>,
-            renderer:&mut Option<GlesRenderer>,
-            protected_epoch:crate::native_output_dispatch::MultiOutputScanoutEpoch,
-            previous:&[(u32,u32,u32)],primary:u32,
-            plan:&dyn Fn(ScanoutProjection)->Option<crate::native_lock_prompt::PromptPaint>,
-            draw:&mut ProtectedDraw<'_>,guard:&mut dyn FnMut()->Result<(),String>|
-            ->Result<(std::num::NonZeroU64,Vec<crate::native_output_dispatch::MultiOutputFlipReceipt>,
-                Vec<(u32,u32,u32)>),Box<dyn Error>>{
-            guard()?;
-            let frame=crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_LOCK_FRAME)
-                .ok_or("protected prompt generation exhausted")?;
-            let generation=frame.get();
-            let (epoch,routes)=flips.prepare_protected_repaint()?;
-            if epoch!=protected_epoch || routes.len()!=previous.len() ||
-                !routes.iter().any(|(connector,_)|*connector==primary) ||
-                !routes.iter().all(|(connector,crtc)|previous.iter()
-                    .filter(|(old_connector,old_crtc,_)|old_connector==connector && old_crtc==crtc).count()==1)
-            {
-                return Err("protected prompt lost its exact original routes".into());
-            }
-            let mut proof=crate::native_protected_scanout::ProtectedScanoutSet::new(
-                generation,routes.iter().copied())?;
-            let mut painted_primary=false;
-            if flips.render_projected_dirty_outputs(generation,Duration::from_secs(3),|out,fb,_|{
-                guard()?;
-                let head=out.native_head().id;
-                if head==primary {
-                    let prompt=plan(out).ok_or("protected prompt has no supported layout")?;
-                    draw(renderer,RenderPass::ProtectedPrompt(&prompt),out,fb)?;
-                    painted_primary=true;
-                } else {
-                    draw(renderer,RenderPass::ProtectedOpaque,out,fb)?;
-                }
-                let (_,crtc)=routes.iter().find(|(connector,_)|*connector==head)
-                    .ok_or("protected prompt frame lost output route")?;
-                proof.stage(head,*crtc,fb.into())?;
-                guard()
-            })?!=routes.len() || !painted_primary {
-                return Err("protected prompt did not submit every owned head".into());
-            }
-            while !flips.pending_generations().is_empty(){
-                guard()?;
-                flips.check_deadlines(Instant::now())?;
-                if !drm_readable(&card)? {continue;}
-                for receipt in flips.receive_ready()? {proof.record(receipt)?;}
-            }
-            let receipts=proof.finish()?;
-            let (epoch,fronts)=flips.checked_current_fronts()?;
-            if epoch!=protected_epoch || fronts.iter().any(|front|previous.contains(front)) {
-                return Err("protected prompt did not present fresh frames on all original heads".into());
-            }
-            crate::native_protected_scanout::check_current_protected_fronts(&receipts,&fronts)?;
-            guard()?;
-            Ok((frame,receipts,fronts))
-        };
-        let installed_prompt_plan=|out:ScanoutProjection,language,state|{
-            use crate::native_lock_prompt::PromptPaint;
-            let head=out.native_head();
-            let width=i32::try_from(head.physical_width).ok()?;
-            let height=i32::try_from(head.physical_height).ok()?;
-            let scale=u32::from(head.scale.numerator()).checked_mul(1000)?.checked_add(60)?/120;
-            let normal=out.orientation()==crate::native_mode_preview::OutputOrientation::Normal;
-            PromptPaint::new((width,height),normal,scale,language,state)
         };
         // A private installed request, not the diagnostic keyboard lane.
         // The caller supplies the compositor-selected primary connector.
@@ -2666,7 +2862,7 @@ fn run_active_multi_shm(
             }
             Ok(())
         };
-        loop {
+        'present: loop {
             let eligible=prior.is_some() && scene.windows().len()==2 &&
                 scene.windows().iter().all(|role|role.visible);
             let lock_eligible=if let Some(connector)=primary_panel_connector {
@@ -2693,7 +2889,7 @@ fn run_active_multi_shm(
                 if let Some(lock)=installed_lock.as_ref() {
                     use std::sync::mpsc::TryRecvError;
                     match lock.try_recv() {
-                        Ok(request)=>return Ok(Some(LiveBoundary::InstalledProtect(request))),
+                        Ok(request)=>return Ok(Some(LiveBoundary::Installed(request))),
                         Err(TryRecvError::Empty)=>{},
                         Err(TryRecvError::Disconnected)=>return Err(io::Error::other("installed protection channel closed")),
                     }
@@ -2717,8 +2913,32 @@ fn run_active_multi_shm(
                     return Err("isolated renderer stopped before verified live lock hold".into()),
                 ReadEvent::Closed=>break,
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
-                ReadEvent::Control(LiveBoundary::InstalledProtect(request))=>{
-                    if prior.is_none() {
+                ReadEvent::Control(LiveBoundary::Installed(
+                    crate::session_lock::InstalledRendererRequest::RetireAwake{lease,primary,snapshot}
+                ))=>{
+                    if profile!=ActiveScanoutProfile::InstalledSeat || lease!=mode_lane.0 ||
+                        lease.normal_generation().is_none() || scene.windows().is_empty() {
+                        return Err("awake sleep retirement has no confirmed installed desktop".into());
+                    }
+                    guard()?;
+                    let (epoch,fronts)=flips.checked_current_fronts()?;
+                    use crate::native_lock_prompt::{PromptLanguage,PromptState};
+                    let plan=|out|installed_prompt_plan(out,PromptLanguage::English,PromptState::Resuming);
+                    // The bridge already fenced input. Do not retain or
+                    // release any old GPU object as a wake-time credential.
+                    paint_protected_prompt(
+                        &mut flips,&mut renderer,epoch,&fronts,primary,&plan,&mut draw,&mut guard)?;
+                    guard()?;
+                    snapshot.try_send(
+                        crate::retained_gpu_layout::ConfirmedShmRecovery::from_confirmed_multihead_shm(&scene))
+                        .map_err(|_|"awake sleep snapshot was not received")?;
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_AWAKE_PROTECTED_RETIREMENT=true");
+                    break 'present;
+                },
+                ReadEvent::Control(LiveBoundary::Installed(
+                    crate::session_lock::InstalledRendererRequest::Lock(request)
+                ))=>{
+                    if prior.is_none() && !protected_wake {
                         return Err("installed lock requires a presented desktop".into());
                     }
                     let crate::session_lock::InstalledRenderLock{
@@ -2734,6 +2954,21 @@ fn run_active_multi_shm(
                         use crate::session_lock::InstalledProtectedCommand;
                         match commands.recv_timeout(Duration::from_millis(100)) {
                             Ok(InstalledProtectedCommand::Restore(request))=>break request,
+                            Ok(InstalledProtectedCommand::RetireForSleep(snapshot))=>{
+                                // Only copy the immutable CPU scene from the
+                                // last confirmed desktop, not lock pixels,
+                                // old GBM/EGL objects or a restore permit.
+                                guard()?;
+                                if scene.windows().is_empty() {
+                                    return Err("installed sleep could not retain a confirmed desktop".into());
+                                }
+                                snapshot.try_send(
+                                    crate::retained_gpu_layout::ConfirmedShmRecovery::from_confirmed_multihead_shm(&scene))
+                                    .map_err(|_|"installed sleep snapshot was not received")?;
+                                // The bridge may consume the snapshot only
+                                // after checked rollback and renderer join.
+                                break 'present;
+                            },
                             Ok(InstalledProtectedCommand::Retry(permit,reply))=>{
                                 fronts.check_retry_permit(&permit)?;
                                 let plan=|out|installed_prompt_plan(
@@ -3162,6 +3397,10 @@ fn run_active_multi_shm(
                         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence={} generation={} connector={} crtc={} fb={}",
                             identity.sequence,receipt.generation,u32::from(receipt.connector),u32::from(receipt.crtc),
                             u32::from(receipt.framebuffer));
+                        if profile==ActiveScanoutProfile::InstalledSeat {
+                            println!("MELANIA_NATIVE_INSTALLED_SHM_SCANOUT_TICKET={} {} {}",
+                                identity.epoch,identity.sequence,identity.generation);
+                        }
                         Ok(())
                     })? {
                         if confirmed!=ticket {return Err("multihead presenter returned a foreign scheduler ticket".into());}

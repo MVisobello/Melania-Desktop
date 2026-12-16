@@ -118,6 +118,12 @@ impl NativeInputRegistry {
         Ok(())
     }
 
+    /// Query current keyboard membership without exposing registration
+    /// identity or granting authority to forward an event.
+    pub fn is_registered_keyboard(&self,id:&str)->bool {
+        self.keyboard_registration(id).is_some()
+    }
+
     /// Look up the live registration created by trusted libinput enumeration.
     pub(crate) fn keyboard_registration(&self,id:&str)->Option<DeviceRegistration> {
         if !self.seat_active {return None;}
@@ -197,6 +203,23 @@ mod tests {
         r.set_seat_active(false);
         r.set_seat_active(true);
         assert_eq!(r.unique_qemu_prompt_keyboard(),None);
+    }
+
+    #[test]
+    fn membership_requires_a_current_keyboard_on_the_active_seat() {
+        let mut r=NativeInputRegistry::default();
+        assert!(!r.is_registered_keyboard("kbd"));
+        r.set_seat_active(true);
+        r.device_added("kbd".into(),MOUSE).unwrap();
+        assert!(!r.is_registered_keyboard("kbd"));
+        r.device_added("kbd".into(),KEYBOARD).unwrap();
+        assert!(r.is_registered_keyboard("kbd"));
+        r.device_removed("kbd");
+        assert!(!r.is_registered_keyboard("kbd"));
+        r.device_added("kbd".into(),KEYBOARD).unwrap();
+        r.set_seat_active(false);
+        r.set_seat_active(true);
+        assert!(!r.is_registered_keyboard("kbd"));
     }
 
     #[test]

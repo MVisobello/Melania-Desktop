@@ -43,6 +43,16 @@ case "$ordinary_lock" in
     ;;
   *) die 'Invalid packaged ordinary lock witness setting' ;;
 esac
+ordinary_s3="${MELANIA_QEMU_PACKAGED_PREVIEW_S3:-no}"
+case "$ordinary_s3:$ordinary_lock" in
+  no:*|YES_DISPOSABLE_QEMU:YES_DISPOSABLE_QEMU) ;;
+  *) die 'Native S3 probe requires the exact locked two-head disposable preview' ;;
+esac
+ordinary_s3_awake="${MELANIA_QEMU_PACKAGED_PREVIEW_S3_AWAKE:-no}"
+case "$ordinary_s3_awake:$ordinary_s3" in
+  no:*|YES_DISPOSABLE_QEMU:YES_DISPOSABLE_QEMU) ;;
+  *) die 'Awake S3 probe requires the two-head disposable preview' ;;
+esac
 lock_support="${MELANIA_QEMU_INSTALLED_LOCK_SUPPORT:-}"
 if [[ -n "$lock_support" ]]; then
   [[ "$login_mode" == YES_DISPOSABLE_QEMU && ( "$login_load" == finite || "$login_load" == graphical-lock || "$ordinary_lock" == YES_DISPOSABLE_QEMU ) && -z "$previous" ]] ||
@@ -218,6 +228,16 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
       printf '%s\n' ordinary-lock > payload/packaged-preview-lock
       chmod 0444 payload/packaged-preview-lock
       files+=(packaged-preview-lock)
+      if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then
+        printf '%s\n' deep > payload/packaged-preview-s3
+        chmod 0444 payload/packaged-preview-s3
+        files+=(packaged-preview-s3)
+        if [[ "$ordinary_s3_awake" == YES_DISPOSABLE_QEMU ]]; then
+          printf '%s\n' before-lock > payload/packaged-preview-s3-awake
+          chmod 0444 payload/packaged-preview-s3-awake
+          files+=(packaged-preview-s3-awake)
+        fi
+      fi
     fi
   elif [[ "$login_load" == graphical-lock ]]; then
     printf '%s\n' graphical-lock > payload/login-workload
@@ -274,11 +294,41 @@ package_upgrade: false
 runcmd:
   - [bash, -c, 'code=0; mkdir -p /mnt/melania-native-package; mount -t iso9660 -o ro /dev/disk/by-label/MELANIA_PKG /mnt/melania-native-package && MELANIA_QEMU_INSTALLED_NATIVE=YES_DISPOSABLE_QEMU bash /mnt/melania-native-package/guest.sh > /dev/ttyS0 2>&1 || code=$?; echo MELANIA_QEMU_INSTALLED_NATIVE_GUEST_EXIT=$code > /dev/ttyS0; sync; poweroff -f']
 YAML
+if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then
+  # Use a literal command, not an awk replacement (ampersands are special
+  # there). Record a regular log while streaming the live observer markers.
+  sed '/^runcmd:$/,$d' user-data > user-data.s3
+  cat >> user-data.s3 <<'YAML'
+runcmd:
+  - - bash
+    - -c
+    - |
+      set -o pipefail
+      umask 077
+      export TERM=dumb
+      code=0
+      mkdir -p /mnt/melania-native-package
+      mount -t iso9660 -o ro /dev/disk/by-label/MELANIA_PKG /mnt/melania-native-package &&
+        MELANIA_QEMU_INSTALLED_NATIVE=YES_DISPOSABLE_QEMU bash /mnt/melania-native-package/guest.sh </dev/null 2>&1 |
+          tee /run/melania-package-guest.log >> /dev/ttyS0 || code=$?
+      echo MELANIA_QEMU_INSTALLED_NATIVE_GUEST_EXIT=$code > /dev/ttyS0
+      sync
+      poweroff -f
+YAML
+  # Validate the actual generated shell, not the outer shell's here-doc.
+  sed -n 's/^      //p' user-data.s3 | bash -n
+  mv user-data.s3 user-data
+fi
 if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   # The packaged service stays masked; the disposable guest starts a
   # dedicated transient service with its own immutable PAM fixture command.
-  awk '
-    /^runcmd:$/ { print "bootcmd:"; print "  - [systemctl, mask, --runtime, greetd.service]" }
+  awk -v s3="$ordinary_s3" '
+    /^runcmd:$/ {
+      print "bootcmd:"
+      print "  - [systemctl, mask, --runtime, greetd.service]"
+      if (s3 == "YES_DISPOSABLE_QEMU")
+        print "  - [systemctl, mask, --runtime, serial-getty@ttyS0.service]"
+    }
     { print }
   ' user-data > user-data.login
   mv user-data.login user-data
@@ -314,6 +364,7 @@ if [[ "$preview_outputs" == 2 ]]; then
   display_observer=$!
 fi
 lock_device=()
+phase_serial=()
 if [[ "$login_load" == graphical-lock ]]; then
   display=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
   lock_device=(-qmp "unix:$work/melania-qmp.sock,server=on,wait=off"
@@ -359,14 +410,59 @@ elif [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
     -device virtio-serial-pci,id=lockbus
     -chardev "socket,id=lockphase,path=$work/lock-phase.sock,server=on,wait=off"
     -device virtserialport,bus=lockbus.0,chardev=lockphase,name=org.melania.lock-hold)
+  ordinary_observer=(--ordinary-packaged)
+  if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then
+    # S3 can reset virtio-console and close the phase connection before
+    # the host can finish checking scanout. Use a separate legacy UART.
+    ordinary_observer+=(--ordinary-s3 --wake-credential-socket "$work/wake-credential.sock")
+    [[ "$ordinary_s3_awake" != YES_DISPOSABLE_QEMU ]] || ordinary_observer+=(--ordinary-s3-awake)
+    lock_device=(-qmp "unix:$work/melania-qmp.sock,server=on,wait=off"
+      -chardev "socket,id=lockphase,path=$work/lock-phase.sock,server=on,wait=off"
+      -device virtio-serial-pci,id=lockbus
+      -chardev "socket,id=wakecred,path=$work/wake-credential.sock,server=on,wait=off"
+      -device virtserialport,bus=lockbus.0,chardev=wakecred,name=org.melania.wake-credential)
+    phase_serial=(-serial chardev:lockphase)
+  fi
   python3 "$root/scripts/qemu-live-lock-hold-host.py" --serial "$report/serial.log" \
     --qmp "$work/melania-qmp.sock" --phase "$work/lock-phase.sock" --report "$report" \
-    --timeout 1170 --ordinary-packaged > "$report/qmp-ordinary-lock.log" 2>&1 &
+    --timeout 1170 "${ordinary_observer[@]}" > "$report/qmp-ordinary-lock.log" 2>&1 &
   observer=$!
 fi
+power_args=()
+trace_args=()
+firmware_args=()
+vm_cpu=max
+firmware="${MELANIA_QEMU_PACKAGED_PREVIEW_FIRMWARE:-bios}"
+case "$firmware" in
+  bios) ;;
+  forky-ovmf)
+    [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]] || die 'Forky firmware is scoped to the disposable S3 probe'
+    [[ -r /usr/share/OVMF/OVMF_CODE_4M.fd && -r /usr/share/OVMF/OVMF_VARS_4M.fd ]] ||
+      die 'Forky probe requires OVMF'
+    cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/OVMF_VARS.fd"
+    firmware_args=(-drive if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd
+                   -drive "if=pflash,unit=1,format=raw,file=$work/OVMF_VARS.fd")
+    vm_cpu=max,avx2=off
+    ;;
+  *) die 'Invalid disposable package firmware' ;;
+esac
+if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then
+  power_args=(-global ICH9-LPC.disable_s3=0)
+  # Match the existing real S3 fixture: virtio-vga's legacy VGA transport
+  # can go inactive on wake even when kernel DRM page flips still complete.
+  # Preserve the same display device ID, backend, and two connected heads.
+  display=(-vga none -device virtio-gpu-pci,id=melania-display,max_outputs=2)
+  qemu-system-x86_64 --version > "$report/qemu-s3-version.log"
+  qemu-system-x86_64 -trace help > "$work/qemu-trace-features" 2>&1 || true
+  awk '$1 ~ /^virtio_gpu_cmd_(set_scanout|set_scanout_blob|res_create_2d|res_unref|res_flush)$/ { print $1 }' \
+    "$work/qemu-trace-features" > "$report/qemu-s3-trace-events.txt"
+  if [[ -s "$report/qemu-s3-trace-events.txt" ]]; then
+    trace_args=(-trace "events=$report/qemu-s3-trace-events.txt" -D "$report/qemu-s3-virtio-gpu.log")
+  fi
+fi
 "${watchdog[@]}" qemu-system-x86_64 \
-  -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
-  -display "$display_backend" "${display[@]}" "${lock_device[@]}" -serial "file:$report/serial.log" -monitor none -no-reboot \
+  "${power_args[@]}" "${trace_args[@]}" "${firmware_args[@]}" -nodefaults -machine q35,accel=tcg -cpu "$vm_cpu" -smp 2 -m 3072 \
+  -display "$display_backend" "${display[@]}" "${lock_device[@]}" -serial "file:$report/serial.log" "${phase_serial[@]}" -monitor none -no-reboot \
   -device qemu-xhci,id=melania-usb -device usb-kbd,bus=melania-usb.0 \
   -device usb-tablet,bus=melania-usb.0 -device virtio-scsi-pci,id=scsi \
   -drive if=none,file=overlay.qcow2,id=rootdisk,format=qcow2 -device scsi-hd,drive=rootdisk \

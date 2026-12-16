@@ -13,6 +13,22 @@ apt_install_from_fresh_lists() (
   scratch="$(mktemp -d -t melania-apt-XXXXXXXX)" || exit 1
   trap 'rm -rf -- "$scratch"' EXIT
   chmod 0755 "$scratch" || exit 1  # _apt may traverse; only root owns lists/cache.
+  local -a diagnostics=()
+  if [[ -f /mnt/melania-native-package/packaged-preview-s3 ]] &&
+     grep -qx 'ID=debian' /etc/os-release &&
+     grep -Eq '^VERSION_CODENAME="?forky"?$' /etc/os-release; then
+    # Debian cloud images can use mirror+file auto-selection. Keep the
+    # disposable Forky probe on the signed official archive with fresh
+    # lists, but remove that discovery layer from the controlled run.
+    [[ -r /usr/share/keyrings/debian-archive-keyring.gpg ]] || exit 100
+    printf '%s\n'       'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian forky main'       > "$scratch/guest-forky.list" || exit 1
+    chmod 0644 "$scratch/guest-forky.list" || exit 1
+    diagnostics=(-o "Dir::Etc::sourcelist=$scratch/guest-forky.list" -o Dir::Etc::sourceparts=-
+      -o APT::Color=0 -o Dpkg::Use-Pty=0 -o Acquire::https::Timeout=25)
+    export TERM=dumb DEBIAN_FRONTEND=noninteractive
+    exec </dev/null
+    printf '%s\n' 'MELANIA_QEMU_APT_FORKY_SIGNED_ARCHIVE=true'
+  fi
   for attempt in 1 2 3; do
     mkdir -m 0755 -- "$scratch/lists-$attempt" "$scratch/archives-$attempt" || exit 1
     local -a apt=(
@@ -26,6 +42,7 @@ apt_install_from_fresh_lists() (
       -o "Dir::State::lists=$scratch/lists-$attempt"
       -o "Dir::Cache::archives=$scratch/archives-$attempt"
       -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=
+      "${diagnostics[@]}"
     )
     if timeout --signal=TERM --kill-after=5s 120s "${apt[@]}" update &&
        timeout --signal=TERM --kill-after=5s 180s "${apt[@]}" --download-only install "$@"; then

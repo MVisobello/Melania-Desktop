@@ -16,6 +16,8 @@ on:
       - 'probe/packaging/native-greetd-packaged-preview/**'
       - 'probe/packaging/native-greetd-packaged-preview-dual/**'
       - 'probe/packaging/native-greetd-packaged-preview-lock/**'
+      - 'probe/packaging/native-greetd-packaged-preview-s3/**'
+      - 'probe/packaging/native-greetd-packaged-preview-s3-awake/**'
       - 'probe/packaging/native-greetd-desktop-pointer/**'
       - 'probe/packaging/native-greetd-start-pointer/**'
       - 'probe/packaging/native-greetd-start-settings/**'
@@ -45,7 +47,9 @@ permissions:
   contents: read
 jobs:
   installed:
-    runs-on: ubuntu-24.04
+    # Keep every ordinary/Noble install lane unchanged. Only the dedicated
+    # S3 probe gets the same newer host as the existing Forky sleep gate.
+    runs-on: ${{ (startsWith(github.ref, 'refs/heads/probe/packaging/native-greetd-packaged-preview-s3/') || startsWith(github.ref, 'refs/heads/probe/packaging/native-greetd-packaged-preview-s3-awake/')) && 'ubuntu-26.04' || 'ubuntu-24.04' }}
     timeout-minutes: 40
     steps:
       - name: Select the requested QEMU probe
@@ -54,11 +58,12 @@ jobs:
         run: |
           set -euo pipefail
           variant=package-only
+          awake=no
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             case "$GITHUB_REF_NAME" in
               probe/packaging/native-installed/*) ;;
               *)
-                if [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-(greetd|greetd-packaged-preview|greetd-packaged-preview-dual|greetd-packaged-preview-lock|greetd-persistent|greetd-upgrade|greetd-refusal|greetd-runtime|greetd-lock-package|greetd-graphical-lock|greetd-panel-lock|greetd-shell-startup|greetd-desktop-startup|greetd-desktop-pointer|greetd-start-pointer|greetd-start-settings|greetd-start-search|greetd-start-lock|greetd-desktop-lock|greetd-empty-shell-lock)/[0-9a-f]{7,40}$ ]]; then
+                if [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-(greetd|greetd-packaged-preview|greetd-packaged-preview-dual|greetd-packaged-preview-lock|greetd-packaged-preview-s3|greetd-packaged-preview-s3-awake|greetd-persistent|greetd-upgrade|greetd-refusal|greetd-runtime|greetd-lock-package|greetd-graphical-lock|greetd-panel-lock|greetd-shell-startup|greetd-desktop-startup|greetd-desktop-pointer|greetd-start-pointer|greetd-start-settings|greetd-start-search|greetd-start-lock|greetd-desktop-lock|greetd-empty-shell-lock)/[0-9a-f]{7,40}$ ]]; then
                   variant="${BASH_REMATCH[1]}"
                 else
                   echo 'Invalid installed native QEMU probe ref; use a 7–40 digit hexadecimal suffix.' >&2
@@ -67,7 +72,12 @@ jobs:
                 ;;
             esac
           fi
-          echo "Selected installed native QEMU probe: $variant"
+          if [[ "$variant" == greetd-packaged-preview-s3-awake ]]; then
+            variant=greetd-packaged-preview-s3
+            awake=YES_DISPOSABLE_QEMU
+          fi
+          printf 'awake=%s\n' "$awake" >> "$GITHUB_OUTPUT"
+          echo "Selected installed native QEMU probe: $variant (awake=$awake)"
           printf 'name=%s\n' "$variant" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
@@ -76,9 +86,12 @@ jobs:
       - name: Install host tools and build dependencies
         run: |
           sudo apt-get -o Acquire::http::No-Cache=true update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config dpkg-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev libpam0g-dev qemu-system-x86 qemu-utils cloud-image-utils genisoimage
-          if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-dual || "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-lock ]]; then
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config dpkg-dev libwayland-dev libxkbcommon-dev libegl-dev libgles-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev libpam0g-dev qemu-system-x86 qemu-utils cloud-image-utils genisoimage
+          if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-dual || "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-lock || "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-s3 ]]; then
             sudo apt-get install -y --no-install-recommends qemu-system-gui dbus-daemon libglib2.0-bin
+          fi
+          if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-s3 ]]; then
+            sudo apt-get install -y --no-install-recommends ovmf-generic
           fi
       - name: Build exact compositor package and Wayland client
         shell: bash
@@ -148,11 +161,38 @@ jobs:
             dpkg-deb --root-owner-group --build "$pkg" reports/native-diagnostic-deb/melania-packaged-preview-fixture.deb
           fi
       - name: Build the exact optional lock support package
-        if: steps.variant.outputs.name == 'greetd-packaged-preview-lock' || steps.variant.outputs.name == 'greetd-lock-package' || steps.variant.outputs.name == 'greetd-graphical-lock' || steps.variant.outputs.name == 'greetd-panel-lock' || steps.variant.outputs.name == 'greetd-shell-startup' || steps.variant.outputs.name == 'greetd-desktop-startup' || steps.variant.outputs.name == 'greetd-desktop-pointer' || steps.variant.outputs.name == 'greetd-start-pointer' || steps.variant.outputs.name == 'greetd-start-settings' || steps.variant.outputs.name == 'greetd-start-search' || steps.variant.outputs.name == 'greetd-start-lock' || steps.variant.outputs.name == 'greetd-desktop-lock' || steps.variant.outputs.name == 'greetd-empty-shell-lock'
+        if: steps.variant.outputs.name == 'greetd-packaged-preview-s3' || steps.variant.outputs.name == 'greetd-packaged-preview-lock' || steps.variant.outputs.name == 'greetd-lock-package' || steps.variant.outputs.name == 'greetd-graphical-lock' || steps.variant.outputs.name == 'greetd-panel-lock' || steps.variant.outputs.name == 'greetd-shell-startup' || steps.variant.outputs.name == 'greetd-desktop-startup' || steps.variant.outputs.name == 'greetd-desktop-pointer' || steps.variant.outputs.name == 'greetd-start-pointer' || steps.variant.outputs.name == 'greetd-start-settings' || steps.variant.outputs.name == 'greetd-start-search' || steps.variant.outputs.name == 'greetd-start-lock' || steps.variant.outputs.name == 'greetd-desktop-lock' || steps.variant.outputs.name == 'greetd-empty-shell-lock'
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          bash scripts/package-native-lock-support-deb.sh 0.1~vm2 reports/native-diagnostic-deb
+          if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-s3 ]]; then
+            # Keep QEMU on the newer host but build this helper against
+            # the older Debian ABI, not the runner's PAM and libc.
+            out="$PWD/reports/native-diagnostic-deb"
+            # Assemble an authenticated Debian build root from the official
+            # archive, independent of Docker Hub credentials and limits.
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends mmdebstrap debian-archive-keyring
+            sysroot="$(mktemp -d "$RUNNER_TEMP/melania-bookworm.XXXXXXXX")"
+            trap 'sudo rm -rf -- "$sysroot"' EXIT
+            sudo mmdebstrap --mode=root --variant=minbase --architectures=amd64 \
+              --aptopt='Acquire::Retries "3"' \
+              --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
+              --include=build-essential,dpkg-dev,libpam0g-dev \
+              bookworm "$sysroot" https://deb.debian.org/debian
+            sudo install -d "$sysroot/src/scripts" "$sysroot/src/melania-native/auth" "$sysroot/out"
+            sudo install -m 0644 scripts/package-native-lock-support-deb.sh "$sysroot/src/scripts/"
+            sudo install -m 0644 melania-native/auth/{pam-verifier.c,melania-native-lock.pam} \
+              "$sysroot/src/melania-native/auth/"
+            sudo chroot "$sysroot" /usr/bin/env MELANIA_QEMU_PAM_CONTROL_DIAGNOSTICS=YES_DISPOSABLE_QEMU \
+              /bin/bash /src/scripts/package-native-lock-support-deb.sh 0.1~vm2 /out
+            sudo install -o "$(id -u)" -g "$(id -g)" -m 0644 "$sysroot/out/melania-native-lock-support_0.1~vm2_amd64.deb" "$out/"
+            package="$out/melania-native-lock-support_0.1~vm2_amd64.deb"
+            dpkg-deb --field "$package" Depends
+            sha256sum "$package"
+          else
+            bash scripts/package-native-lock-support-deb.sh 0.1~vm2 reports/native-diagnostic-deb
+          fi
       - name: Build the earlier native package from its independent exact source
         if: steps.variant.outputs.name == 'greetd-upgrade'
         shell: bash
@@ -176,13 +216,29 @@ jobs:
         shell: bash
         env:
           PROBE_VARIANT: ${{ steps.variant.outputs.name }}
+          PROBE_S3_AWAKE: ${{ steps.variant.outputs.awake }}
         run: |
           set -euo pipefail
           image=noble-server-cloudimg-amd64.img
           official=https://cloud-images.ubuntu.com/noble/current
+          algorithm=sha256
+          firmware=bios
+          if [[ "$PROBE_VARIANT" == greetd-packaged-preview-s3 ]]; then
+            image=debian-14-generic-amd64-daily.qcow2
+            official=https://cloud.debian.org/images/cloud/forky/daily/latest
+            algorithm=sha512
+            firmware=forky-ovmf
+          fi
           curl -fsSL --retry 3 --connect-timeout 25 --max-time 420 -o "$RUNNER_TEMP/$image" "$official/$image"
-          curl -fsSL --retry 3 --connect-timeout 25 --max-time 60 -o "$RUNNER_TEMP/SHA256SUMS" "$official/SHA256SUMS"
-          hash="$(awk -v wanted="$image" '$2==wanted || $2=="*"wanted {print $1; seen++} END {if (seen!=1) exit 1}' "$RUNNER_TEMP/SHA256SUMS")"
+          curl -fsSL --retry 3 --connect-timeout 25 --max-time 60 -o "$RUNNER_TEMP/$algorithm-sums" "$official/${algorithm^^}SUMS"
+          hash="$(awk -v wanted="$image" '$2==wanted || $2=="*"wanted {print $1; seen++} END {exit (seen!=1)}' "$RUNNER_TEMP/$algorithm-sums")"
+          if [[ "$algorithm" == sha512 ]]; then
+            [[ "$hash" =~ ^[0-9a-f]{128}$ ]]
+            printf '%s  %s\n' "$hash" "$RUNNER_TEMP/$image" | sha512sum -c -
+            printf '%s  %s\n' "$hash" "$image" > reports/installed-native-runtime/cloud-image-upstream.sha512
+            hash="$(sha256sum < "$RUNNER_TEMP/$image" | cut -d' ' -f1)"
+          fi
+          printf 'image=%s\nfirmware=%s\n' "$image" "$firmware" > reports/installed-native-runtime/s3-environment.txt
           login=no
           workload=finite
           previous=
@@ -191,10 +247,11 @@ jobs:
           case "$PROBE_VARIANT" in
             package-only) ;;
             greetd) login=YES_DISPOSABLE_QEMU ;;
-            greetd-packaged-preview|greetd-packaged-preview-dual|greetd-packaged-preview-lock)
+            greetd-packaged-preview|greetd-packaged-preview-dual|greetd-packaged-preview-lock|greetd-packaged-preview-s3)
               preview_outputs=1
               if [[ "$PROBE_VARIANT" == greetd-packaged-preview-dual ]]; then preview_outputs=2; fi
-              if [[ "$PROBE_VARIANT" == greetd-packaged-preview-lock ]]; then
+              if [[ "$PROBE_VARIANT" == greetd-packaged-preview-s3 ]]; then preview_s3=YES_DISPOSABLE_QEMU; fi
+              if [[ "$PROBE_VARIANT" == greetd-packaged-preview-lock || "$PROBE_VARIANT" == greetd-packaged-preview-s3 ]]; then
                 preview_outputs=2
                 preview_lock=YES_DISPOSABLE_QEMU
                 lock_support=reports/native-diagnostic-deb/melania-native-lock-support_0.1~vm2_amd64.deb
@@ -272,6 +329,9 @@ jobs:
               ;;
             greetd-empty-shell-lock) shell_startup=AUTH_DISPOSABLE_QEMU ;;
           esac
+          MELANIA_QEMU_PACKAGED_PREVIEW_S3_AWAKE="$PROBE_S3_AWAKE" \
+          MELANIA_QEMU_PACKAGED_PREVIEW_S3="${preview_s3:-no}" \
+          MELANIA_QEMU_PACKAGED_PREVIEW_FIRMWARE="$firmware" \
           MELANIA_QEMU_PACKAGED_PREVIEW_LOCK="${preview_lock:-no}" \
           MELANIA_QEMU_PACKAGED_PREVIEW_OUTPUTS="${preview_outputs:-}" \
           MELANIA_QEMU_PACKAGED_PREVIEW_SHELL_DEB="${preview_shell:-}" \

@@ -49,11 +49,23 @@ impl Drop for SleepDispatchLifetime {
 }
 
 pub fn spawn_system_sleep_dispatch() -> io::Result<(SleepDispatchLifetime, Channel<SleepDispatch>)> {
+    spawn(false)
+}
+
+/// Keep one pinned logind authority for the compositor lifetime. Each resume
+/// is published only once a fresh delay lock is held for the next cycle.
+/// An ownership change or failed rearm terminates the stream, never resumes
+/// compositor input. The existing diagnostic API remains single-cycle.
+pub fn spawn_repeating_system_sleep_dispatch() -> io::Result<(SleepDispatchLifetime, Channel<SleepDispatch>)> {
+    spawn(true)
+}
+
+fn spawn(repeating: bool) -> io::Result<(SleepDispatchLifetime, Channel<SleepDispatch>)> {
     let (send, source) = channel::sync_channel(3);
     let (cancel, canceled) = async_channel::bounded::<()>(1);
     thread::Builder::new().name("melania-logind-sleep".into()).spawn(move || {
         future::block_on(future::or(async {
-            if let Err(err) = observe_cycle(&send).await {
+            if let Err(err) = observe_cycles(&send, repeating).await {
                 // A failed send is safe: the channel closes and any FD
                 // still held by the worker is dropped. A consumer must
                 // treat Closed before Resumed as an authority failure.
@@ -68,24 +80,34 @@ fn post(send: &SyncSender<SleepDispatch>, event: SleepDispatch) -> Result<()> {
     send.try_send(event).map_err(|_| "sleep dispatch channel closed or full".into())
 }
 
-async fn observe_cycle(send: &SyncSender<SleepDispatch>) -> Result<()> {
+async fn observe_cycles(send: &SyncSender<SleepDispatch>, repeating: bool) -> Result<()> {
     let mut watch = LogindSleepSignals::connect_system().await?;
     if watch.initial().preparing {
         return Err("logind is already preparing for sleep".into());
     }
-    let delay = watch.acquire_delay().await?;
+    let mut delay = watch.acquire_delay().await?;
     post(send, SleepDispatch::Armed)?;
 
-    let notice = watch.next().await?;
-    if !notice.preparing {
-        return Err("wake arrived before the logind prepare signal".into());
-    }
-    let expires = Instant::now() + delay.drain_budget();
-    post(send, SleepDispatch::Preparing(SleepPreparation { notice, delay, expires }))?;
+    loop {
+        let notice = watch.next().await?;
+        if !notice.preparing {
+            return Err("wake arrived before the logind prepare signal".into());
+        }
+        let expires = Instant::now() + delay.drain_budget();
+        post(send, SleepDispatch::Preparing(SleepPreparation { notice, delay, expires }))?;
 
-    let resume = watch.next().await?;
-    if resume.preparing {
-        return Err("another preparation arrived before the logind wake signal".into());
+        let resume = watch.next().await?;
+        if resume.preparing {
+            return Err("another preparation arrived before the logind wake signal".into());
+        }
+        if !repeating {
+            return post(send, SleepDispatch::Resumed(resume));
+        }
+        // Never announce a safe rearm after losing the original authority
+        // or after another suspend has already begun.
+        println!("MELANIA_NATIVE_INSTALLED_SLEEP_LOGIND_WAKE_RECEIVED=true");
+        delay = watch.acquire_delay().await?;
+        println!("MELANIA_NATIVE_INSTALLED_SLEEP_FRESH_INHIBITOR=true");
+        post(send, SleepDispatch::Resumed(resume))?;
     }
-    post(send, SleepDispatch::Resumed(resume))
 }

@@ -145,7 +145,7 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
 
     def test_packaged_stage_requires_one_ready_receipt_and_live_login_twice(self):
         stage=BRIDGE.split("fn stage_installed_shm_backend",1)[1].split(
-            "/// Monotonic preview",1)[0]
+            "fn installed_kernel_suspend_count",1)[0]
         self.assertIn("run_verified_installed_shm_worker(",stage)
         self.assertNotIn("run_qemu_multi_shm_worker(",stage)
         self.assertEqual(stage.count("ready_rx.recv"),1)
@@ -160,6 +160,16 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
         self.assertLess(wait,second)
         self.assertLess(second,admit)
         self.assertRegex(stage, r"Err\(error\)=>\{\s*drop\(gpu_tx\);\s*drop\(worker\);\s*let cleanup=presenter.join\(\);\s*drop\(ready_rx\);")
+
+    def test_protected_wake_requires_its_own_matching_coverage(self):
+        stage=BRIDGE.split("fn stage_installed_protected_wake",1)[1].split(
+            "/// Monotonic preview",1)[0]
+        self.assertEqual(stage.count("ready_rx.recv_timeout"),1)
+        receipt=stage.index("ready_rx.recv_timeout")
+        coverage=stage.index("coverage.matches(epoch,primary,outputs)",receipt)
+        self.assertLess(coverage,stage.index("Ok((StagedEmbeddedKms",coverage))
+        self.assertIn("installed wake readiness had no matching coverage",stage)
+        self.assertIn("live_lock:None",stage)
 
     def test_worker_completion_is_awaited_and_failure_is_fatal(self):
         self.assertIn('let outcome=join.join()', BRIDGE)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check both heads of the private, disposable live-lock QEMU fixture."""
 import argparse
+import hashlib
 import json
 import re
 import socket
@@ -45,6 +46,8 @@ def qmp_command(qmp, execute, arguments):
                     if "error" in reply:
                         raise RuntimeError(str(reply))
                     if "return" in reply:
+                        if execute == command["execute"]:
+                            return reply["return"]
                         break
                 else:
                     raise RuntimeError("missing QMP receipt")
@@ -124,15 +127,15 @@ def press_key(qmp, name, edge_delay=0):
             time.sleep(edge_delay)
 
 
-def type_credential(qmp, secret):
+def type_credential(qmp, secret, *, edge_delay=0.040):
     # QMP errors can echo arguments. Keep all such details outside reports.
     try:
         # A QMP reply acknowledges the host event, not guest USB polling.
         # Space each edge in this credential-only path so the virtual HID
         # can present it before the opposite edge or the next character.
         for scalar in secret:
-            press_key(qmp, chr(scalar), edge_delay=0.040)
-        press_key(qmp, "ret", edge_delay=0.040)
+            press_key(qmp, chr(scalar), edge_delay=edge_delay)
+        press_key(qmp, "ret", edge_delay=edge_delay)
     except (OSError, ValueError, RuntimeError):
         raise RuntimeError("private QMP password delivery failed") from None
 
@@ -504,14 +507,150 @@ def run_ordinary_packaged_lock(args):
         press_key(args.qmp, "f7", edge_delay=0.25)
         print("MELANIA_QEMU_ORDINARY_LOCK_HOST_F7_SENT=true", flush=True)
         wait("APP_FOCUSED")
-        for key, down in (("meta_l", True), ("l", True), ("l", False), ("meta_l", False)):
-            key_edge(args.qmp, key, down)
-            time.sleep(0.08)
-        wait("PROMPT_READY")
-        primary, secondary = capture("prompt")
-        verify_graphical_primary(*primary)
-        if any(secondary[1]):
-            raise RuntimeError("ordinary lock exposed secondary monitor pixels")
+        initial_prompt = None
+        if args.ordinary_s3_awake:
+            wait("S3_AWAKE_READY")
+            still_open = capture("awake-before-suspend")
+            if ordinary_app_point(still_open) != point or still_open[1] != before[1]:
+                raise RuntimeError("awake suspend did not begin with the original desktop")
+        else:
+            for key, down in (("meta_l", True), ("l", True), ("l", False), ("meta_l", False)):
+                key_edge(args.qmp, key, down)
+                time.sleep(0.08)
+            wait("PROMPT_READY")
+            primary, secondary = capture("prompt")
+            initial_prompt = primary
+            verify_graphical_primary(*primary)
+            if any(secondary[1]):
+                raise RuntimeError("ordinary lock exposed secondary monitor pixels")
+        if args.ordinary_s3:
+            # Fetch over the private phase socket before S3; retain it
+            # only in this observer, and send keyboard input after Ready.
+            private_parent(args.wake_credential_socket.parent)
+            with socket.socket(socket.AF_UNIX) as credential_channel:
+                credential_channel.settimeout(25)
+                connect_phase(credential_channel, args.wake_credential_socket, deadline)
+                credential_channel.sendall(b"C")
+                wake_secret = read_installed_guest_credential(credential_channel)
+            phase.sendall(b"S")
+            wait("S3_ENTER")
+            sleep_deadline = min(deadline, time.monotonic() + 60)
+            while qmp_command(args.qmp, "query-status", {}).get("status") != "suspended":
+                if time.monotonic() >= sleep_deadline:
+                    raise RuntimeError("installed native guest did not reach ACPI S3")
+                time.sleep(0.25)
+            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_SUSPENDED=true", flush=True)
+            qmp_command(args.qmp, "system_wakeup", {})
+            if args.ordinary_s3_awake:
+                wait("S3_AWAKE_PROTECTED_RETIREMENT")
+            wait("S3_RETURNED")
+            # A virtio output can briefly have no scanout when the kernel
+            # returns from deep sleep. Only the exact QEMU inactive images
+            # observed in this disposable fixture (or all-black) may wait.
+            # Unexpected pixels fail immediately; success still requires the
+            # genuine graphical prompt and an opaque secondary.
+            inactive = (
+                "70e2dba75da7a91682038f88ab1c50441de7601f77671174da2837254324d13b",
+                "1e91740fecb0a38bd757e9645d566ff3b26f6292c6f426724c86bda63d9add85",
+            )
+            resume_deadline = min(deadline, time.monotonic() + 15)
+            black_pair_seen = False
+            try:
+                while True:
+                    primary, secondary = capture("woke-protected")
+                    secondary_inactive = (hashlib.sha256(secondary[1]).hexdigest()
+                                          == inactive[1])
+                    # Independent partial evidence only: both screenshot
+                    # pixel arrays are black, not QEMU's inactive placeholder.
+                    # Never send credentials on the strength of black alone.
+                    if not black_pair_seen and not any(primary[1]) and not any(secondary[1]):
+                        black_pair_seen = True
+                        print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_BLACK_PAIR=true", flush=True)
+                    if any(secondary[1]) and not secondary_inactive:
+                        raise RuntimeError("installed S3 wake exposed secondary monitor pixels")
+                    primary_pending = (not any(primary[1]) or
+                                       hashlib.sha256(primary[1]).hexdigest() == inactive[0])
+                    if not primary_pending:
+                        verify_graphical_primary(*primary)
+                        if not secondary_inactive:
+                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_PROTECTED_NOTICE=true", flush=True)
+                            wait("S3_INPUT_FENCED")
+                            primary, secondary = capture("woke-locked")
+                            verify_graphical_primary(*primary)
+                            if primary == initial_prompt or any(secondary[1]):
+                                raise RuntimeError("installed wake did not keep its distinct protected prompt")
+                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_LOCKED_FRAME=true", flush=True)
+                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_INPUT_FENCED=true", flush=True)
+                            time.sleep(10)
+                            idle_primary, idle_secondary = capture("woke-protected-idle")
+                            if idle_primary != primary or idle_secondary != secondary:
+                                raise RuntimeError("installed wake lost protected scanouts while idle")
+                            press_key(args.qmp, "f8", edge_delay=0.25)
+                            wait("S3_PROTECTED_KEY")
+                            wait("S3_AUTH_READY")
+                            ready, secondary = capture("woke-auth-ready")
+                            verify_graphical_primary(*ready)
+                            if any(secondary[1]):
+                                raise RuntimeError("installed wake Ready exposed secondary pixels")
+                            # Actual fixture account passwords are 24 hex digits.
+                            # No real credential is fetched or passed on this path.
+                            type_credential(args.qmp, b"wrong")
+                            wait("S3_AUTH_DENIED")
+                            denied, secondary = capture("woke-auth-denied")
+                            verify_graphical_primary(*denied, rejected=True)
+                            if any(secondary[1]) or denied == ready:
+                                raise RuntimeError("installed wake denial did not preserve protected outputs")
+                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_PAM_DENIAL_PROTECTED=true", flush=True)
+                            press_key(args.qmp, "ret", edge_delay=0.25)
+                            wait("S3_AUTH_RETRY_READY")
+                            retry, secondary = capture("woke-auth-retry")
+                            verify_graphical_primary(*retry)
+                            if any(secondary[1]):
+                                raise RuntimeError("installed wake retry exposed secondary pixels")
+                            try:
+                                # The wake loop checks retained identities between
+                                # dispatches. Allow multiple USB polls between
+                                # edges of the longer valid credential under TCG.
+                                type_credential(args.qmp, wake_secret, edge_delay=0.115)
+                            finally:
+                                del wake_secret
+                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_VALID_INPUT_SENT=true",
+                                  flush=True)
+                            wait("S3_NORMAL_READY")
+                            restored = capture("woke-normal-session")
+                            if ordinary_app_point(restored) != point or restored[1] != before[1]:
+                                raise RuntimeError("installed wake did not replay the original two-head scene")
+                            phase.sendall(b"R")
+                            press_key(args.qmp, "f9", edge_delay=0.25)
+                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_RESTORE_F9_SENT=true", flush=True)
+                            wait("S3_ORIGINAL_KEY_READY")
+                            # Restore keyboard focus before clicking, rather
+                            # than using a click to mask a missing restoration.
+                            for destination in ((0, 0), point):
+                                qmp_input(args.qmp, *({"type": "abs", "data": {"axis": axis, "value": value}}
+                                                    for axis, value in zip(("x", "y"), destination)))
+                                time.sleep(0.35)
+                            for down in (True, False):
+                                qmp_input(args.qmp, {"type": "btn", "data": {"down": down, "button": "left"}})
+                                time.sleep(0.35)
+                            wait("S3_ORIGINAL_POINTER_READY")
+                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_POINTER_PASS=true", flush=True)
+                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_PIXELS_AND_KEYS_PASS=true", flush=True)
+                            return
+                    if time.monotonic() >= resume_deadline:
+                        raise RuntimeError("no protected scanout returned after installed S3 wake")
+                    time.sleep(0.35)
+            except Exception as error:
+                # Publish the reason before the guest can shut down and
+                # terminate the observer in response to our abort.
+                print(f"MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_ABORT={error}", flush=True)
+                # The guest is waiting for C, which must not be sent on a
+                # protection failure. An explicit abort lets it clean up.
+                try:
+                    phase.sendall(b"X")
+                except OSError:
+                    pass
+                raise
         phase.sendall(b"C")
         secret = read_installed_guest_credential(phase)
         try:
@@ -565,7 +704,16 @@ def main():
                         help="Verify actual Start keyboard search and Escape retirement")
     parser.add_argument("--installed-start-settings", action="store_true",
                         help="Verify actual installed Settings launched by Start search")
+    parser.add_argument("--ordinary-s3", action="store_true")
+    parser.add_argument("--ordinary-s3-awake", action="store_true")
+    parser.add_argument("--wake-credential-socket", type=Path)
     args = parser.parse_args()
+    if args.ordinary_s3 != (args.wake_credential_socket is not None):
+        parser.error("--wake-credential-socket is required only with --ordinary-s3")
+    if args.ordinary_s3_awake and not args.ordinary_s3:
+        parser.error("--ordinary-s3-awake requires --ordinary-s3")
+    if args.ordinary_s3 and not args.ordinary_packaged:
+        parser.error("--ordinary-s3 requires --ordinary-packaged")
     if args.ordinary_packaged:
         run_ordinary_packaged_lock(args)
         return

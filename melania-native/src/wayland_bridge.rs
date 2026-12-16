@@ -92,7 +92,7 @@ use melania_control::{start_toggle_socket_path,SOCKET_ENV,
     Command as ControlCommand,WindowInfo,ACK,respond_list,respond_workspace,respond_error};
 use melania_native::control_io::NativeControlPoller;
 use melania_native::native_presentation_guard::{NativePresentationGuard,PresentationToken};
-use melania_native::native_sleep_dispatch::{spawn_system_sleep_dispatch,SleepDispatch};
+use melania_native::native_sleep_dispatch::{spawn_repeating_system_sleep_dispatch,spawn_system_sleep_dispatch,SleepDispatch};
 use melania_native::native_gbm_scanout::{qemu_protect_after_system_sleep,QemuSleepRestoreProof,QemuSleepRoute};
 use melania_native::native_system_sleep::{SleepClockSample,SleepEpoch,SystemSleepGate};
 
@@ -1402,6 +1402,10 @@ impl BridgeState {
             if is_shm_client {
                 self.direct_gpu_shm_inflight.take();
                 println!("MELANIA_NATIVE_RETAINED_SHM_KMS_ACK={}",self.continuous_frame_count);
+                if self.installed_renderer_transport {
+                    println!("MELANIA_NATIVE_INSTALLED_SHM_KMS_ACK_TICKET={} {} {}",
+                        planned.ticket.epoch,planned.ticket.sequence,planned.generation);
+                }
             }
             let newer_gpu_update=persistent_direct &&
                 self.direct_gpu_clients.has_waiting_for(&completed.key);
@@ -7798,6 +7802,12 @@ type VtRoute = (
 /// Borrow the registered FD without constructing a DrmDeviceFd wrapper,
 /// which can take/drop master. This route check never changes KMS state.
 fn read_vt_route(owner:&OwnedSeatCard)->Result<VtRoute,Box<dyn Error>> {
+    let route=read_seat_route(owner)?;
+    route.0.single_active()?;
+    Ok(route)
+}
+
+fn read_seat_route(owner:&OwnedSeatCard)->Result<VtRoute,Box<dyn Error>> {
     use std::os::fd::{AsFd,BorrowedFd};
     struct Readback<'a>(&'a OwnedFd);
     impl AsFd for Readback<'_> {
@@ -7808,7 +7818,6 @@ fn read_vt_route(owner:&OwnedSeatCard)->Result<VtRoute,Box<dyn Error>> {
     let fd=owner.live_fd()?;
     melania_native::native_drm_master::verify_drm_master(fd.as_fd())?;
     let route=melania_native::native_output_topology::inspect_stable_active_outputs_with_timings(&Readback(fd))?;
-    route.0.single_active()?;
     melania_native::native_drm_master::verify_drm_master(fd.as_fd())?;
     Ok(route)
 }
@@ -8298,6 +8307,91 @@ fn stage_installed_shm_backend<'a>(
                 Ok(Err(cleanup))=>Err(format!("{error}; installed renderer rollback: {cleanup}").into()),
                 Err(_)=>Err(format!("{error}; installed renderer rollback thread panicked").into()),
             }
+        },
+    }
+}
+
+/// A separate Linux PM witness for short suspend intervals. Absence of
+/// the kernel attribute is not treated as either zero or a successful wake.
+fn installed_kernel_suspend_count()->Option<u64> {
+    let count=fs::read_to_string("/sys/power/suspend_stats/success").ok()?;
+    count.trim().parse().ok()
+}
+
+fn installed_completed_one_suspend(before:Option<u64>,after:Option<u64>)->bool {
+    before.zip(after).is_some_and(|(before,after)|before.checked_add(1)==Some(after))
+}
+
+#[cfg(test)]
+#[test]
+fn installed_suspend_counter_refuses_missing_unchanged_or_reset_values() {
+    assert!(installed_completed_one_suspend(Some(3),Some(4)));
+    for (before,after) in [(None,Some(1)),(Some(0),None),(Some(3),Some(3)),
+        (Some(3),Some(5)),(Some(3),Some(0)),(Some(u64::MAX),Some(0))] {
+        assert!(!installed_completed_one_suspend(before,after));
+    }
+}
+
+type InstalledWakeReview=std::sync::mpsc::SyncSender<
+    melania_native::session_lock::InstalledWakePromptCommand>;
+
+type InstalledWakeController=melania_native::session_lock::InstalledSessionLockController;
+type InstalledWakePromotion=(
+    melania_native::session_lock::StagedInstalledWakePromotion,
+    melania_native::session_lock::InstalledWakeNormalReady,
+);
+
+/// The worker initially accepts only protected wake commands. Its frame and
+/// ordinary lock endpoints are kept private until publication succeeds.
+fn stage_installed_protected_wake(
+    owner:&OwnedSeatCard,path:&Path,epoch:PresentationToken,baseline:VtRoute,primary:u32,
+)->Result<(StagedEmbeddedKms,usize,InstalledWakeReview,InstalledWakeController),Box<dyn Error>> {
+    let presenter_fd=owner.duplicate_live_fd()?;
+    let identity_fd=owner.duplicate_live_fd()?;
+    let identity=owner.identity();
+    let path=path.to_owned();
+    let (sender,receiver)=UnixStream::pair()?;
+    sender.set_read_timeout(Some(Duration::from_secs(8)))?;
+    sender.set_write_timeout(Some(Duration::from_secs(7)))?;
+    let (gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
+    let (controller,endpoint)=InstalledWakeController::pair();
+    let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(1);
+    let (mode_tx,_mode_rx)=std::sync::mpsc::sync_channel(1);
+    let worker=ContinuousKmsWorker::spawn_direct(sender)?;
+    let (wake_tx,wake_rx)=std::sync::mpsc::sync_channel(1);
+    let (review_tx,review_rx)=std::sync::mpsc::sync_channel(1);
+    let presenter=std::thread::Builder::new().name("melania-installed-black-wake".into())
+        .spawn(move || {
+            let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
+            let guard=||melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+                &path,&identity_fd,Some(identity)).map(|_|());
+            melania_native::native_gbm_scanout::run_installed_protected_wake(
+                receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),(baseline.0,baseline.1,primary,wake_tx,review_rx),endpoint,guard)
+                .map_err(EmbeddedKmsFailure::from_error)
+        })?;
+    match ready_rx.recv_timeout(Duration::from_secs(8)) {
+        Ok(ready) if !ready.projections.is_empty()=>{
+            let outputs=ready.projections.len();
+            if wake_rx.try_recv().is_ok_and(|coverage|coverage.matches(epoch,primary,outputs)) {
+                println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_COVERAGE_RECEIVED=true");
+                Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx),live_lock:None},
+                    outputs,review_tx,controller))
+            } else {
+                drop(worker);
+                let _=presenter.join();
+                Err("installed wake readiness had no matching coverage".into())
+            }
+        },
+        failed=>{
+            drop(worker);
+            drop(ready_rx);
+            let detail=match presenter.join() {
+                Ok(Err(error))=>error.to_string(),
+                Ok(Ok(())) if failed.is_err()=>"protected wake readiness expired".to_owned(),
+                Ok(Ok(()))=>"protected wake had no output".to_owned(),
+                Err(_)=>"protected wake renderer panicked".to_owned(),
+            };
+            Err(detail.into())
         },
     }
 }
@@ -8865,6 +8959,44 @@ impl LiveMultiModeBridge {
     }
 }
 
+/// Pin the actual installed Wayland resources in confirmed render order.
+/// No client commit or recycled numeric slot may substitute a saved role.
+fn installed_sleep_live_shm_roles(
+    state:&BridgeState,snapshot:&melania_native::retained_gpu_layout::ConfirmedShmRecovery,
+)->Result<Vec<(u64,WlSurface)>,&'static str>{
+    use melania_native::retained_gpu_layout::NativeSceneBand;
+    let windows=snapshot.scene().windows();
+    if windows.is_empty() || !snapshot.unbacked().is_empty() ||
+        state.known_window_surfaces.live_count()!=windows.len() ||
+        state.known_window_surfaces.retiring_count()!=0 {
+        return Err("installed sleep cannot pin the full confirmed SHM inventory");
+    }
+    let live=&state.verified_shm_outputs.as_ref()
+        .ok_or("installed sleep lacks confirmed Wayland outputs")?.layout;
+    windows.iter().map(|saved|{
+        let surface=state.known_window_surfaces.get(saved.id)
+            .filter(|surface|surface.is_alive())
+            .ok_or("installed sleep lost an original Wayland resource")?;
+        if let Some(index)=state.retained_shell_index(surface) {
+            let role=state.retained_panel_probe[index].as_ref()
+                .ok_or("installed sleep lost the retained shell binding")?;
+            if !saved.visible || !role.mapped || role.destroyed || role.slot!=saved.id ||
+                saved.band()!=NativeSceneBand::from(role.role.band()) ||
+                saved.layer_output()!=Some(role.binding.connector()) ||
+                role.pointer_area.is_none_or(|area|area.rect!=saved.rect) ||
+                !role.binding.still_current(&state.presented_output_membership,live) {
+                return Err("installed sleep shell surface no longer matches its confirmed layer");
+            }
+        } else if saved.band()!=NativeSceneBand::Toplevel || saved.layer_output().is_some() ||
+            !state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) ||
+            state.direct_gpu_layout.geometry(saved.id)!=Some(saved.rect) ||
+            state.direct_gpu_layout.is_visible(saved.id)!=Some(saved.visible) {
+            return Err("installed sleep app no longer matches its confirmed SHM placement");
+        }
+        Ok((saved.id,surface.clone()))
+    }).collect()
+}
+
 // Retain resource identity and order, not a count that could silently
 // admit a substitute role. Only this bounded copied-SHM scene is eligible.
 fn vt_live_shm_roles(state:&BridgeState,count:u64,direct:bool)->Result<Vec<(u64,WlSurface)>,Box<dyn Error>> {
@@ -8960,6 +9092,260 @@ fn read_qemu_wake_credential(mut channel:fs::File)
     let secret=melania_native::native_wake_auth::Password::from_owned(bytes);
     if !complete {return Err("invalid disposable wake credential frame".into());}
     secret.ok_or_else(||"invalid disposable wake credential".into())
+}
+
+/// Isolated wake input: ordinary Wayland input stays revoked throughout.
+fn probe_installed_protected_wake_keyboard(
+    mut probe:libinput::Libinput,state:&mut BridgeState,owner:&OwnedSeatCard,
+    seat_is_active:impl Fn()->bool,
+    protected:&NativePresentationGuard,
+    review:&InstalledWakeReview,
+    mut pump:impl FnMut(&mut BridgeState)->Result<(),Box<dyn Error>>,
+    snapshot:&melania_native::retained_gpu_layout::ConfirmedShmRecovery,
+    original_roles:&[(u64,WlSurface)],
+    publish_locked:impl FnOnce(usize,&BridgeState)->Result<
+        melania_native::session_lock::InstalledWakeEntryCandidate,Box<dyn Error>>,
+)->Result<Option<InstalledWakePromotion>,Box<dyn Error>>{
+    use libinput::event::{DeviceEvent,EventTrait,
+        keyboard::{KeyState as DeviceKeyState,KeyboardEvent as LibinputKeyboard,KeyboardEventTrait}};
+    use std::os::fd::AsFd;
+    use melania_native::input_registry::{InputCapabilities,NativeInputRegistry};
+    use melania_native::session_lock::{InstalledWakeAuthStatus,InstalledWakePromptCommand};
+    let verify=|state:&BridgeState|->Result<(),Box<dyn Error>> {
+        if !seat_is_active() || !state.lock_input.input_blocked() ||
+            state.lifecycle.seat_active() ||
+            !state.native_presentation_guard.permanently_revoked() ||
+            state.gpu_watch.revoked() {
+            return Err("installed wake input probe lost its protected seat fence".into());
+        }
+        owner.verify_identity()?;
+        melania_native::native_drm_master::verify_drm_master(owner.live_fd()?.as_fd())?;
+        Ok(())
+    };
+    verify(state)?;
+    if probe.resume().is_err() {
+        probe.suspend();
+        return Err("installed protected wake could not enumerate libinput".into());
+    }
+    let result=(||->Result<Option<InstalledWakePromotion>,Box<dyn Error>> {
+        let mut registry=NativeInputRegistry::default();
+        registry.set_seat_active(true);
+        let mut publish=Some(publish_locked);
+        let mut opened=None;
+        let mut pending:Option<melania_native::session_lock::InstalledWakeEntryCandidate>=None;
+        loop {
+            pump(state)?;
+            verify(state)?;
+            probe.dispatch()?;
+            let mut observed:Option<(String,u64)>=None;
+            for event in &mut probe {
+                match event {
+                    libinput::Event::Device(DeviceEvent::Added(event))=>{
+                        let device=EventTrait::device(&event);
+                        let id=InputDevice::id(&device);
+                        if observed.as_ref().is_some_and(|(previous,_)|previous==&id) {observed=None;}
+                        if device.has_capability(DeviceCapability::Keyboard) {
+                            registry.device_added(id,
+                                InputCapabilities{keyboard:true,pointer:false,touch:false})
+                                .map_err(|error|format!("fresh keyboard registration failed: {error:?}"))?;
+                        }
+                    },
+                    libinput::Event::Device(DeviceEvent::Removed(event))=>{
+                        let device=EventTrait::device(&event);
+                        let id=InputDevice::id(&device);
+                        if observed.as_ref().is_some_and(|(previous,_)|previous==&id) {observed=None;}
+                        registry.device_removed(&id);
+                    },
+                    libinput::Event::Keyboard(LibinputKeyboard::Key(key))=>{
+                        if let Some(cutoff)=opened {
+                            let device=EventTrait::device(&key);
+                            let id=InputDevice::id(&device);
+                            if key.time_usec()>cutoff && key.key_state()==DeviceKeyState::Pressed &&
+                                registry.is_registered_keyboard(&id) {
+                                observed=Some((id,key.time_usec()));
+                            }
+                        }
+                    },
+                    _=>{},
+                }
+            }
+            let count=registry.counts().0;
+            if opened.is_some() {
+                if let Some((id,timestamp))=observed {
+                    verify(state)?;
+                    let layout=state.installed_lock_layout.as_deref()
+                        .ok_or("installed wake lacks an admitted keyboard layout")?;
+                    let mut keyboard=pending.take().ok_or("installed wake lacks a pending editor")?
+                        .bind_keyboard(&state.lock_input,protected,&registry,id,timestamp,layout)
+                        .ok_or("installed wake keyboard was replaced or no longer admissible")?;
+                    if !keyboard.still_bound(&state.lock_input,protected,&registry) {
+                        return Err("installed wake decoder lost its protected scope".into());
+                    }
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_KEYBOARD_BOUND=true");
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_KEY_OBSERVED=true");
+                    let layout=layout.to_owned();
+                    let italian=layout=="it";
+                    let (reply,ready)=std::sync::mpsc::sync_channel(1);
+                    review.try_send(InstalledWakePromptCommand::Ready(italian,reply))
+                        .map_err(|_|"installed wake Ready request failed")?;
+                    let ready=ready.recv_timeout(Duration::from_secs(3))?;
+                    verify(state)?;
+                    let mut stamp=libc::timespec{tv_sec:0,tv_nsec:0};
+                    if unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut stamp)}!=0 {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                    let cutoff=u64::try_from(stamp.tv_sec)?.checked_mul(1_000_000)
+                        .and_then(|seconds|seconds.checked_add(stamp.tv_nsec as u64/1000))
+                        .ok_or("installed Ready input clock overflow")?;
+                    let mut auth=keyboard.arm(ready,&mut state.lock_input,protected,&registry,&layout,cutoff)
+                        .ok_or("installed wake authentication did not arm")?;
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_READY=true");
+                    std::io::stdout().flush()?;
+                    let mut auth_until=Instant::now()+Duration::from_secs(18);
+                    let mut awaiting_retry=false;
+                    let mut retried=false;
+                    let mut denied_after=0u64;
+                    let mut submitted=false;
+                    while Instant::now()<auth_until {
+                        pump(state)?;
+                        verify(state)?;
+                        probe.dispatch()?;
+                        for event in &mut probe {
+                            match event {
+                                libinput::Event::Device(DeviceEvent::Removed(event))=>{
+                                    registry.device_removed(&InputDevice::id(&EventTrait::device(&event)));
+                                },
+                                libinput::Event::Device(DeviceEvent::Added(event))=>{
+                                    let device=EventTrait::device(&event);
+                                    if device.has_capability(DeviceCapability::Keyboard) {
+                                        registry.device_added(InputDevice::id(&device),
+                                            InputCapabilities{keyboard:true,pointer:false,touch:false})
+                                            .map_err(|_|"installed wake keyboard registration changed")?;
+                                    }
+                                },
+                                libinput::Event::Keyboard(LibinputKeyboard::Key(key))=>{
+                                    verify(state)?;
+                                    let device=InputDevice::id(&EventTrait::device(&key));
+                                    if awaiting_retry {
+                                        if key.key()!=28 || key.key_state()!=DeviceKeyState::Pressed ||
+                                            key.time_usec()<=denied_after || !auth.retry_device(&registry,&device) {
+                                            continue;
+                                        }
+                                        let (reply,ready)=std::sync::mpsc::sync_channel(1);
+                                        review.try_send(InstalledWakePromptCommand::Retry(italian,reply))
+                                            .map_err(|_|"installed wake retry Ready request failed")?;
+                                        let ready=ready.recv_timeout(Duration::from_secs(3))?;
+                                        verify(state)?;
+                                        let mut stamp=libc::timespec{tv_sec:0,tv_nsec:0};
+                                        if unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut stamp)}!=0 {
+                                            return Err(std::io::Error::last_os_error().into());
+                                        }
+                                        let cutoff=u64::try_from(stamp.tv_sec)?.checked_mul(1_000_000)
+                                            .and_then(|seconds|seconds.checked_add(stamp.tv_nsec as u64/1000))
+                                            .ok_or("installed retry clock overflow")?;
+                                        auth.rearm(ready,&mut state.lock_input,protected,&registry,&layout,cutoff)
+                                            .ok_or("installed wake authentication did not rearm")?;
+                                        awaiting_retry=false;
+                                        retried=true;
+                                        submitted=false;
+                                        auth_until=Instant::now()+Duration::from_secs(18);
+                                        println!("MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_RETRY_READY=true");
+                                        std::io::stdout().flush()?;
+                                    } else if let Some(code)=key.key().checked_add(8) {
+                                        submitted|=auth.key(&mut state.session_reauth,&state.lock_input,protected,&registry,
+                                            &device,key.time_usec(),key.seat_key_count(),code,
+                                            key.key_state()==DeviceKeyState::Pressed)?;
+                                    }
+                                },
+                                _=>{},
+                            }
+                        }
+                        if awaiting_retry {continue;}
+                        match auth.poll(&mut state.session_reauth,&mut state.lock_input,protected,&registry) {
+                            InstalledWakeAuthStatus::Waiting=>{},
+                            InstalledWakeAuthStatus::Denied if submitted=>{
+                                let (reply,painted)=std::sync::mpsc::sync_channel(1);
+                                review.try_send(InstalledWakePromptCommand::Rejected(italian,reply))
+                                    .map_err(|_|"installed wake denial repaint request failed")?;
+                                painted.recv_timeout(Duration::from_secs(3))?;
+                                verify(state)?;
+                                if retried {return Err("installed wake retry denied".into());}
+                                let mut stamp=libc::timespec{tv_sec:0,tv_nsec:0};
+                                if unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut stamp)}!=0 {
+                                    return Err(std::io::Error::last_os_error().into());
+                                }
+                                denied_after=u64::try_from(stamp.tv_sec)?.checked_mul(1_000_000)
+                                    .and_then(|seconds|seconds.checked_add(stamp.tv_nsec as u64/1000))
+                                    .ok_or("installed rejection clock overflow")?;
+                                awaiting_retry=true;
+                                auth_until=Instant::now()+Duration::from_secs(15);
+                                println!("MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_DENIED_PROTECTED=true");
+                                std::io::stdout().flush()?;
+                            },
+                            InstalledWakeAuthStatus::Denied|InstalledWakeAuthStatus::Lost=>return Err("installed wake lost authentication scope".into()),
+                            InstalledWakeAuthStatus::RestoreRequired=>{
+                                verify(state)?;
+                                if installed_sleep_live_shm_roles(state,snapshot)?.as_slice()!=original_roles {
+                                    return Err("installed authenticated replay lost an original Wayland role".into());
+                                }
+                                let permit=auth.take_restore_permit()
+                                    .ok_or("installed wake lost its authenticated replay permit")?;
+                                let (reply,receipt)=std::sync::mpsc::sync_channel(1);
+                                review.try_send(InstalledWakePromptCommand::Replay(
+                                    permit,snapshot.scene().clone(),reply))
+                                    .map_err(|_|"installed wake renderer did not admit replay")?;
+                                let proof=receipt.recv_timeout(Duration::from_secs(5))?;
+                                verify(state)?;
+                                if !proof.matches_pending(&state.lock_input,protected,seat_is_active()) ||
+                                    installed_sleep_live_shm_roles(state,snapshot)?.as_slice()!=original_roles {
+                                    return Err("installed wake replay lost its original protected scope".into());
+                                }
+                                let pending=proof.stage_normal_promotion(
+                                    &state.lock_input,&state.native_presentation_guard,protected,seat_is_active())?;
+                                if pending.proposed_normal_ticket().is_none() ||
+                                    !pending.matches_pending(&state.lock_input,protected,seat_is_active()) ||
+                                    !state.native_presentation_guard.permanently_revoked() {
+                                    return Err("installed wake could not stage a fresh normal epoch".into());
+                                }
+                                let offer=pending.offer().ok_or("installed normal epoch has no handoff")?;
+                                let (reply,ready)=std::sync::mpsc::sync_channel(1);
+                                review.try_send(InstalledWakePromptCommand::StageNormal(offer,reply))
+                                    .map_err(|_|"installed renderer no longer accepts a normal handoff")?;
+                                let ready=ready.recv_timeout(Duration::from_secs(3))?;
+                                verify(state)?;
+                                if !pending.confirm_render_owner(&ready,&state.lock_input,protected,seat_is_active()) ||
+                                    installed_sleep_live_shm_roles(state,snapshot)?.as_slice()!=original_roles {
+                                    return Err("installed normal handoff is no longer current".into());
+                                }
+                                println!("MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_OWNER_CHECKED=true");
+                                return Ok(Some((pending,ready)));
+                            },
+                        }
+                    }
+                    state.session_reauth.invalidate_for_seat_loss(&mut state.lock_input);
+                    return Err("installed wake authentication timed out".into());
+                }
+            } else if count!=0 {
+                verify(state)?;
+                pending=Some(publish.take().ok_or("installed wake keyboard was already announced")?(count,state)?);
+                let mut stamp=libc::timespec{tv_sec:0,tv_nsec:0};
+                if unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut stamp)}!=0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                let cutoff=u64::try_from(stamp.tv_sec)?.checked_mul(1_000_000)
+                    .and_then(|seconds|seconds.checked_add(stamp.tv_nsec as u64/1000))
+                    .ok_or("installed wake input clock overflow")?;
+                verify(state)?;
+                // No expiry before the user begins interacting. In
+                // particular, a powered-off keyboard may be attached later.
+                opened=Some(cutoff);
+                println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_KEYBOARDS_FENCED={count}");
+                std::io::stdout().flush()?;
+            }
+        }
+    })();
+    probe.suspend();
+    result
 }
 
 /// QEMU-only narrow delivery to the two retained fixture windows,
@@ -9678,7 +10064,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     // must actually suspend it, not just ignore subsequent input events.
     let mut udev_input_context=context.clone();
     let mut resume_input_context=context.clone();
-    events.handle().insert_source(backend,|event,_,state|handle_input(state,event))?;
+    let normal_input_source=events.handle().insert_source(backend,|event,_,state|handle_input(state,event))?;
     events.handle().insert_source(notifier,move |event,_,state|{
         match event {
             SessionEvent::PauseSession=>{
@@ -10396,6 +10782,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         Ok("YES_DISPOSABLE_QEMU") if multihead_shm && !xwayland_multihead=>true,
         _=>return Err("bound absolute input requires the isolated direct two-head SHM backend".into()),
     };
+    let mut installed_wake_baseline=None;
     let mut installed_shell_source=None;
     let mut multi_head_ready=None;
     let mut multi_mode_rx=None;
@@ -10490,6 +10877,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             return Err("isolated live renderer needs its own persistent dual-output worker".into());
         }
         let staged=if let Some(package)=package {
+            installed_wake_baseline=Some((owner.identity(),read_seat_route(owner)?));
             let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                 .ok_or("no current Wayland presentation epoch for installed worker")?;
             let (staged,ready,source,lock)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package)?;
@@ -10679,6 +11067,97 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         listener.set_nonblocking(true)?;
         println!("MELANIA_NATIVE_CONTROL_SOCKET_READY={}",path.display());
         Some((listener,cleanup))
+    } else {None};
+    type SleepSnapshot=std::sync::mpsc::Receiver<
+        melania_native::retained_gpu_layout::ConfirmedShmRecovery>;
+    enum InstalledSleepStep {
+        DrainAwake,
+        Retiring(Result<SleepSnapshot,&'static str>),
+    }
+    let installed_sleep_prepare=std::rc::Rc::new(std::cell::RefCell::new(None));
+    let mut installed_sleep_retired=false;
+    let installed_resume_notice=std::rc::Rc::new(std::cell::Cell::new(false));
+    let installed_sleep_authority=std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut installed_sleep_before=None;
+    let mut installed_wake_protected=false;
+    let mut installed_sleep_scene=None;
+    let mut installed_sleep_roles=None;
+    let installed_sleep_focus=std::rc::Rc::new(std::cell::RefCell::new(None::<WlSurface>));
+    // The packaged compositor uses the real logind authority independently
+    // of the diagnostic S3 loop. Retire the old lease before sleep; reopen
+    // normal input only after authenticated protected replay on a fresh lease.
+    let _installed_sleep_lifetime=if installed_renderer && !qemu_system_sleep {
+        let (lifetime,source)=spawn_repeating_system_sleep_dispatch()?;
+        let pending=installed_sleep_prepare.clone();
+        let resumed=installed_resume_notice.clone();
+        let focus=installed_sleep_focus.clone();
+        let authority=installed_sleep_authority.clone();
+        let mut sleep_input_context=resume_input_context.clone();
+        let mut armed=false;
+        events.handle().insert_source(source,move |event,_,state|{
+            use calloop::channel::Event::{Closed,Msg};
+            match event {
+                Msg(SleepDispatch::Armed)=>{
+                    armed=true;
+                    authority.set(true);
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_ARMED=true");
+                },
+                Msg(SleepDispatch::Preparing(preparation))=>{
+                    let mut pending=pending.borrow_mut();
+                    if let Some((_,step,_))=pending.as_mut() {
+                        *step=InstalledSleepStep::Retiring(Err("installed sleep overlapped an unfinished retirement"));
+                        return;
+                    }
+                    let suspend_count=installed_kernel_suspend_count();
+                    if !state.lock_input.input_blocked() {
+                        *focus.borrow_mut()=state.focused.clone();
+                        let step=if begin_lock_input_isolation(state) && state.installed_lock.is_some() {
+                            println!("MELANIA_NATIVE_INSTALLED_SLEEP_AWAKE_INPUT_FENCED=true");
+                            InstalledSleepStep::DrainAwake
+                        } else {
+                            InstalledSleepStep::Retiring(Err("awake sleep could not isolate an installed session"))
+                        };
+                        *pending=Some((preparation,step,suspend_count));
+                        return;
+                    }
+                    state.native_presentation_guard.revoke();
+                    state.lifecycle.on_session(SessionEvent::PauseSession);
+                    state.render_scheduler.set_seat_active(false);
+                    state.continuous_redraw.set_seat_active(false);
+                    state.continuous_pending=None;
+                    *focus.borrow_mut()=state.installed_lock_focus.clone();
+                    let retire=state.installed_lock.as_mut().ok_or("protected renderer is missing")
+                        .and_then(|controller|controller.retire_protected_for_sleep());
+                    revoke_wayland_input_for_lost_seat(state);
+                    sleep_input_context.suspend();
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_OLD_EPOCH_REVOKED=true");
+                    *pending=Some((preparation,InstalledSleepStep::Retiring(retire),suspend_count));
+                },
+                Msg(SleepDispatch::Resumed(_))=>{
+                    // Authority alone is not display readiness. Only a
+                    // verified new presentation epoch may lift the fence.
+                    resumed.set(true);
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_RESUME_FENCED=true");
+                },
+                Msg(SleepDispatch::Failed(_))|Closed if armed=>{
+                    armed=false;
+                    authority.set(false);
+                    resumed.set(false);
+                    state.native_presentation_guard.revoke();
+                    state.lifecycle.on_session(SessionEvent::PauseSession);
+                    state.render_scheduler.set_seat_active(false);
+                    state.continuous_redraw.set_seat_active(false);
+                    state.continuous_pending=None;
+                    revoke_wayland_input_for_lost_seat(state);
+                    sleep_input_context.suspend();
+                    eprintln!("MELANIA_NATIVE_INSTALLED_SLEEP_AUTHORITY_LOST=true");
+                },
+                Msg(SleepDispatch::Failed(_))|Closed=>{
+                    eprintln!("MELANIA_NATIVE_INSTALLED_SLEEP_UNAVAILABLE=true");
+                },
+            }
+        }).map_err(|_|"could not register installed native sleep source")?;
+        Some(lifetime)
     } else {None};
     let _sleep_lifetime=if qemu_system_sleep {
         if control_listener.is_some() || frame_listener.is_some() {
@@ -10874,6 +11353,218 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         events.dispatch(Some(wait),&mut state)?;
         if edges_before.is_some_and(|before| readiness.get()[1]>before) {
             copied_scene_client_wakes=copied_scene_client_wakes.saturating_add(1);
+        }
+        {
+            let mut pending=installed_sleep_prepare.borrow_mut();
+            if let Some((preparation,step,_))=pending.as_mut() {
+                if Instant::now()>=preparation.deadline() {
+                    return Err("installed graphics retirement exceeded its sleep budget".into());
+                }
+                if matches!(step,InstalledSleepStep::DrainAwake) {
+                    // Input/ordinary submissions are already locked. Let
+                    // only the last admitted frame return its real KMS ACK.
+                    // poll never submits another frame while locked.
+                    state.poll_continuous_kms()?;
+                    if state.continuous_inflight.is_some() {continue;}
+                    let primary=state.installed_lock_primary.ok_or("awake sleep lacks an admitted primary")?;
+                    let snapshot=state.installed_lock.as_mut().ok_or("awake sleep lost its installed renderer")?
+                        .retire_awake_for_sleep(&state.lock_input,&state.native_presentation_guard,
+                            state.lifecycle.seat_active(),primary)?;
+                    state.native_presentation_guard.revoke();
+                    state.lifecycle.on_session(SessionEvent::PauseSession);
+                    state.render_scheduler.set_seat_active(false);
+                    state.continuous_redraw.set_seat_active(false);
+                    state.continuous_pending=None;
+                    revoke_wayland_input_for_lost_seat(&mut state);
+                    resume_input_context.suspend();
+                    *step=InstalledSleepStep::Retiring(Ok(snapshot));
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_OLD_EPOCH_REVOKED=true");
+                }
+                if let InstalledSleepStep::Retiring(result)=step {
+                    result.as_ref().map_err(|error|*error)?;
+                }
+                revoke_client_dmabuf_gpu(&mut state);
+                state.continuous_inflight.take();
+                state.continuous_presentation_token.take();
+                let worker=integrated_thread.as_ref().ok_or("installed sleep lost its renderer")?;
+                // Keep the control transport alive until the renderer has
+                // consumed its private retirement command at a frame boundary.
+                if !worker.is_finished() {continue;}
+                state.continuous_worker.take();
+                let (preparation,step,suspend_count)=pending.take().ok_or("installed sleep lost its inhibitor")?;
+                let InstalledSleepStep::Retiring(snapshot)=step else {
+                    return Err("installed sleep renderer retired before snapshot request".into());
+                };
+                integrated_thread.take().ok_or("installed sleep lost its renderer")?.join()
+                    .map_err(|_|"installed renderer panicked before sleep")?
+                    .map_err(|error|format!("installed renderer rollback failed: {error}"))?;
+                installed_sleep_scene=Some(snapshot?.try_recv()
+                    .map_err(|_|"retired installed renderer did not yield a confirmed scene")?);
+                installed_sleep_roles=installed_sleep_scene.as_ref()
+                    .map(|snapshot|installed_sleep_live_shm_roles(&state,snapshot)).transpose()?;
+                if let Some(roles)=installed_sleep_roles.as_ref() {
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_RETAINED_SHM_ROLES={}",roles.len());
+                }
+                let mut owner=integrated_drm.take().ok_or("installed sleep lost its DRM device")?;
+                owner.verify_identity()?;
+                owner.release()?;
+                let clock=preparation.notice().clock;
+                if suspend_count.zip(installed_kernel_suspend_count()).is_some_and(|(a,b)|a!=b) ||
+                    clock.zip(SleepClockSample::read().ok()).and_then(|(a,b)|a.proven_gap_ns(b)).is_some() {
+                    return Err("system slept before installed renderer retirement finished".into());
+                }
+                installed_sleep_before=Some((clock,suspend_count));
+                preparation.finish_quiescing().map_err(|error|error.to_string())?;
+                installed_sleep_retired=true;
+                println!("MELANIA_NATIVE_INSTALLED_SLEEP_DRM_RETIRED=true");
+            }
+        }
+        // Keep the Wayland server and original roles alive without polling
+        // a stopped renderer or accepting commits for its old lease. Wake
+        // cannot clear this gate until the new protected scanout exists.
+        if installed_sleep_retired {
+            if installed_resume_notice.get() && !installed_wake_protected && session.is_active() {
+                installed_resume_notice.set(false);
+                let (clock,suspend_count)=installed_sleep_before.take()
+                    .ok_or("missing installed sleep preparation")?;
+                let measured=clock.zip(SleepClockSample::read().ok())
+                    .and_then(|(before,after)|before.proven_gap_ns(after));
+                let kernel=installed_completed_one_suspend(suspend_count,installed_kernel_suspend_count());
+                if !kernel && measured.is_none() {
+                    return Err("logind reported resume without verified installed system sleep".into());
+                }
+                println!("MELANIA_NATIVE_INSTALLED_SLEEP_EVIDENCE kernel={kernel} clock={}",measured.is_some());
+                if state.gpu_watch.revoked() || integrated_thread.is_some() || integrated_drm.is_some() {
+                    return Err("installed wake lost its stable DRM identity or retained an old lease".into());
+                }
+                let (identity,baseline)=installed_wake_baseline.take()
+                    .ok_or("installed wake lacks an original console route")?;
+                let package=package.ok_or("installed wake lost package login authority")?;
+                package.check_renderer_seat(&seat_name)?;
+                let path=selected_kms_card.as_deref().ok_or("installed wake lacks a DRM path")?;
+                integrated_drm=Some(OwnedSeatCard::acquire(&mut session,path,Some(identity))?);
+                let owner=integrated_drm.as_ref().ok_or("installed wake DRM acquisition missing")?;
+                let protected=state.native_presentation_guard.installed_protected_successor()
+                    .map_err(|error|format!("could not mint installed protected wake epoch: {error:?}"))?;
+                let epoch=protected.ticket(true).ok_or("installed protected token missing")?;
+                let primary=state.installed_lock_primary.ok_or("installed wake lacks an admitted primary")?;
+                let (staged,outputs,review,controller)=stage_installed_protected_wake(
+                    owner,path,epoch,baseline.clone(),primary)?;
+                integrated_thread=Some(staged.presenter);
+                state.continuous_worker=Some(staged.worker);
+                package.check_renderer_seat(&seat_name)?;
+                installed_wake_protected=true;
+                if let Some(snapshot)=installed_sleep_scene.as_ref() {
+                    // The scene stays on the session side. The protected
+                    // worker does not receive or render those client pixels.
+                    let roles=installed_sleep_live_shm_roles(&state,snapshot)?;
+                    if installed_sleep_roles.as_deref()!=Some(roles.as_slice()) {
+                        return Err("installed sleep wake replaced an original Wayland resource".into());
+                    }
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_SHM_ROLES={}",roles.len());
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_ORIGINAL_ROLE_SET_VERIFIED=true");
+                    // The protected editor is the sole reader of libinput.
+                    // Keep the remaining sources responsive to seat, sleep
+                    // authority, device changes and shutdown while locked.
+                    let handle=events.handle();
+                    handle.disable(&normal_input_source)?;
+                    let promotion=probe_installed_protected_wake_keyboard(
+                        resume_input_context.clone(),&mut state,owner,||session.is_active(),&protected,&review,
+                        |state|{
+                            events.dispatch(Some(Duration::from_millis(25)),state)?;
+                            if shutdown_flag.load(Ordering::Relaxed) || !installed_sleep_authority.get() ||
+                                installed_sleep_prepare.borrow().is_some() || installed_resume_notice.get() ||
+                                integrated_thread.as_ref().is_none_or(|worker|worker.is_finished()) {
+                                return Err("installed protected wake authority or renderer retired".into());
+                            }
+                            Ok(())
+                        },
+                        snapshot,&roles,|_keyboards,state|{
+                        let (reply,coverage)=std::sync::mpsc::sync_channel(1);
+                        review.try_send(melania_native::session_lock::InstalledWakePromptCommand::Review(reply))
+                            .map_err(|_|"installed wake review request failed")?;
+                        let coverage=coverage.recv_timeout(Duration::from_secs(2))?;
+                        if !coverage.matches(epoch,primary,outputs) ||
+                            !session.is_active() || !state.lock_input.input_blocked() ||
+                            state.lifecycle.seat_active() ||
+                            !state.native_presentation_guard.permanently_revoked() || state.gpu_watch.revoked() {
+                            return Err("installed wake lost coverage after keyboard discovery".into());
+                        }
+                        owner.verify_identity()?;
+                        let pending=coverage.pending_entry_scope(
+                            &state.lock_input,&state.native_presentation_guard,
+                            &protected,session.is_active())
+                            .ok_or("installed wake could not scope a fresh password editor")?;
+                        println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_ENTRY_SCOPE=true");
+                        println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_INPUT_COVERAGE_RECHECKED=true");
+                        println!("MELANIA_NATIVE_INSTALLED_SLEEP_NEW_PROTECTED_SCANOUTS={outputs}");
+                        std::io::stdout().flush()?;
+                        Ok(pending)
+                    });
+                    handle.enable(&normal_input_source)?;
+                    if let Some((pending,ready))=promotion? {
+                        use std::os::fd::AsFd;
+                        package.check_renderer_seat(&seat_name)?;
+                        owner.verify_identity()?;
+                        melania_native::native_drm_master::verify_drm_master(owner.live_fd()?.as_fd())?;
+                        if !session.is_active() || state.gpu_watch.revoked() ||
+                            !state.native_presentation_guard.permanently_revoked() ||
+                            installed_sleep_live_shm_roles(&state,snapshot)?!=roles {
+                            return Err("installed wake lost its live session before publication".into());
+                        }
+                        // Re-enumerate the normal libinput source while the
+                        // lifecycle is still fenced. No calloop dispatch
+                        // occurs before the renderer accepts publication.
+                        if resume_input_context.resume().is_err() {
+                            resume_input_context.suspend();
+                            return Err("installed wake could not resume normal libinput".into());
+                        }
+                        let (normal,publication)=pending.publish(
+                            ready,&mut state.lock_input,&protected,session.is_active())?;
+                        let (committed,receipt)=std::sync::mpsc::sync_channel(1);
+                        review.try_send(melania_native::session_lock::InstalledWakePromptCommand::PublishNormal(
+                            publication,committed)).map_err(|_|"installed wake renderer rejected publication")?;
+                        receipt.recv_timeout(Duration::from_secs(3))?;
+                        owner.verify_identity()?;
+                        melania_native::native_drm_master::verify_drm_master(owner.live_fd()?.as_fd())?;
+                        if !session.is_active() || state.gpu_watch.revoked() {
+                            return Err("installed wake lost DRM/input ownership after publication".into());
+                        }
+                        state.native_presentation_guard=normal;
+                        state.direct_gpu_sender=staged.gpu_sender;
+                        state.installed_lock=Some(controller);
+                        // Geometry was matched to the live original roles
+                        // and the renderer verified every replayed KMS front.
+                        state.confirmed_multihead_pointer_layout=state.confirmed_multihead_pointer_layout
+                            .stage_verified_seat_successor(state.direct_gpu_layout.clone())?;
+                        state.lifecycle.on_session(SessionEvent::ActivateSession);
+                        state.render_scheduler.set_seat_active(true);
+                        state.continuous_redraw.set_seat_active(true);
+                        if let Some(role)=installed_sleep_focus.borrow_mut().take().filter(|role|
+                            roles.iter().any(|(slot,surface)|surface==role &&
+                                state.direct_gpu_layout.is_visible(*slot)==Some(true))) {
+                            if let Some(target)=state.native_keyboard_target(Some(role.clone())) {
+                                let keyboard=state.seat.get_keyboard().expect("keyboard");
+                                keyboard.set_focus(&mut state,Some(target),SERIAL_COUNTER.next_serial());
+                                state.focused=Some(role);
+                            }
+                        }
+                        installed_wake_baseline=Some((identity,baseline));
+                        installed_wake_protected=false;
+                        installed_sleep_retired=false;
+                        installed_sleep_scene=None;
+                        installed_sleep_roles=None;
+                        println!("MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_SESSION_RESTORED=true");
+                        std::io::stdout().flush()?;
+                    }
+                } else {
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_NEW_PROTECTED_SCANOUTS={outputs}");
+                }
+            }
+            if installed_wake_protected && integrated_thread.as_ref().is_none_or(|worker|worker.is_finished()) {
+                return Err("installed wake lost its protected renderer".into());
+            }
+            if installed_sleep_retired {continue;}
         }
         if qemu_system_sleep {
             use calloop::channel::Event::{Closed,Msg};

@@ -7,6 +7,8 @@
 pub(crate) enum PromptState {
     Ready,
     Checking,
+    Resuming,
+    WakeLocked,
     Rejected,
 }
 
@@ -121,9 +123,13 @@ impl PromptPaint {
 fn messages(language: PromptLanguage, state: PromptState) -> (&'static str, &'static str) {
     match (language, state) {
         (PromptLanguage::English, PromptState::Ready) => ("SESSION LOCKED", "ENTER TO UNLOCK"),
+        (PromptLanguage::English, PromptState::Resuming) => ("SESSION LOCKED", "RESUMING"),
+        (PromptLanguage::English, PromptState::WakeLocked) => ("SESSION LOCKED", "INPUT UNAVAILABLE"),
         (PromptLanguage::English, PromptState::Checking) => ("SESSION LOCKED", "CHECKING"),
         (PromptLanguage::English, PromptState::Rejected) => ("SESSION LOCKED", "INCORRECT PASSWORD"),
         (PromptLanguage::Italian, PromptState::Ready) => ("SESSIONE BLOCCATA", "INVIO PER SBLOCCARE"),
+        (PromptLanguage::Italian, PromptState::Resuming) => ("SESSIONE BLOCCATA", "RIATTIVAZIONE"),
+        (PromptLanguage::Italian, PromptState::WakeLocked) => ("SESSIONE BLOCCATA", "INPUT NON ATTIVO"),
         (PromptLanguage::Italian, PromptState::Checking) => ("SESSIONE BLOCCATA", "VERIFICA IN CORSO"),
         (PromptLanguage::Italian, PromptState::Rejected) => ("SESSIONE BLOCCATA", "PASSWORD ERRATA"),
     }
@@ -163,6 +169,7 @@ fn glyph(ch: u8) -> [u8; 7] {
         b'I' => [31, 4, 4, 4, 4, 4, 31],
         b'K' => [17, 18, 20, 24, 20, 18, 17],
         b'L' => [16, 16, 16, 16, 16, 16, 31],
+        b'M' => [17, 27, 21, 21, 17, 17, 17],
         b'N' => [17, 25, 21, 19, 17, 17, 17],
         b'O' => [14, 17, 17, 17, 17, 17, 14],
         b'P' => [30, 17, 17, 30, 16, 16, 16],
@@ -172,6 +179,7 @@ fn glyph(ch: u8) -> [u8; 7] {
         b'U' => [17, 17, 17, 17, 17, 17, 14],
         b'V' => [17, 17, 17, 17, 17, 10, 4],
         b'W' => [17, 17, 17, 21, 21, 21, 10],
+        b'Z' => [31, 1, 2, 4, 8, 16, 31],
         _ => [0; 7],
     }
 }
@@ -180,7 +188,7 @@ fn glyph(ch: u8) -> [u8; 7] {
 mod tests {
     use super::*;
     const LANGS: [PromptLanguage; 2] = [PromptLanguage::English, PromptLanguage::Italian];
-    const STATES: [PromptState; 3] = [PromptState::Ready, PromptState::Checking, PromptState::Rejected];
+    const STATES: [PromptState; 5] = [PromptState::Ready, PromptState::Checking, PromptState::Rejected, PromptState::Resuming, PromptState::WakeLocked];
 
     #[test]
     fn built_in_strings_fit_and_have_all_letters() {

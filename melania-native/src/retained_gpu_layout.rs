@@ -584,6 +584,19 @@ impl ConfirmedPointerScene {
         Ok(())
     }
 
+    /// Only call after a fresh renderer proves the original scene on all
+    /// active outputs. Keep the old lease revoked and never reuse its
+    /// revision, including when scene geometry happens to be identical.
+    pub fn stage_verified_seat_successor(
+        &self,layout:RetainedGpuLayout,
+    )->Result<Self,&'static str>{
+        if !self.revoked || self.layout.is_some() {
+            return Err("pointer seat successor requires a revoked scene");
+        }
+        let revision=self.revision.checked_add(1).ok_or("pointer seat revision exhausted")?;
+        Ok(Self{revision,layout:Some(layout),revoked:false})
+    }
+
     pub fn revoke(&mut self) {
         self.revoked=true;
         self.layout=None;
@@ -628,9 +641,17 @@ mod confirmed_pointer_scene_tests {
         let after_pause=pointer.stage(&next);
         pointer.revoke();
         assert!(!pointer.stable_target_while_pending(&after_pause,1600.0,100.0));
-        assert!(!pointer.confirm_frame(after_pause));
+        assert!(!pointer.confirm_frame(pointer.stage(&next)));
         assert!(pointer.current().is_none());
-        assert!(pointer.confirm_mode(normal).is_err());
+        assert!(pointer.confirm_mode(normal.clone()).is_err());
+        let mut successor=pointer.stage_verified_seat_successor(normal.clone()).unwrap();
+        assert_eq!(successor.current().unwrap().geometry(2),normal.geometry(2));
+        assert!(!successor.confirm_frame(after_pause));
+        assert!(successor.current().is_some());
+        assert!(successor.stage_verified_seat_successor(next).is_err());
+        let fresh=successor.stage(&normal);
+        assert!(successor.confirm_frame(fresh));
+        assert!(pointer.current().is_none());
     }
 }
 
@@ -941,7 +962,7 @@ pub struct RecoverableLogicalWindow {
 }
 impl RecoverableLogicalWindow {
     pub fn band(&self)->NativeSceneBand {self.band}
-    pub(crate) fn layer_output(&self)->Option<u32> {self.layer_output}
+    pub fn layer_output(&self)->Option<u32> {self.layer_output}
     /// Application windows can span outputs. Shell roles must never spill
     /// into a neighboring output, even during overlapping repaint/recovery.
     pub(crate) fn visible_on_output(&self,id:u32)->bool {
