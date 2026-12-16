@@ -378,6 +378,22 @@ elif [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
 fi
 power_args=()
 trace_args=()
+firmware_args=()
+vm_cpu=max
+firmware="${MELANIA_QEMU_PACKAGED_PREVIEW_FIRMWARE:-bios}"
+case "$firmware" in
+  bios) ;;
+  forky-ovmf)
+    [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]] || die 'Forky firmware is scoped to the disposable S3 probe'
+    [[ -r /usr/share/OVMF/OVMF_CODE_4M.fd && -r /usr/share/OVMF/OVMF_VARS_4M.fd ]] ||
+      die 'Forky probe requires OVMF'
+    cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/OVMF_VARS.fd"
+    firmware_args=(-drive if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd
+                   -drive "if=pflash,unit=1,format=raw,file=$work/OVMF_VARS.fd")
+    vm_cpu=max,avx2=off
+    ;;
+  *) die 'Invalid disposable package firmware' ;;
+esac
 if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then
   power_args=(-global ICH9-LPC.disable_s3=0)
   # Match the existing real S3 fixture: virtio-vga's legacy VGA transport
@@ -393,7 +409,7 @@ if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then
   fi
 fi
 "${watchdog[@]}" qemu-system-x86_64 \
-  "${power_args[@]}" "${trace_args[@]}" -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
+  "${power_args[@]}" "${trace_args[@]}" "${firmware_args[@]}" -nodefaults -machine q35,accel=tcg -cpu "$vm_cpu" -smp 2 -m 3072 \
   -display "$display_backend" "${display[@]}" "${lock_device[@]}" -serial "file:$report/serial.log" -monitor none -no-reboot \
   -device qemu-xhci,id=melania-usb -device usb-kbd,bus=melania-usb.0 \
   -device usb-tablet,bus=melania-usb.0 -device virtio-scsi-pci,id=scsi \
