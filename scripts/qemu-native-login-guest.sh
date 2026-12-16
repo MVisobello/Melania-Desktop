@@ -680,7 +680,7 @@ PYAUTH
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_INPUT_FENCED=true
       # The compositor's own log is not streamed to the host. Relay only
       # this exact, credential-free receipt while the process is still live.
-      end=$((SECONDS+8))
+      end=$((SECONDS+23))
       until grep -Fxq 'MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_KEY_OBSERVED=true' "$log" &&
         grep -Fxq 'MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_KEYBOARD_BOUND=true' "$log"; do
         (( SECONDS < end )) && ordinary_live || die ordinary_s3_protected_key_not_observed

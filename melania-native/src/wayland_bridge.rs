@@ -9100,6 +9100,7 @@ fn probe_installed_protected_wake_keyboard(
     seat_is_active:impl Fn()->bool,
     protected:&NativePresentationGuard,
     review:&InstalledWakeReview,
+    mut pump:impl FnMut(&mut BridgeState)->Result<(),Box<dyn Error>>,
     snapshot:&melania_native::retained_gpu_layout::ConfirmedShmRecovery,
     original_roles:&[(u64,WlSurface)],
     publish_locked:impl FnOnce(usize,&BridgeState)->Result<
@@ -9129,11 +9130,11 @@ fn probe_installed_protected_wake_keyboard(
     let result=(||->Result<Option<InstalledWakePromotion>,Box<dyn Error>> {
         let mut registry=NativeInputRegistry::default();
         registry.set_seat_active(true);
-        let end=Instant::now()+Duration::from_secs(3);
         let mut publish=Some(publish_locked);
         let mut opened=None;
         let mut pending:Option<melania_native::session_lock::InstalledWakeEntryCandidate>=None;
         loop {
+            pump(state)?;
             verify(state)?;
             probe.dispatch()?;
             let mut observed:Option<(String,u64)>=None;
@@ -9156,7 +9157,7 @@ fn probe_installed_protected_wake_keyboard(
                         registry.device_removed(&id);
                     },
                     libinput::Event::Keyboard(LibinputKeyboard::Key(key))=>{
-                        if let Some((cutoff,_))=opened {
+                        if let Some(cutoff)=opened {
                             let device=EventTrait::device(&key);
                             let id=InputDevice::id(&device);
                             if key.time_usec()>cutoff && key.key_state()==DeviceKeyState::Pressed &&
@@ -9169,7 +9170,7 @@ fn probe_installed_protected_wake_keyboard(
                 }
             }
             let count=registry.counts().0;
-            if let Some((_,deadline))=opened {
+            if opened.is_some() {
                 if let Some((id,timestamp))=observed {
                     verify(state)?;
                     let layout=state.installed_lock_layout.as_deref()
@@ -9206,6 +9207,7 @@ fn probe_installed_protected_wake_keyboard(
                     let mut denied_after=0u64;
                     let mut submitted=false;
                     while Instant::now()<auth_until {
+                        pump(state)?;
                         verify(state)?;
                         probe.dispatch()?;
                         for event in &mut probe {
@@ -9324,7 +9326,6 @@ fn probe_installed_protected_wake_keyboard(
                     state.session_reauth.invalidate_for_seat_loss(&mut state.lock_input);
                     return Err("installed wake authentication timed out".into());
                 }
-                if Instant::now()>=deadline {return Ok(None);}
             } else if count!=0 {
                 verify(state)?;
                 pending=Some(publish.take().ok_or("installed wake keyboard was already announced")?(count,state)?);
@@ -9336,13 +9337,12 @@ fn probe_installed_protected_wake_keyboard(
                     .and_then(|seconds|seconds.checked_add(stamp.tv_nsec as u64/1000))
                     .ok_or("installed wake input clock overflow")?;
                 verify(state)?;
-                opened=Some((cutoff,Instant::now()+Duration::from_secs(8)));
+                // No expiry before the user begins interacting. In
+                // particular, a powered-off keyboard may be attached later.
+                opened=Some(cutoff);
                 println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_KEYBOARDS_FENCED={count}");
                 std::io::stdout().flush()?;
-            } else if Instant::now()>=end {
-                return Err("no fresh keyboard registered after protected wake".into());
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
     })();
     probe.suspend();
@@ -10065,7 +10065,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     // must actually suspend it, not just ignore subsequent input events.
     let mut udev_input_context=context.clone();
     let mut resume_input_context=context.clone();
-    events.handle().insert_source(backend,|event,_,state|handle_input(state,event))?;
+    let normal_input_source=events.handle().insert_source(backend,|event,_,state|handle_input(state,event))?;
     events.handle().insert_source(notifier,move |event,_,state|{
         match event {
             SessionEvent::PauseSession=>{
@@ -11078,6 +11078,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     let installed_sleep_prepare=std::rc::Rc::new(std::cell::RefCell::new(None));
     let mut installed_sleep_retired=false;
     let installed_resume_notice=std::rc::Rc::new(std::cell::Cell::new(false));
+    let installed_sleep_authority=std::rc::Rc::new(std::cell::Cell::new(false));
     let mut installed_sleep_before=None;
     let mut installed_wake_protected=false;
     let mut installed_sleep_scene=None;
@@ -11091,6 +11092,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         let pending=installed_sleep_prepare.clone();
         let resumed=installed_resume_notice.clone();
         let focus=installed_sleep_focus.clone();
+        let authority=installed_sleep_authority.clone();
         let mut sleep_input_context=resume_input_context.clone();
         let mut armed=false;
         events.handle().insert_source(source,move |event,_,state|{
@@ -11098,6 +11100,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             match event {
                 Msg(SleepDispatch::Armed)=>{
                     armed=true;
+                    authority.set(true);
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_ARMED=true");
                 },
                 Msg(SleepDispatch::Preparing(preparation))=>{
@@ -11139,6 +11142,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 },
                 Msg(SleepDispatch::Failed(_))|Closed if armed=>{
                     armed=false;
+                    authority.set(false);
                     resumed.set(false);
                     state.native_presentation_guard.revoke();
                     state.lifecycle.on_session(SessionEvent::PauseSession);
@@ -11460,8 +11464,22 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     }
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_SHM_ROLES={}",roles.len());
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_ORIGINAL_ROLE_SET_VERIFIED=true");
+                    // The protected editor is the sole reader of libinput.
+                    // Keep the remaining sources responsive to seat, sleep
+                    // authority, device changes and shutdown while locked.
+                    let handle=events.handle();
+                    handle.disable(&normal_input_source)?;
                     let promotion=probe_installed_protected_wake_keyboard(
                         resume_input_context.clone(),&mut state,owner,||session.is_active(),&protected,&review,
+                        |state|{
+                            events.dispatch(Some(Duration::from_millis(25)),state)?;
+                            if shutdown_flag.load(Ordering::Relaxed) || !installed_sleep_authority.get() ||
+                                installed_sleep_prepare.borrow().is_some() || installed_resume_notice.get() ||
+                                integrated_thread.as_ref().is_none_or(|worker|worker.is_finished()) {
+                                return Err("installed protected wake authority or renderer retired".into());
+                            }
+                            Ok(())
+                        },
                         snapshot,&roles,|_keyboards,state|{
                         let (reply,coverage)=std::sync::mpsc::sync_channel(1);
                         review.try_send(melania_native::session_lock::InstalledWakePromptCommand::Review(reply))
@@ -11483,8 +11501,9 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         println!("MELANIA_NATIVE_INSTALLED_SLEEP_NEW_PROTECTED_SCANOUTS={outputs}");
                         std::io::stdout().flush()?;
                         Ok(pending)
-                    })?;
-                    if let Some((pending,ready))=promotion {
+                    });
+                    handle.enable(&normal_input_source)?;
+                    if let Some((pending,ready))=promotion? {
                         use std::os::fd::AsFd;
                         package.check_renderer_seat(&seat_name)?;
                         owner.verify_identity()?;

@@ -581,6 +581,10 @@ def run_ordinary_packaged_lock(args):
                                 raise RuntimeError("installed wake did not keep its distinct protected prompt")
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_LOCKED_FRAME=true", flush=True)
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_INPUT_FENCED=true", flush=True)
+                            time.sleep(10)
+                            idle_primary, idle_secondary = capture("woke-protected-idle")
+                            if idle_primary != primary or idle_secondary != secondary:
+                                raise RuntimeError("installed wake lost protected scanouts while idle")
                             press_key(args.qmp, "f8", edge_delay=0.25)
                             wait("S3_PROTECTED_KEY")
                             wait("S3_AUTH_READY")
