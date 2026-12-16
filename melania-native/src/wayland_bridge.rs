@@ -1402,7 +1402,7 @@ impl BridgeState {
             if is_shm_client {
                 self.direct_gpu_shm_inflight.take();
                 println!("MELANIA_NATIVE_RETAINED_SHM_KMS_ACK={}",self.continuous_frame_count);
-                if self.installed_lock.is_some() {
+                if self.installed_renderer_transport {
                     println!("MELANIA_NATIVE_INSTALLED_SHM_KMS_ACK_TICKET={} {} {}",
                         planned.ticket.epoch,planned.ticket.sequence,planned.generation);
                 }
@@ -11475,13 +11475,16 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         state.native_presentation_guard=normal;
                         state.direct_gpu_sender=staged.gpu_sender;
                         state.installed_lock=Some(controller);
-                        state.lifecycle.on_session(SessionEvent::ActivateSession);
-                        state.render_scheduler.set_seat_active(true);
-                        state.continuous_redraw.set_seat_active(true);
                         // Geometry was matched to the live original roles
                         // and the renderer verified every replayed KMS front.
                         let pointer_scene=state.confirmed_multihead_pointer_layout.stage(&state.direct_gpu_layout);
-                        state.confirmed_multihead_pointer_layout.confirm_frame(pointer_scene);
+                        if !state.confirmed_multihead_pointer_layout.confirm_frame(pointer_scene) {
+                            state.native_presentation_guard.revoke();
+                            return Err("installed wake pointer scene lost its output generation".into());
+                        }
+                        state.lifecycle.on_session(SessionEvent::ActivateSession);
+                        state.render_scheduler.set_seat_active(true);
+                        state.continuous_redraw.set_seat_active(true);
                         if let Some(role)=installed_sleep_focus.borrow_mut().take().filter(|role|
                             roles.iter().any(|(slot,surface)|surface==role &&
                                 state.direct_gpu_layout.is_visible(*slot)==Some(true))) {
