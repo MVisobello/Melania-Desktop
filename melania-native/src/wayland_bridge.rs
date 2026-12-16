@@ -9260,7 +9260,7 @@ fn probe_installed_protected_wake_keyboard(
                                 _=>{},
                             }
                         }
-                        if awaiting_retry {std::thread::sleep(Duration::from_millis(20));continue;}
+                        if awaiting_retry {continue;}
                         match auth.poll(&mut state.session_reauth,&mut state.lock_input,protected,&registry) {
                             InstalledWakeAuthStatus::Waiting=>{},
                             InstalledWakeAuthStatus::Denied if submitted=>{
@@ -9321,7 +9321,6 @@ fn probe_installed_protected_wake_keyboard(
                                 return Ok(Some((pending,ready)));
                             },
                         }
-                        std::thread::sleep(Duration::from_millis(20));
                     }
                     state.session_reauth.invalidate_for_seat_loss(&mut state.lock_input);
                     return Err("installed wake authentication timed out".into());

@@ -486,8 +486,12 @@ class AuthenticatedGuestContract(unittest.TestCase):
         prefix="probe/packaging/native-"
         with tempfile.TemporaryDirectory() as work:
             output=Path(work)/"output"
-            for kind in ("greetd","greetd-persistent","greetd-upgrade","greetd-refusal","greetd-runtime"):
-                for suffix, expected in (("9f0abcd",kind),("a"*40,kind),
+            ordinary = ("greetd", "greetd-persistent", "greetd-upgrade", "greetd-refusal", "greetd-runtime",
+                        "greetd-packaged-preview-lock", "greetd-packaged-preview-s3")
+            choices = [(kind, kind, "no") for kind in ordinary]
+            choices.append(("greetd-packaged-preview-s3-awake", "greetd-packaged-preview-s3", "YES_DISPOSABLE_QEMU"))
+            for kind, variant, awake in choices:
+                for suffix, expected in (("9f0abcd",variant),("a"*40,variant),
                                          ("settled-idle-r1",None),("ab12",None),("a"*41,None)):
                     output.unlink(missing_ok=True)
                     result=subprocess.run(["bash","-c",selector],capture_output=True,check=False,text=True,
@@ -496,14 +500,14 @@ class AuthenticatedGuestContract(unittest.TestCase):
                                                "GITHUB_OUTPUT":str(output)})
                     self.assertEqual(result.returncode,0 if expected else 1,(kind,suffix,result.stderr))
                     self.assertEqual(output.read_text() if output.exists() else None,
-                                     f"name={expected}\n" if expected else None)
+                                     f"awake={awake}\nname={expected}\n" if expected else None)
             for event, ref in (("push",prefix+"installed/manual-package-smoke"),
                                ("pull_request","12/merge")):
                 output.unlink(missing_ok=True)
                 subprocess.run(["bash","-c",selector],capture_output=True,check=True,text=True,
                                env={**os.environ,"GITHUB_EVENT_NAME":event,"GITHUB_REF_NAME":ref,
                                     "GITHUB_OUTPUT":str(output)})
-                self.assertEqual(output.read_text(),"name=package-only\n")
+                self.assertEqual(output.read_text(),"awake=no\nname=package-only\n")
 
 
 if __name__ == "__main__":
