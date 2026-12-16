@@ -547,6 +547,15 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
          "$(cat "$payload/packaged-preview-s3")" == deep &&
          "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-s3$' "$payload/SHA256SUMS")" == 1 ]] ||
         die ordinary_s3_untrusted_payload
+      # Transfer the disposable test credential before suspend. UART
+      # receive works after resume, but guest-to-host writes are not
+      # dependable across the emulated 16550 suspend cycle.
+      [[ "$(timeout 25 head -c 1 <&"$phase")" == C ]] && ordinary_live ||
+        die ordinary_s3_initial_credential_phase_invalid
+      read -r credential < "$base/greeter/secret"
+      [[ "$credential" =~ ^[0-9a-f]{24}$ ]] || die ordinary_lock_credential_invalid
+      printf '%s\n' "$credential" >&"$phase"
+      unset credential
       [[ "$(timeout 25 head -c 1 <&"$phase")" == S ]] && ordinary_live || die ordinary_s3_wrong_phase
       grep -qw deep /sys/power/mem_sleep && grep -qw mem /sys/power/state || die ordinary_s3_unsupported
       printf '%s\n' deep > /sys/power/mem_sleep || die ordinary_s3_mode_failed
@@ -593,22 +602,6 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_RETRY_READY=true
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_AUTH_RETRY_READY=true
     fi
-    authorization="$(timeout 25 head -c 1 <&"$phase")" || authorization=
-    if [[ "$authorization" != C ]] || ! ordinary_live; then
-      if [[ -f "$payload/packaged-preview-s3" ]]; then
-        printf 'MELANIA_QEMU_ORDINARY_LOCK_S3_CREDENTIAL_GATE=%s\n' \
-          "$([[ "$authorization" == X ]] && printf host_abort || printf no_admission)"
-        busctl --system --timeout=2s get-property org.freedesktop.login1 \
-          /org/freedesktop/login1 org.freedesktop.login1.Manager PreparingForSleep || true
-        journalctl --no-pager -u systemd-logind -u systemd-suspend.service -n 40 || true
-      fi
-      die ordinary_lock_credential_phase_invalid
-    fi
-    unset authorization
-    read -r credential < "$base/greeter/secret"
-    [[ "$credential" =~ ^[0-9a-f]{24}$ ]] || die ordinary_lock_credential_invalid
-    printf '%s\n' "$credential" >&"$phase"
-    unset credential
     if [[ -f "$payload/packaged-preview-s3" ]]; then
       ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_ACCEPTED_WITHOUT_RESTORE=true
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_AUTH_ACCEPTED=true
@@ -616,6 +609,12 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       [[ "$authorization" == X ]] || die ordinary_s3_expected_protected_stop
       die ordinary_s3_authenticated_restore_not_connected
     fi
+    [[ "$(timeout 25 head -c 1 <&"$phase")" == C ]] && ordinary_live ||
+      die ordinary_lock_credential_phase_invalid
+    read -r credential < "$base/greeter/secret"
+    [[ "$credential" =~ ^[0-9a-f]{24}$ ]] || die ordinary_lock_credential_invalid
+    printf '%s\n' "$credential" >&"$phase"
+    unset credential
     ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_REJECTED_REARMED=true
     printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_REJECTED_READY=true
     ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_DESKTOP_RESTORED=true

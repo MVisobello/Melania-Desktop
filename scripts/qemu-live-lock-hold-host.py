@@ -517,6 +517,10 @@ def run_ordinary_packaged_lock(args):
         if any(secondary[1]):
             raise RuntimeError("ordinary lock exposed secondary monitor pixels")
         if args.ordinary_s3:
+            # Fetch over the private phase socket before S3; retain it
+            # only in this observer, and send keyboard input after Ready.
+            phase.sendall(b"C")
+            wake_secret = read_installed_guest_credential(phase)
             phase.sendall(b"S")
             wait("S3_ENTER")
             sleep_deadline = min(deadline, time.monotonic() + 60)
@@ -586,12 +590,10 @@ def run_ordinary_packaged_lock(args):
                             verify_graphical_primary(*retry)
                             if any(secondary[1]):
                                 raise RuntimeError("installed wake retry exposed secondary pixels")
-                            phase.sendall(b"C")
-                            secret = read_installed_guest_credential(phase)
                             try:
-                                type_credential(args.qmp, secret)
+                                type_credential(args.qmp, wake_secret)
                             finally:
-                                del secret
+                                del wake_secret
                             wait("S3_AUTH_ACCEPTED")
                             if capture("woke-auth-accepted") != [retry, secondary]:
                                 raise RuntimeError("installed wake accepted before fenced restore")
