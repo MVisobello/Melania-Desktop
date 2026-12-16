@@ -159,9 +159,27 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-s3 ]]; then
-            export MELANIA_QEMU_PAM_CONTROL_DIAGNOSTICS=YES_DISPOSABLE_QEMU
+            # Keep QEMU on the newer host but build this helper against
+            # the older Debian ABI, not the runner's PAM and libc.
+            out="$PWD/reports/native-diagnostic-deb"
+            docker pull debian:bookworm-slim
+            image="$(docker image inspect --format '{{.Id}}' debian:bookworm-slim)"
+            printf '%s\n' "$image"
+            docker run --rm --platform linux/amd64 \
+              --mount "type=bind,src=$PWD,dst=/src,readonly" \
+              --mount "type=bind,src=$out,dst=/out" \
+              -e MELANIA_QEMU_PAM_CONTROL_DIAGNOSTICS=YES_DISPOSABLE_QEMU \
+              "$image" bash -euc '
+                apt-get update
+                apt-get install -y --no-install-recommends build-essential dpkg-dev libpam0g-dev
+                bash /src/scripts/package-native-lock-support-deb.sh 0.1~vm2 /out
+              '
+            package="$out/melania-native-lock-support_0.1~vm2_amd64.deb"
+            dpkg-deb --field "$package" Depends
+            sha256sum "$package"
+          else
+            bash scripts/package-native-lock-support-deb.sh 0.1~vm2 reports/native-diagnostic-deb
           fi
-          bash scripts/package-native-lock-support-deb.sh 0.1~vm2 reports/native-diagnostic-deb
       - name: Build the earlier native package from its independent exact source
         if: steps.variant.outputs.name == 'greetd-upgrade'
         shell: bash
