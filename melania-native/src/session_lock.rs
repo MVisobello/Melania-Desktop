@@ -977,8 +977,42 @@ pub enum InstalledWakePromptCommand {
 /// Verified pixels only, never permission to route input.
 pub struct InstalledWakeReplayReceipt(VerifiedDesktopRestore);
 
+/// The replay receipt and candidate epoch travel together until the worker
+/// confirms the same fronts for an ordinary presenter. Merely staging a
+/// candidate never clears the live session's lock or swaps its guard.
+pub struct StagedInstalledWakePromotion {
+    replay: InstalledWakeReplayReceipt,
+    normal: NativePresentationGuard,
+}
+
+impl StagedInstalledWakePromotion {
+    pub fn proposed_normal_ticket(&self)->Option<PresentationToken> {
+        self.normal.ticket(true)
+    }
+
+    pub fn matches_pending(
+        &self,lock:&SessionLock,protected:&NativePresentationGuard,seat_active:bool,
+    )->bool {
+        self.replay.matches_pending(lock,protected,seat_active)
+    }
+}
+
+
 impl InstalledWakeReplayReceipt {
     pub(crate) fn from_verified(proof:VerifiedDesktopRestore)->Self { Self(proof) }
+
+    pub fn stage_normal_promotion(
+        self,lock:&SessionLock,old:&NativePresentationGuard,protected:&NativePresentationGuard,
+        seat_active:bool,
+    )->Result<StagedInstalledWakePromotion,&'static str>{
+        if !self.matches_pending(lock,protected,seat_active) {
+            return Err("installed normal promotion has no current authenticated replay");
+        }
+        let normal=old.stage_installed_normal_successor((self.0).0.lease,seat_active)
+            .map_err(|_|"installed normal promotion does not follow the revoked renderer")?;
+        Ok(StagedInstalledWakePromotion{replay:self,normal})
+    }
+
     pub fn matches_pending(
         &self,lock:&SessionLock,protected:&NativePresentationGuard,seat_active:bool,
     )->bool {

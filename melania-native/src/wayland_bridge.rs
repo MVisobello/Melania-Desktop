@@ -9283,6 +9283,14 @@ fn probe_installed_protected_wake_keyboard(
                                     installed_sleep_live_shm_roles(state,snapshot)?.as_slice()!=original_roles {
                                     return Err("installed wake replay lost its original protected scope".into());
                                 }
+                                let pending=proof.stage_normal_promotion(
+                                    &state.lock_input,&state.native_presentation_guard,protected,seat_is_active())?;
+                                if pending.proposed_normal_ticket().is_none() ||
+                                    !pending.matches_pending(&state.lock_input,protected,seat_is_active()) ||
+                                    !state.native_presentation_guard.permanently_revoked() {
+                                    return Err("installed wake could not stage a fresh normal epoch".into());
+                                }
+                                println!("MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_EPOCH_STAGED=true");
                                 // The diagnostic shows the verified scene but never reopens input.
                                 println!("MELANIA_NATIVE_INSTALLED_SLEEP_AUTHENTICATED_REPLAY_INPUT_FENCED=true");
                                 std::io::stdout().flush()?;

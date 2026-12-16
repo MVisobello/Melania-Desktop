@@ -192,6 +192,22 @@ impl NativePresentationGuard {
         Ok(protected)
     }
 
+    /// Stage a new ordinary epoch for a checked installed wake receipt.
+    /// The caller still needs the worker's confirmation and must not
+    /// replace the live bridge guard while staging this epoch.
+    pub(crate) fn stage_installed_normal_successor(
+        &self,protected:PresentationToken,seat_active:bool,
+    )->Result<Self,PresentationError> {
+        if !seat_active {return Err(PresentationError::SeatInactive);}
+        if !self.permanently_revoked() || self.protected_only ||
+            self.owner!=Some(protected.owner) || !protected.protected_only ||
+            self.epoch.checked_add(1)!=Some(protected.epoch) {
+            return Err(PresentationError::UnverifiedTopology);
+        }
+        let epoch=protected.epoch.checked_add(1).ok_or(PresentationError::GenerationExhausted)?;
+        Ok(Self{phase:PresentationPhase::Active,epoch,owner:self.owner,protected_only:false})
+    }
+
     /// Reacquisition for the disposable authenticated-wake presenter.
     /// The caller's live Wayland guard remains revoked.
     pub(crate) fn qemu_replay_successor(&self, verified:bool)->Result<Self,PresentationError> {
@@ -281,6 +297,30 @@ mod tests {
         assert!(bridge.permanently_revoked());
     }
 
+
+    #[test]
+    fn installed_normal_successor_rejects_stale_and_foreign_protected_epochs() {
+        let mut original=NativePresentationGuard::default();
+        original.arm_initial(true).unwrap();
+        let initial=original.ticket(true).unwrap();
+        assert!(original.stage_installed_normal_successor(initial,true).is_err());
+        original.revoke();
+        let protected=original.installed_protected_successor().unwrap();
+        let current=protected.ticket(true).unwrap();
+        assert!(original.stage_installed_normal_successor(current,false).is_err());
+        let next=original.stage_installed_normal_successor(current,true).unwrap();
+        assert!(next.ticket(true).unwrap().is_newer_than(current));
+        assert!(next.ticket(true).unwrap().normal_generation().is_some());
+        assert!(!next.accepts(current,true) && !next.accepts(initial,true));
+        assert!(original.ticket(true).is_none());
+        let mut foreign=NativePresentationGuard::default();
+        foreign.arm_initial(true).unwrap();
+        foreign.revoke();
+        let foreign=foreign.installed_protected_successor().unwrap().ticket(true).unwrap();
+        assert!(original.stage_installed_normal_successor(foreign,true).is_err());
+        original.revoke();
+        assert!(original.stage_installed_normal_successor(current,true).is_err());
+    }
 
     fn topology_key()->QemuPreviewTopologyKey {
         QemuPreviewTopologyKey{catalog_revision:7,survivor:36,removed:43}
