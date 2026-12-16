@@ -552,8 +552,18 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       done
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_RETURNED=true
     fi
-    [[ "$(timeout 25 head -c 1 <&"$phase")" == C ]] && ordinary_live ||
+    authorization="$(timeout 25 head -c 1 <&"$phase")" || authorization=
+    if [[ "$authorization" != C ]] || ! ordinary_live; then
+      if [[ -f "$payload/packaged-preview-s3" ]]; then
+        printf 'MELANIA_QEMU_ORDINARY_LOCK_S3_CREDENTIAL_GATE=%s\n' \
+          "$([[ "$authorization" == X ]] && printf host_abort || printf no_admission)"
+        busctl --system --timeout=2s get-property org.freedesktop.login1 \
+          /org/freedesktop/login1 org.freedesktop.login1.Manager PreparingForSleep || true
+        journalctl --no-pager -u systemd-logind -u systemd-suspend.service -n 40 || true
+      fi
       die ordinary_lock_credential_phase_invalid
+    fi
+    unset authorization
     read -r credential < "$base/greeter/secret"
     [[ "$credential" =~ ^[0-9a-f]{24}$ ]] || die ordinary_lock_credential_invalid
     printf '%s\n' "$credential" >&"$phase"

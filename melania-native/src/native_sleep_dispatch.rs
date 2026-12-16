@@ -105,7 +105,9 @@ async fn observe_cycles(send: &SyncSender<SleepDispatch>, repeating: bool) -> Re
         }
         // Never announce a safe rearm after losing the original authority
         // or after another suspend has already begun.
+        println!("MELANIA_NATIVE_INSTALLED_SLEEP_LOGIND_WAKE_RECEIVED=true");
         delay = watch.acquire_delay().await?;
+        println!("MELANIA_NATIVE_INSTALLED_SLEEP_FRESH_INHIBITOR=true");
         post(send, SleepDispatch::Resumed(resume))?;
     }
 }

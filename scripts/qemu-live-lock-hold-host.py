@@ -559,7 +559,10 @@ def run_ordinary_packaged_lock(args):
                     if time.monotonic() >= resume_deadline:
                         raise RuntimeError("no protected scanout returned after installed S3 wake")
                     time.sleep(0.35)
-            except Exception:
+            except Exception as error:
+                # Publish the reason before the guest can shut down and
+                # terminate the observer in response to our abort.
+                print(f"MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_ABORT={error}", flush=True)
                 # The guest is waiting for C, which must not be sent on a
                 # protection failure. An explicit abort lets it clean up.
                 try:
