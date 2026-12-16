@@ -844,6 +844,21 @@ impl InstalledCheckedProtection {
 /// Renderer-owned receipt for the first protected frame on the new wake
 /// lease. It deliberately cannot be used as an ordinary lock or restore
 /// receipt. The protected worker must keep this frame current.
+/// A consumed, read-only notification from the protected renderer.
+/// It cannot arm an editor, submit credentials, or publish a restore.
+pub struct InstalledWakeCoverage {
+    lease: PresentationToken,
+    primary: u32,
+    outputs: usize,
+}
+
+impl InstalledWakeCoverage {
+    pub fn matches(self, lease:PresentationToken,primary:u32,outputs:usize)->bool{
+        lease.normal_generation().is_none() && self.lease==lease &&
+            self.primary==primary && self.outputs==outputs && outputs!=0
+    }
+}
+
 pub(crate) struct InstalledWakeProtection {
     lease: PresentationToken,
     topology: MultiOutputScanoutEpoch,
@@ -851,6 +866,10 @@ pub(crate) struct InstalledWakeProtection {
 }
 
 impl InstalledWakeProtection {
+    pub(crate) fn report(&self,primary:u32)->InstalledWakeCoverage {
+        InstalledWakeCoverage{lease:self.lease,primary,outputs:self.fronts.len()}
+    }
+
     pub(crate) fn capture<C:drm::control::Device>(
         lease:PresentationToken,frame:NonZeroU64,primary:u32,
         receipts:&[MultiOutputFlipReceipt],dispatcher:&mut NativeMultiOutputFlips<'_,C>,

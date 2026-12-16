@@ -8341,17 +8341,28 @@ fn stage_installed_protected_wake(
     let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(1);
     let (mode_tx,_mode_rx)=std::sync::mpsc::sync_channel(1);
     let worker=ContinuousKmsWorker::spawn_direct(sender)?;
+    let (wake_tx,wake_rx)=std::sync::mpsc::sync_channel(1);
     let presenter=std::thread::Builder::new().name("melania-installed-black-wake".into())
         .spawn(move || {
             let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
             let guard=||melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
                 &path,&identity_fd,Some(identity)).map(|_|());
             melania_native::native_gbm_scanout::run_installed_protected_wake(
-                receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),(baseline.0,baseline.1,primary),guard)
+                receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),(baseline.0,baseline.1,primary,wake_tx),guard)
                 .map_err(EmbeddedKmsFailure::from_error)
         })?;
     match ready_rx.recv_timeout(Duration::from_secs(8)) {
-        Ok(ready) if !ready.projections.is_empty()=>Ok((worker,presenter,ready.projections.len())),
+        Ok(ready) if !ready.projections.is_empty()=>{
+            let outputs=ready.projections.len();
+            if wake_rx.try_recv().is_ok_and(|coverage|coverage.matches(epoch,primary,outputs)) {
+                println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_COVERAGE_RECEIVED=true");
+                Ok((worker,presenter,outputs))
+            } else {
+                drop(worker);
+                let _=presenter.join();
+                Err("installed wake readiness had no matching coverage".into())
+            }
+        },
         failed=>{
             drop(worker);
             drop(ready_rx);

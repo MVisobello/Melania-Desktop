@@ -1791,6 +1791,7 @@ type InstalledWakeRoute=(
     crate::native_output_topology::NativeOutputTopology,
     Vec<crate::native_output_topology::ActiveOutputTiming<drm::control::Mode>>,
     u32,
+    std::sync::mpsc::SyncSender<crate::session_lock::InstalledWakeCoverage>,
 );
 
 /// Reacquire protected scanouts and show a non-interactive wake notice. The Unix connection is a lifetime guard;
@@ -1958,7 +1959,7 @@ fn run_active_multi_shm(
     } else {None};
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
     profile.check_route_count(topology.active.len())?;
-    if let Some((expected,expected_timings,_))=wake_route.as_ref() {
+    if let Some((expected,expected_timings,_,_))=wake_route.as_ref() {
         crate::native_output_topology::verify_unchanged_scanout_epoch(
             expected,expected_timings,&topology,&timings)?;
     }
@@ -2544,7 +2545,7 @@ fn run_active_multi_shm(
             let normal=out.orientation()==crate::native_mode_preview::OutputOrientation::Normal;
             PromptPaint::new((width,height),normal,scale,language,state)
         };
-        let wake_protection=if let Some((_,_,primary))=wake_route.as_ref() {
+        let wake_protection=if let Some((_,_,primary,report))=wake_route.as_ref() {
             use crate::native_lock_prompt::{PromptLanguage,PromptState};
             let plan=|out|installed_prompt_plan(out,PromptLanguage::English,PromptState::Resuming);
             let (frame,receipts,_)=paint_protected_prompt(
@@ -2554,6 +2555,8 @@ fn run_active_multi_shm(
                 mode_lane.0,frame,*primary,&receipts,&mut flips)?;
             guard()?;
             println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_NOTICE={}",receipts.len());
+            report.try_send(proof.report(*primary))
+                .map_err(|_|"installed wake session abandoned its coverage receipt")?;
             println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_FRAME_BOUND=true");
             Some(proof)
         } else {None};
