@@ -1792,6 +1792,7 @@ type InstalledWakeRoute=(
     Vec<crate::native_output_topology::ActiveOutputTiming<drm::control::Mode>>,
     u32,
     std::sync::mpsc::SyncSender<crate::session_lock::InstalledWakeCoverage>,
+    std::sync::mpsc::Receiver<std::sync::mpsc::SyncSender<crate::session_lock::InstalledWakeCoverage>>,
 );
 
 /// Reacquire protected scanouts and show a non-interactive wake notice. The Unix connection is a lifetime guard;
@@ -1959,7 +1960,7 @@ fn run_active_multi_shm(
     } else {None};
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
     profile.check_route_count(topology.active.len())?;
-    if let Some((expected,expected_timings,_,_))=wake_route.as_ref() {
+    if let Some((expected,expected_timings,_,_,_))=wake_route.as_ref() {
         crate::native_output_topology::verify_unchanged_scanout_epoch(
             expected,expected_timings,&topology,&timings)?;
     }
@@ -2545,7 +2546,7 @@ fn run_active_multi_shm(
             let normal=out.orientation()==crate::native_mode_preview::OutputOrientation::Normal;
             PromptPaint::new((width,height),normal,scale,language,state)
         };
-        let wake_protection=if let Some((_,_,primary,report))=wake_route.as_ref() {
+        let wake_protection=if let Some((_,_,primary,report,_))=wake_route.as_ref() {
             use crate::native_lock_prompt::{PromptLanguage,PromptState};
             let plan=|out|installed_prompt_plan(out,PromptLanguage::English,PromptState::Resuming);
             let (frame,receipts,_)=paint_protected_prompt(
@@ -2568,12 +2569,24 @@ fn run_active_multi_shm(
                 .map(|head|u32::from(head.connector))})
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
         if let Some(wake_protection)=wake_protection {
+            let (_,_,primary,_,verify)=wake_route.as_ref()
+                .ok_or("installed wake coverage lost its verification channel")?;
+            let mut verified_after_input=false;
             stream.set_read_timeout(Some(Duration::from_millis(100)))?;
             let mut stop=[0u8;1];
             loop {
                 use std::io::Read;
                 guard()?;
                 wake_protection.verify_live(mode_lane.0,&mut flips)?;
+                if let Ok(reply)=verify.try_recv() {
+                    if verified_after_input {
+                        return Err("installed wake coverage was reviewed twice".into());
+                    }
+                    guard()?;
+                    reply.try_send(wake_protection.report(*primary))
+                        .map_err(|_|"installed wake session lost its final coverage receipt")?;
+                    verified_after_input=true;
+                }
                 match stream.read(&mut stop) {
                     Ok(0)=>return Ok(()),
                     Ok(_)=>return Err("installed protected wake received a frame".into()),

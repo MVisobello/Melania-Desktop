@@ -8328,10 +8328,13 @@ fn installed_suspend_counter_refuses_missing_unchanged_or_reset_values() {
     }
 }
 
+type InstalledWakeReview=std::sync::mpsc::SyncSender<
+    std::sync::mpsc::SyncSender<melania_native::session_lock::InstalledWakeCoverage>>;
+
 /// A newly acquired worker with no client frame or PAM publication path.
 fn stage_installed_protected_wake(
     owner:&OwnedSeatCard,path:&Path,epoch:PresentationToken,baseline:VtRoute,primary:u32,
-)->Result<(ContinuousKmsWorker,EmbeddedKmsJoin,usize),Box<dyn Error>> {
+)->Result<(ContinuousKmsWorker,EmbeddedKmsJoin,usize,InstalledWakeReview),Box<dyn Error>> {
     let presenter_fd=owner.duplicate_live_fd()?;
     let identity_fd=owner.duplicate_live_fd()?;
     let identity=owner.identity();
@@ -8342,13 +8345,14 @@ fn stage_installed_protected_wake(
     let (mode_tx,_mode_rx)=std::sync::mpsc::sync_channel(1);
     let worker=ContinuousKmsWorker::spawn_direct(sender)?;
     let (wake_tx,wake_rx)=std::sync::mpsc::sync_channel(1);
+    let (review_tx,review_rx)=std::sync::mpsc::sync_channel(1);
     let presenter=std::thread::Builder::new().name("melania-installed-black-wake".into())
         .spawn(move || {
             let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
             let guard=||melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
                 &path,&identity_fd,Some(identity)).map(|_|());
             melania_native::native_gbm_scanout::run_installed_protected_wake(
-                receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),(baseline.0,baseline.1,primary,wake_tx),guard)
+                receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),(baseline.0,baseline.1,primary,wake_tx,review_rx),guard)
                 .map_err(EmbeddedKmsFailure::from_error)
         })?;
     match ready_rx.recv_timeout(Duration::from_secs(8)) {
@@ -8356,7 +8360,7 @@ fn stage_installed_protected_wake(
             let outputs=ready.projections.len();
             if wake_rx.try_recv().is_ok_and(|coverage|coverage.matches(epoch,primary,outputs)) {
                 println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_COVERAGE_RECEIVED=true");
-                Ok((worker,presenter,outputs))
+                Ok((worker,presenter,outputs,review_tx))
             } else {
                 drop(worker);
                 let _=presenter.join();
@@ -11188,7 +11192,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     .map_err(|error|format!("could not mint installed protected wake epoch: {error:?}"))?;
                 let epoch=protected.ticket(true).ok_or("installed protected token missing")?;
                 let primary=state.installed_lock_primary.ok_or("installed wake lacks an admitted primary")?;
-                let (worker,presenter,outputs)=stage_installed_protected_wake(owner,path,epoch,baseline,primary)?;
+                let (worker,presenter,outputs,review)=stage_installed_protected_wake(owner,path,epoch,baseline,primary)?;
                 integrated_thread=Some(presenter);
                 state.continuous_worker=Some(worker);
                 package.check_renderer_seat(&seat_name)?;
@@ -11204,6 +11208,17 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_ORIGINAL_ROLE_SET_VERIFIED=true");
                     let keyboards=probe_installed_protected_wake_keyboard(
                         resume_input_context.clone(),&state,owner,||session.is_active())?;
+                    let (reply,coverage)=std::sync::mpsc::sync_channel(1);
+                    review.try_send(reply).map_err(|_|"installed wake review request failed")?;
+                    let exact=coverage.recv_timeout(Duration::from_secs(2))?
+                        .matches(epoch,primary,outputs);
+                    if !exact || !session.is_active() || !state.lock_input.input_blocked() ||
+                        state.lifecycle.seat_active() ||
+                        !state.native_presentation_guard.permanently_revoked() || state.gpu_watch.revoked() {
+                        return Err("installed wake lost coverage after keyboard discovery".into());
+                    }
+                    owner.verify_identity()?;
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_INPUT_COVERAGE_RECHECKED=true");
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_KEYBOARDS_FENCED={keyboards}");
 
                 }
