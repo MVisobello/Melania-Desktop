@@ -11477,11 +11477,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         state.installed_lock=Some(controller);
                         // Geometry was matched to the live original roles
                         // and the renderer verified every replayed KMS front.
-                        let pointer_scene=state.confirmed_multihead_pointer_layout.stage(&state.direct_gpu_layout);
-                        if !state.confirmed_multihead_pointer_layout.confirm_frame(pointer_scene) {
-                            state.native_presentation_guard.revoke();
-                            return Err("installed wake pointer scene lost its output generation".into());
-                        }
+                        state.confirmed_multihead_pointer_layout=state.confirmed_multihead_pointer_layout
+                            .stage_verified_seat_successor(state.direct_gpu_layout.clone())?;
                         state.lifecycle.on_session(SessionEvent::ActivateSession);
                         state.render_scheduler.set_seat_active(true);
                         state.continuous_redraw.set_seat_active(true);
