@@ -9290,7 +9290,17 @@ fn probe_installed_protected_wake_keyboard(
                                     !state.native_presentation_guard.permanently_revoked() {
                                     return Err("installed wake could not stage a fresh normal epoch".into());
                                 }
-                                println!("MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_EPOCH_STAGED=true");
+                                let offer=pending.offer().ok_or("installed normal epoch has no handoff")?;
+                                let (reply,ready)=std::sync::mpsc::sync_channel(1);
+                                review.try_send(InstalledWakePromptCommand::StageNormal(offer,reply))
+                                    .map_err(|_|"installed renderer no longer accepts a normal handoff")?;
+                                let ready=ready.recv_timeout(Duration::from_secs(3))?;
+                                verify(state)?;
+                                if !pending.confirm_render_owner(ready,&state.lock_input,protected,seat_is_active()) ||
+                                    installed_sleep_live_shm_roles(state,snapshot)?.as_slice()!=original_roles {
+                                    return Err("installed normal handoff is no longer current".into());
+                                }
+                                println!("MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_OWNER_CHECKED=true");
                                 // The diagnostic shows the verified scene but never reopens input.
                                 println!("MELANIA_NATIVE_INSTALLED_SLEEP_AUTHENTICATED_REPLAY_INPUT_FENCED=true");
                                 std::io::stdout().flush()?;

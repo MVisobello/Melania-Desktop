@@ -2588,6 +2588,20 @@ fn run_active_multi_shm(
                 if let Ok(command)=verify.try_recv() {
                     use crate::native_lock_prompt::{PromptLanguage,PromptState};
                     use crate::session_lock::InstalledWakePromptCommand::*;
+                    if let StageNormal(offer,reply)=command {
+                        let after=wake_replayed.as_ref()
+                            .filter(|_|wake_stage==4)
+                            .ok_or("installed wake renderer has no verified replay for normal handoff")?;
+                        guard()?;
+                        if &flips.checked_current_fronts()?!=after {
+                            return Err("installed normal handoff lost its restored fronts".into());
+                        }
+                        let ready=offer.confirm(mode_lane.0)?;
+                        guard()?;
+                        reply.try_send(ready).map_err(|_|"installed normal handoff was abandoned")?;
+                        wake_stage=5;
+                        continue;
+                    }
                     if let Replay(permit,scene,reply)=command {
                         if wake_stage!=2 || wake_replayed.is_some() || scene.windows().is_empty() {
                             return Err("installed wake replay has no current authorized scene".into());
@@ -2653,7 +2667,7 @@ fn run_active_multi_shm(
                             },
                             Rejected(_,reply)=>reply.try_send(())
                                 .map_err(|_|"installed wake session lost denial coverage")?,
-                            Ready(..)|Retry(..)|Replay(..)=>unreachable!(),
+                            Ready(..)|Retry(..)|Replay(..)|StageNormal(..)=>unreachable!(),
                         }
                     }
                     wake_stage=if retry {2} else {wake_stage+1};

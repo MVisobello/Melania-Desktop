@@ -972,6 +972,7 @@ pub enum InstalledWakePromptCommand {
     Retry(bool,std::sync::mpsc::SyncSender<InstalledWakeReady>),
     Replay(InstalledWakeRestorePermit,crate::retained_gpu_layout::RecoverableLogicalScene,
         std::sync::mpsc::SyncSender<InstalledWakeReplayReceipt>),
+    StageNormal(InstalledWakeNormalOffer,std::sync::mpsc::SyncSender<InstalledWakeNormalReady>),
 }
 
 /// Verified pixels only, never permission to route input.
@@ -985,7 +986,37 @@ pub struct StagedInstalledWakePromotion {
     normal: NativePresentationGuard,
 }
 
+/// One proposed normal epoch bound to the exact protected replay.
+pub struct InstalledWakeNormalOffer { protected:PresentationToken,normal:PresentationToken }
+
+/// Confirmation from the owner of the actual DRM fronts. It does not
+/// publish the bridge's guard or unlock its input.
+pub struct InstalledWakeNormalReady(InstalledWakeNormalOffer);
+
+impl InstalledWakeNormalOffer {
+    pub(crate) fn confirm(self,protected:PresentationToken)->Result<InstalledWakeNormalReady,&'static str>{
+        if self.protected!=protected || !self.normal.is_newer_than(protected) ||
+            self.normal.normal_generation().is_none() {
+            return Err("installed normal handoff does not follow the protected lease");
+        }
+        Ok(InstalledWakeNormalReady(self))
+    }
+}
+
 impl StagedInstalledWakePromotion {
+    pub fn offer(&self)->Option<InstalledWakeNormalOffer>{
+        Some(InstalledWakeNormalOffer{protected:(self.replay.0).0.lease,normal:self.normal.ticket(true)?})
+    }
+
+    pub fn confirm_render_owner(
+        &self,ready:InstalledWakeNormalReady,lock:&SessionLock,
+        protected:&NativePresentationGuard,seat_active:bool,
+    )->bool {
+        ready.0.protected==(self.replay.0).0.lease &&
+            Some(ready.0.normal)==self.normal.ticket(seat_active) &&
+            self.matches_pending(lock,protected,seat_active)
+    }
+
     pub fn proposed_normal_ticket(&self)->Option<PresentationToken> {
         self.normal.ticket(true)
     }
