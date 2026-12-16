@@ -576,9 +576,18 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
         sleep .1
       done
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_INPUT_FENCED=true
+      # The compositor's own log is not streamed to the host. Relay only
+      # this exact, credential-free receipt while the process is still live.
+      end=$((SECONDS+8))
+      until grep -Fxq 'MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_KEY_OBSERVED=true' "$log"; do
+        (( SECONDS < end )) && ordinary_live || die ordinary_s3_protected_key_not_observed
+        sleep .1
+      done
+      ordinary_live || die ordinary_s3_protected_session_exited
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_PROTECTED_KEY=true
     fi
     authorization="$(timeout 25 head -c 1 <&"$phase")" || authorization=
-    if [[ "$authorization" != C ]] || ! ordinary_live; then
+    if [[ -f "$payload/packaged-preview-s3" || "$authorization" != C ]] || ! ordinary_live; then
       if [[ -f "$payload/packaged-preview-s3" ]]; then
         printf 'MELANIA_QEMU_ORDINARY_LOCK_S3_CREDENTIAL_GATE=%s\n' \
           "$([[ "$authorization" == X ]] && printf host_abort || printf no_admission)"
