@@ -1040,6 +1040,11 @@ fn main()->Result<(),Box<dyn Error>> {
             std::env::var_os("MELANIA_QEMU_CONTINUOUS_CLIENT_DMABUF").is_none()=>true,
         _=>return Err("installed continuity requires the bounded twelve-frame keyboard and SHM witness".into()),
     };
+    let installed_wake_pointer=match std::env::var("MELANIA_QEMU_PACKAGED_APP_WAKE_POINTER").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if installed_continuity && _gpu_pointer.is_some()=>true,
+        _=>return Err("wake pointer requires the original installed Wayland continuity client".into()),
+    };
     for index in 1..=total {
         // Preserve 1..=total for normal sessions. The two-buffer QEMU
         // probe presents GPU frames 1 and 2 with independent actual KMS
@@ -1117,6 +1122,7 @@ fn main()->Result<(),Box<dyn Error>> {
             let mut pointer_enter_seen=false;
             let mut keyboard_enter_seen=false;
             let mut click_seen=false;
+            let mut continuation_key_seen=false;
             'input: loop {
                 queue.roundtrip(&mut state)?;
                 if !pointer_enter_seen && state.gpu_pointer_focus.as_ref()==Some(&surface) {
@@ -1132,7 +1138,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     println!("MELANIA_QEMU_PACKAGED_APP_LEFT_PRESS=true");
                 }
                 if Instant::now()>=deadline {
-                    return Err("original packaged app never received a continuation key".into());
+                    return Err("original packaged app never received the expected continuation input".into());
                 }
                 for (target,key,down) in state.gpu_keys.drain(..) {
                     if key==F8_EVDEV_KEY {
@@ -1154,14 +1160,30 @@ fn main()->Result<(),Box<dyn Error>> {
                         if target!=surface || down==pressed {
                             return Err("unexpected continuation key or Wayland role".into());
                         }
-                        if !down { break 'input; }
-                        pressed=true;
+                        if continuation_key_seen {
+                            return Err("duplicate continuation key after wake".into());
+                        }
+                        if !down {
+                            continuation_key_seen=true;
+                            state.gpu_pointer_enters.clear();
+                            state.gpu_buttons.clear();
+                            println!("MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F9=true");
+                            std::io::stdout().flush()?;
+                            if !installed_wake_pointer {break 'input;}
+                        }
+                        pressed=down;
                     }
+                }
+                if continuation_key_seen && installed_wake_pointer &&
+                    state.gpu_pointer_enters.iter().any(|(target,_,_)|target==&surface) &&
+                    state.gpu_buttons.as_slice()==[(surface.clone(),true),(surface.clone(),false)]
+                {
+                    println!("MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_WAKE_POINTER=true");
+                    std::io::stdout().flush()?;
+                    break 'input;
                 }
                 thread::sleep(Duration::from_millis(12));
             }
-            println!("MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F9=true");
-            std::io::stdout().flush()?;
         }
         if vt_pause_after==Some(index) {
             // Keep the SAME connection, wl_surface and xdg role across the

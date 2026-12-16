@@ -681,6 +681,10 @@ PYAUTH
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_NORMAL_READY=true
       [[ "$(timeout 20 head -c 1 <&"$phase")" == R ]] ||
         die ordinary_s3_original_scanouts_not_observed
+      ordinary_wait "$base/user/client.log" MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F9=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_ORIGINAL_KEY_READY=true
+      ordinary_wait "$base/user/client.log" MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_WAKE_POINTER=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_ORIGINAL_POINTER_READY=true
     else
       [[ "$(timeout 25 head -c 1 <&"$phase")" == C ]] && ordinary_live ||
         die ordinary_lock_credential_phase_invalid

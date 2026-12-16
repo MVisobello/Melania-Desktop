@@ -610,6 +610,18 @@ def run_ordinary_packaged_lock(args):
                             phase.sendall(b"R")
                             press_key(args.qmp, "f9", edge_delay=0.25)
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_RESTORE_F9_SENT=true", flush=True)
+                            wait("S3_ORIGINAL_KEY_READY")
+                            # Restore keyboard focus before clicking, rather
+                            # than using a click to mask a missing restoration.
+                            for destination in ((0, 0), point):
+                                qmp_input(args.qmp, *({"type": "abs", "data": {"axis": axis, "value": value}}
+                                                    for axis, value in zip(("x", "y"), destination)))
+                                time.sleep(0.35)
+                            for down in (True, False):
+                                qmp_input(args.qmp, {"type": "btn", "data": {"down": down, "button": "left"}})
+                                time.sleep(0.35)
+                            wait("S3_ORIGINAL_POINTER_READY")
+                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_POINTER_PASS=true", flush=True)
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_PIXELS_AND_KEYS_PASS=true", flush=True)
                             return
                     if time.monotonic() >= resume_deadline:
