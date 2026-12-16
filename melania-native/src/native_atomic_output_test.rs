@@ -149,10 +149,10 @@ pub(crate) fn test_selected_refresh(
     Ok(())
 }
 
-/// Re-enable transport after sleep on the exact CRTCs already presenting
-/// owned, verified black buffers. Flips alone can leave a virtual or real
-/// output inactive. Only ACTIVE changes, in cohort-wide synchronous commits;
-/// connector, mode, encoder and primary plane ownership must stay unchanged.
+/// Rebind the exact protected routes after sleep. Changing ACTIVE on a
+/// still-bound route is not sufficient with some transport implementations.
+/// Detach all owned black scanouts together, then restore their exact modes
+/// and plane bindings in one transaction. Never bind a console/client FB.
 pub(super) fn reactivate_protected_wake_cohort(
     card:&DrmDeviceFd,fronts:&[(u32,u32,u32)],mut guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
@@ -163,55 +163,83 @@ pub(super) fn reactivate_protected_wake_cohort(
     if baseline.active.is_empty() || baseline.active.len()!=fronts.len() ||
         baseline.active.iter().any(|route|fronts.iter().filter(|front|
             **front==(route.connector.into(),route.crtc.into(),route.original_fb.into())).count()!=1) {
-        return Err("cannot reactivate a cohort that differs from its owned black fronts".into());
+        return Err("cannot rebind a cohort that differs from its owned black fronts".into());
     }
     let planes=card.plane_handles()?;
+    let mut blobs=TrialModeBlobs{card,ids:Vec::new()};
     let mut scoped=Vec::new();
     let mut off=AtomicModeReq::new();
     let mut on=AtomicModeReq::new();
     for &route in &baseline.active {
         let plane=primary_plane(card,route,&planes)?;
         let (active,enabled)=get_property(card,route.crtc,b"ACTIVE")?;
-        let (_,mode_blob)=get_property(card,route.crtc,b"MODE_ID")?;
-        if enabled!=1 || mode_blob==0 {
-            return Err("protected wake did not have an active pinned mode".into());
+        let (mode_prop,old_blob)=get_property(card,route.crtc,b"MODE_ID")?;
+        let (connector_crtc,connector_binding)=get_property(card,route.connector,b"CRTC_ID")?;
+        let (plane_crtc,plane_binding)=get_property(card,plane,b"CRTC_ID")?;
+        let (plane_fb,front)=get_property(card,plane,b"FB_ID")?;
+        let crtc_id=u64::from(u32::from(route.crtc));
+        if enabled!=1 || old_blob==0 || connector_binding!=crtc_id ||
+            plane_binding!=crtc_id || front!=u64::from(u32::from(route.original_fb)) {
+            return Err("protected wake did not have an active pinned mode and framebuffer".into());
         }
-        scoped.push((route,plane,mode_blob));
-        off.add_raw_property(route.crtc.into(),active,0);
-        on.add_raw_property(route.crtc.into(),active,1);
+        let timing=timings.iter().find(|t|t.crtc==route.crtc).ok_or("missing protected wake timing")?;
+        let new_blob=blobs.create(&timing.mode)?;
+        scoped.push((route,plane,old_blob,new_blob));
+        for (object,property,value) in [
+            (route.connector.into(),connector_crtc,crtc_id),
+            (route.crtc.into(),active,1),
+            (route.crtc.into(),mode_prop,new_blob),
+            (plane.into(),plane_crtc,crtc_id),
+            (plane.into(),plane_fb,front),
+        ] {
+            off.add_raw_property(object,property,0);
+            on.add_raw_property(object,property,value);
+        }
+        // Keep exact physical source/destination geometry on this plane.
+        for name in [b"SRC_X".as_slice(),b"SRC_Y",b"SRC_W",b"SRC_H",b"CRTC_X",b"CRTC_Y",b"CRTC_W",b"CRTC_H"] {
+            let (property,value)=get_property(card,plane,name)?;
+            on.add_raw_property(plane.into(),property,value);
+        }
     }
-    let verify=|active:u64|->Result<(),Box<dyn Error>> {
+    let verify=|stage:u8|->Result<(),Box<dyn Error>> {
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
-        for &(route,plane,mode_blob) in &scoped {
+        for &(route,plane,old_blob,new_blob) in &scoped {
             let conn=card.get_connector(route.connector,false)?;
             let scanout=card.get_plane(plane)?;
-            if conn.state()!=connector::State::Connected || conn.current_encoder()!=Some(route.original_encoder) ||
-                get_property(card,route.connector,b"CRTC_ID")?.1!=u64::from(u32::from(route.crtc)) ||
+            let attached=stage!=1;
+            let crtc_id=if attached {u64::from(u32::from(route.crtc))} else {0};
+            let mode_blob=match stage {0=>old_blob,1=>0,_=>new_blob};
+            if conn.state()!=connector::State::Connected ||
+                conn.current_encoder()!=attached.then_some(route.original_encoder) ||
+                get_property(card,route.connector,b"CRTC_ID")?.1!=crtc_id ||
                 get_property(card,route.crtc,b"MODE_ID")?.1!=mode_blob ||
-                get_property(card,route.crtc,b"ACTIVE")?.1!=active ||
-                scanout.crtc()!=Some(route.crtc) || scanout.framebuffer()!=Some(route.original_fb) {
-                return Err("protected wake route changed during atomic reactivation".into());
+                get_property(card,route.crtc,b"ACTIVE")?.1!=u64::from(attached) ||
+                scanout.crtc()!=attached.then_some(route.crtc) ||
+                scanout.framebuffer()!=attached.then_some(route.original_fb) {
+                return Err(format!("protected wake route changed during atomic rebind stage {stage}").into());
             }
         }
         Ok(())
     };
     let modeset=AtomicCommitFlags::ALLOW_MODESET;
-    verify(1)?;
+    verify(0)?;
     card.atomic_commit(AtomicCommitFlags::TEST_ONLY|modeset,on.clone())?;
     card.atomic_commit(AtomicCommitFlags::TEST_ONLY|modeset,off.clone())?;
     guard()?;
-    verify(1)?;
+    verify(0)?;
     card.atomic_commit(modeset,off)?;
     guard()?;
-    verify(0)?;
+    verify(1)?;
+    println!("MELANIA_NATIVE_INSTALLED_SLEEP_BLACK_ROUTES_DETACHED={}",fronts.len());
     card.atomic_commit(AtomicCommitFlags::TEST_ONLY|modeset,on.clone())?;
     guard()?;
-    verify(0)?;
+    verify(1)?;
     card.atomic_commit(modeset,on)?;
     guard()?;
-    verify(1)?;
+    verify(2)?;
     let (live,live_timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
     native_output_topology::verify_unchanged_scanout_epoch(&baseline,&timings,&live,&live_timings)?;
+    blobs.close()?;
     guard()?;
     Ok(())
 }
