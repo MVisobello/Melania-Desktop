@@ -900,6 +900,112 @@ impl InstalledWakeKeyboard {
     }
 }
 
+/// A distinct, newly presented Ready frame. Unlike the informational
+/// wake receipt, this can arm an editor, but never restore desktop pixels.
+pub(crate) struct InstalledWakeReady {
+    lease: PresentationToken,
+    topology: NonZeroU64,
+    frame: NonZeroU64,
+    outputs: Vec<u32>,
+}
+
+pub(crate) struct InstalledWakeAuth {
+    editor: InstalledPromptEditor,
+}
+
+impl InstalledWakeKeyboard {
+    /// Admission requires the real installed PAM policy and a fresh Ready
+    /// receipt. Select a new timestamp so the key that chose the device and
+    /// input buffered while painting can never enter the editor.
+    pub(crate) fn arm(
+        mut self,ready:InstalledWakeReady,lock:&mut SessionLock,
+        protected:&NativePresentationGuard,registry:&crate::input_registry::NativeInputRegistry,
+        layout:&str,interactive_after_us:u64,
+    )->Option<InstalledWakeAuth>{
+        if interactive_after_us==0 || !InstalledSessionLockController::policy_ready() ||
+            !self.still_bound(lock,protected,registry) ||
+            !ready.matches(&self.candidate) {
+            return None;
+        }
+        let mut scope=self.candidate.scope;
+        scope.presented_frame=ready.frame;
+        let keyboard=crate::native_prompt_keyboard::ProtectedKeyboard::new(
+            scope,self.device.clone(),registry.generation(),interactive_after_us,layout)?;
+        lock.set(LockPhase::Locked);
+        Some(InstalledWakeAuth{editor:InstalledPromptEditor{
+            scope,lease:ready.lease,outputs:ready.outputs,
+            device:self.device,registration:self.registration,keyboard,
+        }})
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn installed_wake_ready_cannot_reuse_protected_notice_or_prior_lease() {
+    let nz=|n|NonZeroU64::new(n).unwrap();
+    let mut normal=NativePresentationGuard::default();
+    normal.arm_initial(true).unwrap();
+    let stale=normal.ticket(true).unwrap();
+    normal.revoke();
+    let live=normal.installed_protected_successor().unwrap().ticket(true).unwrap();
+    let candidate=InstalledWakeEntryCandidate{lease:live,scope:crate::native_wake_auth::prompt_entry::EntryScope{
+        session:SessionReauthScope{lock:nz(4),seat:live.owner_generation(),
+            lease:live.protected_generation().unwrap(),topology:nz(3)},
+        presented_frame:nz(7),
+    }};
+    let ready=|lease,topology,frame|InstalledWakeReady{
+        lease,topology:nz(topology),frame:nz(frame),outputs:vec![2,3]};
+    assert!(!ready(stale,3,8).matches(&candidate));
+    assert!(!ready(live,4,8).matches(&candidate));
+    assert!(!ready(live,3,7).matches(&candidate));
+    assert!(ready(live,3,8).matches(&candidate));
+}
+
+impl InstalledWakeReady {
+    fn matches(&self,candidate:&InstalledWakeEntryCandidate)->bool {
+        self.lease==candidate.lease &&
+            self.topology==candidate.scope.session.topology &&
+            self.frame>candidate.scope.presented_frame
+    }
+}
+
+impl InstalledWakeAuth {
+    pub(crate) fn key(
+        &mut self,reauth:&mut SessionReauth,lock:&SessionLock,protected:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,
+        key:crate::native_prompt_keyboard::PhysicalKey<'_>,
+    )->io::Result<bool>{
+        if key.device!=self.editor.device.as_str() {
+            reauth.revoke();
+            self.editor.keyboard.reconcile(None,registry.generation(),false);
+            return Ok(false);
+        }
+        self.editor.handle_key(reauth,lock,protected,registry,key)
+    }
+
+    /// A valid PAM reply can only start a restore. In particular this
+    /// controller never uses the ordinary pre-suspend restore transport.
+    /// Rejection retires the editor's target; a fresh Ready is required.
+    pub(crate) fn poll(
+        &mut self,reauth:&mut SessionReauth,lock:&mut SessionLock,protected:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,
+    )->ReauthProgress{
+        let editor=&mut self.editor;
+        let current=(lock.current_auth_target(editor.scope.session,&editor.outputs) &&
+            protected.accepts(editor.lease,registry.seat_active())).then_some(editor.scope);
+        let same=registry.keyboard_registration(&editor.device)==Some(editor.registration);
+        if !editor.keyboard.reconcile(current,registry.generation(),same) {
+            reauth.invalidate_for_seat_loss(lock);
+            return ReauthProgress::Denied;
+        }
+        let progress=reauth.poll(lock,editor.scope.session,&editor.outputs);
+        if matches!(progress,ReauthProgress::Denied) {
+            reauth.invalidate_for_seat_loss(lock);
+        }
+        progress
+    }
+}
+
 impl InstalledWakeCoverage {
     pub fn matches(&self, lease:PresentationToken,primary:u32,outputs:usize)->bool{
         lease.normal_generation().is_none() && self.lease==lease &&
@@ -930,12 +1036,33 @@ impl InstalledWakeCoverage {
 
 pub(crate) struct InstalledWakeProtection {
     lease: PresentationToken,
+    primary: u32,
     topology: MultiOutputScanoutEpoch,
     frame: NonZeroU64,
     fronts: Vec<(u32,u32,u32)>,
 }
 
 impl InstalledWakeProtection {
+    /// Seal only the renderer-owned Ready repaint on the same scanout
+    /// routes, and keep checking that new frame until authentication ends.
+    pub(crate) fn confirm_ready<C:drm::control::Device>(
+        &self,frame:NonZeroU64,primary:u32,receipts:&[MultiOutputFlipReceipt],
+        dispatcher:&mut NativeMultiOutputFlips<'_,C>,
+    )->Result<(Self,InstalledWakeReady),String>{
+        let ready=Self::capture(self.lease,frame,primary,receipts,dispatcher)?;
+        if primary!=self.primary || ready.topology!=self.topology || ready.frame<=self.frame ||
+            ready.fronts.len()!=self.fronts.len() ||
+            ready.fronts.iter().any(|(output,crtc,fb)|self.fronts.iter()
+                .filter(|(old_output,old_crtc,old_fb)|
+                    old_output==output && old_crtc==crtc && old_fb!=fb).count()!=1)
+        {
+            return Err("installed Ready repaint did not replace every protected front".into());
+        }
+        let receipt=InstalledWakeReady{lease:ready.lease,topology:ready.topology.generation(),
+            frame,outputs:ready.fronts.iter().map(|(output,_,_)|*output).collect()};
+        Ok((ready,receipt))
+    }
+
     pub(crate) fn fronts(&self)->&[(u32,u32,u32)] {&self.fronts}
 
     pub(crate) fn report(&self,primary:u32)->InstalledWakeCoverage {
@@ -958,7 +1085,7 @@ impl InstalledWakeProtection {
             return Err("installed wake protection did not prove its exact fresh frame set".into());
         }
         check_current_protected_fronts(receipts,&fronts).map_err(str::to_owned)?;
-        Ok(Self{lease,topology,frame,fronts})
+        Ok(Self{lease,primary,topology,frame,fronts})
     }
 
     pub(crate) fn verify_live<C:drm::control::Device>(
