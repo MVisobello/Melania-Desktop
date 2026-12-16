@@ -579,7 +579,8 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       # The compositor's own log is not streamed to the host. Relay only
       # this exact, credential-free receipt while the process is still live.
       end=$((SECONDS+8))
-      until grep -Fxq 'MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_KEY_OBSERVED=true' "$log"; do
+      until grep -Fxq 'MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_KEY_OBSERVED=true' "$log" &&
+        grep -Fxq 'MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_KEYBOARD_BOUND=true' "$log"; do
         (( SECONDS < end )) && ordinary_live || die ordinary_s3_protected_key_not_observed
         sleep .1
       done

@@ -9086,7 +9086,9 @@ fn read_qemu_wake_credential(mut channel:fs::File)
 fn probe_installed_protected_wake_keyboard(
     mut probe:libinput::Libinput,state:&BridgeState,owner:&OwnedSeatCard,
     seat_is_active:impl Fn()->bool,
-    publish_locked:impl FnOnce(usize)->Result<(),Box<dyn Error>>,
+    protected:&NativePresentationGuard,
+    publish_locked:impl FnOnce(usize)->Result<
+        melania_native::session_lock::InstalledWakeEntryCandidate,Box<dyn Error>>,
 )->Result<(),Box<dyn Error>>{
     use libinput::event::{DeviceEvent,EventTrait,
         keyboard::{KeyState as DeviceKeyState,KeyboardEvent as LibinputKeyboard,KeyboardEventTrait}};
@@ -9114,16 +9116,17 @@ fn probe_installed_protected_wake_keyboard(
         let end=Instant::now()+Duration::from_secs(3);
         let mut publish=Some(publish_locked);
         let mut opened=None;
+        let mut pending:Option<melania_native::session_lock::InstalledWakeEntryCandidate>=None;
         loop {
             verify()?;
             probe.dispatch()?;
-            let mut observed=None;
+            let mut observed:Option<(String,u64)>=None;
             for event in &mut probe {
                 match event {
                     libinput::Event::Device(DeviceEvent::Added(event))=>{
                         let device=EventTrait::device(&event);
                         let id=InputDevice::id(&device);
-                        if observed.as_ref()==Some(&id) {observed=None;}
+                        if observed.as_ref().is_some_and(|(previous,_)|previous==&id) {observed=None;}
                         if device.has_capability(DeviceCapability::Keyboard) {
                             registry.device_added(id,
                                 InputCapabilities{keyboard:true,pointer:false,touch:false})
@@ -9133,7 +9136,7 @@ fn probe_installed_protected_wake_keyboard(
                     libinput::Event::Device(DeviceEvent::Removed(event))=>{
                         let device=EventTrait::device(&event);
                         let id=InputDevice::id(&device);
-                        if observed.as_ref()==Some(&id) {observed=None;}
+                        if observed.as_ref().is_some_and(|(previous,_)|previous==&id) {observed=None;}
                         registry.device_removed(&id);
                     },
                     libinput::Event::Keyboard(LibinputKeyboard::Key(key))=>{
@@ -9142,7 +9145,7 @@ fn probe_installed_protected_wake_keyboard(
                             let id=InputDevice::id(&device);
                             if key.time_usec()>cutoff && key.key_state()==DeviceKeyState::Pressed &&
                                 registry.is_registered_keyboard(&id) {
-                                observed=Some(id);
+                                observed=Some((id,key.time_usec()));
                             }
                         }
                     },
@@ -9151,15 +9154,24 @@ fn probe_installed_protected_wake_keyboard(
             }
             let count=registry.counts().0;
             if let Some((_,deadline))=opened {
-                if observed.is_some_and(|id|registry.is_registered_keyboard(&id)) {
+                if let Some((id,timestamp))=observed {
                     verify()?;
+                    let layout=state.installed_lock_layout.as_deref()
+                        .ok_or("installed wake lacks an admitted keyboard layout")?;
+                    let mut keyboard=pending.take().ok_or("installed wake lacks a pending editor")?
+                        .bind_keyboard(&state.lock_input,protected,&registry,id,timestamp,layout)
+                        .ok_or("installed wake keyboard was replaced or no longer admissible")?;
+                    if !keyboard.still_bound(&state.lock_input,protected,&registry) {
+                        return Err("installed wake decoder lost its protected scope".into());
+                    }
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_KEYBOARD_BOUND=true");
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_KEY_OBSERVED=true");
                     return Ok(());
                 }
                 if Instant::now()>=deadline {return Ok(());}
             } else if count!=0 {
                 verify()?;
-                publish.take().ok_or("installed wake keyboard was already announced")?(count)?;
+                pending=Some(publish.take().ok_or("installed wake keyboard was already announced")?(count)?);
                 let mut stamp=libc::timespec{tv_sec:0,tv_nsec:0};
                 if unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut stamp)}!=0 {
                     return Err(std::io::Error::last_os_error().into());
@@ -11249,7 +11261,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_SHM_ROLES={}",roles.len());
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_ORIGINAL_ROLE_SET_VERIFIED=true");
                     probe_installed_protected_wake_keyboard(
-                        resume_input_context.clone(),&state,owner,||session.is_active(),|_keyboards|{
+                        resume_input_context.clone(),&state,owner,||session.is_active(),&protected,|_keyboards|{
                         let (reply,coverage)=std::sync::mpsc::sync_channel(1);
                         review.try_send(reply).map_err(|_|"installed wake review request failed")?;
                         let coverage=coverage.recv_timeout(Duration::from_secs(2))?;
@@ -11260,7 +11272,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                             return Err("installed wake lost coverage after keyboard discovery".into());
                         }
                         owner.verify_identity()?;
-                        let _pending=coverage.pending_entry_scope(
+                        let pending=coverage.pending_entry_scope(
                             &state.lock_input,&state.native_presentation_guard,
                             &protected,session.is_active())
                             .ok_or("installed wake could not scope a fresh password editor")?;
@@ -11268,7 +11280,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_INPUT_COVERAGE_RECHECKED=true");
                         println!("MELANIA_NATIVE_INSTALLED_SLEEP_NEW_PROTECTED_SCANOUTS={outputs}");
                         std::io::stdout().flush()?;
-                        Ok(())
+                        Ok(pending)
                     })?;
                 } else {
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_NEW_PROTECTED_SCANOUTS={outputs}");

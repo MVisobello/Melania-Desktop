@@ -856,7 +856,48 @@ pub struct InstalledWakeCoverage {
 
 /// A scoped candidate for the next editor; no authentication is started.
 pub struct InstalledWakeEntryCandidate {
-    _scope: crate::native_wake_auth::prompt_entry::EntryScope,
+    scope: crate::native_wake_auth::prompt_entry::EntryScope,
+    lease: PresentationToken,
+}
+
+/// A decoder pinned to a new keyboard registration. It is not yet a
+/// password editor: no characters are admitted while the lock is pending.
+pub struct InstalledWakeKeyboard {
+    candidate: InstalledWakeEntryCandidate,
+    device: String,
+    registration: crate::input_registry::DeviceRegistration,
+    decoder: crate::native_prompt_keyboard::ProtectedKeyboard,
+}
+
+impl InstalledWakeEntryCandidate {
+    pub fn bind_keyboard(
+        self,lock:&SessionLock,protected:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,
+        device:String,first_press_us:u64,layout:&str,
+    )->Option<InstalledWakeKeyboard>{
+        if first_press_us==0 || lock.phase()!=LockPhase::LockRequested ||
+            lock.revision().checked_add(1)!=Some(self.scope.session.lock.get()) ||
+            !protected.accepts(self.lease,registry.seat_active()) {
+            return None;
+        }
+        let registration=registry.keyboard_registration(&device)?;
+        let decoder=crate::native_prompt_keyboard::ProtectedKeyboard::new(
+            self.scope,device.clone(),registry.generation(),first_press_us,layout)?;
+        Some(InstalledWakeKeyboard{candidate:self,device,registration,decoder})
+    }
+}
+
+impl InstalledWakeKeyboard {
+    pub fn still_bound(
+        &mut self,lock:&SessionLock,protected:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,
+    )->bool{
+        let live=lock.phase()==LockPhase::LockRequested &&
+            lock.revision().checked_add(1)==Some(self.candidate.scope.session.lock.get()) &&
+            protected.accepts(self.candidate.lease,registry.seat_active());
+        let present=registry.keyboard_registration(&self.device)==Some(self.registration);
+        self.decoder.reconcile(live.then_some(self.candidate.scope),registry.generation(),present)
+    }
 }
 
 impl InstalledWakeCoverage {
@@ -881,7 +922,7 @@ impl InstalledWakeCoverage {
             lease:self.lease.protected_generation()?,
             topology:self.topology,
         };
-        Some(InstalledWakeEntryCandidate{_scope:crate::native_wake_auth::prompt_entry::EntryScope{
+        Some(InstalledWakeEntryCandidate{lease:self.lease,scope:crate::native_wake_auth::prompt_entry::EntryScope{
             session,presented_frame:self.frame,
         }})
     }
