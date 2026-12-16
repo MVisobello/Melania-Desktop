@@ -7,6 +7,7 @@
 pub(crate) enum PromptState {
     Ready,
     Checking,
+    Resuming,
     Rejected,
 }
 
@@ -121,9 +122,11 @@ impl PromptPaint {
 fn messages(language: PromptLanguage, state: PromptState) -> (&'static str, &'static str) {
     match (language, state) {
         (PromptLanguage::English, PromptState::Ready) => ("SESSION LOCKED", "ENTER TO UNLOCK"),
+        (PromptLanguage::English, PromptState::Resuming) => ("SESSION LOCKED", "RESUMING"),
         (PromptLanguage::English, PromptState::Checking) => ("SESSION LOCKED", "CHECKING"),
         (PromptLanguage::English, PromptState::Rejected) => ("SESSION LOCKED", "INCORRECT PASSWORD"),
         (PromptLanguage::Italian, PromptState::Ready) => ("SESSIONE BLOCCATA", "INVIO PER SBLOCCARE"),
+        (PromptLanguage::Italian, PromptState::Resuming) => ("SESSIONE BLOCCATA", "RIATTIVAZIONE"),
         (PromptLanguage::Italian, PromptState::Checking) => ("SESSIONE BLOCCATA", "VERIFICA IN CORSO"),
         (PromptLanguage::Italian, PromptState::Rejected) => ("SESSIONE BLOCCATA", "PASSWORD ERRATA"),
     }
@@ -180,7 +183,7 @@ fn glyph(ch: u8) -> [u8; 7] {
 mod tests {
     use super::*;
     const LANGS: [PromptLanguage; 2] = [PromptLanguage::English, PromptLanguage::Italian];
-    const STATES: [PromptState; 3] = [PromptState::Ready, PromptState::Checking, PromptState::Rejected];
+    const STATES: [PromptState; 4] = [PromptState::Ready, PromptState::Checking, PromptState::Rejected, PromptState::Resuming];
 
     #[test]
     fn built_in_strings_fit_and_have_all_letters() {

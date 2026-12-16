@@ -8330,7 +8330,7 @@ fn installed_suspend_counter_refuses_missing_unchanged_or_reset_values() {
 
 /// A newly acquired worker with no client frame or PAM publication path.
 fn stage_installed_protected_wake(
-    owner:&OwnedSeatCard,path:&Path,epoch:PresentationToken,baseline:VtRoute,
+    owner:&OwnedSeatCard,path:&Path,epoch:PresentationToken,baseline:VtRoute,primary:u32,
 )->Result<(ContinuousKmsWorker,EmbeddedKmsJoin,usize),Box<dyn Error>> {
     let presenter_fd=owner.duplicate_live_fd()?;
     let identity_fd=owner.duplicate_live_fd()?;
@@ -8347,7 +8347,7 @@ fn stage_installed_protected_wake(
             let guard=||melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
                 &path,&identity_fd,Some(identity)).map(|_|());
             melania_native::native_gbm_scanout::run_installed_protected_wake(
-                receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),baseline,guard)
+                receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),(baseline.0,baseline.1,primary),guard)
                 .map_err(EmbeddedKmsFailure::from_error)
         })?;
     match ready_rx.recv_timeout(Duration::from_secs(8)) {
@@ -11067,12 +11067,13 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 let protected=state.native_presentation_guard.installed_protected_successor()
                     .map_err(|error|format!("could not mint installed protected wake epoch: {error:?}"))?;
                 let epoch=protected.ticket(true).ok_or("installed protected token missing")?;
-                let (worker,presenter,outputs)=stage_installed_protected_wake(owner,path,epoch,baseline)?;
+                let primary=state.installed_lock_primary.ok_or("installed wake lacks an admitted primary")?;
+                let (worker,presenter,outputs)=stage_installed_protected_wake(owner,path,epoch,baseline,primary)?;
                 integrated_thread=Some(presenter);
                 state.continuous_worker=Some(worker);
                 package.check_renderer_seat(&seat_name)?;
                 installed_wake_protected=true;
-                println!("MELANIA_NATIVE_INSTALLED_SLEEP_NEW_BLACK_SCANOUTS={outputs}");
+                println!("MELANIA_NATIVE_INSTALLED_SLEEP_NEW_PROTECTED_SCANOUTS={outputs}");
             }
             if installed_wake_protected && integrated_thread.as_ref().is_none_or(|worker|worker.is_finished()) {
                 return Err("installed wake lost its protected renderer".into());

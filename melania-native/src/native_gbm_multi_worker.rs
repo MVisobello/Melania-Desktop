@@ -1790,9 +1790,10 @@ pub(crate) fn run_installed_shm_with_lock(
 type InstalledWakeRoute=(
     crate::native_output_topology::NativeOutputTopology,
     Vec<crate::native_output_topology::ActiveOutputTiming<drm::control::Mode>>,
+    u32,
 );
 
-/// Reacquire black-only scanouts. The Unix connection is a lifetime guard;
+/// Reacquire protected scanouts and show a non-interactive wake notice. The Unix connection is a lifetime guard;
 /// it cannot carry a frame, a desktop restore or a credential.
 #[doc(hidden)]
 pub fn run_installed_protected_wake(
@@ -1957,7 +1958,7 @@ fn run_active_multi_shm(
     } else {None};
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
     profile.check_route_count(topology.active.len())?;
-    if let Some((expected,expected_timings))=wake_route.as_ref() {
+    if let Some((expected,expected_timings,_))=wake_route.as_ref() {
         crate::native_output_topology::verify_unchanged_scanout_epoch(
             expected,expected_timings,&topology,&timings)?;
     }
@@ -2477,6 +2478,80 @@ fn run_active_multi_shm(
         if let Some(clock)=startup_clock {
             println!("MELANIA_NATIVE_QEMU_STARTUP_READY_SEND_MS={}",clock.elapsed().as_millis());
         }
+        // Shared protected scanout: adapt the prompt to a verified head
+        // without ever handing the drawing path a desktop scene.
+        let paint_protected_prompt=|flips:&mut NativeMultiOutputFlips<'_,_>,
+            renderer:&mut Option<GlesRenderer>,
+            protected_epoch:crate::native_output_dispatch::MultiOutputScanoutEpoch,
+            previous:&[(u32,u32,u32)],primary:u32,
+            plan:&dyn Fn(ScanoutProjection)->Option<crate::native_lock_prompt::PromptPaint>,
+            draw:&mut ProtectedDraw<'_>,guard:&mut dyn FnMut()->Result<(),String>|
+            ->Result<(std::num::NonZeroU64,Vec<crate::native_output_dispatch::MultiOutputFlipReceipt>,
+                Vec<(u32,u32,u32)>),Box<dyn Error>>{
+            guard()?;
+            let frame=crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_LOCK_FRAME)
+                .ok_or("protected prompt generation exhausted")?;
+            let generation=frame.get();
+            let (epoch,routes)=flips.prepare_protected_repaint()?;
+            if epoch!=protected_epoch || routes.len()!=previous.len() ||
+                !routes.iter().any(|(connector,_)|*connector==primary) ||
+                !routes.iter().all(|(connector,crtc)|previous.iter()
+                    .filter(|(old_connector,old_crtc,_)|old_connector==connector && old_crtc==crtc).count()==1)
+            {
+                return Err("protected prompt lost its exact original routes".into());
+            }
+            let mut proof=crate::native_protected_scanout::ProtectedScanoutSet::new(
+                generation,routes.iter().copied())?;
+            let mut painted_primary=false;
+            if flips.render_projected_dirty_outputs(generation,Duration::from_secs(3),|out,fb,_|{
+                guard()?;
+                let head=out.native_head().id;
+                if head==primary {
+                    let prompt=plan(out).ok_or("protected prompt has no supported layout")?;
+                    draw(renderer,RenderPass::ProtectedPrompt(&prompt),out,fb)?;
+                    painted_primary=true;
+                } else {
+                    draw(renderer,RenderPass::ProtectedOpaque,out,fb)?;
+                }
+                let (_,crtc)=routes.iter().find(|(connector,_)|*connector==head)
+                    .ok_or("protected prompt frame lost output route")?;
+                proof.stage(head,*crtc,fb.into())?;
+                guard()
+            })?!=routes.len() || !painted_primary {
+                return Err("protected prompt did not submit every owned head".into());
+            }
+            while !flips.pending_generations().is_empty(){
+                guard()?;
+                flips.check_deadlines(Instant::now())?;
+                if !drm_readable(&card)? {continue;}
+                for receipt in flips.receive_ready()? {proof.record(receipt)?;}
+            }
+            let receipts=proof.finish()?;
+            let (epoch,fronts)=flips.checked_current_fronts()?;
+            if epoch!=protected_epoch || fronts.iter().any(|front|previous.contains(front)) {
+                return Err("protected prompt did not present fresh frames on all original heads".into());
+            }
+            crate::native_protected_scanout::check_current_protected_fronts(&receipts,&fronts)?;
+            guard()?;
+            Ok((frame,receipts,fronts))
+        };
+        let installed_prompt_plan=|out:ScanoutProjection,language,state|{
+            use crate::native_lock_prompt::PromptPaint;
+            let head=out.native_head();
+            let width=i32::try_from(head.physical_width).ok()?;
+            let height=i32::try_from(head.physical_height).ok()?;
+            let scale=u32::from(head.scale.numerator()).checked_mul(1000)?.checked_add(60)?/120;
+            let normal=out.orientation()==crate::native_mode_preview::OutputOrientation::Normal;
+            PromptPaint::new((width,height),normal,scale,language,state)
+        };
+        let wake_fronts=if let Some((_,_,primary))=wake_route.as_ref() {
+            use crate::native_lock_prompt::{PromptLanguage,PromptState};
+            let plan=|out|installed_prompt_plan(out,PromptLanguage::English,PromptState::Resuming);
+            let (_,receipts,fronts)=paint_protected_prompt(
+                &mut flips,&mut renderer,current,&live_fronts,*primary,&plan,&mut draw,&mut guard)?;
+            println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_NOTICE={}",receipts.len());
+            Some(fronts)
+        } else {None};
         ready.send(QemuMultiShmReady{projections:flips.scaled_layout().projections().to_vec(),
             absolute_output_names,modes,viewport,
             isolated_refresh_routing:refresh.as_ref().map(|lane|lane.epoch.routing_revision),
@@ -2484,19 +2559,19 @@ fn run_active_multi_shm(
             live_portrait_connector:half.filter(|head|matches!(head.rendered,RenderedOrientation::PortraitCapable{..}))
                 .map(|head|u32::from(head.connector))})
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
-        if protected_wake {
+        if let Some(wake_fronts)=wake_fronts {
             stream.set_read_timeout(Some(Duration::from_millis(100)))?;
             let mut stop=[0u8;1];
             loop {
                 use std::io::Read;
                 guard()?;
                 let (epoch,fronts)=flips.checked_current_fronts()?;
-                if epoch!=current || fronts!=live_fronts {
+                if epoch!=current || fronts!=wake_fronts {
                     return Err("installed wake protected fronts changed during hold".into());
                 }
                 match stream.read(&mut stop) {
                     Ok(0)=>return Ok(()),
-                    Ok(_)=>return Err("installed black-only wake received a frame".into()),
+                    Ok(_)=>return Err("installed protected wake received a frame".into()),
                     Err(error) if matches!(error.kind(),io::ErrorKind::WouldBlock|
                         io::ErrorKind::TimedOut|io::ErrorKind::Interrupted)=>{},
                     Err(error)=>return Err(error.into()),
@@ -2572,72 +2647,6 @@ fn run_active_multi_shm(
             let presentation=frame.finish(flips)?;
             guard()?;
             Ok((generation,presentation))
-        };
-        // Shared protected scanout: adapt the prompt to a verified head
-        // without ever handing the drawing path a desktop scene.
-        let paint_protected_prompt=|flips:&mut NativeMultiOutputFlips<'_,_>,
-            renderer:&mut Option<GlesRenderer>,
-            protected_epoch:crate::native_output_dispatch::MultiOutputScanoutEpoch,
-            previous:&[(u32,u32,u32)],primary:u32,
-            plan:&dyn Fn(ScanoutProjection)->Option<crate::native_lock_prompt::PromptPaint>,
-            draw:&mut ProtectedDraw<'_>,guard:&mut dyn FnMut()->Result<(),String>|
-            ->Result<(std::num::NonZeroU64,Vec<crate::native_output_dispatch::MultiOutputFlipReceipt>,
-                Vec<(u32,u32,u32)>),Box<dyn Error>>{
-            guard()?;
-            let frame=crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_LOCK_FRAME)
-                .ok_or("protected prompt generation exhausted")?;
-            let generation=frame.get();
-            let (epoch,routes)=flips.prepare_protected_repaint()?;
-            if epoch!=protected_epoch || routes.len()!=previous.len() ||
-                !routes.iter().any(|(connector,_)|*connector==primary) ||
-                !routes.iter().all(|(connector,crtc)|previous.iter()
-                    .filter(|(old_connector,old_crtc,_)|old_connector==connector && old_crtc==crtc).count()==1)
-            {
-                return Err("protected prompt lost its exact original routes".into());
-            }
-            let mut proof=crate::native_protected_scanout::ProtectedScanoutSet::new(
-                generation,routes.iter().copied())?;
-            let mut painted_primary=false;
-            if flips.render_projected_dirty_outputs(generation,Duration::from_secs(3),|out,fb,_|{
-                guard()?;
-                let head=out.native_head().id;
-                if head==primary {
-                    let prompt=plan(out).ok_or("protected prompt has no supported layout")?;
-                    draw(renderer,RenderPass::ProtectedPrompt(&prompt),out,fb)?;
-                    painted_primary=true;
-                } else {
-                    draw(renderer,RenderPass::ProtectedOpaque,out,fb)?;
-                }
-                let (_,crtc)=routes.iter().find(|(connector,_)|*connector==head)
-                    .ok_or("protected prompt frame lost output route")?;
-                proof.stage(head,*crtc,fb.into())?;
-                guard()
-            })?!=routes.len() || !painted_primary {
-                return Err("protected prompt did not submit every owned head".into());
-            }
-            while !flips.pending_generations().is_empty(){
-                guard()?;
-                flips.check_deadlines(Instant::now())?;
-                if !drm_readable(&card)? {continue;}
-                for receipt in flips.receive_ready()? {proof.record(receipt)?;}
-            }
-            let receipts=proof.finish()?;
-            let (epoch,fronts)=flips.checked_current_fronts()?;
-            if epoch!=protected_epoch || fronts.iter().any(|front|previous.contains(front)) {
-                return Err("protected prompt did not present fresh frames on all original heads".into());
-            }
-            crate::native_protected_scanout::check_current_protected_fronts(&receipts,&fronts)?;
-            guard()?;
-            Ok((frame,receipts,fronts))
-        };
-        let installed_prompt_plan=|out:ScanoutProjection,language,state|{
-            use crate::native_lock_prompt::PromptPaint;
-            let head=out.native_head();
-            let width=i32::try_from(head.physical_width).ok()?;
-            let height=i32::try_from(head.physical_height).ok()?;
-            let scale=u32::from(head.scale.numerator()).checked_mul(1000)?.checked_add(60)?/120;
-            let normal=out.orientation()==crate::native_mode_preview::OutputOrientation::Normal;
-            PromptPaint::new((width,height),normal,scale,language,state)
         };
         // A private installed request, not the diagnostic keyboard lane.
         // The caller supplies the compositor-selected primary connector.
