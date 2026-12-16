@@ -285,15 +285,28 @@ runcmd:
   - [bash, -c, 'code=0; mkdir -p /mnt/melania-native-package; mount -t iso9660 -o ro /dev/disk/by-label/MELANIA_PKG /mnt/melania-native-package && MELANIA_QEMU_INSTALLED_NATIVE=YES_DISPOSABLE_QEMU bash /mnt/melania-native-package/guest.sh > /dev/ttyS0 2>&1 || code=$?; echo MELANIA_QEMU_INSTALLED_NATIVE_GUEST_EXIT=$code > /dev/ttyS0; sync; poweroff -f']
 YAML
 if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then
-  # Give the bootstrap a regular log and keep the live markers streaming.
-  # Do not let the serial getty reset the terminal in this dedicated VM.
-  awk '
-    /^  - \[bash, -c, / {
-      sub(/ > \/dev\/ttyS0 2>\&1/, " </dev/null 2>\&1 | tee /run/melania-package-guest.log >> /dev/ttyS0")
-      sub(/code=0;/, "set -o pipefail; umask 077; export TERM=dumb; code=0;")
-    }
-    { print }
-  ' user-data > user-data.s3
+  # Use a literal command, not an awk replacement (ampersands are special
+  # there). Record a regular log while streaming the live observer markers.
+  sed '/^runcmd:$/,$d' user-data > user-data.s3
+  cat >> user-data.s3 <<'YAML'
+runcmd:
+  - - bash
+    - -c
+    - |
+      set -o pipefail
+      umask 077
+      export TERM=dumb
+      code=0
+      mkdir -p /mnt/melania-native-package
+      mount -t iso9660 -o ro /dev/disk/by-label/MELANIA_PKG /mnt/melania-native-package &&
+        MELANIA_QEMU_INSTALLED_NATIVE=YES_DISPOSABLE_QEMU bash /mnt/melania-native-package/guest.sh </dev/null 2>&1 |
+          tee /run/melania-package-guest.log >> /dev/ttyS0 || code=$?
+      echo MELANIA_QEMU_INSTALLED_NATIVE_GUEST_EXIT=$code > /dev/ttyS0
+      sync
+      poweroff -f
+YAML
+  # Validate the actual generated shell, not the outer shell's here-doc.
+  sed -n 's/^      //p' user-data.s3 | bash -n
   mv user-data.s3 user-data
 fi
 if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
