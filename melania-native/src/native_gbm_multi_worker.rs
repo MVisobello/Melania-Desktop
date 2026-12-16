@@ -2802,10 +2802,19 @@ fn run_active_multi_shm(
                         use crate::session_lock::InstalledProtectedCommand;
                         match commands.recv_timeout(Duration::from_millis(100)) {
                             Ok(InstalledProtectedCommand::Restore(request))=>break request,
-                            Ok(InstalledProtectedCommand::RetireForSleep)=>{
-                                // The held fronts were checked above. Exit
-                                // via the normal checked DRM rollback, not
-                                // via an authenticated desktop publication.
+                            Ok(InstalledProtectedCommand::RetireForSleep(snapshot))=>{
+                                // Only copy the immutable CPU scene from the
+                                // last confirmed desktop, not lock pixels,
+                                // old GBM/EGL objects or a restore permit.
+                                guard()?;
+                                if scene.windows().is_empty() {
+                                    return Err("installed sleep could not retain a confirmed desktop".into());
+                                }
+                                snapshot.try_send(
+                                    crate::retained_gpu_layout::ConfirmedShmRecovery::from_confirmed_multihead_shm(&scene))
+                                    .map_err(|_|"installed sleep snapshot was not received")?;
+                                // The bridge may consume the snapshot only
+                                // after checked rollback and renderer join.
                                 break 'present;
                             },
                             Ok(InstalledProtectedCommand::Retry(permit,reply))=>{

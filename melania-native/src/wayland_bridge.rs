@@ -10751,6 +10751,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     let installed_resume_notice=std::rc::Rc::new(std::cell::Cell::new(false));
     let mut installed_sleep_before=None;
     let mut installed_wake_protected=false;
+    let mut installed_sleep_scene=None;
     // The packaged compositor uses the real logind authority independently
     // of the diagnostic S3 loop. While reacquisition is not implemented,
     // a sleep epoch retires the old renderer and cannot reopen input or PAM.
@@ -10777,7 +10778,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     let retire=if protected {
                         state.installed_lock.as_mut().ok_or("protected renderer is missing")
                             .and_then(|controller| controller.retire_protected_for_sleep())
-                    } else {Ok(())};
+                            .map(Some)
+                    } else {Ok(None)};
                     revoke_wayland_input_for_lost_seat(state);
                     sleep_input_context.suspend();
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_OLD_EPOCH_REVOKED=true");
@@ -11021,10 +11023,16 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 state.continuous_presentation_token.take();
                 let worker=integrated_thread.as_ref().ok_or("installed sleep lost its renderer")?;
                 if !worker.is_finished() {continue;}
-                let (preparation,_,suspend_count)=pending.take().ok_or("installed sleep lost its inhibitor")?;
+                let (preparation,snapshot,suspend_count)=pending.take().ok_or("installed sleep lost its inhibitor")?;
                 integrated_thread.take().ok_or("installed sleep lost its renderer")?.join()
                     .map_err(|_|"installed renderer panicked before sleep")?
                     .map_err(|error|format!("installed renderer rollback failed: {error}"))?;
+                installed_sleep_scene=snapshot.map_err(|error|error)?
+                    .map(|receive|receive.try_recv()).transpose()
+                    .map_err(|_|"retired installed renderer did not yield a confirmed scene")?;
+                if let Some(snapshot)=installed_sleep_scene.as_ref() {
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_RETAINED_SHM_ROLES={}",snapshot.scene().windows().len());
+                }
                 let mut owner=integrated_drm.take().ok_or("installed sleep lost its DRM device")?;
                 owner.verify_identity()?;
                 owner.release()?;
@@ -11073,6 +11081,11 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 state.continuous_worker=Some(worker);
                 package.check_renderer_seat(&seat_name)?;
                 installed_wake_protected=true;
+                if let Some(snapshot)=installed_sleep_scene.as_ref() {
+                    // The scene stays on the session side. The protected
+                    // worker does not receive or render those client pixels.
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_SHM_ROLES={}",snapshot.scene().windows().len());
+                }
                 println!("MELANIA_NATIVE_INSTALLED_SLEEP_NEW_PROTECTED_SCANOUTS={outputs}");
             }
             if installed_wake_protected && integrated_thread.as_ref().is_none_or(|worker|worker.is_finished()) {
