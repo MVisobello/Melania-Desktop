@@ -8929,6 +8929,44 @@ impl LiveMultiModeBridge {
     }
 }
 
+/// Pin the actual installed Wayland resources in confirmed render order.
+/// No client commit or recycled numeric slot may substitute a saved role.
+fn installed_sleep_live_shm_roles(
+    state:&BridgeState,snapshot:&melania_native::retained_gpu_layout::ConfirmedShmRecovery,
+)->Result<Vec<(u64,WlSurface)>,&'static str>{
+    use melania_native::retained_gpu_layout::NativeSceneBand;
+    let windows=snapshot.scene().windows();
+    if windows.is_empty() || !snapshot.unbacked().is_empty() ||
+        state.known_window_surfaces.live_count()!=windows.len() ||
+        state.known_window_surfaces.retiring_count()!=0 {
+        return Err("installed sleep cannot pin the full confirmed SHM inventory");
+    }
+    let live=&state.verified_shm_outputs.as_ref()
+        .ok_or("installed sleep lacks confirmed Wayland outputs")?.layout;
+    windows.iter().map(|saved|{
+        let surface=state.known_window_surfaces.get(saved.id)
+            .filter(|surface|surface.is_alive())
+            .ok_or("installed sleep lost an original Wayland resource")?;
+        if let Some(index)=state.retained_shell_index(surface) {
+            let role=state.retained_panel_probe[index].as_ref()
+                .ok_or("installed sleep lost the retained shell binding")?;
+            if !saved.visible || !role.mapped || role.destroyed || role.slot!=saved.id ||
+                saved.band()!=NativeSceneBand::from(role.role.band()) ||
+                saved.layer_output()!=Some(role.binding.connector()) ||
+                role.pointer_area.is_none_or(|area|area.rect!=saved.rect) ||
+                !role.binding.still_current(&state.presented_output_membership,live) {
+                return Err("installed sleep shell surface no longer matches its confirmed layer");
+            }
+        } else if saved.band()!=NativeSceneBand::Toplevel || saved.layer_output().is_some() ||
+            !state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) ||
+            state.direct_gpu_layout.geometry(saved.id)!=Some(saved.rect) ||
+            state.direct_gpu_layout.is_visible(saved.id)!=Some(saved.visible) {
+            return Err("installed sleep app no longer matches its confirmed SHM placement");
+        }
+        Ok((saved.id,surface.clone()))
+    }).collect()
+}
+
 // Retain resource identity and order, not a count that could silently
 // admit a substitute role. Only this bounded copied-SHM scene is eligible.
 fn vt_live_shm_roles(state:&BridgeState,count:u64,direct:bool)->Result<Vec<(u64,WlSurface)>,Box<dyn Error>> {
@@ -10752,6 +10790,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     let mut installed_sleep_before=None;
     let mut installed_wake_protected=false;
     let mut installed_sleep_scene=None;
+    let mut installed_sleep_roles=None;
     // The packaged compositor uses the real logind authority independently
     // of the diagnostic S3 loop. While reacquisition is not implemented,
     // a sleep epoch retires the old renderer and cannot reopen input or PAM.
@@ -11030,8 +11069,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 installed_sleep_scene=snapshot.map_err(|error|error)?
                     .map(|receive|receive.try_recv()).transpose()
                     .map_err(|_|"retired installed renderer did not yield a confirmed scene")?;
-                if let Some(snapshot)=installed_sleep_scene.as_ref() {
-                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_RETAINED_SHM_ROLES={}",snapshot.scene().windows().len());
+                installed_sleep_roles=installed_sleep_scene.as_ref()
+                    .map(|snapshot|installed_sleep_live_shm_roles(&state,snapshot)).transpose()?;
+                if let Some(roles)=installed_sleep_roles.as_ref() {
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_RETAINED_SHM_ROLES={}",roles.len());
                 }
                 let mut owner=integrated_drm.take().ok_or("installed sleep lost its DRM device")?;
                 owner.verify_identity()?;
@@ -11084,7 +11125,12 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 if let Some(snapshot)=installed_sleep_scene.as_ref() {
                     // The scene stays on the session side. The protected
                     // worker does not receive or render those client pixels.
-                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_SHM_ROLES={}",snapshot.scene().windows().len());
+                    let roles=installed_sleep_live_shm_roles(&state,snapshot)?;
+                    if installed_sleep_roles.as_deref()!=Some(roles.as_slice()) {
+                        return Err("installed sleep wake replaced an original Wayland resource".into());
+                    }
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_SHM_ROLES={}",roles.len());
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_ORIGINAL_ROLE_SET_VERIFIED=true");
                 }
                 println!("MELANIA_NATIVE_INSTALLED_SLEEP_NEW_PROTECTED_SCANOUTS={outputs}");
             }

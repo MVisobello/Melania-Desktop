@@ -941,7 +941,7 @@ pub struct RecoverableLogicalWindow {
 }
 impl RecoverableLogicalWindow {
     pub fn band(&self)->NativeSceneBand {self.band}
-    pub(crate) fn layer_output(&self)->Option<u32> {self.layer_output}
+    pub fn layer_output(&self)->Option<u32> {self.layer_output}
     /// Application windows can span outputs. Shell roles must never spill
     /// into a neighboring output, even during overlapping repaint/recovery.
     pub(crate) fn visible_on_output(&self,id:u32)->bool {
