@@ -536,11 +536,18 @@ def run_ordinary_packaged_lock(args):
                 "1e91740fecb0a38bd757e9645d566ff3b26f6292c6f426724c86bda63d9add85",
             )
             resume_deadline = min(deadline, time.monotonic() + 15)
+            black_pair_seen = False
             try:
                 while True:
                     primary, secondary = capture("woke-protected")
                     secondary_inactive = (hashlib.sha256(secondary[1]).hexdigest()
                                           == inactive[1])
+                    # Independent partial evidence only: both screenshot
+                    # pixel arrays are black, not QEMU's inactive placeholder.
+                    # Never send credentials on the strength of black alone.
+                    if not black_pair_seen and not any(primary[1]) and not any(secondary[1]):
+                        black_pair_seen = True
+                        print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_BLACK_PAIR=true", flush=True)
                     if any(secondary[1]) and not secondary_inactive:
                         raise RuntimeError("installed S3 wake exposed secondary monitor pixels")
                     primary_pending = (not any(primary[1]) or

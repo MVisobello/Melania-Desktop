@@ -8307,6 +8307,27 @@ fn stage_installed_shm_backend<'a>(
     }
 }
 
+/// A separate Linux PM witness for short suspend intervals. Absence of
+/// the kernel attribute is not treated as either zero or a successful wake.
+fn installed_kernel_suspend_count()->Option<u64> {
+    let count=fs::read_to_string("/sys/power/suspend_stats/success").ok()?;
+    count.trim().parse().ok()
+}
+
+fn installed_completed_one_suspend(before:Option<u64>,after:Option<u64>)->bool {
+    before.zip(after).is_some_and(|(before,after)|before.checked_add(1)==Some(after))
+}
+
+#[cfg(test)]
+#[test]
+fn installed_suspend_counter_refuses_missing_unchanged_or_reset_values() {
+    assert!(installed_completed_one_suspend(Some(3),Some(4)));
+    for (before,after) in [(None,Some(1)),(Some(0),None),(Some(3),Some(3)),
+        (Some(3),Some(5)),(Some(3),Some(0)),(Some(u64::MAX),Some(0))] {
+        assert!(!installed_completed_one_suspend(before,after));
+    }
+}
+
 /// A newly acquired worker with no client frame or PAM publication path.
 fn stage_installed_protected_wake(
     owner:&OwnedSeatCard,path:&Path,epoch:PresentationToken,baseline:VtRoute,
@@ -10761,10 +10782,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     sleep_input_context.suspend();
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_OLD_EPOCH_REVOKED=true");
                     let mut pending=pending.borrow_mut();
-                    if let Some((_,result))=pending.as_mut() {
+                    if let Some((_,result,_))=pending.as_mut() {
                         *result=Err("installed sleep overlapped an unfinished retirement");
                     } else {
-                        *pending=Some((preparation,retire));
+                        *pending=Some((preparation,retire,installed_kernel_suspend_count()));
                     }
                 },
                 Msg(SleepDispatch::Resumed(_))=>{
@@ -10989,7 +11010,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         }
         {
             let mut pending=installed_sleep_prepare.borrow_mut();
-            if let Some((preparation,result))=pending.as_ref() {
+            if let Some((preparation,result,_))=pending.as_ref() {
                 result.as_ref().map_err(|error|*error)?;
                 if Instant::now()>=preparation.deadline() {
                     return Err("installed graphics retirement exceeded its sleep budget".into());
@@ -11000,14 +11021,19 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 state.continuous_presentation_token.take();
                 let worker=integrated_thread.as_ref().ok_or("installed sleep lost its renderer")?;
                 if !worker.is_finished() {continue;}
-                let (preparation,_)=pending.take().ok_or("installed sleep lost its inhibitor")?;
+                let (preparation,_,suspend_count)=pending.take().ok_or("installed sleep lost its inhibitor")?;
                 integrated_thread.take().ok_or("installed sleep lost its renderer")?.join()
                     .map_err(|_|"installed renderer panicked before sleep")?
                     .map_err(|error|format!("installed renderer rollback failed: {error}"))?;
                 let mut owner=integrated_drm.take().ok_or("installed sleep lost its DRM device")?;
                 owner.verify_identity()?;
                 owner.release()?;
-                installed_sleep_before=preparation.notice().clock;
+                let clock=preparation.notice().clock;
+                if suspend_count.zip(installed_kernel_suspend_count()).is_some_and(|(a,b)|a!=b) ||
+                    clock.zip(SleepClockSample::read().ok()).and_then(|(a,b)|a.proven_gap_ns(b)).is_some() {
+                    return Err("system slept before installed renderer retirement finished".into());
+                }
+                installed_sleep_before=Some((clock,suspend_count));
                 preparation.finish_quiescing().map_err(|error|error.to_string())?;
                 installed_sleep_retired=true;
                 println!("MELANIA_NATIVE_INSTALLED_SLEEP_DRM_RETIRED=true");
@@ -11019,10 +11045,15 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         if installed_sleep_retired {
             if installed_resume_notice.get() && !installed_wake_protected && session.is_active() {
                 installed_resume_notice.set(false);
-                let before=installed_sleep_before.take().ok_or("missing installed sleep clock")?;
-                if before.proven_gap_ns(SleepClockSample::read()?).is_none() {
+                let (clock,suspend_count)=installed_sleep_before.take()
+                    .ok_or("missing installed sleep preparation")?;
+                let measured=clock.zip(SleepClockSample::read().ok())
+                    .and_then(|(before,after)|before.proven_gap_ns(after));
+                let kernel=installed_completed_one_suspend(suspend_count,installed_kernel_suspend_count());
+                if !kernel && measured.is_none() {
                     return Err("logind reported resume without verified installed system sleep".into());
                 }
+                println!("MELANIA_NATIVE_INSTALLED_SLEEP_EVIDENCE kernel={kernel} clock={}",measured.is_some());
                 if state.gpu_watch.revoked() || integrated_thread.is_some() || integrated_drm.is_some() {
                     return Err("installed wake lost its stable DRM identity or retained an old lease".into());
                 }
