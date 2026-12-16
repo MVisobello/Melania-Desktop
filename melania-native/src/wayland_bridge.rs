@@ -9117,27 +9117,32 @@ fn probe_installed_protected_wake_keyboard(
         loop {
             verify()?;
             probe.dispatch()?;
-            let mut observed=false;
+            let mut observed=None;
             for event in &mut probe {
                 match event {
                     libinput::Event::Device(DeviceEvent::Added(event))=>{
                         let device=EventTrait::device(&event);
+                        let id=InputDevice::id(&device);
+                        if observed.as_ref()==Some(&id) {observed=None;}
                         if device.has_capability(DeviceCapability::Keyboard) {
-                            registry.device_added(InputDevice::id(&device),
+                            registry.device_added(id,
                                 InputCapabilities{keyboard:true,pointer:false,touch:false})
                                 .map_err(|error|format!("fresh keyboard registration failed: {error:?}"))?;
                         }
                     },
                     libinput::Event::Device(DeviceEvent::Removed(event))=>{
                         let device=EventTrait::device(&event);
-                        registry.device_removed(&InputDevice::id(&device));
+                        let id=InputDevice::id(&device);
+                        if observed.as_ref()==Some(&id) {observed=None;}
+                        registry.device_removed(&id);
                     },
                     libinput::Event::Keyboard(LibinputKeyboard::Key(key))=>{
                         if let Some((cutoff,_))=opened {
                             let device=EventTrait::device(&key);
+                            let id=InputDevice::id(&device);
                             if key.time_usec()>cutoff && key.key_state()==DeviceKeyState::Pressed &&
-                                registry.keyboard_registration(&InputDevice::id(&device)).is_some() {
-                                observed=true;
+                                registry.is_registered_keyboard(&id) {
+                                observed=Some(id);
                             }
                         }
                     },
@@ -9146,7 +9151,7 @@ fn probe_installed_protected_wake_keyboard(
             }
             let count=registry.counts().0;
             if let Some((_,deadline))=opened {
-                if observed {
+                if observed.is_some_and(|id|registry.is_registered_keyboard(&id)) {
                     verify()?;
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_KEY_OBSERVED=true");
                     return Ok(());
