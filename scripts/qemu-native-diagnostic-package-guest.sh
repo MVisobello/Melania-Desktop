@@ -45,6 +45,12 @@ snapshot() {
 [[ "$(grep -Ec '^[a-f0-9]{64}  guest-apt[.]sh$' "$payload/SHA256SUMS")" == 1 ]] ||
   fail missing_verified_apt_provisioner
 source "$payload/guest-apt.sh"
+s3_stage() {
+  if [[ -f "$payload/packaged-preview-s3" ]]; then
+    printf 'MELANIA_QEMU_PACKAGED_S3_BOOTSTRAP=%s\n' "$1"
+  fi
+}
+s3_stage archive_metadata
 [[ "$(dpkg-deb -f "$archive" Package)" == melania-native-diagnostic && -x "$client" ]] ||
   fail wrong_package_or_client
 version="$(cat "$payload/expected-version")"
@@ -68,7 +74,8 @@ require_not_ready() {
   grep -Fxq 'NATIVE_SESSION_READY=false' "$work/cap" || fail package_claimed_production_native_ready
 }
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || fail wrong_archive_commit
-new_hash="$(package_binary_hash "$archive")"
+s3_stage archive_binary_hash
+new_hash="$(package_binary_hash "$archive")" || fail unable_to_read_archive_binary
 [[ "$new_hash" =~ ^[0-9a-f]{64}$ ]] || fail wrong_archive_binary_hash
 previous="$payload/previous.deb"
 old_version='' old_commit='' old_hash=''
@@ -134,7 +141,9 @@ if [[ -e "$payload/panel-opt-in" || -e "$payload/melania-panel" ||
   done
   bootstrap+=(dbus-user-session libgtk-4-1 gsettings-desktop-schemas)
 fi
+s3_stage signed_dependencies
 apt_install_from_fresh_lists -y "${bootstrap[@]}" || fail signed_apt_bootstrap_failed
+s3_stage dependencies_installed
 snapshot > "$work/sessions.before"
 if [[ -e "$previous" || -e "$payload/previous-version" || -e "$payload/previous-commit" ]]; then
   [[ "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU &&

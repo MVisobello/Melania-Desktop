@@ -284,11 +284,28 @@ package_upgrade: false
 runcmd:
   - [bash, -c, 'code=0; mkdir -p /mnt/melania-native-package; mount -t iso9660 -o ro /dev/disk/by-label/MELANIA_PKG /mnt/melania-native-package && MELANIA_QEMU_INSTALLED_NATIVE=YES_DISPOSABLE_QEMU bash /mnt/melania-native-package/guest.sh > /dev/ttyS0 2>&1 || code=$?; echo MELANIA_QEMU_INSTALLED_NATIVE_GUEST_EXIT=$code > /dev/ttyS0; sync; poweroff -f']
 YAML
+if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then
+  # Give the bootstrap a regular log and keep the live markers streaming.
+  # Do not let the serial getty reset the terminal in this dedicated VM.
+  awk '
+    /^  - \[bash, -c, / {
+      sub(/ > \/dev\/ttyS0 2>\&1/, " </dev/null 2>\&1 | tee /run/melania-package-guest.log >> /dev/ttyS0")
+      sub(/code=0;/, "set -o pipefail; umask 077; export TERM=dumb; code=0;")
+    }
+    { print }
+  ' user-data > user-data.s3
+  mv user-data.s3 user-data
+fi
 if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   # The packaged service stays masked; the disposable guest starts a
   # dedicated transient service with its own immutable PAM fixture command.
-  awk '
-    /^runcmd:$/ { print "bootcmd:"; print "  - [systemctl, mask, --runtime, greetd.service]" }
+  awk -v s3="$ordinary_s3" '
+    /^runcmd:$/ {
+      print "bootcmd:"
+      print "  - [systemctl, mask, --runtime, greetd.service]"
+      if (s3 == "YES_DISPOSABLE_QEMU")
+        print "  - [systemctl, mask, --runtime, serial-getty@ttyS0.service]"
+    }
     { print }
   ' user-data > user-data.login
   mv user-data.login user-data
