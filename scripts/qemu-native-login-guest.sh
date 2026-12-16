@@ -677,11 +677,11 @@ PYAUTH
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_AUTH_RETRY_READY=true
     fi
     if [[ -f "$payload/packaged-preview-s3" ]]; then
-      ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_ACCEPTED_WITHOUT_RESTORE=true
-      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_AUTH_ACCEPTED=true
+      ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_SLEEP_AUTHENTICATED_REPLAY_INPUT_FENCED=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_REPLAY_READY=true
       authorization="$(timeout 20 head -c 1 <&"$phase")" || authorization=
       [[ "$authorization" == X ]] || die ordinary_s3_expected_protected_stop
-      die ordinary_s3_authenticated_restore_not_connected
+      die ordinary_s3_authenticated_replay_input_still_fenced
     fi
     [[ "$(timeout 25 head -c 1 <&"$phase")" == C ]] && ordinary_live ||
       die ordinary_lock_credential_phase_invalid

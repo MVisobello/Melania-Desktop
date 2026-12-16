@@ -2572,15 +2572,60 @@ fn run_active_multi_shm(
             let (_,_,primary,_,verify)=wake_route.as_ref()
                 .ok_or("installed wake coverage lost its verification channel")?;
             let mut wake_stage=0u8;
+            let mut wake_replayed=None;
             stream.set_read_timeout(Some(Duration::from_millis(100)))?;
             let mut stop=[0u8;1];
             loop {
                 use std::io::Read;
                 guard()?;
-                wake_protection.verify_live(mode_lane.0,&mut flips)?;
+                if let Some(expected)=wake_replayed.as_ref() {
+                    if &flips.checked_current_fronts()?!=expected {
+                        return Err("installed authenticated replay lost its verified fronts".into());
+                    }
+                } else {
+                    wake_protection.verify_live(mode_lane.0,&mut flips)?;
+                }
                 if let Ok(command)=verify.try_recv() {
                     use crate::native_lock_prompt::{PromptLanguage,PromptState};
                     use crate::session_lock::InstalledWakePromptCommand::*;
+                    if let Replay(permit,scene,reply)=command {
+                        if wake_stage!=2 || wake_replayed.is_some() || scene.windows().is_empty() {
+                            return Err("installed wake replay has no current authorized scene".into());
+                        }
+                        let frame=crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_LOCK_FRAME)
+                            .ok_or("installed wake replay generation exhausted")?;
+                        let mut paint=permit.begin(&wake_protection,mode_lane.0,frame,&mut flips)?;
+                        for route in &topology.active {
+                            if !flips.invalidate_output(route.connector) {
+                                return Err("installed wake replay lost damage ownership".into());
+                            }
+                        }
+                        if flips.render_projected_dirty_outputs(frame.get(),Duration::from_secs(3),|out,fb,_|{
+                            guard()?;
+                            let connector=out.native_head().id;
+                            let route=topology.active.iter().find(|r|u32::from(r.connector)==connector)
+                                .ok_or("installed wake replay lost an output route")?;
+                            draw(&mut renderer,RenderPass::Desktop(&scene,None,false),out,fb)?;
+                            paint.stage(connector,route.crtc.into(),fb.into())?;
+                            guard()
+                        })?!=topology.active.len() {
+                            return Err("installed wake replay did not queue every output".into());
+                        }
+                        while !flips.pending_generations().is_empty() {
+                            guard()?;
+                            flips.check_deadlines(Instant::now())?;
+                            if !drm_readable(&card)? {continue;}
+                            for receipt in flips.receive_ready()? {paint.record(receipt)?;}
+                        }
+                        guard()?;
+                        let proof=paint.finish(&mut flips)?;
+                        wake_replayed=Some(flips.checked_current_fronts()?);
+                        guard()?;
+                        reply.try_send(crate::session_lock::InstalledWakeReplayReceipt::from_verified(proof))
+                            .map_err(|_|"installed wake replay receipt was abandoned")?;
+                        wake_stage=4;
+                        continue;
+                    }
                     let (language,state)=match (&command,wake_stage) {
                         (Review(_),0)=>(PromptLanguage::English,PromptState::WakeLocked),
                         (Ready(it,_),1)|(Retry(it,_),3)=>(if *it {PromptLanguage::Italian} else {PromptLanguage::English},PromptState::Ready),
@@ -2608,7 +2653,7 @@ fn run_active_multi_shm(
                             },
                             Rejected(_,reply)=>reply.try_send(())
                                 .map_err(|_|"installed wake session lost denial coverage")?,
-                            Ready(..)|Retry(..)=>unreachable!(),
+                            Ready(..)|Retry(..)|Replay(..)=>unreachable!(),
                         }
                     }
                     wake_stage=if retry {2} else {wake_stage+1};

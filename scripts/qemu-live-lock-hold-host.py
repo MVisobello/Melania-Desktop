@@ -603,12 +603,16 @@ def run_ordinary_packaged_lock(args):
                                 del wake_secret
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_VALID_INPUT_SENT=true",
                                   flush=True)
-                            wait("S3_AUTH_ACCEPTED")
-                            if capture("woke-auth-accepted") != [retry, secondary]:
-                                raise RuntimeError("installed wake accepted before fenced restore")
-                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_PAM_ACCEPTED_PROTECTED=true",
+                            wait("S3_REPLAY_READY")
+                            restored = capture("woke-authenticated-replay")
+                            if ordinary_app_point(restored) != point or restored[1] != before[1]:
+                                raise RuntimeError("installed wake did not replay the original two-head scene")
+                            press_key(args.qmp, "f8", edge_delay=0.25)
+                            if capture("woke-replay-input-fenced") != restored:
+                                raise RuntimeError("installed wake routed input before completed restore")
+                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_REPLAY_INPUT_FENCED=true",
                                   flush=True)
-                            raise RuntimeError("wake password accepted; desktop restore not connected")
+                            raise RuntimeError("authenticated scene replayed; input intentionally fenced")
                     if time.monotonic() >= resume_deadline:
                         raise RuntimeError("no protected scanout returned after installed S3 wake")
                     time.sleep(0.35)

@@ -9085,6 +9085,8 @@ fn probe_installed_protected_wake_keyboard(
     seat_is_active:impl Fn()->bool,
     protected:&NativePresentationGuard,
     review:&InstalledWakeReview,
+    snapshot:&melania_native::retained_gpu_layout::ConfirmedShmRecovery,
+    original_roles:&[(u64,WlSurface)],
     publish_locked:impl FnOnce(usize,&BridgeState)->Result<
         melania_native::session_lock::InstalledWakeEntryCandidate,Box<dyn Error>>,
 )->Result<(),Box<dyn Error>>{
@@ -9265,10 +9267,24 @@ fn probe_installed_protected_wake_keyboard(
                             },
                             InstalledWakeAuthStatus::Denied|InstalledWakeAuthStatus::Lost=>return Err("installed wake lost authentication scope".into()),
                             InstalledWakeAuthStatus::RestoreRequired=>{
-                                // Correct credentials still cannot expose pixels
-                                // until a separate KMS restore is verified.
-                                state.session_reauth.invalidate_for_seat_loss(&mut state.lock_input);
-                                println!("MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_ACCEPTED_WITHOUT_RESTORE=true");
+                                verify(state)?;
+                                if installed_sleep_live_shm_roles(state,snapshot)?.as_slice()!=original_roles {
+                                    return Err("installed authenticated replay lost an original Wayland role".into());
+                                }
+                                let permit=auth.take_restore_permit()
+                                    .ok_or("installed wake lost its authenticated replay permit")?;
+                                let (reply,receipt)=std::sync::mpsc::sync_channel(1);
+                                review.try_send(InstalledWakePromptCommand::Replay(
+                                    permit,snapshot.scene().clone(),reply))
+                                    .map_err(|_|"installed wake renderer did not admit replay")?;
+                                let proof=receipt.recv_timeout(Duration::from_secs(5))?;
+                                verify(state)?;
+                                if !proof.matches_pending(&state.lock_input,protected,seat_is_active()) ||
+                                    installed_sleep_live_shm_roles(state,snapshot)?.as_slice()!=original_roles {
+                                    return Err("installed wake replay lost its original protected scope".into());
+                                }
+                                // The diagnostic shows the verified scene but never reopens input.
+                                println!("MELANIA_NATIVE_INSTALLED_SLEEP_AUTHENTICATED_REPLAY_INPUT_FENCED=true");
                                 std::io::stdout().flush()?;
                                 return Ok(());
                             },
@@ -11371,7 +11387,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_SHM_ROLES={}",roles.len());
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_ORIGINAL_ROLE_SET_VERIFIED=true");
                     probe_installed_protected_wake_keyboard(
-                        resume_input_context.clone(),&mut state,owner,||session.is_active(),&protected,&review,|_keyboards,state|{
+                        resume_input_context.clone(),&mut state,owner,||session.is_active(),&protected,&review,
+                        snapshot,&roles,|_keyboards,state|{
                         let (reply,coverage)=std::sync::mpsc::sync_channel(1);
                         review.try_send(melania_native::session_lock::InstalledWakePromptCommand::Review(reply))
                             .map_err(|_|"installed wake review request failed")?;

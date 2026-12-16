@@ -970,6 +970,24 @@ pub enum InstalledWakePromptCommand {
     Ready(bool,std::sync::mpsc::SyncSender<InstalledWakeReady>),
     Rejected(bool,std::sync::mpsc::SyncSender<()>),
     Retry(bool,std::sync::mpsc::SyncSender<InstalledWakeReady>),
+    Replay(InstalledWakeRestorePermit,crate::retained_gpu_layout::RecoverableLogicalScene,
+        std::sync::mpsc::SyncSender<InstalledWakeReplayReceipt>),
+}
+
+/// Verified pixels only, never permission to route input.
+pub struct InstalledWakeReplayReceipt(VerifiedDesktopRestore);
+
+impl InstalledWakeReplayReceipt {
+    pub(crate) fn from_verified(proof:VerifiedDesktopRestore)->Self { Self(proof) }
+    pub fn matches_pending(
+        &self,lock:&SessionLock,protected:&NativePresentationGuard,seat_active:bool,
+    )->bool {
+        let intent=&(self.0).0;
+        lock.phase()==LockPhase::UnlockRequested && lock.revision()==intent.revision &&
+            protected.accepts(intent.lease,seat_active) &&
+            lock.restore.len()==intent.tickets.len() &&
+            lock.restore.iter().all(|(expected,done)|!*done && intent.tickets.contains(expected))
+    }
 }
 
 pub enum InstalledWakeAuthStatus {Waiting,Denied,RestoreRequired,Lost}
