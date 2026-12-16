@@ -568,6 +568,9 @@ def run_ordinary_packaged_lock(args):
                             # enumerated and a non-credential key has been offered.
                             # Exact pixels prove visual privacy, not key delivery.
                             press_key(args.qmp, "f8", edge_delay=0.25)
+                            wait_marker(args.serial,
+                                        "MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_KEY_OBSERVED=true",
+                                        min(deadline, time.monotonic() + 6))
                             time.sleep(0.35)
                             if capture("woke-after-key") != [primary, secondary]:
                                 raise RuntimeError("protected wake pixels changed after key input")
