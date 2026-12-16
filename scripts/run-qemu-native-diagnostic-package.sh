@@ -377,9 +377,23 @@ elif [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
   observer=$!
 fi
 power_args=()
-if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then power_args=(-global ICH9-LPC.disable_s3=0); fi
+trace_args=()
+if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then
+  power_args=(-global ICH9-LPC.disable_s3=0)
+  # Match the existing real S3 fixture: virtio-vga's legacy VGA transport
+  # can go inactive on wake even when kernel DRM page flips still complete.
+  # Preserve the same display device ID, backend, and two connected heads.
+  display=(-vga none -device virtio-gpu-pci,id=melania-display,max_outputs=2)
+  qemu-system-x86_64 --version > "$report/qemu-s3-version.log"
+  qemu-system-x86_64 -trace help > "$work/qemu-trace-features" 2>&1 || true
+  awk '$1 ~ /^virtio_gpu_cmd_(set_scanout|set_scanout_blob|res_create_2d|res_unref|res_flush)$/ { print $1 }' \
+    "$work/qemu-trace-features" > "$report/qemu-s3-trace-events.txt"
+  if [[ -s "$report/qemu-s3-trace-events.txt" ]]; then
+    trace_args=(-trace "events=$report/qemu-s3-trace-events.txt" -D "$report/qemu-s3-virtio-gpu.log")
+  fi
+fi
 "${watchdog[@]}" qemu-system-x86_64 \
-  "${power_args[@]}" -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
+  "${power_args[@]}" "${trace_args[@]}" -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
   -display "$display_backend" "${display[@]}" "${lock_device[@]}" -serial "file:$report/serial.log" -monitor none -no-reboot \
   -device qemu-xhci,id=melania-usb -device usb-kbd,bus=melania-usb.0 \
   -device usb-tablet,bus=melania-usb.0 -device virtio-scsi-pci,id=scsi \
