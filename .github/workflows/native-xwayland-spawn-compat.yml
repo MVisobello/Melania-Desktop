@@ -1,0 +1,59 @@
+name: Native XWayland spawn API compatibility probe
+on:
+  push:
+    branches: ['probe/native-xwayland-spawn-compat/264358c']
+permissions:
+  contents: read
+jobs:
+  native-xwayland-api:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::http::No-Cache=true -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev libpam0g-dev
+      - name: Check pinned upstream API in disposable sources
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 264358ccdb542f37ddbc85fa406f7304d531375c
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          git archive HEAD | tar -xf - -C "$temp"
+          cd "$temp"
+          python3 - <<'PY'
+          from pathlib import Path
+          cargo = Path("melania-native/Cargo.toml")
+          bridge = Path("melania-native/src/wayland_bridge.rs")
+          old = 'smithay = { version = "0.7.0",'
+          new = 'smithay = { git = "https://github.com/Smithay/smithay", rev = "b6e1120da13c54f0bdd63ead78ddca3dc71db703",'
+          text = cargo.read_text()
+          if text.count(old) != 1:
+              raise SystemExit("Unexpected Smithay manifest")
+          cargo.write_text(text.replace(old, new))
+          text = bridge.read_text()
+          old = 'wire_trace,false,Stdio::null(),Stdio::inherit(),|_|{})?;'
+          new = 'wire_trace,["-nolisten","tcp"],false,Stdio::null(),Stdio::inherit(),|_|{})?;'
+          if text.count(old) != 1:
+              raise SystemExit("Unexpected native XWayland spawn call")
+          bridge.write_text(text.replace(old, new))
+          PY
+          cargo generate-lockfile
+          cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/smithay-probe-metadata.json"
+          python3 - "$RUNNER_TEMP/smithay-probe-metadata.json" <<'PY'
+          import json, sys
+          packages = [p for p in json.load(open(sys.argv[1]))["packages"] if p["name"] == "smithay"]
+          wanted = "b6e1120da13c54f0bdd63ead78ddca3dc71db703"
+          if len(packages) != 1 or not packages[0]["source"].endswith("#" + wanted):
+              raise SystemExit("Wrong Smithay source")
+          print("MELANIA_XWAYLAND_PIN_VERIFIED=" + wanted)
+          PY
+          cargo test --locked -p melania-native --lib --features installed-session-preview
+          cargo build --locked -p melania-native --bin melania-native --features installed-session-preview
+          echo MELANIA_XWAYLAND_EXPLICIT_ARGS_BUILD_PASS=true
