@@ -162,18 +162,24 @@ jobs:
             # Keep QEMU on the newer host but build this helper against
             # the older Debian ABI, not the runner's PAM and libc.
             out="$PWD/reports/native-diagnostic-deb"
-            docker pull debian:bookworm-slim
-            image="$(docker image inspect --format '{{.Id}}' debian:bookworm-slim)"
-            printf '%s\n' "$image"
-            docker run --rm --platform linux/amd64 \
-              --mount "type=bind,src=$PWD,dst=/src,readonly" \
-              --mount "type=bind,src=$out,dst=/out" \
-              -e MELANIA_QEMU_PAM_CONTROL_DIAGNOSTICS=YES_DISPOSABLE_QEMU \
-              "$image" bash -euc '
-                apt-get update
-                apt-get install -y --no-install-recommends build-essential dpkg-dev libpam0g-dev
-                bash /src/scripts/package-native-lock-support-deb.sh 0.1~vm2 /out
-              '
+            # Assemble an authenticated Debian build root from the official
+            # archive, independent of Docker Hub credentials and limits.
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends mmdebstrap debian-archive-keyring
+            sysroot="$(mktemp -d "$RUNNER_TEMP/melania-bookworm.XXXXXXXX")"
+            trap 'sudo rm -rf -- "$sysroot"' EXIT
+            sudo mmdebstrap --mode=root --variant=minbase --architectures=amd64 \
+              --aptopt='Acquire::Retries "3"' \
+              --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
+              --include=build-essential,dpkg-dev,libpam0g-dev \
+              bookworm "$sysroot" https://deb.debian.org/debian
+            sudo install -d "$sysroot/src/scripts" "$sysroot/src/melania-native/auth" "$sysroot/out"
+            sudo install -m 0644 scripts/package-native-lock-support-deb.sh "$sysroot/src/scripts/"
+            sudo install -m 0644 melania-native/auth/{pam-verifier.c,melania-native-lock.pam} \
+              "$sysroot/src/melania-native/auth/"
+            sudo chroot "$sysroot" /usr/bin/env MELANIA_QEMU_PAM_CONTROL_DIAGNOSTICS=YES_DISPOSABLE_QEMU \
+              /bin/bash /src/scripts/package-native-lock-support-deb.sh 0.1~vm2 /out
+            sudo install -o "$(id -u)" -g "$(id -g)" -m 0644 "$sysroot/out/melania-native-lock-support_0.1~vm2_amd64.deb" "$out/"
             package="$out/melania-native-lock-support_0.1~vm2_amd64.deb"
             dpkg-deb --field "$package" Depends
             sha256sum "$package"
