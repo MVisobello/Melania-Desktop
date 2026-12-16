@@ -9072,6 +9072,7 @@ fn probe_installed_protected_wake_keyboard(
     seat_is_active:impl Fn()->bool,
 )->Result<usize,Box<dyn Error>>{
     use libinput::event::{DeviceEvent,EventTrait};
+    use std::os::fd::AsFd;
     use melania_native::input_registry::{InputCapabilities,NativeInputRegistry};
     let verify=||->Result<(),Box<dyn Error>> {
         if !seat_is_active() || !state.lock_input.input_blocked() ||
