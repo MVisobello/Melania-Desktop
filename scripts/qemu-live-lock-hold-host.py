@@ -580,7 +580,24 @@ def run_ordinary_packaged_lock(args):
                             if any(secondary[1]) or denied == ready:
                                 raise RuntimeError("installed wake denial did not preserve protected outputs")
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_PAM_DENIAL_PROTECTED=true", flush=True)
-                            raise RuntimeError("wake password rejected; desktop restore not armed")
+                            press_key(args.qmp, "ret", edge_delay=0.25)
+                            wait("S3_AUTH_RETRY_READY")
+                            retry, secondary = capture("woke-auth-retry")
+                            verify_graphical_primary(*retry)
+                            if any(secondary[1]):
+                                raise RuntimeError("installed wake retry exposed secondary pixels")
+                            phase.sendall(b"C")
+                            secret = read_installed_guest_credential(phase)
+                            try:
+                                type_credential(args.qmp, secret)
+                            finally:
+                                del secret
+                            wait("S3_AUTH_ACCEPTED")
+                            if capture("woke-auth-accepted") != [retry, secondary]:
+                                raise RuntimeError("installed wake accepted before fenced restore")
+                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_PAM_ACCEPTED_PROTECTED=true",
+                                  flush=True)
+                            raise RuntimeError("wake password accepted; desktop restore not connected")
                     if time.monotonic() >= resume_deadline:
                         raise RuntimeError("no protected scanout returned after installed S3 wake")
                     time.sleep(0.35)

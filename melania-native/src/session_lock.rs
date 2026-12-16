@@ -917,6 +917,7 @@ pub enum InstalledWakePromptCommand {
     Review(std::sync::mpsc::SyncSender<InstalledWakeCoverage>),
     Ready(bool,std::sync::mpsc::SyncSender<InstalledWakeReady>),
     Rejected(bool,std::sync::mpsc::SyncSender<()>),
+    Retry(bool,std::sync::mpsc::SyncSender<InstalledWakeReady>),
 }
 
 pub enum InstalledWakeAuthStatus {Waiting,Denied,RestoreRequired,Lost}
@@ -978,6 +979,36 @@ impl InstalledWakeReady {
 }
 
 impl InstalledWakeAuth {
+    pub fn retry_device(&self,registry:&crate::input_registry::NativeInputRegistry,device:&str)->bool{
+        device==self.editor.device.as_str() &&
+            registry.keyboard_registration(device)==Some(self.editor.registration)
+    }
+
+    pub fn rearm(
+        &mut self,ready:InstalledWakeReady,lock:&mut SessionLock,protected:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,layout:&str,interactive_after_us:u64,
+    )->Option<()>{
+        let editor=&mut self.editor;
+        if interactive_after_us==0 || !InstalledSessionLockController::policy_ready() ||
+            lock.phase()!=LockPhase::LockRequested ||
+            editor.scope.session.lock.get().checked_add(1)!=Some(lock.revision()) ||
+            editor.lease!=ready.lease || !protected.accepts(ready.lease,registry.seat_active()) ||
+            editor.scope.session.topology!=ready.topology || editor.outputs!=ready.outputs ||
+            ready.frame<=editor.scope.presented_frame ||
+            registry.keyboard_registration(&editor.device)!=Some(editor.registration) {
+            return None;
+        }
+        let mut scope=editor.scope;
+        scope.presented_frame=ready.frame;
+        scope.session.lock=NonZeroU64::new(lock.revision().checked_add(1)?)?;
+        let keyboard=crate::native_prompt_keyboard::ProtectedKeyboard::new(
+            scope,editor.device.clone(),registry.generation(),interactive_after_us,layout)?;
+        editor.scope=scope;
+        editor.keyboard=keyboard;
+        lock.set(LockPhase::Locked);
+        Some(())
+    }
+
     pub fn key(
         &mut self,reauth:&mut SessionReauth,lock:&SessionLock,protected:&NativePresentationGuard,
         registry:&crate::input_registry::NativeInputRegistry,

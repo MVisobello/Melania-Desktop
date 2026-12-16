@@ -9183,7 +9183,10 @@ fn probe_installed_protected_wake_keyboard(
                         .ok_or("installed wake authentication did not arm")?;
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_READY=true");
                     std::io::stdout().flush()?;
-                    let auth_until=Instant::now()+Duration::from_secs(18);
+                    let mut auth_until=Instant::now()+Duration::from_secs(18);
+                    let mut awaiting_retry=false;
+                    let mut retried=false;
+                    let mut denied_after=0u64;
                     let mut submitted=false;
                     while Instant::now()<auth_until {
                         verify(state)?;
@@ -9204,7 +9207,32 @@ fn probe_installed_protected_wake_keyboard(
                                 libinput::Event::Keyboard(LibinputKeyboard::Key(key))=>{
                                     verify(state)?;
                                     let device=InputDevice::id(&EventTrait::device(&key));
-                                    if let Some(code)=key.key().checked_add(8) {
+                                    if awaiting_retry {
+                                        if key.key()!=28 || key.key_state()!=DeviceKeyState::Pressed ||
+                                            key.time_usec()<=denied_after || !auth.retry_device(&registry,&device) {
+                                            continue;
+                                        }
+                                        let (reply,ready)=std::sync::mpsc::sync_channel(1);
+                                        review.try_send(InstalledWakePromptCommand::Retry(italian,reply))
+                                            .map_err(|_|"installed wake retry Ready request failed")?;
+                                        let ready=ready.recv_timeout(Duration::from_secs(3))?;
+                                        verify(state)?;
+                                        let mut stamp=libc::timespec{tv_sec:0,tv_nsec:0};
+                                        if unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut stamp)}!=0 {
+                                            return Err(std::io::Error::last_os_error().into());
+                                        }
+                                        let cutoff=u64::try_from(stamp.tv_sec)?.checked_mul(1_000_000)
+                                            .and_then(|seconds|seconds.checked_add(stamp.tv_nsec as u64/1000))
+                                            .ok_or("installed retry clock overflow")?;
+                                        auth.rearm(ready,&mut state.lock_input,protected,&registry,&layout,cutoff)
+                                            .ok_or("installed wake authentication did not rearm")?;
+                                        awaiting_retry=false;
+                                        retried=true;
+                                        submitted=false;
+                                        auth_until=Instant::now()+Duration::from_secs(18);
+                                        println!("MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_RETRY_READY=true");
+                                        std::io::stdout().flush()?;
+                                    } else if let Some(code)=key.key().checked_add(8) {
                                         submitted|=auth.key(&mut state.session_reauth,&state.lock_input,protected,&registry,
                                             &device,key.time_usec(),key.seat_key_count(),code,
                                             key.key_state()==DeviceKeyState::Pressed)?;
@@ -9213,6 +9241,7 @@ fn probe_installed_protected_wake_keyboard(
                                 _=>{},
                             }
                         }
+                        if awaiting_retry {std::thread::sleep(Duration::from_millis(20));continue;}
                         match auth.poll(&mut state.session_reauth,&mut state.lock_input,protected,&registry) {
                             InstalledWakeAuthStatus::Waiting=>{},
                             InstalledWakeAuthStatus::Denied if submitted=>{
@@ -9221,16 +9250,26 @@ fn probe_installed_protected_wake_keyboard(
                                     .map_err(|_|"installed wake denial repaint request failed")?;
                                 painted.recv_timeout(Duration::from_secs(3))?;
                                 verify(state)?;
+                                if retried {return Err("installed wake retry denied".into());}
+                                let mut stamp=libc::timespec{tv_sec:0,tv_nsec:0};
+                                if unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut stamp)}!=0 {
+                                    return Err(std::io::Error::last_os_error().into());
+                                }
+                                denied_after=u64::try_from(stamp.tv_sec)?.checked_mul(1_000_000)
+                                    .and_then(|seconds|seconds.checked_add(stamp.tv_nsec as u64/1000))
+                                    .ok_or("installed rejection clock overflow")?;
+                                awaiting_retry=true;
+                                auth_until=Instant::now()+Duration::from_secs(15);
                                 println!("MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_DENIED_PROTECTED=true");
                                 std::io::stdout().flush()?;
-                                return Ok(());
                             },
                             InstalledWakeAuthStatus::Denied|InstalledWakeAuthStatus::Lost=>return Err("installed wake lost authentication scope".into()),
                             InstalledWakeAuthStatus::RestoreRequired=>{
                                 // Correct credentials still cannot expose pixels
                                 // until a separate KMS restore is verified.
                                 state.session_reauth.invalidate_for_seat_loss(&mut state.lock_input);
-                                println!("MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_RESTORE_NOT_CONNECTED=true");
+                                println!("MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_ACCEPTED_WITHOUT_RESTORE=true");
+                                std::io::stdout().flush()?;
                                 return Ok(());
                             },
                         }

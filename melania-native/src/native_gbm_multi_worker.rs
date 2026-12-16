@@ -2583,7 +2583,7 @@ fn run_active_multi_shm(
                     use crate::session_lock::InstalledWakePromptCommand::*;
                     let (language,state)=match (&command,wake_stage) {
                         (Review(_),0)=>(PromptLanguage::English,PromptState::WakeLocked),
-                        (Ready(it,_),1)=>(if *it {PromptLanguage::Italian} else {PromptLanguage::English},PromptState::Ready),
+                        (Ready(it,_),1)|(Retry(it,_),3)=>(if *it {PromptLanguage::Italian} else {PromptLanguage::English},PromptState::Ready),
                         (Rejected(it,_),2)=>(if *it {PromptLanguage::Italian} else {PromptLanguage::English},PromptState::Rejected),
                         _=>return Err("installed wake prompt command out of order".into()),
                     };
@@ -2592,7 +2592,8 @@ fn run_active_multi_shm(
                         &mut flips,&mut renderer,current,wake_protection.fronts(),*primary,
                         &plan,&mut draw,&mut guard)?;
                     guard()?;
-                    if let Ready(_,reply)=command {
+                    let retry=matches!(&command,Retry(..));
+                    if let Ready(_,reply)|Retry(_,reply)=command {
                         let (proof,ready)=wake_protection.confirm_ready(frame,*primary,&receipts,&mut flips)?;
                         wake_protection=proof;
                         reply.try_send(ready).map_err(|_|"installed wake session lost Ready coverage")?;
@@ -2607,10 +2608,10 @@ fn run_active_multi_shm(
                             },
                             Rejected(_,reply)=>reply.try_send(())
                                 .map_err(|_|"installed wake session lost denial coverage")?,
-                            Ready(..)=>unreachable!(),
+                            Ready(..)|Retry(..)=>unreachable!(),
                         }
                     }
-                    wake_stage+=1;
+                    wake_stage=if retry {2} else {wake_stage+1};
                 }
                 match stream.read(&mut stop) {
                     Ok(0)=>return Ok(()),
