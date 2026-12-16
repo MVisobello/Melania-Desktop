@@ -2568,7 +2568,7 @@ fn run_active_multi_shm(
             live_portrait_connector:half.filter(|head|matches!(head.rendered,RenderedOrientation::PortraitCapable{..}))
                 .map(|head|u32::from(head.connector))})
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
-        if let Some(wake_protection)=wake_protection {
+        if let Some(mut wake_protection)=wake_protection {
             let (_,_,primary,_,verify)=wake_route.as_ref()
                 .ok_or("installed wake coverage lost its verification channel")?;
             let mut verified_after_input=false;
@@ -2582,9 +2582,17 @@ fn run_active_multi_shm(
                     if verified_after_input {
                         return Err("installed wake coverage was reviewed twice".into());
                     }
+                    use crate::native_lock_prompt::{PromptLanguage,PromptState};
+                    let plan=|out|installed_prompt_plan(out,PromptLanguage::English,PromptState::WakeLocked);
+                    let (frame,receipts,_)=paint_protected_prompt(
+                        &mut flips,&mut renderer,current,wake_protection.fronts(),*primary,
+                        &plan,&mut draw,&mut guard)?;
+                    wake_protection=crate::session_lock::InstalledWakeProtection::capture(
+                        mode_lane.0,frame,*primary,&receipts,&mut flips)?;
                     guard()?;
                     reply.try_send(wake_protection.report(*primary))
                         .map_err(|_|"installed wake session lost its final coverage receipt")?;
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_LOCKED_FRAME_REPAINTED=true");
                     verified_after_input=true;
                 }
                 match stream.read(&mut stop) {

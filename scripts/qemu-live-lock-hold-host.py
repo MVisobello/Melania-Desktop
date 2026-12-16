@@ -512,6 +512,7 @@ def run_ordinary_packaged_lock(args):
             time.sleep(0.08)
         wait("PROMPT_READY")
         primary, secondary = capture("prompt")
+        initial_prompt = primary
         verify_graphical_primary(*primary)
         if any(secondary[1]):
             raise RuntimeError("ordinary lock exposed secondary monitor pixels")
@@ -557,6 +558,11 @@ def run_ordinary_packaged_lock(args):
                         if not secondary_inactive:
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_PROTECTED_NOTICE=true", flush=True)
                             wait("S3_INPUT_FENCED")
+                            primary, secondary = capture("woke-locked")
+                            verify_graphical_primary(*primary)
+                            if primary == initial_prompt or any(secondary[1]):
+                                raise RuntimeError("installed wake did not keep its distinct protected prompt")
+                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_LOCKED_FRAME=true", flush=True)
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_INPUT_FENCED=true", flush=True)
                             # Recheck both outputs after the keyboard has been
                             # enumerated and a non-credential key has been offered.

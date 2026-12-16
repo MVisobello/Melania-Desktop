@@ -866,6 +866,8 @@ pub(crate) struct InstalledWakeProtection {
 }
 
 impl InstalledWakeProtection {
+    pub(crate) fn fronts(&self)->&[(u32,u32,u32)] {&self.fronts}
+
     pub(crate) fn report(&self,primary:u32)->InstalledWakeCoverage {
         InstalledWakeCoverage{lease:self.lease,primary,outputs:self.fronts.len()}
     }
