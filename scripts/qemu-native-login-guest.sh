@@ -550,9 +550,18 @@ try:
         ["/usr/bin/setpriv", "--reuid", sys.argv[2], "--regid", sys.argv[3],
          "--init-groups", *sys.argv[4:], "--", verifier],
         input=(24).to_bytes(2, "big") + password[:-1],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         env={}, cwd="/", timeout=4, check=False,
     )
+    # Do not publish stderr, including unexpected infrastructure errors.
+    authorized = {b"identity", b"lookup", b"frame", b"profile", b"start", b"authenticate", b"account"}
+    prefix = b"MELANIA_PAM_FIXTURE_STAGE="
+    notes = [line[len(prefix):] for line in result.stderr.splitlines() if line.startswith(prefix)]
+    for note in notes:
+        if note in authorized:
+            print("MELANIA_QEMU_PAM_CONTROL_STAGE=" + note.decode("ascii"))
+    if result.returncode and not notes:
+        print("MELANIA_QEMU_PAM_CONTROL_STAGE=no_fixture_stage")
     sys.exit(0 if result.returncode == 0 else 1)
 except (ValueError, OSError, subprocess.SubprocessError):
     sys.exit(1)

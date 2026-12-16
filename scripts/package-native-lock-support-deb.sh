@@ -26,8 +26,13 @@ dist="$stage/dist"
 install -d -m 0755 "$dist/DEBIAN" "$dist/etc/pam.d" "$dist/usr/libexec/melania" "$stage/debian"
 install -m 0644 "$root/melania-native/auth/melania-native-lock.pam" "$dist/etc/pam.d/melania-native-lock"
 binary="$dist/usr/libexec/melania/pam-verifier"
+diagnostics=()
+if [[ "${MELANIA_QEMU_PAM_CONTROL_DIAGNOSTICS:-}" == YES_DISPOSABLE_QEMU ]]; then
+    [[ "$version" == 0.1~vm2 ]] || exit 2
+    diagnostics=(-DMELANIA_PAM_FIXTURE_DIAGNOSTICS)
+fi
 cc -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -fPIE -pie \
-    -Wl,-z,relro,-z,now "$root/melania-native/auth/pam-verifier.c" -lpam -o "$binary"
+    -Wl,-z,relro,-z,now "${diagnostics[@]}" "$root/melania-native/auth/pam-verifier.c" -lpam -o "$binary"
 chmod 0755 "$binary"
 
 cat > "$stage/debian/control" <<EOF
