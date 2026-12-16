@@ -902,22 +902,30 @@ impl InstalledWakeKeyboard {
 
 /// A distinct, newly presented Ready frame. Unlike the informational
 /// wake receipt, this can arm an editor, but never restore desktop pixels.
-pub(crate) struct InstalledWakeReady {
+pub struct InstalledWakeReady {
     lease: PresentationToken,
     topology: NonZeroU64,
     frame: NonZeroU64,
     outputs: Vec<u32>,
 }
 
-pub(crate) struct InstalledWakeAuth {
+pub struct InstalledWakeAuth {
     editor: InstalledPromptEditor,
 }
+
+pub enum InstalledWakePromptCommand {
+    Review(std::sync::mpsc::SyncSender<InstalledWakeCoverage>),
+    Ready(bool,std::sync::mpsc::SyncSender<InstalledWakeReady>),
+    Rejected(bool,std::sync::mpsc::SyncSender<()>),
+}
+
+pub enum InstalledWakeAuthStatus {Waiting,Denied,RestoreRequired,Lost}
 
 impl InstalledWakeKeyboard {
     /// Admission requires the real installed PAM policy and a fresh Ready
     /// receipt. Select a new timestamp so the key that chose the device and
     /// input buffered while painting can never enter the editor.
-    pub(crate) fn arm(
+    pub fn arm(
         mut self,ready:InstalledWakeReady,lock:&mut SessionLock,
         protected:&NativePresentationGuard,registry:&crate::input_registry::NativeInputRegistry,
         layout:&str,interactive_after_us:u64,
@@ -970,39 +978,40 @@ impl InstalledWakeReady {
 }
 
 impl InstalledWakeAuth {
-    pub(crate) fn key(
+    pub fn key(
         &mut self,reauth:&mut SessionReauth,lock:&SessionLock,protected:&NativePresentationGuard,
         registry:&crate::input_registry::NativeInputRegistry,
-        key:crate::native_prompt_keyboard::PhysicalKey<'_>,
+        device:&str,time_us:u64,seat_key_count:u32,code:u32,pressed:bool,
     )->io::Result<bool>{
-        if key.device!=self.editor.device.as_str() {
-            reauth.revoke();
-            self.editor.keyboard.reconcile(None,registry.generation(),false);
-            return Ok(false);
-        }
-        self.editor.handle_key(reauth,lock,protected,registry,key)
+        if device!=self.editor.device.as_str() {return Ok(false);}
+        self.editor.handle_key(reauth,lock,protected,registry,
+            crate::native_prompt_keyboard::PhysicalKey{device,registry_epoch:registry.generation(),
+                time_us,seat_key_count,code,pressed})
     }
 
     /// A valid PAM reply can only start a restore. In particular this
     /// controller never uses the ordinary pre-suspend restore transport.
     /// Rejection retires the editor's target; a fresh Ready is required.
-    pub(crate) fn poll(
+    pub fn poll(
         &mut self,reauth:&mut SessionReauth,lock:&mut SessionLock,protected:&NativePresentationGuard,
         registry:&crate::input_registry::NativeInputRegistry,
-    )->ReauthProgress{
+    )->InstalledWakeAuthStatus{
         let editor=&mut self.editor;
         let current=(lock.current_auth_target(editor.scope.session,&editor.outputs) &&
             protected.accepts(editor.lease,registry.seat_active())).then_some(editor.scope);
         let same=registry.keyboard_registration(&editor.device)==Some(editor.registration);
         if !editor.keyboard.reconcile(current,registry.generation(),same) {
             reauth.invalidate_for_seat_loss(lock);
-            return ReauthProgress::Denied;
+            return InstalledWakeAuthStatus::Lost;
         }
-        let progress=reauth.poll(lock,editor.scope.session,&editor.outputs);
-        if matches!(progress,ReauthProgress::Denied) {
-            reauth.invalidate_for_seat_loss(lock);
+        match reauth.poll(lock,editor.scope.session,&editor.outputs) {
+            ReauthProgress::Idle|ReauthProgress::Verifying=>InstalledWakeAuthStatus::Waiting,
+            ReauthProgress::Denied=>{
+                reauth.invalidate_for_seat_loss(lock);
+                InstalledWakeAuthStatus::Denied
+            },
+            ReauthProgress::Restoring=>InstalledWakeAuthStatus::RestoreRequired,
         }
-        progress
     }
 }
 

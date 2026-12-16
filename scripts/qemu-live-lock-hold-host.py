@@ -564,19 +564,23 @@ def run_ordinary_packaged_lock(args):
                                 raise RuntimeError("installed wake did not keep its distinct protected prompt")
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_LOCKED_FRAME=true", flush=True)
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_INPUT_FENCED=true", flush=True)
-                            # Recheck both outputs after the keyboard has been
-                            # enumerated and a non-credential key has been offered.
-                            # Exact pixels prove visual privacy, not key delivery.
                             press_key(args.qmp, "f8", edge_delay=0.25)
                             wait("S3_PROTECTED_KEY")
-                            time.sleep(0.35)
-                            if capture("woke-after-key") != [primary, secondary]:
-                                raise RuntimeError("protected wake pixels changed after key input")
-                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_KEY_PIXELS_FENCED=true",
-                                  flush=True)
-                            # This probe restores protected pixels only; it has
-                            # no admitted post-wake input or PAM endpoint yet.
-                            raise RuntimeError("protected wake notice verified; authentication not armed")
+                            wait("S3_AUTH_READY")
+                            ready, secondary = capture("woke-auth-ready")
+                            verify_graphical_primary(*ready)
+                            if any(secondary[1]):
+                                raise RuntimeError("installed wake Ready exposed secondary pixels")
+                            # Actual fixture account passwords are 24 hex digits.
+                            # No real credential is fetched or passed on this path.
+                            type_credential(args.qmp, b"wrong")
+                            wait("S3_AUTH_DENIED")
+                            denied, secondary = capture("woke-auth-denied")
+                            verify_graphical_primary(*denied, rejected=True)
+                            if any(secondary[1]) or denied == ready:
+                                raise RuntimeError("installed wake denial did not preserve protected outputs")
+                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_PAM_DENIAL_PROTECTED=true", flush=True)
+                            raise RuntimeError("wake password rejected; desktop restore not armed")
                     if time.monotonic() >= resume_deadline:
                         raise RuntimeError("no protected scanout returned after installed S3 wake")
                     time.sleep(0.35)

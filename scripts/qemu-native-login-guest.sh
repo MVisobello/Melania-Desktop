@@ -586,6 +586,10 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       done
       ordinary_live || die ordinary_s3_protected_session_exited
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_PROTECTED_KEY=true
+      ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_READY=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_AUTH_READY=true
+      ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_DENIED_PROTECTED=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_AUTH_DENIED=true
     fi
     authorization="$(timeout 25 head -c 1 <&"$phase")" || authorization=
     if [[ -f "$payload/packaged-preview-s3" || "$authorization" != C ]] || ! ordinary_live; then

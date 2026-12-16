@@ -1792,7 +1792,7 @@ type InstalledWakeRoute=(
     Vec<crate::native_output_topology::ActiveOutputTiming<drm::control::Mode>>,
     u32,
     std::sync::mpsc::SyncSender<crate::session_lock::InstalledWakeCoverage>,
-    std::sync::mpsc::Receiver<std::sync::mpsc::SyncSender<crate::session_lock::InstalledWakeCoverage>>,
+    std::sync::mpsc::Receiver<crate::session_lock::InstalledWakePromptCommand>,
 );
 
 /// Reacquire protected scanouts and show a non-interactive wake notice. The Unix connection is a lifetime guard;
@@ -2571,29 +2571,46 @@ fn run_active_multi_shm(
         if let Some(mut wake_protection)=wake_protection {
             let (_,_,primary,_,verify)=wake_route.as_ref()
                 .ok_or("installed wake coverage lost its verification channel")?;
-            let mut verified_after_input=false;
+            let mut wake_stage=0u8;
             stream.set_read_timeout(Some(Duration::from_millis(100)))?;
             let mut stop=[0u8;1];
             loop {
                 use std::io::Read;
                 guard()?;
                 wake_protection.verify_live(mode_lane.0,&mut flips)?;
-                if let Ok(reply)=verify.try_recv() {
-                    if verified_after_input {
-                        return Err("installed wake coverage was reviewed twice".into());
-                    }
+                if let Ok(command)=verify.try_recv() {
                     use crate::native_lock_prompt::{PromptLanguage,PromptState};
-                    let plan=|out|installed_prompt_plan(out,PromptLanguage::English,PromptState::WakeLocked);
+                    use crate::session_lock::InstalledWakePromptCommand::*;
+                    let (language,state)=match (&command,wake_stage) {
+                        (Review(_),0)=>(PromptLanguage::English,PromptState::WakeLocked),
+                        (Ready(it,_),1)=>(if *it {PromptLanguage::Italian} else {PromptLanguage::English},PromptState::Ready),
+                        (Rejected(it,_),2)=>(if *it {PromptLanguage::Italian} else {PromptLanguage::English},PromptState::Rejected),
+                        _=>return Err("installed wake prompt command out of order".into()),
+                    };
+                    let plan=|out|installed_prompt_plan(out,language,state);
                     let (frame,receipts,_)=paint_protected_prompt(
                         &mut flips,&mut renderer,current,wake_protection.fronts(),*primary,
                         &plan,&mut draw,&mut guard)?;
-                    wake_protection=crate::session_lock::InstalledWakeProtection::capture(
-                        mode_lane.0,frame,*primary,&receipts,&mut flips)?;
                     guard()?;
-                    reply.try_send(wake_protection.report(*primary))
-                        .map_err(|_|"installed wake session lost its final coverage receipt")?;
-                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_LOCKED_FRAME_REPAINTED=true");
-                    verified_after_input=true;
+                    if let Ready(_,reply)=command {
+                        let (proof,ready)=wake_protection.confirm_ready(frame,*primary,&receipts,&mut flips)?;
+                        wake_protection=proof;
+                        reply.try_send(ready).map_err(|_|"installed wake session lost Ready coverage")?;
+                    } else {
+                        wake_protection=crate::session_lock::InstalledWakeProtection::capture(
+                            mode_lane.0,frame,*primary,&receipts,&mut flips)?;
+                        match command {
+                            Review(reply)=>{
+                                reply.try_send(wake_protection.report(*primary))
+                                    .map_err(|_|"installed wake session lost its final coverage receipt")?;
+                                println!("MELANIA_NATIVE_INSTALLED_SLEEP_LOCKED_FRAME_REPAINTED=true");
+                            },
+                            Rejected(_,reply)=>reply.try_send(())
+                                .map_err(|_|"installed wake session lost denial coverage")?,
+                            Ready(..)=>unreachable!(),
+                        }
+                    }
+                    wake_stage+=1;
                 }
                 match stream.read(&mut stop) {
                     Ok(0)=>return Ok(()),
