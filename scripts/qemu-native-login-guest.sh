@@ -521,6 +521,48 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       [[ "$(loginctl show-session "$old_id" -p Active --value)" == yes ]] || die ordinary_lock_inactive_session
       [[ "$(cat /sys/class/tty/tty0/active)" == tty1 ]] || die ordinary_lock_wrong_vt
     }
+    # Diagnostic only: this child has no route to a compositor receipt.
+    # Run the installed verifier as the same UID/GID and with the process's
+    # no-new-privileges setting. Print only a bounded outcome, not the input.
+    ordinary_pam_control() {
+      local phase_name=$1 nnp result
+      local -a privilege=()
+      ordinary_live
+      nnp="$(awk '$1 == "NoNewPrivs:" {print $2}' "/proc/$pid/status")"
+      case "$nnp" in
+        0) ;;
+        1) privilege+=(--no-new-privs) ;;
+        *) die ordinary_s3_pam_control_privilege_unknown ;;
+      esac
+      result=not_accepted
+      if python3 - "$base/greeter/secret" "$uid" "$(id -g "$guest")" "${privilege[@]}" <<'PYAUTH'
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+try:
+    password = Path(sys.argv[1]).read_bytes()
+    if not re.fullmatch(rb"[0-9a-f]{24}\n", password):
+        raise ValueError()
+    verifier = "/usr/libexec/melania/pam-verifier"
+    result = subprocess.run(
+        ["/usr/bin/setpriv", "--reuid", sys.argv[2], "--regid", sys.argv[3],
+         "--init-groups", *sys.argv[4:], "--", verifier],
+        input=(24).to_bytes(2, "big") + password[:-1],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env={}, cwd="/", timeout=4, check=False,
+    )
+    sys.exit(0 if result.returncode == 0 else 1)
+except (ValueError, OSError, subprocess.SubprocessError):
+    sys.exit(1)
+PYAUTH
+      then
+        result=accepted
+      fi
+      ordinary_live
+      printf 'MELANIA_QEMU_ORDINARY_LOCK_S3_PAM_CONTROL_%s=%s\n' "$phase_name" "$result"
+    }
     ordinary_wait() {
       local f=$1 marker=$2 budget=${3:-25}
       local end=$((SECONDS+budget))
@@ -547,6 +589,7 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
          "$(cat "$payload/packaged-preview-s3")" == deep &&
          "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-s3$' "$payload/SHA256SUMS")" == 1 ]] ||
         die ordinary_s3_untrusted_payload
+      ordinary_pam_control BEFORE
       # The one-use virtio channel is closed before S3. Only
       # the non-secret control messages cross the legacy UART.
       credential_port=/dev/virtio-ports/org.melania.wake-credential
@@ -591,6 +634,7 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
         (( SECONDS < end )) && ordinary_live || die ordinary_s3_fresh_keyboard_not_observed
         sleep .1
       done
+      ordinary_pam_control AFTER
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_INPUT_FENCED=true
       # The compositor's own log is not streamed to the host. Relay only
       # this exact, credential-free receipt while the process is still live.
