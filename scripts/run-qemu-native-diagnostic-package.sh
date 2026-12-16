@@ -354,6 +354,7 @@ if [[ "$preview_outputs" == 2 ]]; then
   display_observer=$!
 fi
 lock_device=()
+phase_serial=()
 if [[ "$login_load" == graphical-lock ]]; then
   display=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
   lock_device=(-qmp "unix:$work/melania-qmp.sock,server=on,wait=off"
@@ -400,7 +401,14 @@ elif [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
     -chardev "socket,id=lockphase,path=$work/lock-phase.sock,server=on,wait=off"
     -device virtserialport,bus=lockbus.0,chardev=lockphase,name=org.melania.lock-hold)
   ordinary_observer=(--ordinary-packaged)
-  if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then ordinary_observer+=(--ordinary-s3); fi
+  if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then
+    # S3 can reset virtio-console and close the phase connection before
+    # the host can finish checking scanout. Use a separate legacy UART.
+    ordinary_observer+=(--ordinary-s3)
+    lock_device=(-qmp "unix:$work/melania-qmp.sock,server=on,wait=off"
+      -chardev "socket,id=lockphase,path=$work/lock-phase.sock,server=on,wait=off")
+    phase_serial=(-serial chardev:lockphase)
+  fi
   python3 "$root/scripts/qemu-live-lock-hold-host.py" --serial "$report/serial.log" \
     --qmp "$work/melania-qmp.sock" --phase "$work/lock-phase.sock" --report "$report" \
     --timeout 1170 "${ordinary_observer[@]}" > "$report/qmp-ordinary-lock.log" 2>&1 &
@@ -440,7 +448,7 @@ if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then
 fi
 "${watchdog[@]}" qemu-system-x86_64 \
   "${power_args[@]}" "${trace_args[@]}" "${firmware_args[@]}" -nodefaults -machine q35,accel=tcg -cpu "$vm_cpu" -smp 2 -m 3072 \
-  -display "$display_backend" "${display[@]}" "${lock_device[@]}" -serial "file:$report/serial.log" -monitor none -no-reboot \
+  -display "$display_backend" "${display[@]}" "${lock_device[@]}" -serial "file:$report/serial.log" "${phase_serial[@]}" -monitor none -no-reboot \
   -device qemu-xhci,id=melania-usb -device usb-kbd,bus=melania-usb.0 \
   -device usb-tablet,bus=melania-usb.0 -device virtio-scsi-pci,id=scsi \
   -drive if=none,file=overlay.qcow2,id=rootdisk,format=qcow2 -device scsi-hd,drive=rootdisk \

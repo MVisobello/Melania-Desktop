@@ -77,10 +77,27 @@ if [[ -f "$payload/packaged-preview-lock" && ! -L "$payload/packaged-preview-loc
       "$(cat "$payload/packaged-preview-lock")" == ordinary-lock &&
       "$(cat "$payload/login-workload")" == packaged-preview ]]; then
   ordinary_lock=yes
-  phase_port=/dev/virtio-ports/org.melania.lock-hold
-  modprobe virtio_console
-  for _ in $(seq 1 50); do [[ -c "$phase_port" ]] && break; sleep .1; done
-  [[ -c "$phase_port" ]] || die ordinary_lock_phase_device_missing
+  if [[ -f "$payload/packaged-preview-s3" ]]; then
+    [[ ! -L "$payload/packaged-preview-s3" &&
+       "$(cat "$payload/packaged-preview-s3")" == deep &&
+       "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-s3$' "$payload/SHA256SUMS")" == 1 ]] ||
+      die ordinary_s3_untrusted_payload
+    phase_port=/dev/ttyS1
+    [[ -c "$phase_port" && ! -L "$phase_port" &&
+       "$(stat -c '%u:%t:%T' "$phase_port")" == 0:4:41 ]] ||
+      die ordinary_s3_phase_uart_missing
+    ! systemctl is-active --quiet serial-getty@ttyS1.service ||
+      die ordinary_s3_phase_uart_in_use
+    chmod 0600 "$phase_port" || die ordinary_s3_phase_uart_permissions
+    stty -F "$phase_port" raw -echo clocal -hupcl min 1 time 0 115200 ||
+      die ordinary_s3_phase_uart_setup
+    printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_PHASE_UART=true
+  else
+    phase_port=/dev/virtio-ports/org.melania.lock-hold
+    modprobe virtio_console
+    for _ in $(seq 1 50); do [[ -c "$phase_port" ]] && break; sleep .1; done
+    [[ -c "$phase_port" ]] || die ordinary_lock_phase_device_missing
+  fi
 fi
 bytes=24
 [[ "$graphical" != yes && "$ordinary_lock" != yes ]] || bytes=12
