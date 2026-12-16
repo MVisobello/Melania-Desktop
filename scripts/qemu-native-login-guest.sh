@@ -148,6 +148,27 @@ publish_root_observation() {
   mv -T -- "$base/.root-observation" "$base/$2"
 }
 
+# Current logind can register the PAM user manager separately from the
+# interactive login. Ignore only the positively identified seatless manager
+# in the installed S3 test. Count unknown/failed lookups as candidates.
+interactive_login_candidates() {
+  local id props
+  while read -r id; do
+    if [[ -f "$payload/packaged-preview-s3" ]]; then
+      [[ "$id" =~ ^[A-Za-z0-9]{1,64}$ ]] || return 1
+      if props="$(loginctl show-session "$id" -p Class -p Service -p Seat -p VTNr --all)" &&
+         grep -Fxq 'Class=manager' <<< "$props" &&
+         grep -Fxq 'Service=systemd-user' <<< "$props" &&
+         grep -Fxq 'Seat=' <<< "$props" &&
+         grep -Fxq 'VTNr=0' <<< "$props"; then
+        printf 'MELANIA_QEMU_DM_USER_MANAGER_SEPARATE=%s\n' "$id" >&2
+        continue
+      fi
+    fi
+    printf '%s\n' "$id"
+  done < <(awk -v uid="$uid" '$2==uid {print $1}' "$registry")
+}
+
 if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$workload" == graphical-lock || "$ordinary_lock" == yes ]]; then
   # Pin the old ID from logind, not from a log controlled by the session UID.
   initial_deadline=$((SECONDS+60))
@@ -155,7 +176,9 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
     (( SECONDS < initial_deadline )) || die native_PAM_session_never_observed
     [[ ! -e "$base/greeter/abort" ]] || die fixture_greeter_aborted
     loginctl list-sessions --no-legend > "$registry" || die cannot_query_logind
-    mapfile -t matches < <(awk -v uid="$uid" '$2==uid {print $1}' "$registry")
+    candidates="$(interactive_login_candidates)" || die unexpected_logind_session_identifier
+    matches=()
+    if [[ -n "$candidates" ]]; then mapfile -t matches <<< "$candidates"; fi
     (( ${#matches[@]} <= 1 )) || die ambiguous_native_PAM_session
     if (( ${#matches[@]} == 1 )); then
       old_id="${matches[0]}"
