@@ -850,18 +850,47 @@ pub struct InstalledWakeCoverage {
     lease: PresentationToken,
     primary: u32,
     outputs: usize,
+    frame: NonZeroU64,
+    topology: NonZeroU64,
+}
+
+/// A scoped candidate for the next editor; no authentication is started.
+pub struct InstalledWakeEntryCandidate {
+    _scope: crate::native_wake_auth::prompt_entry::EntryScope,
 }
 
 impl InstalledWakeCoverage {
-    pub fn matches(self, lease:PresentationToken,primary:u32,outputs:usize)->bool{
+    pub fn matches(&self, lease:PresentationToken,primary:u32,outputs:usize)->bool{
         lease.normal_generation().is_none() && self.lease==lease &&
             self.primary==primary && self.outputs==outputs && outputs!=0
+    }
+
+    /// The upcoming editor is scoped to the next locked revision on the
+    /// new protected frame. This does not open input or start PAM.
+    pub fn pending_entry_scope(
+        self,lock:&SessionLock,normal:&NativePresentationGuard,
+        protected:&NativePresentationGuard,seat_active:bool,
+    )->Option<InstalledWakeEntryCandidate>{
+        if lock.phase()!=LockPhase::LockRequested || !normal.permanently_revoked() ||
+            !protected.accepts(self.lease,seat_active) {
+            return None;
+        }
+        let session=SessionReauthScope{
+            lock:NonZeroU64::new(lock.revision().checked_add(1)?)?,
+            seat:self.lease.owner_generation(),
+            lease:self.lease.protected_generation()?,
+            topology:self.topology,
+        };
+        Some(InstalledWakeEntryCandidate{_scope:crate::native_wake_auth::prompt_entry::EntryScope{
+            session,presented_frame:self.frame,
+        }})
     }
 }
 
 pub(crate) struct InstalledWakeProtection {
     lease: PresentationToken,
     topology: MultiOutputScanoutEpoch,
+    frame: NonZeroU64,
     fronts: Vec<(u32,u32,u32)>,
 }
 
@@ -869,7 +898,8 @@ impl InstalledWakeProtection {
     pub(crate) fn fronts(&self)->&[(u32,u32,u32)] {&self.fronts}
 
     pub(crate) fn report(&self,primary:u32)->InstalledWakeCoverage {
-        InstalledWakeCoverage{lease:self.lease,primary,outputs:self.fronts.len()}
+        InstalledWakeCoverage{lease:self.lease,primary,outputs:self.fronts.len(),
+            frame:self.frame,topology:self.topology.generation()}
     }
 
     pub(crate) fn capture<C:drm::control::Device>(
@@ -887,7 +917,7 @@ impl InstalledWakeProtection {
             return Err("installed wake protection did not prove its exact fresh frame set".into());
         }
         check_current_protected_fronts(receipts,&fronts).map_err(str::to_owned)?;
-        Ok(Self{lease,topology,fronts})
+        Ok(Self{lease,topology,frame,fronts})
     }
 
     pub(crate) fn verify_live<C:drm::control::Device>(

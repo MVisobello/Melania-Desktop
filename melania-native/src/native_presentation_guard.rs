@@ -32,6 +32,10 @@ impl PresentationToken {
     pub(crate) fn is_newer_than(self,previous:Self)->bool {
         self.owner==previous.owner && self.epoch>previous.epoch
     }
+    pub(crate) fn protected_generation(self)->Option<NonZeroU64> {
+        self.protected_only.then(||NonZeroU64::new(self.epoch)).flatten()
+    }
+
     pub(crate) fn normal_generation(self)->Option<NonZeroU64> {
         (!self.protected_only).then(||NonZeroU64::new(self.epoch)).flatten()
     }

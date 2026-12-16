@@ -11252,14 +11252,19 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         resume_input_context.clone(),&state,owner,||session.is_active(),|_keyboards|{
                         let (reply,coverage)=std::sync::mpsc::sync_channel(1);
                         review.try_send(reply).map_err(|_|"installed wake review request failed")?;
-                        let exact=coverage.recv_timeout(Duration::from_secs(2))?
-                            .matches(epoch,primary,outputs);
-                        if !exact || !session.is_active() || !state.lock_input.input_blocked() ||
+                        let coverage=coverage.recv_timeout(Duration::from_secs(2))?;
+                        if !coverage.matches(epoch,primary,outputs) ||
+                            !session.is_active() || !state.lock_input.input_blocked() ||
                             state.lifecycle.seat_active() ||
                             !state.native_presentation_guard.permanently_revoked() || state.gpu_watch.revoked() {
                             return Err("installed wake lost coverage after keyboard discovery".into());
                         }
                         owner.verify_identity()?;
+                        let _pending=coverage.pending_entry_scope(
+                            &state.lock_input,&state.native_presentation_guard,
+                            &protected,session.is_active())
+                            .ok_or("installed wake could not scope a fresh password editor")?;
+                        println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_ENTRY_SCOPE=true");
                         println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_INPUT_COVERAGE_RECHECKED=true");
                         println!("MELANIA_NATIVE_INSTALLED_SLEEP_NEW_PROTECTED_SCANOUTS={outputs}");
                         std::io::stdout().flush()?;
