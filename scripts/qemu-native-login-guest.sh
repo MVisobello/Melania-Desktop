@@ -547,15 +547,22 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
          "$(cat "$payload/packaged-preview-s3")" == deep &&
          "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-s3$' "$payload/SHA256SUMS")" == 1 ]] ||
         die ordinary_s3_untrusted_payload
-      # Transfer the disposable test credential before suspend. UART
-      # receive works after resume, but guest-to-host writes are not
-      # dependable across the emulated 16550 suspend cycle.
-      [[ "$(timeout 25 head -c 1 <&"$phase")" == C ]] && ordinary_live ||
+      # The one-use virtio channel is closed before S3. Only
+      # the non-secret control messages cross the legacy UART.
+      credential_port=/dev/virtio-ports/org.melania.wake-credential
+      modprobe virtio_console
+      for _ in $(seq 1 50); do [[ -c "$credential_port" ]] && break; sleep .1; done
+      [[ -c "$credential_port" && "$(stat -Lc '%u' "$credential_port")" == 0 ]] ||
+        die ordinary_s3_credential_port_missing
+      chmod 0600 "$credential_port" || die ordinary_s3_credential_port_permissions
+      exec {credential_fd}<>"$credential_port"
+      [[ "$(timeout 25 head -c 1 <&"$credential_fd")" == C ]] && ordinary_live ||
         die ordinary_s3_initial_credential_phase_invalid
       read -r credential < "$base/greeter/secret"
       [[ "$credential" =~ ^[0-9a-f]{24}$ ]] || die ordinary_lock_credential_invalid
-      printf '%s\n' "$credential" >&"$phase"
+      printf '%s\n' "$credential" >&"$credential_fd"
       unset credential
+      exec {credential_fd}>&-
       [[ "$(timeout 25 head -c 1 <&"$phase")" == S ]] && ordinary_live || die ordinary_s3_wrong_phase
       grep -qw deep /sys/power/mem_sleep && grep -qw mem /sys/power/state || die ordinary_s3_unsupported
       printf '%s\n' deep > /sys/power/mem_sleep || die ordinary_s3_mode_failed

@@ -404,9 +404,12 @@ elif [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
   if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then
     # S3 can reset virtio-console and close the phase connection before
     # the host can finish checking scanout. Use a separate legacy UART.
-    ordinary_observer+=(--ordinary-s3)
+    ordinary_observer+=(--ordinary-s3 --wake-credential-socket "$work/wake-credential.sock")
     lock_device=(-qmp "unix:$work/melania-qmp.sock,server=on,wait=off"
-      -chardev "socket,id=lockphase,path=$work/lock-phase.sock,server=on,wait=off")
+      -chardev "socket,id=lockphase,path=$work/lock-phase.sock,server=on,wait=off"
+      -device virtio-serial-pci,id=lockbus
+      -chardev "socket,id=wakecred,path=$work/wake-credential.sock,server=on,wait=off"
+      -device virtserialport,bus=lockbus.0,chardev=wakecred,name=org.melania.wake-credential)
     phase_serial=(-serial chardev:lockphase)
   fi
   python3 "$root/scripts/qemu-live-lock-hold-host.py" --serial "$report/serial.log" \

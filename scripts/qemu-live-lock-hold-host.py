@@ -519,8 +519,12 @@ def run_ordinary_packaged_lock(args):
         if args.ordinary_s3:
             # Fetch over the private phase socket before S3; retain it
             # only in this observer, and send keyboard input after Ready.
-            phase.sendall(b"C")
-            wake_secret = read_installed_guest_credential(phase)
+            private_parent(args.wake_credential_socket.parent)
+            with socket.socket(socket.AF_UNIX) as credential_channel:
+                credential_channel.settimeout(25)
+                connect_phase(credential_channel, args.wake_credential_socket, deadline)
+                credential_channel.sendall(b"C")
+                wake_secret = read_installed_guest_credential(credential_channel)
             phase.sendall(b"S")
             wait("S3_ENTER")
             sleep_deadline = min(deadline, time.monotonic() + 60)
@@ -668,7 +672,10 @@ def main():
     parser.add_argument("--installed-start-settings", action="store_true",
                         help="Verify actual installed Settings launched by Start search")
     parser.add_argument("--ordinary-s3", action="store_true")
+    parser.add_argument("--wake-credential-socket", type=Path)
     args = parser.parse_args()
+    if args.ordinary_s3 != (args.wake_credential_socket is not None):
+        parser.error("--wake-credential-socket is required only with --ordinary-s3")
     if args.ordinary_s3 and not args.ordinary_packaged:
         parser.error("--ordinary-s3 requires --ordinary-packaged")
     if args.ordinary_packaged:
