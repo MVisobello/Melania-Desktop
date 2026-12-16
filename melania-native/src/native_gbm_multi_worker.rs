@@ -676,7 +676,7 @@ struct LiveRefresh {
 enum LiveBoundary {
     Geometry(ModeChoice), RefreshBegin(ModeChoice), RefreshDecide,
     Protect(crate::session_lock::QemuLockReviewRequest),
-    InstalledProtect(crate::session_lock::InstalledRenderLock),
+    Installed(crate::session_lock::InstalledRendererRequest),
 }
 
 impl LiveRefresh {
@@ -1774,7 +1774,7 @@ pub(crate) fn run_installed_shm_with_lock(
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
     ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
     mode_lane:QemuLiveModeLane,
-    installed_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::InstalledRenderLock>>,
+    installed_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::InstalledRendererRequest>>,
     seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
@@ -1866,7 +1866,7 @@ fn run_active_multi_shm(
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     startup_clock:Option<Instant>,
     live_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::QemuLockReviewRequest>>,
-    installed_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::InstalledRenderLock>>,
+    installed_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::InstalledRendererRequest>>,
     wake_route:Option<InstalledWakeRoute>,
     profile:ActiveScanoutProfile,
     mut seat_guard:impl FnMut()->Result<(),String>,
@@ -2889,7 +2889,7 @@ fn run_active_multi_shm(
                 if let Some(lock)=installed_lock.as_ref() {
                     use std::sync::mpsc::TryRecvError;
                     match lock.try_recv() {
-                        Ok(request)=>return Ok(Some(LiveBoundary::InstalledProtect(request))),
+                        Ok(request)=>return Ok(Some(LiveBoundary::Installed(request))),
                         Err(TryRecvError::Empty)=>{},
                         Err(TryRecvError::Disconnected)=>return Err(io::Error::other("installed protection channel closed")),
                     }
@@ -2913,7 +2913,31 @@ fn run_active_multi_shm(
                     return Err("isolated renderer stopped before verified live lock hold".into()),
                 ReadEvent::Closed=>break,
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
-                ReadEvent::Control(LiveBoundary::InstalledProtect(request))=>{
+                ReadEvent::Control(LiveBoundary::Installed(
+                    crate::session_lock::InstalledRendererRequest::RetireAwake{lease,primary,snapshot}
+                ))=>{
+                    if profile!=ActiveScanoutProfile::InstalledSeat || lease!=mode_lane.0 ||
+                        lease.normal_generation().is_none() || scene.windows().is_empty() {
+                        return Err("awake sleep retirement has no confirmed installed desktop".into());
+                    }
+                    guard()?;
+                    let (epoch,fronts)=flips.checked_current_fronts()?;
+                    use crate::native_lock_prompt::{PromptLanguage,PromptState};
+                    let plan=|out|installed_prompt_plan(out,PromptLanguage::English,PromptState::Resuming);
+                    // The bridge already fenced input. Do not retain or
+                    // release any old GPU object as a wake-time credential.
+                    paint_protected_prompt(
+                        &mut flips,&mut renderer,epoch,&fronts,primary,&plan,&mut draw,&mut guard)?;
+                    guard()?;
+                    snapshot.try_send(
+                        crate::retained_gpu_layout::ConfirmedShmRecovery::from_confirmed_multihead_shm(&scene))
+                        .map_err(|_|"awake sleep snapshot was not received")?;
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_AWAKE_PROTECTED_RETIREMENT=true");
+                    break 'present;
+                },
+                ReadEvent::Control(LiveBoundary::Installed(
+                    crate::session_lock::InstalledRendererRequest::Lock(request)
+                ))=>{
                     if prior.is_none() && !protected_wake {
                         return Err("installed lock requires a presented desktop".into());
                     }

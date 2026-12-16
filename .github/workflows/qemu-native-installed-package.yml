@@ -315,6 +315,11 @@ jobs:
               ;;
             greetd-empty-shell-lock) shell_startup=AUTH_DISPOSABLE_QEMU ;;
           esac
+          preview_s3_awake=no
+          if [[ "$GITHUB_REF_NAME" == probe/packaging/native-greetd-packaged-preview-s3/d16a11e ]]; then
+            preview_s3_awake=YES_DISPOSABLE_QEMU
+          fi
+          MELANIA_QEMU_PACKAGED_PREVIEW_S3_AWAKE="$preview_s3_awake" \
           MELANIA_QEMU_PACKAGED_PREVIEW_S3="${preview_s3:-no}" \
           MELANIA_QEMU_PACKAGED_PREVIEW_FIRMWARE="$firmware" \
           MELANIA_QEMU_PACKAGED_PREVIEW_LOCK="${preview_lock:-no}" \

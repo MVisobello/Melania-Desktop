@@ -48,6 +48,11 @@ case "$ordinary_s3:$ordinary_lock" in
   no:*|YES_DISPOSABLE_QEMU:YES_DISPOSABLE_QEMU) ;;
   *) die 'Native S3 probe requires the exact locked two-head disposable preview' ;;
 esac
+ordinary_s3_awake="${MELANIA_QEMU_PACKAGED_PREVIEW_S3_AWAKE:-no}"
+case "$ordinary_s3_awake:$ordinary_s3" in
+  no:*|YES_DISPOSABLE_QEMU:YES_DISPOSABLE_QEMU) ;;
+  *) die 'Awake S3 probe requires the two-head disposable preview' ;;
+esac
 lock_support="${MELANIA_QEMU_INSTALLED_LOCK_SUPPORT:-}"
 if [[ -n "$lock_support" ]]; then
   [[ "$login_mode" == YES_DISPOSABLE_QEMU && ( "$login_load" == finite || "$login_load" == graphical-lock || "$ordinary_lock" == YES_DISPOSABLE_QEMU ) && -z "$previous" ]] ||
@@ -227,6 +232,11 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
         printf '%s\n' deep > payload/packaged-preview-s3
         chmod 0444 payload/packaged-preview-s3
         files+=(packaged-preview-s3)
+        if [[ "$ordinary_s3_awake" == YES_DISPOSABLE_QEMU ]]; then
+          printf '%s\n' before-lock > payload/packaged-preview-s3-awake
+          chmod 0444 payload/packaged-preview-s3-awake
+          files+=(packaged-preview-s3-awake)
+        fi
       fi
     fi
   elif [[ "$login_load" == graphical-lock ]]; then
@@ -405,6 +415,7 @@ elif [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
     # S3 can reset virtio-console and close the phase connection before
     # the host can finish checking scanout. Use a separate legacy UART.
     ordinary_observer+=(--ordinary-s3 --wake-credential-socket "$work/wake-credential.sock")
+    [[ "$ordinary_s3_awake" != YES_DISPOSABLE_QEMU ]] || ordinary_observer+=(--ordinary-s3-awake)
     lock_device=(-qmp "unix:$work/melania-qmp.sock,server=on,wait=off"
       -chardev "socket,id=lockphase,path=$work/lock-phase.sock,server=on,wait=off"
       -device virtio-serial-pci,id=lockbus

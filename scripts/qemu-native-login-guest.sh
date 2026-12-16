@@ -604,8 +604,22 @@ PYAUTH
     printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_APP_READY=true
     ordinary_wait "$base/user/client.log" MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F7=true
     printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_APP_FOCUSED=true
-    ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_PROMPT_PRESENTED=true
-    printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_PROMPT_READY=true
+    awake_s3=no
+    if [[ -e "$payload/packaged-preview-s3-awake" ]]; then
+      [[ -f "$payload/packaged-preview-s3" && -f "$payload/packaged-preview-s3-awake" &&
+         ! -L "$payload/packaged-preview-s3-awake" &&
+         "$(stat -c '%u:%a' "$payload/packaged-preview-s3-awake")" == 0:444 &&
+         "$(cat "$payload/packaged-preview-s3-awake")" == before-lock &&
+         "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-s3-awake$' "$payload/SHA256SUMS")" == 1 ]] ||
+        die ordinary_s3_awake_untrusted_payload
+      ! grep -Fxq MELANIA_NATIVE_INSTALLED_LOCK_PROMPT_PRESENTED=true "$log" ||
+        die ordinary_s3_awake_already_locked
+      awake_s3=yes
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_AWAKE_READY=true
+    else
+      ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_PROMPT_PRESENTED=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_PROMPT_READY=true
+    fi
     if [[ -e "$payload/packaged-preview-s3" ]]; then
       [[ -f "$payload/packaged-preview-s3" && ! -L "$payload/packaged-preview-s3" &&
          "$(stat -c '%u:%a' "$payload/packaged-preview-s3")" == 0:444 &&
@@ -649,6 +663,11 @@ PYAUTH
         ((SECONDS < resume_deadline)) || die ordinary_s3_kernel_did_not_return
         sleep .2
       done
+      if [[ "$awake_s3" == yes ]]; then
+        ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_SLEEP_AWAKE_INPUT_FENCED=true
+        ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_SLEEP_AWAKE_PROTECTED_RETIREMENT=true
+        printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_AWAKE_PROTECTED_RETIREMENT=true
+      fi
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_RETURNED=true
     fi
     if [[ -f "$payload/packaged-preview-s3" ]]; then

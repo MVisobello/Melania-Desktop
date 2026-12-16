@@ -11069,6 +11069,12 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         println!("MELANIA_NATIVE_CONTROL_SOCKET_READY={}",path.display());
         Some((listener,cleanup))
     } else {None};
+    type SleepSnapshot=std::sync::mpsc::Receiver<
+        melania_native::retained_gpu_layout::ConfirmedShmRecovery>;
+    enum InstalledSleepStep {
+        DrainAwake,
+        Retiring(Result<SleepSnapshot,&'static str>),
+    }
     let installed_sleep_prepare=std::rc::Rc::new(std::cell::RefCell::new(None));
     let mut installed_sleep_retired=false;
     let installed_resume_notice=std::rc::Rc::new(std::cell::Cell::new(false));
@@ -11095,27 +11101,35 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_ARMED=true");
                 },
                 Msg(SleepDispatch::Preparing(preparation))=>{
+                    let mut pending=pending.borrow_mut();
+                    if let Some((_,step,_))=pending.as_mut() {
+                        *step=InstalledSleepStep::Retiring(Err("installed sleep overlapped an unfinished retirement"));
+                        return;
+                    }
+                    let suspend_count=installed_kernel_suspend_count();
+                    if !state.lock_input.input_blocked() {
+                        *focus.borrow_mut()=state.focused.clone();
+                        let step=if begin_lock_input_isolation(state) && state.installed_lock.is_some() {
+                            println!("MELANIA_NATIVE_INSTALLED_SLEEP_AWAKE_INPUT_FENCED=true");
+                            InstalledSleepStep::DrainAwake
+                        } else {
+                            InstalledSleepStep::Retiring(Err("awake sleep could not isolate an installed session"))
+                        };
+                        *pending=Some((preparation,step,suspend_count));
+                        return;
+                    }
                     state.native_presentation_guard.revoke();
                     state.lifecycle.on_session(SessionEvent::PauseSession);
                     state.render_scheduler.set_seat_active(false);
                     state.continuous_redraw.set_seat_active(false);
                     state.continuous_pending=None;
-                    let protected=state.lock_input.input_blocked();
                     *focus.borrow_mut()=state.installed_lock_focus.clone();
-                    let retire=if protected {
-                        state.installed_lock.as_mut().ok_or("protected renderer is missing")
-                            .and_then(|controller| controller.retire_protected_for_sleep())
-                            .map(Some)
-                    } else {Ok(None)};
+                    let retire=state.installed_lock.as_mut().ok_or("protected renderer is missing")
+                        .and_then(|controller|controller.retire_protected_for_sleep());
                     revoke_wayland_input_for_lost_seat(state);
                     sleep_input_context.suspend();
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_OLD_EPOCH_REVOKED=true");
-                    let mut pending=pending.borrow_mut();
-                    if let Some((_,result,_))=pending.as_mut() {
-                        *result=Err("installed sleep overlapped an unfinished retirement");
-                    } else {
-                        *pending=Some((preparation,retire,installed_kernel_suspend_count()));
-                    }
+                    *pending=Some((preparation,InstalledSleepStep::Retiring(retire),suspend_count));
                 },
                 Msg(SleepDispatch::Resumed(_))=>{
                     // Authority alone is not display readiness. Only a
@@ -11339,24 +11353,50 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         }
         {
             let mut pending=installed_sleep_prepare.borrow_mut();
-            if let Some((preparation,result,_))=pending.as_ref() {
-                result.as_ref().map_err(|error|*error)?;
+            if let Some((preparation,step,_))=pending.as_mut() {
                 if Instant::now()>=preparation.deadline() {
                     return Err("installed graphics retirement exceeded its sleep budget".into());
                 }
+                if matches!(step,InstalledSleepStep::DrainAwake) {
+                    // Input/ordinary submissions are already locked. Let
+                    // only the last admitted frame return its real KMS ACK.
+                    // poll never submits another frame while locked.
+                    state.poll_continuous_kms()?;
+                    if state.continuous_inflight.is_some() {continue;}
+                    let primary=state.installed_lock_primary.ok_or("awake sleep lacks an admitted primary")?;
+                    let snapshot=state.installed_lock.as_mut().ok_or("awake sleep lost its installed renderer")?
+                        .retire_awake_for_sleep(&state.lock_input,&state.native_presentation_guard,
+                            state.lifecycle.seat_active(),primary)?;
+                    state.native_presentation_guard.revoke();
+                    state.lifecycle.on_session(SessionEvent::PauseSession);
+                    state.render_scheduler.set_seat_active(false);
+                    state.continuous_redraw.set_seat_active(false);
+                    state.continuous_pending=None;
+                    revoke_wayland_input_for_lost_seat(&mut state);
+                    resume_input_context.suspend();
+                    *step=InstalledSleepStep::Retiring(Ok(snapshot));
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_OLD_EPOCH_REVOKED=true");
+                }
+                if let InstalledSleepStep::Retiring(result)=step {
+                    result.as_ref().map_err(|error|*error)?;
+                }
                 revoke_client_dmabuf_gpu(&mut state);
-                state.continuous_worker.take();
                 state.continuous_inflight.take();
                 state.continuous_presentation_token.take();
                 let worker=integrated_thread.as_ref().ok_or("installed sleep lost its renderer")?;
+                // Keep the control transport alive until the renderer has
+                // consumed its private retirement command at a frame boundary.
                 if !worker.is_finished() {continue;}
-                let (preparation,snapshot,suspend_count)=pending.take().ok_or("installed sleep lost its inhibitor")?;
+                state.continuous_worker.take();
+                let (preparation,step,suspend_count)=pending.take().ok_or("installed sleep lost its inhibitor")?;
+                let InstalledSleepStep::Retiring(snapshot)=step else {
+                    return Err("installed sleep renderer retired before snapshot request".into());
+                };
                 integrated_thread.take().ok_or("installed sleep lost its renderer")?.join()
                     .map_err(|_|"installed renderer panicked before sleep")?
                     .map_err(|error|format!("installed renderer rollback failed: {error}"))?;
-                installed_sleep_scene=snapshot.map_err(|error|error)?
-                    .map(|receive|receive.try_recv()).transpose()
-                    .map_err(|_|"retired installed renderer did not yield a confirmed scene")?;
+                installed_sleep_scene=Some(snapshot?.try_recv()
+                    .map_err(|_|"retired installed renderer did not yield a confirmed scene")?);
                 installed_sleep_roles=installed_sleep_scene.as_ref()
                     .map(|snapshot|installed_sleep_live_shm_roles(&state,snapshot)).transpose()?;
                 if let Some(roles)=installed_sleep_roles.as_ref() {

@@ -543,7 +543,16 @@ impl InstalledProtectionRequest {
 /// Opaque in-process renderer endpoint. No client can create or submit
 /// protected commands through the desktop or Wayland protocol.
 #[doc(hidden)]
-pub struct InstalledRendererLockEndpoint(pub(crate) std::sync::mpsc::Receiver<InstalledRenderLock>);
+pub struct InstalledRendererLockEndpoint(pub(crate) std::sync::mpsc::Receiver<InstalledRendererRequest>);
+
+pub(crate) enum InstalledRendererRequest {
+    Lock(InstalledRenderLock),
+    RetireAwake {
+        lease: PresentationToken,
+        primary: u32,
+        snapshot: std::sync::mpsc::SyncSender<crate::retained_gpu_layout::ConfirmedShmRecovery>,
+    },
+}
 
 type InstalledCommands=std::sync::mpsc::SyncSender<InstalledProtectedCommand>;
 
@@ -563,7 +572,7 @@ enum InstalledBridgePhase {
 /// from the renderer. The caller must enforce SessionLock on all input.
 #[doc(hidden)]
 pub struct InstalledSessionLockController {
-    sender: std::sync::mpsc::SyncSender<InstalledRenderLock>,
+    sender: std::sync::mpsc::SyncSender<InstalledRendererRequest>,
     phase: InstalledBridgePhase,
     device: String,
     layout: String,
@@ -622,8 +631,9 @@ impl InstalledSessionLockController {
                     let (commands,commands_rx)=std::sync::mpsc::sync_channel(1);
                     use crate::native_lock_prompt::PromptLanguage;
                     let language=if self.layout=="it" {PromptLanguage::Italian} else {PromptLanguage::English};
-                    self.sender.try_send(InstalledRenderLock{protection,primary:self.primary,
-                        language,prompt,commands:commands_rx})
+                    self.sender.try_send(InstalledRendererRequest::Lock(InstalledRenderLock{
+                        protection,primary:self.primary,language,prompt,commands:commands_rx,
+                    }))
                         .map_err(|_|"installed renderer is unavailable")?;
                     Covering(review,prompt_rx,commands,false,false)
                 } else {Draining(pending)}
@@ -672,6 +682,26 @@ impl InstalledSessionLockController {
             },
         };
         Ok(unlocked)
+    }
+
+    /// Accept an ordinary session's sleep transition only after ordinary
+    /// input is isolated and the bridge drains the current frame. The
+    /// private worker still checks the exact lease and live scanouts.
+    pub fn retire_awake_for_sleep(
+        &mut self,lock:&SessionLock,presentation:&NativePresentationGuard,seat_active:bool,primary:u32,
+    )->Result<std::sync::mpsc::Receiver<crate::retained_gpu_layout::ConfirmedShmRecovery>,&'static str>{
+        if !matches!(self.phase,InstalledBridgePhase::Idle) ||
+            lock.phase()!=LockPhase::LockRequested || primary==0 {
+            return Err("awake sleep retirement requires a fresh protected request");
+        }
+        let lease=presentation.ticket(seat_active)
+            .filter(|lease|lease.normal_generation().is_some())
+            .ok_or("awake sleep retirement lacks a normal lease")?;
+        let (snapshot,receive)=std::sync::mpsc::sync_channel(1);
+        self.sender.try_send(InstalledRendererRequest::RetireAwake{lease,primary,snapshot})
+            .map_err(|_|"installed renderer did not accept awake sleep retirement")?;
+        self.phase=InstalledBridgePhase::Failed;
+        Ok(receive)
     }
 
     /// Consume the protected editor without granting a restore. Only the

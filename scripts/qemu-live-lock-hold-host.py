@@ -507,15 +507,22 @@ def run_ordinary_packaged_lock(args):
         press_key(args.qmp, "f7", edge_delay=0.25)
         print("MELANIA_QEMU_ORDINARY_LOCK_HOST_F7_SENT=true", flush=True)
         wait("APP_FOCUSED")
-        for key, down in (("meta_l", True), ("l", True), ("l", False), ("meta_l", False)):
-            key_edge(args.qmp, key, down)
-            time.sleep(0.08)
-        wait("PROMPT_READY")
-        primary, secondary = capture("prompt")
-        initial_prompt = primary
-        verify_graphical_primary(*primary)
-        if any(secondary[1]):
-            raise RuntimeError("ordinary lock exposed secondary monitor pixels")
+        initial_prompt = None
+        if args.ordinary_s3_awake:
+            wait("S3_AWAKE_READY")
+            still_open = capture("awake-before-suspend")
+            if ordinary_app_point(still_open) != point or still_open[1] != before[1]:
+                raise RuntimeError("awake suspend did not begin with the original desktop")
+        else:
+            for key, down in (("meta_l", True), ("l", True), ("l", False), ("meta_l", False)):
+                key_edge(args.qmp, key, down)
+                time.sleep(0.08)
+            wait("PROMPT_READY")
+            primary, secondary = capture("prompt")
+            initial_prompt = primary
+            verify_graphical_primary(*primary)
+            if any(secondary[1]):
+                raise RuntimeError("ordinary lock exposed secondary monitor pixels")
         if args.ordinary_s3:
             # Fetch over the private phase socket before S3; retain it
             # only in this observer, and send keyboard input after Ready.
@@ -534,6 +541,8 @@ def run_ordinary_packaged_lock(args):
                 time.sleep(0.25)
             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_SUSPENDED=true", flush=True)
             qmp_command(args.qmp, "system_wakeup", {})
+            if args.ordinary_s3_awake:
+                wait("S3_AWAKE_PROTECTED_RETIREMENT")
             wait("S3_RETURNED")
             # A virtio output can briefly have no scanout when the kernel
             # returns from deep sleep. Only the exact QEMU inactive images
@@ -692,10 +701,13 @@ def main():
     parser.add_argument("--installed-start-settings", action="store_true",
                         help="Verify actual installed Settings launched by Start search")
     parser.add_argument("--ordinary-s3", action="store_true")
+    parser.add_argument("--ordinary-s3-awake", action="store_true")
     parser.add_argument("--wake-credential-socket", type=Path)
     args = parser.parse_args()
     if args.ordinary_s3 != (args.wake_credential_socket is not None):
         parser.error("--wake-credential-socket is required only with --ordinary-s3")
+    if args.ordinary_s3_awake and not args.ordinary_s3:
+        parser.error("--ordinary-s3-awake requires --ordinary-s3")
     if args.ordinary_s3 and not args.ordinary_packaged:
         parser.error("--ordinary-s3 requires --ordinary-packaged")
     if args.ordinary_packaged:
