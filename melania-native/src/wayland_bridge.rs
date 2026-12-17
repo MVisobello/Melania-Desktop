@@ -8959,11 +8959,27 @@ impl LiveMultiModeBridge {
     }
 }
 
-/// Pin the actual installed Wayland resources in confirmed render order.
+#[derive(PartialEq)]
+struct InstalledSleepRole {
+    slot: u64,
+    surface: WlSurface,
+    x11: Option<InstalledSleepX11>,
+}
+
+#[derive(PartialEq)]
+struct InstalledSleepX11 {
+    window: X11Surface,
+    xwm: XwmId,
+    xid: u32,
+}
+
+/// Pin the actual installed resources in confirmed render order. XWayland
+/// roles remain identity witnesses only: this check cannot reopen input or
+/// authorize a frame submission under a retired presentation epoch.
 /// No client commit or recycled numeric slot may substitute a saved role.
 fn installed_sleep_live_shm_roles(
     state:&BridgeState,snapshot:&melania_native::retained_gpu_layout::ConfirmedShmRecovery,
-)->Result<Vec<(u64,WlSurface)>,&'static str>{
+)->Result<Vec<InstalledSleepRole>,&'static str>{
     use melania_native::retained_gpu_layout::NativeSceneBand;
     let windows=snapshot.scene().windows();
     if windows.is_empty() || !snapshot.unbacked().is_empty() ||
@@ -8977,7 +8993,13 @@ fn installed_sleep_live_shm_roles(
         let surface=state.known_window_surfaces.get(saved.id)
             .filter(|surface|surface.is_alive())
             .ok_or("installed sleep lost an original Wayland resource")?;
+        let xdg=state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface);
+        let x11=state.native_x11_roles.iter().find(|(role,_)|role==surface).map(|(_,window)|window);
+        let mut pinned_x11=None;
         if let Some(index)=state.retained_shell_index(surface) {
+            if x11.is_some() || xdg {
+                return Err("installed sleep shell has multiple role families");
+            }
             let role=state.retained_panel_probe[index].as_ref()
                 .ok_or("installed sleep lost the retained shell binding")?;
             if !saved.visible || !role.mapped || role.destroyed || role.slot!=saved.id ||
@@ -8987,13 +9009,31 @@ fn installed_sleep_live_shm_roles(
                 !role.binding.still_current(&state.presented_output_membership,live) {
                 return Err("installed sleep shell surface no longer matches its confirmed layer");
             }
-        } else if saved.band()!=NativeSceneBand::Toplevel || saved.layer_output().is_some() ||
-            !state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) ||
-            state.direct_gpu_layout.geometry(saved.id)!=Some(saved.rect) ||
-            state.direct_gpu_layout.is_visible(saved.id)!=Some(saved.visible) {
-            return Err("installed sleep app no longer matches its confirmed SHM placement");
+        } else {
+            if saved.band()!=NativeSceneBand::Toplevel || saved.layer_output().is_some() ||
+                state.direct_gpu_layout.geometry(saved.id)!=Some(saved.rect) ||
+                state.direct_gpu_layout.is_visible(saved.id)!=Some(saved.visible) {
+                return Err("installed sleep app no longer matches its confirmed SHM placement");
+            }
+            if let Some(window)=x11 {
+                let xwm=state.native_xwm.as_ref().map(|wm|wm.id())
+                    .ok_or("installed sleep lost the original X11 window manager")?;
+                if !state.installed_renderer_transport || !saved.visible || xdg ||
+                    !state.direct_gpu_slots.contains(&saved.id) ||
+                    !window.alive() || !window.is_mapped() || window.is_override_redirect() ||
+                    window.xwm_id()!=Some(xwm) || window.wl_surface().as_ref()!=Some(surface) ||
+                    !surface.client().is_some_and(|client|
+                        client.get_data::<smithay::xwayland::XWaylandClientData>().is_some()) {
+                    return Err("installed sleep lost the mapped X11 resource");
+                }
+                pinned_x11=Some(InstalledSleepX11{
+                    window:window.clone(),xwm,xid:window.window_id(),
+                });
+            } else if !xdg {
+                return Err("installed sleep app has no original XDG or X11 role");
+            }
         }
-        Ok((saved.id,surface.clone()))
+        Ok(InstalledSleepRole{slot:saved.id,surface:surface.clone(),x11:pinned_x11})
     }).collect()
 }
 
@@ -9102,7 +9142,7 @@ fn probe_installed_protected_wake_keyboard(
     review:&InstalledWakeReview,
     mut pump:impl FnMut(&mut BridgeState)->Result<(),Box<dyn Error>>,
     snapshot:&melania_native::retained_gpu_layout::ConfirmedShmRecovery,
-    original_roles:&[(u64,WlSurface)],
+    original_roles:&[InstalledSleepRole],
     publish_locked:impl FnOnce(usize,&BridgeState)->Result<
         melania_native::session_lock::InstalledWakeEntryCandidate,Box<dyn Error>>,
 )->Result<Option<InstalledWakePromotion>,Box<dyn Error>>{
@@ -11541,8 +11581,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         state.render_scheduler.set_seat_active(true);
                         state.continuous_redraw.set_seat_active(true);
                         if let Some(role)=installed_sleep_focus.borrow_mut().take().filter(|role|
-                            roles.iter().any(|(slot,surface)|surface==role &&
-                                state.direct_gpu_layout.is_visible(*slot)==Some(true))) {
+                            roles.iter().any(|saved|&saved.surface==role &&
+                                state.direct_gpu_layout.is_visible(saved.slot)==Some(true))) {
                             if let Some(target)=state.native_keyboard_target(Some(role.clone())) {
                                 let keyboard=state.seat.get_keyboard().expect("keyboard");
                                 keyboard.set_focus(&mut state,Some(target),SERIAL_COUNTER.next_serial());
