@@ -98,7 +98,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$GITHUB_REF_NAME" = probe/packaging/native-greetd-packaged-preview-s3/05a43a4
+          test "$GITHUB_REF_NAME" = probe/packaging/native-greetd-packaged-preview-s3/05a43a5
           git show HEAD:melania-native/src/wayland_bridge.rs >/dev/null
           python3 -m unittest discover -s tests -p test_native_installed_qemu_runtime.py -v
           python3 -m unittest discover -s tests -p test_native_display_manager.py -v
@@ -138,7 +138,7 @@ jobs:
         if: startsWith(steps.variant.outputs.name, 'greetd-packaged-preview') || steps.variant.outputs.name == 'greetd-panel-lock' || steps.variant.outputs.name == 'greetd-shell-startup' || steps.variant.outputs.name == 'greetd-desktop-startup' || steps.variant.outputs.name == 'greetd-desktop-pointer' || steps.variant.outputs.name == 'greetd-start-pointer' || steps.variant.outputs.name == 'greetd-start-settings' || steps.variant.outputs.name == 'greetd-start-search' || steps.variant.outputs.name == 'greetd-start-lock' || steps.variant.outputs.name == 'greetd-desktop-lock' || steps.variant.outputs.name == 'greetd-empty-shell-lock'
         run: |
           set -euo pipefail
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev libx11-dev wayland-protocols meson ninja-build
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev wayland-protocols meson ninja-build
           layer="$RUNNER_TEMP/melania-gtk4-layer-shell"
           git clone --depth 1 --branch v1.1.1 https://github.com/wmww/gtk4-layer-shell.git "$layer"
           test "$(git -C "$layer" rev-parse HEAD)" = 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
@@ -174,8 +174,6 @@ jobs:
             printf '%s\n' 'Package: melania-packaged-preview-fixture' 'Version: 0.1~vm2' \
               'Architecture: amd64' 'Maintainer: Melania Desktop' \
               'Description: Private QEMU validation shell, not a session registration' > "$pkg/DEBIAN/control"
-            cc -std=c17 -O2 -Wall -Wextra -Werror scripts/qemu-native-x11-paint-probe.c -lX11 -o "$root/target/debug/melania-x11-paint-probe"
-            chmod 0755 "$root/target/debug/melania-x11-paint-probe"
             dpkg-deb --root-owner-group --build "$pkg" reports/native-diagnostic-deb/melania-packaged-preview-fixture.deb
           fi
       - name: Build the exact optional lock support package
@@ -196,10 +194,28 @@ jobs:
             sudo mmdebstrap --mode=root --variant=minbase --architectures=amd64 \
               --aptopt='Acquire::Retries "3"' \
               --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
-              --include=build-essential,dpkg-dev,libpam0g-dev \
+              --include=build-essential,dpkg-dev,libpam0g-dev,libx11-dev \
               bookworm "$sysroot" https://deb.debian.org/debian
             sudo install -d "$sysroot/src/scripts" "$sysroot/src/melania-native/auth" "$sysroot/out"
-            sudo install -m 0644 scripts/package-native-lock-support-deb.sh "$sysroot/src/scripts/"
+            sudo install -m 0644 scripts/package-native-lock-support-deb.sh \
+              scripts/qemu-native-x11-paint-probe.c "$sysroot/src/scripts/"
+            # Use the same signed, baseline Debian build root for the small
+            # Xlib witness: the noble+ runner CRT may demand CPU extensions
+            # absent from the QEMU guest even when the source has none.
+            sudo chroot "$sysroot" /usr/bin/cc -std=c17 -march=x86-64 -mtune=generic \
+              -O2 -Wall -Wextra -Werror /src/scripts/qemu-native-x11-paint-probe.c \
+              -lX11 -o /out/melania-x11-paint-probe
+            proof="$(readelf -W -n "$sysroot/out/melania-x11-paint-probe")"
+            grep -q 'x86-64-baseline' <<< "$proof"
+            if grep -Eq 'x86-64-v[234]' <<< "$proof"; then exit 78; fi
+            fixture="$(mktemp -d "$RUNNER_TEMP/melania-x11-fixture.XXXXXXXX")"
+            trap 'sudo rm -rf -- "$sysroot"; rm -rf -- "$fixture"' EXIT
+            dpkg-deb --raw-extract "$out/melania-packaged-preview-fixture.deb" "$fixture/root"
+            install -m 0755 "$sysroot/out/melania-x11-paint-probe" \
+              "$fixture/root/usr/lib/melania-desktop-preview/target/debug/melania-x11-paint-probe"
+            dpkg-deb --root-owner-group --build "$fixture/root" "$fixture/rebuilt.deb"
+            mv -T -- "$fixture/rebuilt.deb" "$out/melania-packaged-preview-fixture.deb"
+            printf '%s\n' 'MELANIA_INSTALLED_XWAYLAND_QEMU_PAINT_X86_64_BASELINE=true'
             sudo install -m 0644 melania-native/auth/{pam-verifier.c,melania-native-lock.pam} \
               "$sysroot/src/melania-native/auth/"
             sudo chroot "$sysroot" /usr/bin/env MELANIA_QEMU_PAM_CONTROL_DIAGNOSTICS=YES_DISPOSABLE_QEMU \
