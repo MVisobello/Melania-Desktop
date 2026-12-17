@@ -98,7 +98,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$GITHUB_REF_NAME" = probe/packaging/native-greetd-packaged-preview-s3-awake/09a43a2
+          test "$GITHUB_REF_NAME" = probe/packaging/native-greetd-packaged-preview-s3-awake/09a43a3
           git show HEAD:melania-native/src/wayland_bridge.rs >/dev/null
           python3 -m unittest discover -s tests -p test_native_installed_qemu_runtime.py -v
           python3 -m unittest discover -s tests -p test_native_display_manager.py -v
@@ -111,12 +111,8 @@ jobs:
           smithay_root="$(mktemp -d "$RUNNER_TEMP/smithay-verified.XXXXXXXX")"
           crate="$smithay_root/smithay.crate"
           curl -fsSL --retry 3 https://static.crates.io/crates/smithay/smithay-0.7.0.crate -o "$crate"
-          printf '%s  %s\n' 740cea6927892bc182d5bf70c8f79806c8bc9f68f2fb96e55a30be171b63af98 "$crate" | sha256sum -c
-          tar -xf "$crate" -C "$smithay_root" --no-same-owner --no-same-permissions
-          smithay="$smithay_root/smithay-0.7.0"
-          test -f "$smithay/LICENSE.txt" || test -f "$smithay/LICENSE"
-          git -C "$smithay" apply --check "$PWD/scripts/patches/smithay-0.7.0-local-auth.patch"
-          git -C "$smithay" apply "$PWD/scripts/patches/smithay-0.7.0-local-auth.patch"
+          smithay="$smithay_root/adapter"
+          python3 scripts/stage-native-xwayland-smithay.py --archive "$crate" --output "$smithay"
           printf '%s\n' 'MELANIA_XWAYLAND_REGISTRY_ADAPTER_STAGED=true'
           test "$(git hash-object melania-native/src/native_x11_authority.rs)" = 6a92b17c7319b37234c6375dcdbd8c6765846122
           test "$(git hash-object melania-native/src/wayland_bridge.rs)" = e0fd88aafb313a17cc542c1f8be96b32d4ff25e2
