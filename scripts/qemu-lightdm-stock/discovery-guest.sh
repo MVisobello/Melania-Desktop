@@ -67,7 +67,7 @@ grep -E 'Greeter connected version=' "$receipt"
 grep -E 'Loaded session /usr/share/wayland-sessions/melania-(native|labwc)-vm[.]desktop' "$greeter_log"
 printf '%s\n' 'MELANIA_STOCK_DISCOVERY_READY=true'
 # Leave the packaged graphical greeter visible for the host observer.
-sleep 14
+sleep 30
 [[ "$(loginctl list-sessions --no-legend | grep -c melania-vm-user || true)" == 0 ]]
 printf '%s\n' 'MELANIA_STOCK_DISCOVERY_NO_USER_AUTH=true'
 sync

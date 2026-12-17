@@ -1,0 +1,75 @@
+name: Stock LightDM greeter discovery in disposable QEMU
+on:
+  push:
+    branches: ['probe/packaging/lightdm-stock/21a43c1']
+permissions:
+  contents: read
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 23
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install host tools
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -qq update
+          sudo apt-get -o Acquire::Retries=3 -yq install qemu-system-x86 qemu-utils cloud-image-utils
+      - name: Load verified Noble image
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$RUNNER_TEMP"
+          source=https://cloud-images.ubuntu.com/noble/current
+          image=noble-server-cloudimg-amd64.img
+          curl --retry 3 -fsSLo "$image" "$source/$image"
+          curl --retry 3 -fsSLo SHA256SUMS "$source/SHA256SUMS"
+          grep -E "^[a-f0-9]{64} [ *]${image//./[.]}$" SHA256SUMS > image.sha256
+          sha256sum -c image.sha256
+      - name: Boot and inspect an unmodified packaged greeter
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          fixture="$GITHUB_WORKSPACE/scripts/qemu-lightdm-stock"
+          report="$GITHUB_WORKSPACE/reports/lightdm-discovery"
+          mkdir -p "$report"
+          printf '%s\n' "$GITHUB_SHA" > "$report/checkout-sha.txt"
+          cd "$RUNNER_TEMP"
+          cp image.sha256 "$report/"
+          qemu-img create -f qcow2 -F qcow2 -b "$PWD/noble-server-cloudimg-amd64.img" guest.qcow2 12G
+          python3 - "$fixture" <<'PY'
+          import base64,json,sys
+          from pathlib import Path
+          f=Path(sys.argv[1])
+          data=[]
+          for source,dest,mode in [('discovery-guest.sh','/opt/melania-fixture/guest.sh','0755'),
+                                   ('melania-native-vm.desktop','/opt/melania-fixture/melania-native-vm.desktop','0644'),
+                                   ('melania-labwc-vm.desktop','/opt/melania-fixture/melania-labwc-vm.desktop','0644')]:
+              data.append(dict(path=dest,permissions=mode,owner='root:root',encoding='b64',content=base64.b64encode((f/source).read_bytes()).decode()))
+          Path('user-data').write_text('#cloud-config\n'+json.dumps(dict(ssh_pwauth=False,write_files=data,runcmd=[
+            ['touch','/run/melania-stock-discovery'],
+            ['bash','/opt/melania-fixture/guest.sh'],
+          ]))+'\n')
+          Path('meta-data').write_text('instance-id: melania-lightdm-discovery\nlocal-hostname: melania-lightdm-discovery\n')
+          PY
+          cloud-localds seed.iso user-data meta-data
+          accel=(-accel tcg,thread=multi)
+          [[ ! -r /dev/kvm || ! -w /dev/kvm ]] || accel=(-accel kvm)
+          timeout -k 8s 800s qemu-system-x86_64 "${accel[@]}" -m 2800 -smp 2 \
+            -display none -device qemu-xhci -device usb-tablet -device virtio-vga -vga none -no-reboot \
+            -drive if=virtio,format=qcow2,file=guest.qcow2 -drive if=virtio,format=raw,file=seed.iso,readonly=on \
+            -nic user,model=virtio-net-pci -serial "file:$report/serial.log" -qmp "unix:$RUNNER_TEMP/mel-stock.qmp,server=on,wait=off" \
+            >"$report/qemu.log" 2>&1 &
+          qemu_pid=$!
+          trap 'kill "$qemu_pid" 2>/dev/null || true' EXIT
+          python3 "$fixture/discovery-host.py" "$RUNNER_TEMP/mel-stock.qmp" "$report/serial.log" "$report/greeter.ppm" | tee "$report/host.log"
+          wait "$qemu_pid"
+          tr -d '\r' < "$report/serial.log" > "$report/serial.normalized.log"
+          grep -Fxq 'MELANIA_STOCK_DISCOVERY_READY=true' "$report/serial.normalized.log"
+          grep -Fxq 'MELANIA_STOCK_DISCOVERY_NO_USER_AUTH=true' "$report/serial.normalized.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stock-lightdm-discovery
+          path: reports/lightdm-discovery/
