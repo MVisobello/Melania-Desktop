@@ -88,13 +88,12 @@ if [[ -f "$payload/login-opt-in" ]]; then
   if [[ -f "$payload/lightdm-stock-witness" ]]; then
     [[ "$(grep -Ec '^[a-f0-9]{64}  lightdm-stock-witness$' "$payload/SHA256SUMS")" == 1 &&
        "$(cat "$payload/lightdm-stock-witness")" == installed-lightdm-manual ]] || fail unexpected_stock_lightdm_marker
-    bootstrap+=(lightdm slick-greeter xserver-xorg-core xserver-xorg-input-libinput xauth accountsservice dbus-x11 fonts-dejavu-core gir1.2-gtk-3.0 librsvg2-common)
+    bootstrap+=(lightdm slick-greeter xserver-xorg-core xserver-xorg-input-libinput xauth accountsservice dbus-x11 fonts-dejavu-core gir1.2-gtk-3.0 librsvg2-common labwc wayland-utils libpam-systemd)
     # Runtime mask only for provisioning; unmask before observing normal greeter.
     systemctl mask --runtime lightdm.service
   else
-    bootstrap+=(greetd)
+    bootstrap+=(greetd labwc wayland-utils libpam-systemd)
   fi
-  bootstrap+=(labwc wayland-utils libpam-systemd)
   if [[ -f "$payload/login-workload" && "$(cat "$payload/login-workload")" == packaged-preview ]]; then
     for component in login-packaged-preview-session.sh packaged-preview-shell.deb; do
       [[ -f "$payload/$component" && ! -L "$payload/$component" &&
