@@ -34,6 +34,29 @@ replace_once('(state.native_xwayland_shell.is_some() && !qemu_x11_sleep_identity
              '(!installed_renderer && state.native_xwayland_shell.is_some() && !qemu_x11_sleep_identity)')
 replace_once('wire_trace,false,Stdio::null(),Stdio::inherit(),|_|{})?;',
              'wire_trace,["-nolisten","tcp"],false,Stdio::null(),Stdio::inherit(),|_|{})?;')
+# The normal renderer must acknowledge an X11-owned buffer only after the
+# verified KMS receipt; do not allow it to inflate the Wayland app count.
+replace_once('''                if self.installed_renderer_transport {
+                    println!("MELANIA_NATIVE_INSTALLED_SHM_KMS_ACK_TICKET={} {} {}",
+                        planned.ticket.epoch,planned.ticket.sequence,planned.generation);
+                }''','''                if self.installed_renderer_transport {
+                    let x11=self.native_x11_roles.iter().any(|(surface,_)|surface==&completed.key);
+                    let live_x11=self.native_x11_roles.iter().any(|(surface,window)|
+                        surface.is_alive() && window.alive() && window.is_mapped() &&
+                        !window.is_override_redirect() && self.native_x11_admitted(surface) &&
+                        self.known_window_surfaces.id_of(surface).is_some());
+                    if x11 && is_live && live_x11 {
+                        println!("MELANIA_INSTALLED_XWAYLAND_QEMU_WINDOW_KMS_TICKET={} {} {}",
+                            planned.ticket.epoch,planned.ticket.sequence,planned.generation);
+                    } else if !x11 {
+                        println!("MELANIA_NATIVE_INSTALLED_SHM_KMS_ACK_TICKET={} {} {}",
+                            planned.ticket.epoch,planned.ticket.sequence,planned.generation);
+                        if is_live && live_x11 {
+                            println!("MELANIA_INSTALLED_XWAYLAND_QEMU_COEXISTING_WAYLAND_TICKET={} {} {}",
+                                planned.ticket.epoch,planned.ticket.sequence,planned.generation);
+                        }
+                    }
+                }''')
 support = '''
 pub(super) fn start(display:&super::DisplayHandle,
     loop_handle:calloop::LoopHandle<'static,super::BridgeState>,
@@ -64,10 +87,18 @@ pub(super) fn start(display:&super::DisplayHandle,
                 child.args(["--kill-after=1s","4s","/usr/bin/xdpyinfo"])
                     .env_clear().env("LC_ALL","C").stdin(Stdio::null())
                     .stdout(Stdio::null()).stderr(Stdio::null());
-                if credential.configure_child(display_number,&mut child).is_ok() {
+                let mut window=Command::new("/usr/bin/timeout");
+                window.args(["--kill-after=1s","55s","/usr/bin/xmessage","-name","melania-installed-x11",
+                    "-geometry","320x192+120+130","-bg","#264c80","-fg","#ffffff",
+                    "-buttons","Close:0","Melania native X11"])
+                    .env_clear().env("LC_ALL","C").stdin(Stdio::null())
+                    .stdout(Stdio::null()).stderr(Stdio::null());
+                if credential.configure_child(display_number,&mut child).is_ok() &&
+                    credential.configure_child(display_number,&mut window).is_ok() {
                     let _=std::thread::Builder::new().name("melania-qemu-x11-auth-client".into()).spawn(move || {
                         if child.status().is_ok_and(|status|status.success()) {
                             println!("MELANIA_INSTALLED_XWAYLAND_QEMU_AUTH_CLIENT_PASS=true");
+                            let _=window.status();
                         }
                     });
                 }

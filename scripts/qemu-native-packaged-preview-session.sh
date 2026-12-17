@@ -93,6 +93,12 @@ if [[ "$expected_outputs" == 2 ]]; then
   # Only the client gets the test opt-in; the compositor stays unchanged.
   [[ -f "$payload/client" && "$(stat -c %a "$payload/client")" == 555 ]] ||
     fail packaged_native_client_wrong_payload
+  deadline=$((SECONDS+15))
+  until grep -Eq '^MELANIA_INSTALLED_XWAYLAND_QEMU_WINDOW_KMS_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$' "$work/render.log"; do
+    (( SECONDS < deadline )) || fail packaged_x11_window_missing_scanout
+    kill -0 "$child" || fail packaged_x11_window_compositor_exited
+    sleep .1
+  done
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_START=true' >> "$work/render.log"
   client_fixture=()
   client_budget=30s
@@ -158,10 +164,17 @@ awk -v heads="$expected_outputs" '
   /^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true / {desktop=NR; desktops++}
   /^MELANIA_QEMU_DM_PACKAGED_APP_START=true$/ {app=NR; starts++}
   /^MELANIA_NATIVE_INSTALLED_SHM_SCANOUT_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
-    if (app && !appdone) {
-      split($1, v, "=")
-      scanouts[v[2],$2,$3]=1
-    }
+    split($1,v,"=")
+    scanouts[v[2],$2,$3]=1
+  }
+  /^MELANIA_INSTALLED_XWAYLAND_QEMU_WINDOW_KMS_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
+    split($1,v,"=")
+    if (!scanouts[v[2],$2,$3]) invalid++
+    if (!app) xwindow=NR
+  }
+  /^MELANIA_INSTALLED_XWAYLAND_QEMU_COEXISTING_WAYLAND_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
+    split($1,v,"=")
+    if (app && !appdone && seen[v[2],$2,$3]==1) coexist++
   }
   /^MELANIA_NATIVE_INSTALLED_SHM_KMS_ACK_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
     if (app && !appdone) {
@@ -178,7 +191,7 @@ awk -v heads="$expected_outputs" '
   END {exit !(boots==1 && modes==heads && !duplicates && panels==1 && desktops==1 &&
               boot && boot<panel && panel<desktop && desktop<restore && restore<released &&
               (heads==1 || (starts==1 && finishes==1 && desktop<app && app<appdone &&
-               appdone<restore && appframes==12 && !invalid)))}
+               appdone<restore && xwindow && xwindow<app && coexist>=1 && appframes==12 && !invalid)))}
 ' "$work/render.log" || fail packaged_preview_missing_ordered_KMS_and_restore
 printf 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_OUTPUTS=%s\n' "$expected_outputs"
 printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_SESSION_PASS=true'
