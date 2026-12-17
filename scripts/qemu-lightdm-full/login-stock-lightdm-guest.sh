@@ -2,7 +2,7 @@
 # Called only by the verified installed-package guest after archive identity checks.
 set -Eeuo pipefail
 umask 077
-export PATH=/usr/bin:/bin
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 payload=/mnt/melania-native-package
 base=/run/melania-native-login
 guest=melania-vm-user
@@ -10,7 +10,7 @@ work="$base/user"
 entry=/usr/libexec/melania-vm-acceptance/lightdm-session
 config=/etc/lightdm/lightdm.conf.d/99-melania-fixture.conf
 session=/usr/share/wayland-sessions
-die() { printf 'MELANIA_QEMU_LIGHTDM_STOCK_FAIL=%s\n' "$*"; exit 1; }
+die() { printf 'MELANIA_QEMU_LIGHTDM_STOCK_FAIL=%s\n' "$*" >&2; exit 1; }
 trusted() { [[ ! -L "$1" && "$(stat -c '%u:%a:%F' "$1")" == "0:$2:regular file" ]]; }
 [[ "$EUID" == 0 && "${MELANIA_QEMU_INSTALLED_NATIVE_LOGIN:-}" == YES_DISPOSABLE_QEMU &&
    "$(systemd-detect-virt)" =~ ^(kvm|qemu)$ ]] || exit 78
