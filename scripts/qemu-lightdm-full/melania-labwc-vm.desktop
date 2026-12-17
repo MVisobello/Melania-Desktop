@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Melania Labwc (VM fallback)
+Comment=Disposable fallback validation
+Exec=/usr/libexec/melania-vm-acceptance/lightdm-session labwc
+TryExec=/usr/libexec/melania-vm-acceptance/lightdm-session
+DesktopNames=Labwc
+X-LightDM-Session-Type=wayland

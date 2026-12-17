@@ -85,7 +85,16 @@ old_version='' old_commit='' old_hash=''
 bootstrap=(seatd libwayland-client0 libegl-mesa0 libgl1-mesa-dri)
 if [[ -f "$payload/login-opt-in" ]]; then
   [[ "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU ]] || fail invalid_display_manager_opt_in
-  bootstrap+=(greetd labwc wayland-utils libpam-systemd)
+  if [[ -f "$payload/lightdm-stock-witness" ]]; then
+    [[ "$(grep -Ec '^[a-f0-9]{64}  lightdm-stock-witness$' "$payload/SHA256SUMS")" == 1 &&
+       "$(cat "$payload/lightdm-stock-witness")" == installed-lightdm-manual ]] || fail unexpected_stock_lightdm_marker
+    bootstrap+=(lightdm slick-greeter xserver-xorg-core xserver-xorg-input-libinput xauth accountsservice dbus-x11 fonts-dejavu-core gir1.2-gtk-3.0 librsvg2-common)
+    # Runtime mask only for provisioning; unmask before observing normal greeter.
+    systemctl mask --runtime lightdm.service
+  else
+    bootstrap+=(greetd)
+  fi
+  bootstrap+=(labwc wayland-utils libpam-systemd)
   if [[ -f "$payload/login-workload" && "$(cat "$payload/login-workload")" == packaged-preview ]]; then
     for component in login-packaged-preview-session.sh packaged-preview-shell.deb; do
       [[ -f "$payload/$component" && ! -L "$payload/$component" &&
@@ -143,6 +152,10 @@ if [[ -e "$payload/panel-opt-in" || -e "$payload/melania-panel" ||
 fi
 s3_stage signed_dependencies
 apt_install_from_fresh_lists -y "${bootstrap[@]}" || fail signed_apt_bootstrap_failed
+if [[ -f "$payload/lightdm-stock-witness" ]]; then
+  systemctl unmask --runtime lightdm.service
+  ! systemctl is-active --quiet lightdm || fail prestarted_lightdm
+fi
 s3_stage dependencies_installed
 snapshot > "$work/sessions.before"
 if [[ -e "$previous" || -e "$payload/previous-version" || -e "$payload/previous-commit" ]]; then

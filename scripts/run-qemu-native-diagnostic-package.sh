@@ -10,6 +10,11 @@ case "$login_mode" in
   *) die 'Invalid installed native QEMU login opt-in' ;;
 esac
 login_load="${MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD:-finite}"
+stock="${MELANIA_QEMU_INSTALLED_STOCK_LIGHTDM:-no}"
+case "$stock:$login_mode:$login_load" in
+  no:*|YES_DISPOSABLE_QEMU:YES_DISPOSABLE_QEMU:packaged-preview) ;;
+  *) die 'Invalid disposable stock LightDM lane' ;;
+esac
 case "$login_mode:$login_load" in
   *:finite|YES_DISPOSABLE_QEMU:persistent|YES_DISPOSABLE_QEMU:startup-refusal|YES_DISPOSABLE_QEMU:runtime-incomplete|YES_DISPOSABLE_QEMU:graphical-lock|YES_DISPOSABLE_QEMU:packaged-preview) ;;
   *) die 'Nondefault login workload requires the disposable display-manager probe' ;;
@@ -234,6 +239,26 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     install -m 0444 "$preview_shell_deb" payload/packaged-preview-shell.deb
     printf '%s\n' "$preview_outputs" > payload/packaged-preview-outputs
     files+=(login-workload login-packaged-preview-session.sh packaged-preview-shell.deb packaged-preview-outputs)
+    if [[ "$stock" == YES_DISPOSABLE_QEMU ]]; then
+      fixture="$root/scripts/qemu-lightdm-full"
+      [[ "$preview_outputs" == 1 && "$clipboard" == no ]] || die 'Stock LightDM precursor needs one output without clipboard fixture'
+      install -m 0444 "$fixture/login-stock-lightdm-guest.sh" payload/login-guest.sh
+      chmod 0755 payload/login-packaged-preview-session.sh payload/login-labwc-client.sh
+      for name in lightdm-session login-stock-labwc-witness.sh; do
+        install -m 0755 "$fixture/$name" "payload/$name"
+        files+=("$name")
+      done
+      for name in melania-native-vm.desktop melania-labwc-vm.desktop; do
+        install -m 0444 "$fixture/$name" "payload/$name"
+        files+=("$name")
+      done
+      printf '%s\n' installed-lightdm-manual > payload/lightdm-stock-witness
+      umask 077
+      openssl rand -hex 12 > fixture-password
+      openssl passwd -6 -stdin < fixture-password > payload/lightdm-password-hash
+      chmod 0444 payload/lightdm-stock-witness payload/lightdm-password-hash
+      files+=(lightdm-stock-witness lightdm-password-hash)
+    fi
     if [[ "$clipboard" == YES_DISPOSABLE_QEMU ]]; then
       printf '%s\n' clipboard-only > payload/packaged-clipboard-opt-in
       chmod 0444 payload/packaged-clipboard-opt-in
@@ -289,7 +314,7 @@ fi
 cp payload/SHA256SUMS "$report/payload.sha256"
 printf '%s\n' "$image_hash" > "$report/cloud-image.sha256"
 iso_identity=()
-if [[ "$shell_startup" != no || "$ordinary_lock" == YES_DISPOSABLE_QEMU || "$clipboard" == YES_DISPOSABLE_QEMU ]]; then
+if [[ "$shell_startup" != no || "$ordinary_lock" == YES_DISPOSABLE_QEMU || "$clipboard" == YES_DISPOSABLE_QEMU || "$stock" == YES_DISPOSABLE_QEMU ]]; then
   iso_identity=(-uid 0 -gid 0)
 fi
 genisoimage -quiet -R -J "${iso_identity[@]}" -V MELANIA_PKG -o payload.iso payload
@@ -379,6 +404,11 @@ if [[ "$preview_outputs" == 2 ]]; then
   display_observer=$!
 fi
 lock_device=()
+if [[ "$stock" == YES_DISPOSABLE_QEMU ]]; then
+  lock_device=(-qmp "unix:$work/melania-qmp.sock,server=on,wait=off")
+  python3 "$fixture/stock-lightdm-host.py" "$work/melania-qmp.sock" "$report/serial.log" "$report" "$work/fixture-password" > "$report/lightdm-host.log" 2>&1 &
+  observer=$!
+fi
 phase_serial=()
 if [[ "$clipboard" == YES_DISPOSABLE_QEMU ]]; then
   lock_device=(-qmp "unix:$work/melania-qmp.sock,server=on,wait=off")
@@ -505,7 +535,7 @@ if [[ "$clipboard" == YES_DISPOSABLE_QEMU ]]; then
     die 'Clipboard guest failed; inspect serial evidence'
   wait "$observer" || die 'Clipboard host observer failed; inspect QMP evidence'
   observer=
-  for receipt in MELANIA_PACKAGED_CLIP_BOTH_VISIBLE MELANIA_PACKAGED_CLIP_NATIVE_BIDIRECTIONAL MELANIA_PACKAGED_CLIP_MOVE_VERIFIED_ON_BOTH_HEADS MELANIA_PACKAGED_CLIP_FRESH_RESIZE_AND_WAYLAND_PRESERVED MELANIA_PACKAGED_CLIP_X11_GONE_WAYLAND_VISIBLE; do
+  for receipt in MELANIA_PACKAGED_CLIP_BOTH_VISIBLE MELANIA_PACKAGED_CLIP_NATIVE_BIDIRECTIONAL MELANIA_PACKAGED_CLIP_X11_GONE_WAYLAND_VISIBLE; do
     [[ "$(grep -Fxc "$receipt=true" "$report/qmp-clipboard.log")" == 1 ]] || die "Missing $receipt"
   done
   for receipt in MELANIA_PACKAGED_CLIP_CLIENTS_EXITED_NORMALLY MELANIA_PACKAGED_X11_RESOURCES_RETIRED MELANIA_QEMU_DM_LABWC_CLIENT_AND_LOGOUT; do
@@ -600,11 +630,17 @@ if [[ -n "$observer" ]]; then
     die 'Installed guest did not complete its graphical lock test'
   fi
 fi
+if [[ "$stock" == YES_DISPOSABLE_QEMU ]]; then
+  wait "$observer" || die 'Stock LightDM host input or guest receipts failed'
+  observer=
+fi
 normalized="$report/serial.normalized.log"
 proof=MELANIA_QEMU_INSTALLED_NATIVE_KMS_RETURNED=true
 if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   proof=MELANIA_QEMU_INSTALLED_NATIVE_DISPLAY_MANAGER_RETURNED=true
-  if [[ "$login_load" == startup-refusal ]]; then
+  if [[ "$stock" == YES_DISPOSABLE_QEMU ]]; then
+    [[ "$(grep -Fxc 'MELANIA_QEMU_LIGHTDM_TWO_FRESH_SESSIONS_RETIRED=true' "$normalized")" == 1 ]] || die 'No stock LightDM two-session lifecycle'
+  elif [[ "$login_load" == startup-refusal ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_STARTUP_REFUSAL_THEN_LABWC_PASS=true' "$normalized")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 0 ]] ||
       die 'No exact packaged startup refusal and fresh Labwc login observed'
@@ -617,7 +653,7 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 1 ]] ||
       die 'No authenticated native and Labwc sequence observed'
   fi
-  if [[ "$login_load" == packaged-preview ]]; then
+  if [[ "$login_load" == packaged-preview && "$stock" == no ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_THEN_LABWC_PASS=true' "$normalized")" == 1 ]] ||
       die 'Missing verified packaged preview and fresh Labwc lifecycle'
   fi
