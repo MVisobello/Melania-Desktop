@@ -177,12 +177,15 @@ kill -TERM "$xclient"
 wait "$xclient" || :
 xclient=
 if [[ -e "$payload/packaged-clipboard-opt-in" ]]; then
-  [[ "$continuity" == no && "$expected_outputs" == 2 &&
-     "$(stat -c '%u:%a:%F' "$payload/packaged-clipboard-opt-in")" == '0:444:regular file' &&
-     "$(cat "$payload/packaged-clipboard-opt-in")" == clipboard-only &&
-     "$(grep -Ec '^[a-f0-9]{64}  packaged-clipboard-opt-in$' "$payload/SHA256SUMS")" == 1 &&
-     "$(stat -c '%u:%a:%F' "$shell_root/qemu-packaged-clipboard-guest.sh")" == '0:755:regular file' ]] ||
-    fail untrusted_clipboard_fixture
+  [[ "$continuity" == no && "$expected_outputs" == 2 ]] ||
+    fail clipboard_fixture_wrong_session
+  [[ "$(stat -c '%u:%a:%F' "$payload/packaged-clipboard-opt-in")" == '0:444:regular file' ]] ||
+    fail clipboard_fixture_marker_not_root_owned_regular_444
+  [[ "$(cat "$payload/packaged-clipboard-opt-in")" == clipboard-only &&
+     "$(grep -Ec '^[a-f0-9]{64}  packaged-clipboard-opt-in$' "$payload/SHA256SUMS")" == 1 ]] ||
+    fail clipboard_fixture_marker_not_in_verified_payload
+  [[ "$(stat -c '%u:%a:%F' "$shell_root/qemu-packaged-clipboard-guest.sh")" == '0:755:regular file' ]] ||
+    fail clipboard_fixture_runner_not_root_owned_regular_755
   MELANIA_QEMU_PACKAGED_CLIPBOARD=YES_DISPOSABLE_QEMU \
     "$shell_root/qemu-packaged-clipboard-guest.sh" "$shell_root/melania-clipboard-witness" \
     "$socket" "$authority" "$work" "$child" >> "$work/render.log" 2>&1 ||

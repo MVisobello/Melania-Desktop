@@ -289,7 +289,7 @@ fi
 cp payload/SHA256SUMS "$report/payload.sha256"
 printf '%s\n' "$image_hash" > "$report/cloud-image.sha256"
 iso_identity=()
-if [[ "$shell_startup" != no || "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
+if [[ "$shell_startup" != no || "$ordinary_lock" == YES_DISPOSABLE_QEMU || "$clipboard" == YES_DISPOSABLE_QEMU ]]; then
   iso_identity=(-uid 0 -gid 0)
 fi
 genisoimage -quiet -R -J "${iso_identity[@]}" -V MELANIA_PKG -o payload.iso payload
