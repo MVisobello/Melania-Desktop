@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Melania Native (VM acceptance)
+Comment=Disposable installed compositor validation
+Exec=/usr/libexec/melania-vm-acceptance/lightdm-session native
+TryExec=/usr/libexec/melania-vm-acceptance/lightdm-session
+DesktopNames=Melania
+X-LightDM-Session-Type=wayland
