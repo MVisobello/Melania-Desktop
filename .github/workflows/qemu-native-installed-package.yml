@@ -98,7 +98,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$GITHUB_REF_NAME" = probe/packaging/native-greetd-packaged-preview-s3-awake/09a43a1
+          test "$GITHUB_REF_NAME" = probe/packaging/native-greetd-packaged-preview-s3-awake/09a43a2
           git show HEAD:melania-native/src/wayland_bridge.rs >/dev/null
           python3 -m unittest discover -s tests -p test_native_installed_qemu_runtime.py -v
           python3 -m unittest discover -s tests -p test_native_display_manager.py -v
@@ -108,16 +108,16 @@ jobs:
           if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview* ]]; then
             native_features=(--features installed-session-preview)
           fi
-          smithay="$(mktemp -d "$RUNNER_TEMP/smithay-backport.XXXXXXXX")"
-          sha=a166cf4c94b5aedc332a65aa1dd753e8148829c3
-          git -C "$smithay" init --quiet
-          git -C "$smithay" fetch --quiet --depth=1 https://github.com/Smithay/smithay.git "$sha"
-          git -C "$smithay" checkout --quiet --detach FETCH_HEAD
-          test "$(git -C "$smithay" rev-parse HEAD)" = "$sha"
-          curl -fsSL https://github.com/Smithay/smithay/commit/b6e1120da13c54f0bdd63ead78ddca3dc71db703.patch -o "$smithay/extra.patch"
-          printf '%s  %s\n' 9c5899b8f77d46564dda981ee0d326155f2c6ba9f1643940201c293de16fa11f "$smithay/extra.patch" | sha256sum -c
-          git -C "$smithay" apply --include=src/xwayland/xserver.rs "$smithay/extra.patch"
-          test "$(git -C "$smithay" diff --name-only)" = src/xwayland/xserver.rs
+          smithay_root="$(mktemp -d "$RUNNER_TEMP/smithay-verified.XXXXXXXX")"
+          crate="$smithay_root/smithay.crate"
+          curl -fsSL --retry 3 https://static.crates.io/crates/smithay/smithay-0.7.0.crate -o "$crate"
+          printf '%s  %s\n' 740cea6927892bc182d5bf70c8f79806c8bc9f68f2fb96e55a30be171b63af98 "$crate" | sha256sum -c
+          tar -xf "$crate" -C "$smithay_root" --no-same-owner --no-same-permissions
+          smithay="$smithay_root/smithay-0.7.0"
+          test -f "$smithay/LICENSE.txt" || test -f "$smithay/LICENSE"
+          git -C "$smithay" apply --check "$PWD/scripts/patches/smithay-0.7.0-local-auth.patch"
+          git -C "$smithay" apply "$PWD/scripts/patches/smithay-0.7.0-local-auth.patch"
+          printf '%s\n' 'MELANIA_XWAYLAND_REGISTRY_ADAPTER_STAGED=true'
           test "$(git hash-object melania-native/src/native_x11_authority.rs)" = 6a92b17c7319b37234c6375dcdbd8c6765846122
           test "$(git hash-object melania-native/src/wayland_bridge.rs)" = e0fd88aafb313a17cc542c1f8be96b32d4ff25e2
           python3 scripts/stage-installed-xwayland-probe.py . "$smithay"

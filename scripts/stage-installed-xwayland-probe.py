@@ -32,8 +32,6 @@ replace_once('    if std::env::var("MELANIA_NATIVE_XWAYLAND").as_deref()==Ok("YE
     if std::env::var("MELANIA_NATIVE_XWAYLAND").as_deref()==Ok("YES_QEMU_VM") {''')
 replace_once('(state.native_xwayland_shell.is_some() && !qemu_x11_sleep_identity)',
              '(!installed_renderer && state.native_xwayland_shell.is_some() && !qemu_x11_sleep_identity)')
-replace_once('wire_trace,false,Stdio::null(),Stdio::inherit(),|_|{})?;',
-             'wire_trace,["-nolisten","tcp"],false,Stdio::null(),Stdio::inherit(),|_|{})?;')
 # The normal renderer must acknowledge an X11-owned buffer only after the
 # verified KMS receipt; do not allow it to inflate the Wayland app count.
 replace_once('''                if self.installed_renderer_transport {
@@ -136,8 +134,10 @@ pub(super) fn start(display:&super::DisplayHandle,
     use std::process::Stdio;
     let runtime=PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(refuse)?);
     let credential=std::sync::Arc::new(LocalXAuthority::prepare(&runtime,317)?);
-    let (server,client)=XWayland::spawn(display,Some(317u32),std::iter::empty::<(&str,&str)>(),
-        credential.local_server_args(),false,Stdio::null(),Stdio::inherit(),|_|{})?;
+    let args=credential.local_server_args();
+    let (server,client)=XWayland::spawn_local_authenticated(display,317,
+        std::iter::empty::<(&str,&str)>(),Stdio::null(),Stdio::inherit(),|_|{},
+        std::path::Path::new("/usr/bin/Xwayland"),std::path::Path::new(args[3]))?;
     let wm_handle=loop_handle.clone();
     loop_handle.insert_source(server,move |event,_,state|{
         if let XWaylandEvent::Ready{x11_socket,display_number}=event {
