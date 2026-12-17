@@ -160,6 +160,16 @@ replace_once('''    state.native_x11_clipboard_offer=None;
         eprintln!("MELANIA_INSTALLED_XWAYLAND_S3_PHASE=clipboard_revocation_finished");
     }
     set_data_device_focus(&state.display_handle,&state.seat,None);''')
+replace_once('''            Some(source)
+        };
+        match self.direct_gpu_clients.stage(surface.clone(),buffer.clone()) {''','''            if self.installed_renderer_transport && source.dimensions()==(320,192) &&
+                [(60usize,60usize),(160,96),(260,130)].into_iter().all(|(x,y)|
+                    source.bytes().get(4*(y*320+x)..4*(y*320+x)+3)==Some(&[101,155,22][..])) {
+                println!("MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_PAINT_PIXELS_MATCH=true");
+            }
+            Some(source)
+        };
+        match self.direct_gpu_clients.stage(surface.clone(),buffer.clone()) {''')
 support = '''
 pub(super) fn start(display:&super::DisplayHandle,
     loop_handle:calloop::LoopHandle<'static,super::BridgeState>,
@@ -190,7 +200,8 @@ pub(super) fn start(display:&super::DisplayHandle,
                 // may not claim one until both protected shell receipts finish.
                 use calloop::timer::{Timer,TimeoutAction};
                 let opened=std::time::Instant::now();
-                let redraw_credential=std::sync::Arc::clone(&credential);
+                let (trigger,paint)=std::sync::mpsc::sync_channel::<()>(1);
+                let mut paint=Some(paint);
                 let credential=std::sync::Arc::clone(&credential);
                 if wm_handle.insert_source(Timer::from_duration(std::time::Duration::from_millis(25)),
                     move |_,_,state|{
@@ -208,19 +219,34 @@ pub(super) fn start(display:&super::DisplayHandle,
                             .env_clear().env("LC_ALL","C").stdin(Stdio::null())
                             .stdout(Stdio::null()).stderr(Stdio::null());
                         let mut window=Command::new("/usr/bin/timeout");
-                        window.args(["--kill-after=1s","150s","/usr/bin/xmessage","-name","melania-installed-x11",
-                            "-geometry","320x192+120+130","-bg","#264c80","-fg","#ffffff",
-                            "-buttons","Close:0","Melania native X11"])
-                            .env_clear().env("LC_ALL","C").stdin(Stdio::null())
-                            .stdout(Stdio::null()).stderr(Stdio::null());
+                        let witness="/usr/lib/melania-desktop-preview/target/debug/melania-x11-paint-probe";
+                        if !std::fs::symlink_metadata(witness).is_ok_and(|m|
+                            m.is_file() && m.uid()==0 && m.mode() & 0o777==0o755) {
+                            eprintln!("MELANIA_INSTALLED_XWAYLAND_QEMU_PAINT_WITNESS_REJECTED=true");
+                            return TimeoutAction::Drop;
+                        }
+                        window.args(["--kill-after=1s","150s",witness])
+                            .env_clear().env("LC_ALL","C").stdin(Stdio::piped())
+                            .stdout(Stdio::inherit()).stderr(Stdio::inherit());
                         if credential.configure_child(display_number,&mut child).is_ok() &&
                             credential.configure_child(display_number,&mut window).is_ok() {
-                            let _=std::thread::Builder::new().name("melania-qemu-x11-auth-client".into()).spawn(move || {
-                                if child.status().is_ok_and(|status|status.success()) {
-                                    println!("MELANIA_INSTALLED_XWAYLAND_QEMU_AUTH_CLIENT_PASS=true");
-                                    let _=window.status();
-                                }
-                            });
+                            if let Some(paint)=paint.take() {
+                                let _=std::thread::Builder::new().name("melania-qemu-x11-paint-client".into()).spawn(move || {
+                                    use std::io::Write;
+                                    if child.status().is_ok_and(|status|status.success()) {
+                                        println!("MELANIA_INSTALLED_XWAYLAND_QEMU_AUTH_CLIENT_PASS=true");
+                                        if let Ok(mut app)=window.spawn() {
+                                            if let Some(mut input)=app.stdin.take() {
+                                                if paint.recv_timeout(std::time::Duration::from_secs(125)).is_ok() {
+                                                    let _=input.write_all(b"R");
+                                                }
+                                                let _=app.wait();
+                                                drop(input);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
                         }
                         TimeoutAction::Drop
                     }).is_err() {
@@ -240,17 +266,9 @@ pub(super) fn start(display:&super::DisplayHandle,
                         if !normal {
                             return TimeoutAction::ToDuration(std::time::Duration::from_millis(100));
                         }
-                        let mut redraw=Command::new("/usr/bin/timeout");
-                        redraw.args(["--kill-after=1s","4s","/usr/bin/xrefresh","-none"])
-                            .env_clear().env("LC_ALL","C").stdin(Stdio::null())
-                            .stdout(Stdio::null()).stderr(Stdio::null());
-                        if redraw_credential.configure_child(display_number,&mut redraw).is_ok() {
-                            println!("MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_REDRAW_REQUESTED=true");
-                            let _=std::thread::Builder::new().name("melania-qemu-x11-redraw".into()).spawn(move || {
-                                if redraw.status().is_ok_and(|status|status.success()) {
-                                    println!("MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_REDRAW_CLIENT_PASS=true");
-                                }
-                            });
+                        println!("MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_REDRAW_REQUESTED=true");
+                        if trigger.try_send(()).is_err() {
+                            eprintln!("MELANIA_INSTALLED_XWAYLAND_QEMU_REDRAW_CHANNEL_FAILED=true");
                         }
                         TimeoutAction::Drop
                     }).is_err() {

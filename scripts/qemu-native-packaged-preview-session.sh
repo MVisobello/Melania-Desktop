@@ -146,13 +146,14 @@ if [[ "$expected_outputs" == 2 ]]; then
     /^MELANIA_INSTALLED_XWAYLAND_QEMU_WINDOW_KMS_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
       split($1,v,"=")
       if (!old) old=v[2]
-      if (request && v[2]!=old && scanouts[v[2],$2,$3]) fresh=1
+      if (pixels && v[2]!=old && scanouts[v[2],$2,$3]) fresh=1
     }
     /^MELANIA_INSTALLED_XWAYLAND_QEMU_S3_ORIGINAL_ROLE_RESTORED=true$/ {restored=NR}
     /^MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_REDRAW_REQUESTED=true$/ {if(restored) request=NR}
     /^MELANIA_NATIVE_INSTALLED_SHM_SCANOUT_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
       split($1,v,"="); if(request) scanouts[v[2],$2,$3]=1
     }
+    /^MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_PAINT_PIXELS_MATCH=true$/ {if(request) pixels=1}
     /^MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_REDRAW_CLIENT_PASS=true$/ {if(request) client=1}
     END {exit !(old && request && fresh && client)}
   ' "$work/render.log"; do
