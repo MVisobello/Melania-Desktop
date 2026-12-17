@@ -448,6 +448,25 @@ def prove_native_start_settings(args, before, deadline, phase):
     print("MELANIA_QEMU_DM_NATIVE_START_SETTINGS_HOST_PASS=true", flush=True)
 
 
+def x11_wake_click_point(heads):
+    # Signed test client paints exactly this green only after normal restore.
+    # Require an interior patch on the confirmed primary, not a fixed spot.
+    (width, height), rgb = heads[0]
+    color = bytes((22, 155, 101))
+    found = [(i % width, i // width) for i in range(width * height)
+             if rgb[3*i:3*i+3] == color]
+    if len(found) < 40000:
+        return None
+    x = (min(a for a, _ in found) + max(a for a, _ in found)) // 2
+    y = (min(b for _, b in found) + max(b for _, b in found)) // 2
+    if not (8 <= x < width - 8 and 8 <= y < height - 8 and
+            all(rgb[3*(row*width+col):3*(row*width+col)+3] == color
+                for row in range(y-8, y+9) for col in range(x-8, x+9))):
+        return None
+    return (x*32767//(sum(head[0][0] for head in heads)-1),
+            y*32767//(max(head[0][1] for head in heads)-1))
+
+
 def ordinary_app_point(heads):
     # The retained ordinary SHM app fixture paints the sixth frame in a
     # unique color. Require an interior patch before directing a real click.
@@ -635,6 +654,21 @@ def run_ordinary_packaged_lock(args):
                                 time.sleep(0.35)
                             wait("S3_ORIGINAL_POINTER_READY")
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_POINTER_PASS=true", flush=True)
+                            click_deadline = min(deadline, time.monotonic() + 10)
+                            while time.monotonic() < click_deadline:
+                                x11_point = x11_wake_click_point(capture("post-s3-x11-green"))
+                                if x11_point:
+                                    break
+                                time.sleep(0.20)
+                            else:
+                                raise RuntimeError("no original green X11 window for post-S3 click")
+                            qmp_input(args.qmp, *({"type": "abs", "data": {"axis": axis, "value": value}}
+                                                  for axis, value in zip(("x", "y"), x11_point)))
+                            time.sleep(0.35)
+                            for down in (True, False):
+                                qmp_input(args.qmp, {"type": "btn", "data": {"down": down, "button": "left"}})
+                                time.sleep(0.35)
+                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_X11_CLICK_SENT=true", flush=True)
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_PIXELS_AND_KEYS_PASS=true", flush=True)
                             return
                     if time.monotonic() >= resume_deadline:

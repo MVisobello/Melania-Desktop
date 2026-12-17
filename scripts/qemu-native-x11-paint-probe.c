@@ -22,7 +22,7 @@ int main(void) {
     Window window = XCreateSimpleWindow(display, RootWindow(display, screen),
         120, 130, 320, 192, 0, BlackPixel(display, screen), BlackPixel(display, screen));
     XStoreName(display, window, "Melania X11 repaint witness");
-    XSelectInput(display, window, ExposureMask);
+    XSelectInput(display, window, ExposureMask | ButtonPressMask | ButtonReleaseMask);
     GC gc = XCreateGC(display, window, 0, NULL);
     XMapWindow(display, window);
     for (;;) {
@@ -36,7 +36,21 @@ int main(void) {
     if (!paint(display, window, gc, "#169b65")) return 4;
     puts("MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_REDRAW_CLIENT_PASS=true");
     fflush(stdout);
-    if (read(STDIN_FILENO, &byte, 1) != 0) return 5;
+    int pressed = 0;
+    for (;;) {
+        XEvent event;
+        XNextEvent(display, &event);
+        if ((event.type != ButtonPress && event.type != ButtonRelease) ||
+            event.xbutton.window != window || event.xbutton.send_event ||
+            event.xbutton.button != Button1 || event.xbutton.x < 8 ||
+            event.xbutton.x >= 312 || event.xbutton.y < 8 || event.xbutton.y >= 184) continue;
+        if (event.type == ButtonPress) pressed = 1;
+        if (event.type == ButtonRelease && pressed) break;
+    }
+    puts("MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_X11_CLICK_RECEIVED=true");
+    fflush(stdout);
+    if (!paint(display, window, gc, "#da8132")) return 5;
+    if (read(STDIN_FILENO, &byte, 1) != 0) return 6;
     XFreeGC(display, gc);
     XDestroyWindow(display, window);
     XCloseDisplay(display);

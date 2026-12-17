@@ -162,10 +162,13 @@ replace_once('''    state.native_x11_clipboard_offer=None;
     set_data_device_focus(&state.display_handle,&state.seat,None);''')
 replace_once('''            Some(source)
         };
-        match self.direct_gpu_clients.stage(surface.clone(),buffer.clone()) {''','''            if self.installed_renderer_transport && source.dimensions()==(320,192) &&
-                [(60usize,60usize),(160,96),(260,130)].into_iter().all(|(x,y)|
-                    source.bytes().get(4*(y*320+x)..4*(y*320+x)+3)==Some(&[101,155,22][..])) {
-                println!("MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_PAINT_PIXELS_MATCH=true");
+        match self.direct_gpu_clients.stage(surface.clone(),buffer.clone()) {''','''            if self.installed_renderer_transport && source.dimensions()==(320,192) {
+                for (bgr,phase) in [([101u8,155,22],"PAINT"),([50u8,129,218],"CLICK")] {
+                    if [(60usize,60usize),(160,96),(260,130)].into_iter().all(|(x,y)|
+                        source.bytes().get(4*(y*320+x)..4*(y*320+x)+3)==Some(&bgr[..])) {
+                        println!("MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_{phase}_PIXELS_MATCH=true");
+                    }
+                }
             }
             Some(source)
         };

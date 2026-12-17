@@ -141,12 +141,13 @@ if [[ "$expected_outputs" == 2 ]]; then
   grep -Fxq 'MELANIA_INSTALLED_XWAYLAND_QEMU_S3_ORIGINAL_ROLE_RESTORED=true' "$work/render.log" ||
     fail packaged_x11_s3_original_role_not_restored
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_CALLBACKS=12' >> "$work/render.log"
-  deadline=$((SECONDS+8))
+  deadline=$((SECONDS+18))
   until awk '
     /^MELANIA_INSTALLED_XWAYLAND_QEMU_WINDOW_KMS_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
       split($1,v,"=")
       if (!old) old=v[2]
-      if (pixels && v[2]!=old && scanouts[v[2],$2,$3]) fresh=1
+      if (pixels && !clicked && v[2]!=old && scanouts[v[2],$2,$3]) fresh_seq=$2
+      if (amber && fresh_seq && v[2]!=old && $2+0>fresh_seq+0 && scanouts[v[2],$2,$3]) click_scanout=1
     }
     /^MELANIA_INSTALLED_XWAYLAND_QEMU_S3_ORIGINAL_ROLE_RESTORED=true$/ {restored=NR}
     /^MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_REDRAW_REQUESTED=true$/ {if(restored) request=NR}
@@ -155,13 +156,15 @@ if [[ "$expected_outputs" == 2 ]]; then
     }
     /^MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_PAINT_PIXELS_MATCH=true$/ {if(request) pixels=1}
     /^MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_REDRAW_CLIENT_PASS=true$/ {if(request) client=1}
-    END {exit !(old && request && fresh && client)}
+    /^MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_X11_CLICK_RECEIVED=true$/ {if(client && fresh_seq) clicked=1}
+    /^MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_CLICK_PIXELS_MATCH=true$/ {if(clicked) amber=1}
+    END {exit !(old && request && fresh_seq && client && clicked && amber && click_scanout)}
   ' "$work/render.log"; do
-    (( SECONDS < deadline )) || fail packaged_original_x11_missing_fresh_post_s3_scanout
+    (( SECONDS < deadline )) || fail packaged_original_x11_missing_repaint_or_click_scanout
     kill -0 "$child" || fail packaged_x11_redraw_compositor_exited
     sleep .1
   done
-  printf '%s\n' 'MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_REDRAW_SCANOUT_PASS=true' >> "$work/render.log"
+  printf '%s\n' 'MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_REDRAW_AND_CLICK_SCANOUT_PASS=true' >> "$work/render.log"
   deadline=$((SECONDS+8))
   until grep -Fxq 'MELANIA_INSTALLED_XWAYLAND_QEMU_AUTH_CLIENT_PASS=true' "$work/render.log"; do
     (( SECONDS < deadline )) || fail packaged_xwayland_authorized_client_missing
