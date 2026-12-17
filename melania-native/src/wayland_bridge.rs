@@ -13231,6 +13231,18 @@ fn start_native_xwayland(display:&DisplayHandle,loop_handle:calloop::LoopHandle<
 struct PackagedX11Startup {
     result:std::rc::Rc<std::cell::Cell<Option<bool>>>,
     since:Instant,
+    event_loop:calloop::LoopHandle<'static,BridgeState>,
+    server_source:calloop::RegistrationToken,
+    _authority:melania_native::native_x11_authority::LocalXAuthority,
+}
+
+#[cfg(all(feature="installed-session-preview",melania_staged_xwayland))]
+impl Drop for PackagedX11Startup {
+    fn drop(&mut self) {
+        // A disabled Ready source still holds its callback and the server.
+        // Remove it explicitly to break the callback's loop reference.
+        self.event_loop.remove(self.server_source);
+    }
 }
 
 #[cfg(all(feature="installed-session-preview",melania_staged_xwayland))]
@@ -13261,9 +13273,7 @@ fn start_packaged_xwayland(display:&DisplayHandle,
     let result=std::rc::Rc::new(std::cell::Cell::new(None));
     let completion=result.clone();
     let wm_handle=loop_handle.clone();
-    loop_handle.insert_source(server,move |event,_,state|{
-        // Keep the private authority alive with the XWayland event source.
-        let _lease=&authority;
+    let server_source=loop_handle.insert_source(server,move |event,_,state|{
         let XWaylandEvent::Ready{x11_socket,display_number}=event else {
             completion.set(Some(false));
             return;
@@ -13284,7 +13294,7 @@ fn start_packaged_xwayland(display:&DisplayHandle,
             Err(_)=>completion.set(Some(false)),
         }
     }).map_err(|error|error.error)?;
-    Ok(PackagedX11Startup{result,since:Instant::now()})
+    Ok(PackagedX11Startup{result,since:Instant::now(),event_loop:loop_handle,server_source,_authority:authority})
 }
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]

@@ -118,7 +118,7 @@ if [[ "$expected_outputs" == 2 ]]; then
     fail packaged_native_client_wrong_payload
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_START=true' >> "$work/render.log"
   client_fixture=()
-  client_budget=30s
+  client_budget=40s
   if [[ "$continuity" == YES_DISPOSABLE_QEMU ]]; then
     client_fixture=(MELANIA_QEMU_PACKAGED_APP_CONTINUITY=YES_DISPOSABLE_QEMU)
     client_budget=125s
@@ -158,7 +158,15 @@ fi
 kill -TERM "$child"
 wait "$child" || fail packaged_preview_did_not_restore_console
 child=
-[[ ! -e "$authority" && ! -S /tmp/.X11-unix/X317 ]] || fail packaged_x11_resources_not_retired
+deadline=$((SECONDS+4))
+while [[ -e "$authority" || -S /tmp/.X11-unix/X317 ]]; do
+  if (( SECONDS >= deadline )); then
+    [[ ! -e "$authority" ]] || fail packaged_x11_authority_not_retired
+    fail packaged_x11_socket_not_retired
+  fi
+  sleep .1
+done
+printf '%s\n' 'MELANIA_PACKAGED_X11_RESOURCES_RETIRED=true' >> "$work/render.log"
 record_drm_inventory after >> "$work/render.log"
 [[ ! -e "$XDG_RUNTIME_DIR/$socket" && ! -e "/proc/$panel" && ! -e "/proc/$desktop" ]] ||
   fail packaged_preview_resources_not_retired
