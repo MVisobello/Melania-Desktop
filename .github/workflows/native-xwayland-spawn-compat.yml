@@ -12,6 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - name: Install native build dependencies
         run: |
@@ -22,7 +23,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 264358ccdb542f37ddbc85fa406f7304d531375c
+          base=264358ccdb542f37ddbc85fa406f7304d531375c
+          git merge-base --is-ancestor "$base" HEAD
+          test "$(git diff --name-only "$base" HEAD)" = .github/workflows/native-xwayland-spawn-compat.yml
           temp="$(mktemp -d)"
           trap 'rm -rf "$temp"' EXIT
           git archive HEAD | tar -xf - -C "$temp"
