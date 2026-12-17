@@ -49,3 +49,6 @@ async-channel = "2"
 
 [dev-dependencies]
 async-io = "2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(melania_staged_xwayland)'] }
