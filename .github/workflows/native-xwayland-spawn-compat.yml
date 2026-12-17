@@ -90,3 +90,95 @@ jobs:
           cargo test --locked -p melania-native --lib --features installed-session-preview
           cargo build --locked -p melania-native --bin melania-native --features installed-session-preview
           echo MELANIA_XWAYLAND_EXPLICIT_ARGS_BUILD_PASS=true
+      - name: Check cookie enforcement with isolated local XWayland and Weston
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends weston xwayland xauth x11-utils
+          timeout 40s python3 - <<'PY'
+          import errno, os, secrets, select, socket, stat, subprocess, tempfile, time
+          from pathlib import Path
+
+          def stop(proc):
+              if proc is not None and proc.poll() is None:
+                  proc.terminate()
+                  try:
+                      proc.wait(timeout=3)
+                  except subprocess.TimeoutExpired:
+                      proc.kill()
+                      proc.wait(timeout=3)
+
+          def wait_wayland(proc, path):
+              until = time.monotonic() + 8
+              while time.monotonic() < until and proc.poll() is None:
+                  if path.exists() and stat.S_ISSOCK(path.stat().st_mode):
+                      return
+                  time.sleep(.05)
+              raise SystemExit("Weston headless socket not ready")
+
+          os.umask(0o077)
+          number = 317
+          display = ":" + str(number)
+          if Path(f"/tmp/.X{number}-lock").exists() or Path(f"/tmp/.X11-unix/X{number}").exists():
+              raise SystemExit("Disposable display already in use")
+          with tempfile.TemporaryDirectory() as work:
+              directory = Path(work)
+              env = {"PATH": "/usr/bin:/bin", "HOME": work, "LC_ALL": "C",
+                     "XDG_RUNTIME_DIR": work, "WAYLAND_DISPLAY": "wayland-auth-probe"}
+              accepted = directory / "accepted"
+              unauthenticated = directory / "empty"
+              denied = directory / "wrong"
+              unauthenticated.touch(mode=0o600, exist_ok=False)
+              for path in (accepted, denied):
+                  path.touch(mode=0o600, exist_ok=False)
+                  result = subprocess.run(
+                      ["xauth", "-q", "-f", str(path)], env=env, timeout=4,
+                      input=f"add {display} MIT-MAGIC-COOKIE-1 {secrets.token_hex(16)}\n",
+                      text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  if result.returncode or not path.stat().st_size or stat.S_IMODE(path.stat().st_mode) != 0o600:
+                      raise SystemExit("Private fixture authority could not be created")
+              weston = server = None
+              with (directory / "weston.log").open("wb") as wlog, (directory / "xwayland.log").open("wb") as xlog:
+                  try:
+                      weston = subprocess.Popen(
+                          ["weston", "--backend=headless-backend.so", "--socket=wayland-auth-probe",
+                           "--idle-time=0", "--no-config"], env=env, stdout=wlog, stderr=wlog)
+                      wait_wayland(weston, directory / env["WAYLAND_DISPLAY"])
+                      read_fd, write_fd = os.pipe()
+                      try:
+                          server = subprocess.Popen(
+                              ["Xwayland", display, "-nolisten", "tcp", "-auth", str(accepted),
+                               "-displayfd", str(write_fd)], env=env, pass_fds=(write_fd,),
+                              stdout=xlog, stderr=xlog)
+                      finally:
+                          os.close(write_fd)
+                      try:
+                          ready, _, _ = select.select([read_fd], [], [], 10)
+                          if not ready or os.read(read_fd, 32).strip() != str(number).encode() or server.poll() is not None:
+                              raise SystemExit("Fresh XWayland display not ready")
+                      finally:
+                          os.close(read_fd)
+
+                      def client(authority):
+                          return subprocess.run(
+                              ["xdpyinfo", "-display", display], timeout=4,
+                              env={**env, "XAUTHORITY": str(authority)},
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+                      if client(accepted).returncode:
+                          raise SystemExit("Authorized fixture client could not connect")
+                      for path in (unauthenticated, denied):
+                          result = client(path)
+                          hints = (b"authorization required", b"invalid mit-magic-cookie", b"no protocol specified")
+                          if not result.returncode or not any(h in result.stderr.lower() for h in hints):
+                              raise SystemExit("XWayland did not explicitly reject the unwarranted client")
+                      if server.poll() is not None or client(accepted).returncode:
+                          raise SystemExit("Fresh server lost the authorized display after denial")
+                      with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as conn:
+                          conn.settimeout(1)
+                          if conn.connect_ex(("127.0.0.1", 6000 + number)) != errno.ECONNREFUSED:
+                              raise SystemExit("The fixture X11 TCP port was not refused")
+                      print("MELANIA_XWAYLAND_LOCAL_AUTH_CANARY_PASS=true")
+                  finally:
+                      stop(server)
+                      stop(weston)
+          PY
