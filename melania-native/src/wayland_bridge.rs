@@ -4044,12 +4044,13 @@ impl BridgeState {
             self.direct_gpu_shm_waiting.retain(|(known,_,_)|known!=&unsubmitted);
             unsubmitted.release();
         }
-        // The existing finite retained scene has a real removal frame.
+        // Installed previews also retain a GPU texture after the client exits.
         // Reserve its slot before removing the role from lookup/focus, so
-        // another surface cannot reuse the GPU ID while removal is queued.
+        // another surface cannot reuse the GPU ID before the removal ACK.
         let reserve_gpu_slot=self.known_window_surfaces.id_of(&surface)
             .is_some_and(|slot|self.direct_gpu_slots.contains(&slot)) &&
-            std::env::var("MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW").as_deref()==Ok("YES_QEMU_VM") &&
+            (self.installed_renderer_transport ||
+             std::env::var("MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW").as_deref()==Ok("YES_QEMU_VM")) &&
             (self.persistent_kms_mode ||
              self.continuous_frame_count + u64::from(self.continuous_inflight.is_some()) < self.continuous_frame_target);
         let parent_key=if reserve_gpu_slot {
