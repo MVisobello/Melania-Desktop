@@ -57,7 +57,67 @@ def pointer_coords(heads, point):
             y*32767//(max(s[0][1] for s in heads)-1))
 
 
-def clipboard_roundtrip(capture, focus, press, wait, announce):
+def bounds(heads, role):
+    samples = entries(heads, PALETTE[role])
+    if len(samples) < 20 or len({p[0] for p in samples}) != 1:
+        return None
+    h = samples[0][0]
+    return (h, min(p[1] for p in samples), min(p[2] for p in samples),
+            max(p[1] for p in samples), max(p[2] for p in samples))
+
+
+def close_rect(a, b, tolerance=12):
+    return a[0] == b[0] and all(abs(x-y) <= tolerance for x,y in zip(a[1:], b[1:]))
+
+
+def geometry_roundtrip(capture, drag, press, wait, announce):
+    before = capture("geometry-before")
+    original, wayland = bounds(before, "X11"), bounds(before, "WAYLAND")
+    if original is None or wayland is None:
+        raise ValueError("Both original client surfaces must be visible")
+    h,x0,y0,x1,y1 = original
+    x,y = x0+24,y0+24
+    other = 1-h
+    dw,dh = before[other][0]
+    width,height = x1-x0,y1-y0
+    # Leave room to resize on the target output; avoid the Wayland rectangle.
+    def available(a,b):
+        if a+width+110 >= dw or b+height+95 >= min(dh,768):
+            return False
+        k,l,t,r,z = wayland
+        return k != other or a+width+110 < l or a-20 > r or b+height+95 < t or b-20 > z
+    position = next(((a,b) for a,b in [(720,330),(520,380),(340,360),(80,340),(670,95),(100,90)]
+                     if available(a,b)), None)
+    if position is None:
+        raise ValueError("No unobscured target for geometry proof")
+    nx,ny = position
+    press("f9")
+    wait("MELANIA_QEMU_X11_MULTIHEAD_MOVE_ARMED=true")
+    drag(before,(h,x,y),(other,nx+24,ny+24),"MOVE")
+
+    def observe(stage, accepts):
+        end=time.monotonic()+18
+        while time.monotonic()<end:
+            heads=capture(stage)
+            if tuple(size for size,_ in heads)!=EXPECTED_MODES:
+                raise ValueError("unexpected output dimensions during geometry")
+            g,b=bounds(heads,"X11"),bounds(heads,"WAYLAND")
+            if g is not None and b is not None and close_rect(b,wayland) and accepts(g):
+                return heads,g
+            time.sleep(.2)
+        raise TimeoutError(f"{stage}: last X11={g}, Wayland={b}; original X11={original}, Wayland={wayland}")
+
+    heads,moved=observe("geometry-moved",lambda q: close_rect(q,(other,nx,ny,nx+width,ny+height),24))
+    announce("MELANIA_PACKAGED_CLIP_MOVE_VERIFIED_ON_BOTH_HEADS=true")
+    focus_at=(other,moved[3]-12,moved[4]-12)
+    press("f10")
+    wait("MELANIA_QEMU_X11_MULTIHEAD_RESIZE_ARMED=true")
+    drag(heads,focus_at,(other,focus_at[1]+84,focus_at[2]+60),"RESIZE")
+    observe("geometry-resized",lambda q: close_rect(q,(other,moved[1],moved[2],moved[3]+84,moved[4]+60),24))
+    announce("MELANIA_PACKAGED_CLIP_FRESH_RESIZE_AND_WAYLAND_PRESERVED=true")
+
+
+def clipboard_roundtrip(capture, focus, press, wait, announce, geometry):
     def locate(label, stage):
         end = time.monotonic() + 15
         while True:
@@ -87,6 +147,7 @@ def clipboard_roundtrip(capture, focus, press, wait, announce):
     press("f7")
     wait("MELANIA_QEMU_CLIP_X11_PEER_BYTES_VERIFIED=true")
     announce("MELANIA_PACKAGED_CLIP_NATIVE_BIDIRECTIONAL=true")
+    geometry()
     press("f8")
     wait("MELANIA_QEMU_CLIP_X11_CLOSE_REQUEST=true")
     end = time.monotonic() + 15
@@ -121,17 +182,40 @@ def main():
     def capture(stage):
         return [helper["dump"](args.qmp, (args.output/f"{stage}-{head}.ppm").resolve(), head)
                 for head in range(2)]
-    def focus(point):
+    def move(point):
         helper["qmp_input"](args.qmp,*(
             {"type":"abs","data":{"axis":ax,"value":n}}
             for ax,n in zip(("x","y"),point)))
+    def button(down):
+        helper["qmp_input"](args.qmp,{"type":"btn","data":{"down":down,"button":"left"}})
+    def focus(point):
+        move(point)
         time.sleep(.12)
         for down in (True,False):
-            helper["qmp_input"](args.qmp,{"type":"btn","data":{"down":down,"button":"left"}})
+            button(down)
             time.sleep(.12)
-    clipboard_roundtrip(capture,focus,lambda k: helper["press_key"](args.qmp,k,.12),
-                        lambda s: helper["wait_marker"](args.serial,s,time.monotonic()+15),
-                        lambda s: print(s,flush=True))
+    def press(key):
+        helper["press_key"](args.qmp,key,.12)
+    def wait(marker):
+        helper["wait_marker"](args.serial,marker,time.monotonic()+15)
+    def announce(marker):
+        print(marker,flush=True)
+    def drag(heads, start, end, kind):
+        ax,ay=pointer_coords(heads,start)
+        bx,by=pointer_coords(heads,end)
+        move((ax,ay))
+        time.sleep(.15)
+        button(True)
+        try:
+            wait(f"MELANIA_QEMU_X11_MULTIHEAD_{kind}_REQUEST=true")
+            for step in range(1,13):
+                move((ax+(bx-ax)*step//12,ay+(by-ay)*step//12))
+                time.sleep(.10)
+        finally:
+            button(False)
+        time.sleep(.20)
+    clipboard_roundtrip(capture,focus,press,wait,announce,
+                        lambda: geometry_roundtrip(capture,drag,press,wait,announce))
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ kill -0 "$compositor"
 xpid= wpid=
 trap 'for pid in "$xpid" "$wpid"; do if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; done' EXIT
 timeout -k 2s 100s env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$HOME" GDK_BACKEND=x11 \
-  GSK_RENDERER=cairo DISPLAY=:317 XAUTHORITY="$authority" "$witness" X11 &
+  MELANIA_QEMU_X11_MULTIHEAD_GEOMETRY=YES_DISPOSABLE_QEMU GSK_RENDERER=cairo DISPLAY=:317 XAUTHORITY="$authority" "$witness" X11 &
 xpid=$!
 timeout -k 2s 100s env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$HOME" GDK_BACKEND=wayland \
   GSK_RENDERER=cairo XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$socket" "$witness" WAYLAND &

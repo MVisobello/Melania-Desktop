@@ -41,7 +41,7 @@ cleanup() {
   for name in greeter/trace user/native.log user/render.log user/client.log user/panel.log user/labwc.log user/labwc-server.log; do
     if [[ -f "$base/$name" && ! -L "$base/$name" ]]; then
       if [[ "$name" == user/render.log && -f "$payload/packaged-clipboard-opt-in" ]]; then
-        runuser -u "$guest" -- grep -Ev '^MELANIA_(QEMU_CLIP_(X11|WAYLAND)_(CLIENT_READY|COPY_REQUEST|PEER_BYTES_VERIFIED|CLOSE_REQUEST)|NATIVE_(X11|WAYLAND)_PLAIN_CLIPBOARD_OFFER_READY)=true$' "$base/$name" || :
+        runuser -u "$guest" -- grep -Ev '^MELANIA_(QEMU_CLIP_(X11|WAYLAND)_(CLIENT_READY|COPY_REQUEST|PEER_BYTES_VERIFIED|CLOSE_REQUEST)|QEMU_X11_MULTIHEAD_(MOVE|RESIZE)_(ARMED|REQUEST)|NATIVE_(X11|WAYLAND)_PLAIN_CLIPBOARD_OFFER_READY)=true$' "$base/$name" || :
       else
         cat "$base/$name"
       fi
@@ -755,7 +755,7 @@ relay_clipboard() {
     [[ -z "${clipboard_seen[$line]+seen}" ]] || continue
     clipboard_seen[$line]=1
     printf '%s\n' "$line"
-  done < <(runuser -u "$guest" -- grep -Ex '^MELANIA_(QEMU_CLIP_(X11|WAYLAND)_(CLIENT_READY|COPY_REQUEST|PEER_BYTES_VERIFIED|CLOSE_REQUEST)|NATIVE_(X11|WAYLAND)_PLAIN_CLIPBOARD_OFFER_READY)=true$' "$base/user/render.log" 2>/dev/null || :)
+  done < <(runuser -u "$guest" -- grep -Ex '^MELANIA_(QEMU_CLIP_(X11|WAYLAND)_(CLIENT_READY|COPY_REQUEST|PEER_BYTES_VERIFIED|CLOSE_REQUEST)|QEMU_X11_MULTIHEAD_(MOVE|RESIZE)_(ARMED|REQUEST)|NATIVE_(X11|WAYLAND)_PLAIN_CLIPBOARD_OFFER_READY)=true$' "$base/user/render.log" 2>/dev/null || :)
 }
 window=210
 [[ "$workload" != persistent ]] || window=350
