@@ -19,7 +19,7 @@ jobs:
           set -euo pipefail
           sudo apt-get -o Acquire::http::No-Cache=true -o Acquire::Retries=3 update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev libpam0g-dev
-      - name: Check pinned upstream API in disposable sources
+      - name: Check narrow XWayland backport in disposable sources
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -30,12 +30,28 @@ jobs:
           trap 'rm -rf "$temp"' EXIT
           git archive HEAD | tar -xf - -C "$temp"
           cd "$temp"
-          python3 - <<'PY'
+          smithay_commit=a166cf4c94b5aedc332a65aa1dd753e8148829c3
+          smithay="$(mktemp -d "$RUNNER_TEMP/smithay-backport.XXXXXXXX")"
+          trap 'rm -rf "$temp" "$smithay"' EXIT
+          git -C "$smithay" init --quiet
+          git -C "$smithay" fetch --quiet --depth=1 https://github.com/Smithay/smithay.git "$smithay_commit"
+          git -C "$smithay" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$smithay" rev-parse HEAD)" = "$smithay_commit"
+          curl --proto '=https' --tlsv1.2 --location --fail --silent --show-error \
+            https://github.com/Smithay/smithay/commit/b6e1120da13c54f0bdd63ead78ddca3dc71db703.patch \
+            -o "$smithay/extra-args.patch"
+          printf '%s  %s\n' 9c5899b8f77d46564dda981ee0d326155f2c6ba9f1643940201c293de16fa11f \
+            "$smithay/extra-args.patch" | sha256sum -c
+          git -C "$smithay" apply --include=src/xwayland/xserver.rs "$smithay/extra-args.patch"
+          test "$(git -C "$smithay" diff --name-only)" = src/xwayland/xserver.rs
+          git -C "$smithay" diff --check
+          python3 - "$smithay" <<'PY'
           from pathlib import Path
+          import json, sys
           cargo = Path("melania-native/Cargo.toml")
           bridge = Path("melania-native/src/wayland_bridge.rs")
           old = 'smithay = { version = "0.7.0",'
-          new = 'smithay = { git = "https://github.com/Smithay/smithay", rev = "b6e1120da13c54f0bdd63ead78ddca3dc71db703",'
+          new = 'smithay = { path = ' + json.dumps(sys.argv[1]) + ','
           text = cargo.read_text()
           if text.count(old) != 1:
               raise SystemExit("Unexpected Smithay manifest")
@@ -49,8 +65,9 @@ jobs:
           PY
           cargo generate-lockfile
           cargo metadata --locked --format-version 1 --features melania-native/installed-session-preview > "$RUNNER_TEMP/smithay-probe-metadata.json"
-          python3 - "$RUNNER_TEMP/smithay-probe-metadata.json" <<'PY'
+          python3 - "$RUNNER_TEMP/smithay-probe-metadata.json" "$smithay" <<'PY'
           import json, sys
+          from pathlib import Path
           graph = json.load(open(sys.argv[1]))
           packages = {p["id"]: p for p in graph["packages"]}
           nodes = {n["id"]: n for n in graph["resolve"]["nodes"]}
@@ -63,12 +80,12 @@ jobs:
                   reachable.add(node)
                   todo.extend(dep["pkg"] for dep in nodes[node]["deps"])
           used = {i for i in reachable if packages[i]["name"] == "smithay"}
-          wanted = "b6e1120da13c54f0bdd63ead78ddca3dc71db703"
-          source = packages[direct]["source"] or ""
-          expected = "git+https://github.com/Smithay/smithay?rev=" + wanted + "#" + wanted
-          if used != {direct} or source != expected:
+          actual = packages[direct]
+          manifest = Path(actual["manifest_path"]).resolve()
+          expected = Path(sys.argv[2]).resolve() / "Cargo.toml"
+          if used != {direct} or actual["source"] is not None or actual["version"] != "0.7.0" or manifest != expected:
               raise SystemExit(f"Wrong native Smithay graph: {[(packages[i]['version'], packages[i]['source']) for i in sorted(used)]}")
-          print("MELANIA_XWAYLAND_PIN_VERIFIED=" + wanted)
+          print("MELANIA_XWAYLAND_BACKPORT_SOURCE_VERIFIED=true")
           PY
           cargo test --locked -p melania-native --lib --features installed-session-preview
           cargo build --locked -p melania-native --bin melania-native --features installed-session-preview
