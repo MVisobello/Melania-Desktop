@@ -15,6 +15,7 @@ on:
       - 'probe/packaging/native-greetd-desktop-startup/**'
       - 'probe/packaging/native-greetd-packaged-preview/**'
       - 'probe/packaging/native-greetd-packaged-preview-dual/**'
+      - 'probe/packaging/native-greetd-packaged-preview-dual/12a43b1'
       - 'probe/packaging/native-greetd-packaged-preview-lock/**'
       - 'probe/packaging/native-greetd-packaged-preview-s3/**'
       - 'probe/packaging/native-greetd-packaged-preview-s3-awake/**'
