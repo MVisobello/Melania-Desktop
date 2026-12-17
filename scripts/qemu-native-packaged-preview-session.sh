@@ -131,6 +131,15 @@ if [[ "$expected_outputs" == 2 ]]; then
      "$(readlink "/proc/$desktop/exe")" == "$shell_root/melania-desktop-surface" ]] ||
     fail packaged_runtime_retired_during_app
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_CALLBACKS=12' >> "$work/render.log"
+  deadline=$((SECONDS+8))
+  until grep -Fxq 'MELANIA_INSTALLED_XWAYLAND_QEMU_AUTH_CLIENT_PASS=true' "$work/render.log"; do
+    (( SECONDS < deadline )) || fail packaged_xwayland_authorized_client_missing
+    kill -0 "$child" || fail packaged_xwayland_compositor_exited
+    sleep .1
+  done
+  grep -Fxq 'MELANIA_INSTALLED_XWAYLAND_QEMU_WM_READY=true' "$work/render.log" ||
+    fail packaged_xwayland_wm_not_ready
+
 fi
 kill -TERM "$child"
 wait "$child" || fail packaged_preview_did_not_restore_console
