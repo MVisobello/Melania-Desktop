@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Open the stock session selector through its visible control; never authenticate."""
+"""Open the stock session selector through its visible control; authenticate only the disposable account."""
 import json
+import re
 import socket
 import sys
 import time
@@ -8,7 +9,7 @@ from pathlib import Path
 
 
 def main():
-    monitor, serial, screen = map(lambda p: Path(p).resolve(), sys.argv[1:])
+    monitor, serial, screen, fixture_password = map(lambda p: Path(p).resolve(), sys.argv[1:])
     deadline = time.monotonic() + 710
     while time.monotonic() < deadline:
         lines = serial.read_bytes().splitlines() if serial.exists() else ()
@@ -47,11 +48,16 @@ def main():
             return {"type":"abs", "data":{"axis":axis, "value":round(point*32767/(size-1))}}
         def button(down):
             return {"type":"btn", "data":{"button":"left", "down":down}}
-        qmp("input-send-event", events=[move("x",363,1280), move("y",352,800)])
-        time.sleep(.25)
-        qmp("input-send-event", events=[button(True)])
-        time.sleep(.12)
-        qmp("input-send-event", events=[button(False)])
+        def click(x, y):
+            qmp("input-send-event", events=[move("x",x,1280), move("y",y,800)])
+            time.sleep(.25)
+            qmp("input-send-event", events=[button(True)])
+            time.sleep(.12)
+            qmp("input-send-event", events=[button(False)])
+        def key(code):
+            qmp("send-key", keys=[{"type":"qcode","data":code}], **{"hold-time":90})
+            time.sleep(.13)
+        click(363,352)
         time.sleep(2)
         menu = screen.with_name("greeter-selector.ppm")
         qmp("screendump", filename=str(menu))
@@ -64,7 +70,20 @@ def main():
         if changed < 4000:
             raise RuntimeError(f"no substantial visible UI change: {changed} pixels")
         print(f"MELANIA_STOCK_SELECTOR_FRAME_CHANGED_PIXELS={changed}")
-        # Evidence of menu contents still requires inspecting the captured image.
+        click(210,431)  # Native is the second row in the verified captured menu.
+        time.sleep(2)
+        selected = screen.with_name("greeter-native-selected.ppm")
+        qmp("screendump", filename=str(selected))
+        if frame(selected)[:2] != baseline[:2]:
+            raise RuntimeError("unexpected selection frame")
+        click(196,408)  # password field in the restored login card
+        value = fixture_password.read_text().strip()
+        if not re.fullmatch(r"[a-f0-9]{24}", value):
+            raise RuntimeError("invalid disposable credential format")
+        for char in value:
+            key(char)
+        key("ret")
+        # No password or keystrokes go into the proof artifact.
 
 
 def frame(screen):

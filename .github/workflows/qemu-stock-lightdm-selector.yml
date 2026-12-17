@@ -1,7 +1,7 @@
-name: Stock LightDM greeter discovery in disposable QEMU
+name: Stock LightDM manual PAM probe in disposable QEMU
 on:
   push:
-    branches: ['probe/packaging/lightdm-stock/21a43c1']
+    branches: ['probe/packaging/lightdm-stock/22a13d1']
 permissions:
   contents: read
 jobs:
@@ -38,15 +38,20 @@ jobs:
           cd "$RUNNER_TEMP"
           cp image.sha256 "$report/"
           qemu-img create -f qcow2 -F qcow2 -b "$PWD/noble-server-cloudimg-amd64.img" guest.qcow2 12G
+          umask 077
+          openssl rand -hex 12 > "$RUNNER_TEMP/fixture-password"
+          openssl passwd -6 -stdin < "$RUNNER_TEMP/fixture-password" > "$RUNNER_TEMP/fixture-hash"
           python3 - "$fixture" <<'PY'
           import base64,json,sys
           from pathlib import Path
           f=Path(sys.argv[1])
           data=[]
           for source,dest,mode in [('discovery-guest.sh','/opt/melania-fixture/guest.sh','0755'),
+                                   ('login-probe.sh','/opt/melania-fixture/login-probe.sh','0755'),
                                    ('melania-native-vm.desktop','/opt/melania-fixture/melania-native-vm.desktop','0644'),
                                    ('melania-labwc-vm.desktop','/opt/melania-fixture/melania-labwc-vm.desktop','0644')]:
               data.append(dict(path=dest,permissions=mode,owner='root:root',encoding='b64',content=base64.b64encode((f/source).read_bytes()).decode()))
+          data.append(dict(path='/root/melania-fixture-hash',permissions='0600',owner='root:root',encoding='b64',content=base64.b64encode(Path('fixture-hash').read_bytes()).decode()))
           Path('user-data').write_text('#cloud-config\n'+json.dumps(dict(ssh_pwauth=False,write_files=data,runcmd=[
             ['touch','/run/melania-stock-discovery'],
             ['bash','/opt/melania-fixture/guest.sh'],
@@ -63,13 +68,13 @@ jobs:
             >"$report/qemu.log" 2>&1 &
           qemu_pid=$!
           trap 'kill "$qemu_pid" 2>/dev/null || true' EXIT
-          python3 "$fixture/discovery-host.py" "$RUNNER_TEMP/mel-stock.qmp" "$report/serial.log" "$report/greeter.ppm" | tee "$report/host.log"
+          python3 "$fixture/discovery-host.py" "$RUNNER_TEMP/mel-stock.qmp" "$report/serial.log" "$report/greeter.ppm" "$RUNNER_TEMP/fixture-password" | tee "$report/host.log"
           wait "$qemu_pid"
           tr -d '\r' < "$report/serial.log" > "$report/serial.normalized.log"
           grep -Fxq 'MELANIA_STOCK_DISCOVERY_READY=true' "$report/serial.normalized.log"
-          grep -Fxq 'MELANIA_STOCK_DISCOVERY_NO_USER_AUTH=true' "$report/serial.normalized.log"
+          grep -Fxq 'MELANIA_STOCK_PROBE_LOGIN_AND_LOGOUT=true' "$report/serial.normalized.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stock-lightdm-discovery
+          name: stock-lightdm-manual-pam
           path: reports/lightdm-discovery/

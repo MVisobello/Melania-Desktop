@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Disposable QEMU image only. No account password, no authentication.
+# Disposable QEMU image only. One throwaway account, genuine LightDM PAM.
 set -Eeuo pipefail
 export DEBIAN_FRONTEND=noninteractive
 tty=/dev/ttyS0
@@ -27,10 +27,14 @@ fi
 printf 'MELANIA_STOCK_DISCOVERY_OS=%s:%s\n' "$ID" "$VERSION_ID"
 dpkg-query -W lightdm slick-greeter xserver-xorg-core
 getent passwd melania-vm-user >/dev/null || useradd -m -s /bin/bash -c 'Melania VM' melania-vm-user
-# This phase only inventories the greeter. Fail closed if its entry is invoked.
+hash="$(cat /root/melania-fixture-hash)"
+[[ "$hash" == '$6$'* ]] || exit 78
+printf '%s:%s\n' melania-vm-user "$hash" | chpasswd -e
+unset hash
+rm -f /root/melania-fixture-hash
+# Separate session witness only; this does not launch a compositor.
 install -d -m 0755 /usr/libexec/melania-vm-acceptance /usr/share/wayland-sessions /etc/lightdm/lightdm.conf.d
-printf '#!/bin/sh\nexit 78\n' >/usr/libexec/melania-vm-acceptance/lightdm-session
-chmod 0755 /usr/libexec/melania-vm-acceptance/lightdm-session
+install -m 0755 /opt/melania-fixture/login-probe.sh /usr/libexec/melania-vm-acceptance/lightdm-session
 for kind in native labwc; do
   install -m 0644 "/opt/melania-fixture/melania-$kind-vm.desktop" "/usr/share/wayland-sessions/melania-$kind-vm.desktop"
 done
@@ -66,9 +70,37 @@ fi
 grep -E 'Greeter connected version=' "$receipt"
 grep -E 'Loaded session /usr/share/wayland-sessions/melania-(native|labwc)-vm[.]desktop' "$greeter_log"
 printf '%s\n' 'MELANIA_STOCK_DISCOVERY_READY=true'
-# Leave the packaged graphical greeter visible for the host observer.
-sleep 30
-[[ "$(loginctl list-sessions --no-legend | grep -c melania-vm-user || true)" == 0 ]]
-printf '%s\n' 'MELANIA_STOCK_DISCOVERY_NO_USER_AUTH=true'
+session=""
+for ((i=0;i<180;i++)); do
+ out="$(journalctl -b --no-pager -t melania-stock-probe -o cat)"
+ if grep -Fq 'SESSION_REJECTED' <<<"$out"; then
+   printf '%s\n' "$out"
+   fail active_wayland_session_not_verified
+   exit 1
+ fi
+ if [[ "$out" =~ ^MANUAL_NATIVE_ENTRY[[:space:]]([A-Za-z0-9]+)[[:space:]]([1-9][0-9]*)$ ]]; then
+   session="${BASH_REMATCH[1]}"
+   printf '%s\n' "$out"
+   break
+ fi
+ sleep .25
+done
+if [[ -z "$session" ]]; then
+  tail -n 100 "$receipt" || true
+  false
+fi
+# Check the disposable session disappeared and the real greeter returned.
+ok=no
+for ((i=0;i<160;i++)); do
+ if ! loginctl show-session "$session" >/dev/null 2>&1 &&
+   pgrep -x slick-greeter >/dev/null && systemctl is-active --quiet lightdm &&
+   [[ "$(loginctl list-sessions --no-legend | grep -c melania-vm-user || true)" == 0 ]]; then
+   ok=yes
+   break
+ fi
+ sleep .25
+done
+[[ "$ok" == yes ]]
+printf '%s\n' 'MELANIA_STOCK_PROBE_LOGIN_AND_LOGOUT=true'
 sync
 poweroff -f
