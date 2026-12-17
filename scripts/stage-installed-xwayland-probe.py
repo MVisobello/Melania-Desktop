@@ -190,6 +190,7 @@ pub(super) fn start(display:&super::DisplayHandle,
                 // may not claim one until both protected shell receipts finish.
                 use calloop::timer::{Timer,TimeoutAction};
                 let opened=std::time::Instant::now();
+                let redraw_credential=std::sync::Arc::clone(&credential);
                 let credential=std::sync::Arc::clone(&credential);
                 if wm_handle.insert_source(Timer::from_duration(std::time::Duration::from_millis(25)),
                     move |_,_,state|{
@@ -224,6 +225,36 @@ pub(super) fn start(display:&super::DisplayHandle,
                         TimeoutAction::Drop
                     }).is_err() {
                     eprintln!("MELANIA_INSTALLED_XWAYLAND_QEMU_WINDOW_TIMER_FAILED=true");
+                }
+
+                let wait=std::time::Instant::now();
+                if wm_handle.insert_source(Timer::from_duration(std::time::Duration::from_millis(100)),
+                    move |_,_,state|{
+                        if wait.elapsed()>std::time::Duration::from_secs(125) {
+                            eprintln!("MELANIA_INSTALLED_XWAYLAND_QEMU_REDRAW_DEADLINE=true");
+                            return TimeoutAction::Drop;
+                        }
+                        let normal=state.native_clipboard_epoch().is_some_and(|fresh|fresh!=epoch) &&
+                            state.installed_lock.is_some() && !state.gpu_watch.revoked() &&
+                            state.native_x11_roles.iter().any(|(surface,_)|state.native_x11_admitted(surface));
+                        if !normal {
+                            return TimeoutAction::ToDuration(std::time::Duration::from_millis(100));
+                        }
+                        let mut redraw=Command::new("/usr/bin/timeout");
+                        redraw.args(["--kill-after=1s","4s","/usr/bin/xrefresh","-none"])
+                            .env_clear().env("LC_ALL","C").stdin(Stdio::null())
+                            .stdout(Stdio::null()).stderr(Stdio::null());
+                        if redraw_credential.configure_child(display_number,&mut redraw).is_ok() {
+                            println!("MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_REDRAW_REQUESTED=true");
+                            let _=std::thread::Builder::new().name("melania-qemu-x11-redraw".into()).spawn(move || {
+                                if redraw.status().is_ok_and(|status|status.success()) {
+                                    println!("MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_REDRAW_CLIENT_PASS=true");
+                                }
+                            });
+                        }
+                        TimeoutAction::Drop
+                    }).is_err() {
+                    eprintln!("MELANIA_INSTALLED_XWAYLAND_QEMU_REDRAW_TIMER_FAILED=true");
                 }
             }
         }

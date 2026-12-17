@@ -92,7 +92,7 @@ if [[ -f "$payload/login-opt-in" ]]; then
          "$(grep -Ec "^[a-f0-9]{64}  ${component//./[.]}$" "$payload/SHA256SUMS")" == 1 ]] ||
         fail missing_verified_packaged_preview_payload
     done
-    bootstrap+=(libgtk-4-1 xwayland x11-utils)
+    bootstrap+=(libgtk-4-1 xwayland x11-utils x11-xserver-utils)
   fi
 fi
 if [[ -e "$payload/desktop-opt-in" || -e "$payload/melania-desktop-surface" || -e "$payload/wallpaper.png" ]]; then
