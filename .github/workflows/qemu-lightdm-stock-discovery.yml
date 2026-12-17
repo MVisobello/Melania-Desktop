@@ -1,7 +1,7 @@
 name: Stock LightDM greeter discovery in disposable QEMU
 on:
   push:
-    branches: ['probe/packaging/lightdm-stock/20a43b1']
+    branches: ['probe/packaging/lightdm-stock/21a13b1']
 permissions:
   contents: read
 jobs:

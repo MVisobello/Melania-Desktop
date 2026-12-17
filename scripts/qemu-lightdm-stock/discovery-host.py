@@ -19,6 +19,9 @@ def main():
         time.sleep(.5)
     else:
         raise TimeoutError("no packaged greeter receipt")
+    # Slick paints GTK widgets after it publishes session enumeration.
+    # Take the frame after the first frame clock has had time to run.
+    time.sleep(2)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(4)
         sock.connect(str(monitor))

@@ -18,7 +18,7 @@ chmod 0755 /usr/sbin/policy-rc.d
 apt-get -o Acquire::Retries=3 -qq update
 apt-get -o Acquire::Retries=3 -yq --no-install-recommends install \
   lightdm slick-greeter xserver-xorg-core xserver-xorg-input-libinput \
-  xauth accountsservice dbus-x11 fonts-dejavu-core
+  xauth accountsservice dbus-x11 fonts-dejavu-core gir1.2-gtk-3.0 librsvg2-common
 if [[ -f /run/policy-rc.d.before ]]; then
   mv /run/policy-rc.d.before /usr/sbin/policy-rc.d
 else
@@ -44,10 +44,12 @@ if grep -Eq '^[[:space:][:alnum:]]*autologin-user[[:space:]]*=[[:space:]]*[^[:sp
 fi
 systemctl start lightdm
 receipt=/var/log/lightdm/lightdm.log
+greeter_log=/var/log/lightdm/seat0-greeter.log
 ok=no
-for ((i=0;i<100;i++)); do
- if grep -Fq '/usr/share/wayland-sessions/melania-native-vm.desktop' "$receipt" &&
-    grep -Fq '/usr/share/wayland-sessions/melania-labwc-vm.desktop' "$receipt" &&
+for ((i=0;i<240;i++)); do
+ if grep -Fq 'Greeter connected version=' "$receipt" &&
+    grep -Fq 'Loaded session /usr/share/wayland-sessions/melania-native-vm.desktop (' "$greeter_log" &&
+    grep -Fq 'Loaded session /usr/share/wayland-sessions/melania-labwc-vm.desktop (' "$greeter_log" &&
     pgrep -x slick-greeter >/dev/null && systemctl is-active --quiet lightdm; then
   ok=yes
   break
@@ -61,7 +63,8 @@ if [[ "$ok" != yes ]]; then
   tail -n 65 /var/log/lightdm/seat0-greeter.log || true
   false
 fi
-grep -E 'Loaded session .*melania-(native|labwc)-vm.desktop|Greeter connected|Greeter start' "$receipt" || true
+grep -E 'Greeter connected version=' "$receipt"
+grep -E 'Loaded session /usr/share/wayland-sessions/melania-(native|labwc)-vm[.]desktop' "$greeter_log"
 printf '%s\n' 'MELANIA_STOCK_DISCOVERY_READY=true'
 # Leave the packaged graphical greeter visible for the host observer.
 sleep 14
