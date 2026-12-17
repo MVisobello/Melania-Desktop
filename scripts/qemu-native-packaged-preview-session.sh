@@ -55,7 +55,7 @@ record_drm_inventory() {
 record_drm_inventory before > "$work/render.log"
 # Retain the real PAM-provided session ID and owned runtime. There is
 # deliberately no fixture variable, fake HOME, or redirected console input.
-env -i PATH=/usr/bin:/bin TERM="${TERM:-linux}"   HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME"   XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_ID="$XDG_SESSION_ID"   LIBSEAT_BACKEND=logind "$holder" --packaged-session >> "$work/render.log" 2>&1 &
+env -i PATH=/usr/bin:/bin TERM="${TERM:-linux}"   HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME"   XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_ID="$XDG_SESSION_ID"   LIBSEAT_BACKEND=logind "$holder" --packaged-session-xwayland-preview >> "$work/render.log" 2>&1 &
 child=$!
 end=$((SECONDS+45))
 while ((SECONDS < end)); do
@@ -88,6 +88,29 @@ if [[ "$continuity" == YES_DISPOSABLE_QEMU ]]; then
   printf '%s\n' "$child" > "$work/.ordinary-lock-pid"
   mv -T -- "$work/.ordinary-lock-pid" "$work/ordinary-lock-pid"
 fi
+deadline=$((SECONDS+12))
+until grep -Fxq 'MELANIA_PACKAGED_X11_READY=true' "$work/render.log"; do
+  (( SECONDS < deadline )) || fail packaged_x11_ready_timeout
+  kill -0 "$child" || fail packaged_x11_compositor_exited
+  sleep .1
+done
+# This independent test stays in the already-authenticated disposable user.
+# No authority contents, cookie, or private runtime path are logged.
+shopt -s nullglob
+authorities=("$XDG_RUNTIME_DIR"/melania-xauth-*/Xauthority)
+shopt -u nullglob
+[[ "${#authorities[@]}" == 1 ]] || fail missing_unique_packaged_x11_authority
+authority="${authorities[0]}"
+[[ ! -L "$authority" && "$(stat -c '%u:%a:%F' "$authority")" == "$EUID:600:regular file" ]] ||
+  fail unsafe_packaged_x11_authority
+test_x11() {
+  timeout -k 1s 4s env -i PATH=/usr/bin:/bin LC_ALL=C DISPLAY=:317 XAUTHORITY="$1" \
+    /usr/bin/xdpyinfo >/dev/null 2>&1
+}
+test_x11 "$authority" || fail packaged_authorized_x11_client_refused
+if test_x11 /dev/null; then fail packaged_unauthenticated_x11_client_accepted; fi
+test_x11 "$authority" || fail packaged_x11_unavailable_after_negative_case
+printf '%s\n' 'MELANIA_PACKAGED_X11_LOCAL_AUTH_PASS=true' >> "$work/render.log"
 if [[ "$expected_outputs" == 2 ]]; then
   # The hash-checked disposable payload is a separate ordinary XDG client.
   # Only the client gets the test opt-in; the compositor stays unchanged.
@@ -135,6 +158,7 @@ fi
 kill -TERM "$child"
 wait "$child" || fail packaged_preview_did_not_restore_console
 child=
+[[ ! -e "$authority" && ! -S /tmp/.X11-unix/X317 ]] || fail packaged_x11_resources_not_retired
 record_drm_inventory after >> "$work/render.log"
 [[ ! -e "$XDG_RUNTIME_DIR/$socket" && ! -e "/proc/$panel" && ! -e "/proc/$desktop" ]] ||
   fail packaged_preview_resources_not_retired
@@ -147,6 +171,8 @@ awk -v heads="$expected_outputs" '
   }
   /^MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME=true / {panel=NR; panels++}
   /^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true / {desktop=NR; desktops++}
+  /^MELANIA_PACKAGED_X11_READY=true$/ {x11=NR; x11ready++}
+  /^MELANIA_PACKAGED_X11_LOCAL_AUTH_PASS=true$/ {xauth=NR; x11auth++}
   /^MELANIA_QEMU_DM_PACKAGED_APP_START=true$/ {app=NR; starts++}
   /^MELANIA_NATIVE_INSTALLED_SHM_SCANOUT_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
     if (app && !appdone) {
@@ -167,7 +193,8 @@ awk -v heads="$expected_outputs" '
   /^MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_POST_ROLLBACK=true$/ {restore=NR}
   /^MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true$/ {released=NR}
   END {exit !(boots==1 && modes==heads && !duplicates && panels==1 && desktops==1 &&
-              boot && boot<panel && panel<desktop && desktop<restore && restore<released &&
+              boot && boot<panel && panel<desktop && desktop<x11 && x11<xauth &&
+              xauth<restore && restore<released && x11ready==1 && x11auth==1 &&
               (heads==1 || (starts==1 && finishes==1 && desktop<app && app<appdone &&
                appdone<restore && appframes==12 && !invalid)))}
 ' "$work/render.log" || fail packaged_preview_missing_ordered_KMS_and_restore

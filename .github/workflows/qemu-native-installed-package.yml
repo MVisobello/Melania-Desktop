@@ -2,47 +2,7 @@ name: Melania installed native diagnostic QEMU probe
 on:
   push:
     branches:
-      - 'probe/packaging/native-installed/**'
-      - 'probe/packaging/native-greetd/**'
-      - 'probe/packaging/native-greetd-persistent/**'
-      - 'probe/packaging/native-greetd-upgrade/**'
-      - 'probe/packaging/native-greetd-refusal/**'
-      - 'probe/packaging/native-greetd-runtime/**'
-      - 'probe/packaging/native-greetd-lock-package/**'
-      - 'probe/packaging/native-greetd-graphical-lock/**'
-      - 'probe/packaging/native-greetd-panel-lock/**'
-      - 'probe/packaging/native-greetd-shell-startup/**'
-      - 'probe/packaging/native-greetd-desktop-startup/**'
-      - 'probe/packaging/native-greetd-packaged-preview/**'
-      - 'probe/packaging/native-greetd-packaged-preview-dual/**'
-      - 'probe/packaging/native-greetd-packaged-preview-lock/**'
-      - 'probe/packaging/native-greetd-packaged-preview-s3/**'
-      - 'probe/packaging/native-greetd-packaged-preview-s3-awake/**'
-      - 'probe/packaging/native-greetd-desktop-pointer/**'
-      - 'probe/packaging/native-greetd-start-pointer/**'
-      - 'probe/packaging/native-greetd-start-settings/**'
-      - 'probe/packaging/native-greetd-start-search/**'
-      - 'probe/packaging/native-greetd-start-lock/**'
-      - 'probe/packaging/native-greetd-desktop-lock/**'
-      - 'probe/packaging/native-greetd-empty-shell-lock/**'
-  pull_request:
-    paths:
-      - '.github/workflows/qemu-native-installed-package.yml'
-      - 'scripts/package-native-diagnostic-deb.py'
-      - 'scripts/qemu-native-diagnostic-package-guest.sh'
-      - 'scripts/qemu-native-package-apt.sh'
-      - 'scripts/run-qemu-native-diagnostic-package.sh'
-      - 'scripts/watch-qemu-package-refusal.py'
-      - 'tests/test_native_installed_qemu_runtime.py'
-      - 'scripts/qemu-native-login-guest.sh'
-      - 'scripts/qemu-native-login-session.sh'
-      - 'scripts/qemu-native-packaged-preview-session.sh'
-      - 'scripts/qemu-native-installed-lock-session.sh'
-      - 'tests/test_installed_qemu_lock_observer_transport.py'
-      - 'scripts/qemu-native-runtime-retirement.py'
-      - 'scripts/qemu-native-labwc-client.sh'
-      - 'scripts/qemu-native-session-greeter.py'
-      - 'tests/test_native_display_manager.py'
+      - probe/packaging/native-greetd-packaged-preview-dual/12a43b1
 permissions:
   contents: read
 jobs:
@@ -107,6 +67,19 @@ jobs:
             native_features=(--features installed-session-preview)
           fi
           cargo build --locked -p melania-native --bin melania-native --bin qemu-continuous-client "${native_features[@]}"
+          test "$GITHUB_REF_NAME" = probe/packaging/native-greetd-packaged-preview-dual/12a43b1
+          staging="$(mktemp -d "$RUNNER_TEMP/smithay-stage.XXXXXXXX")"
+          crate="$staging/smithay.crate"
+          curl -fsSL --retry 3 https://static.crates.io/crates/smithay/smithay-0.7.0.crate -o "$crate"
+          python3 scripts/stage-native-xwayland-smithay.py --archive "$crate" --output "$staging/adapter"
+          printf '\n[patch.crates-io]\nsmithay = { path = "%s" }\n' "$staging/adapter" > "$staging/cargo.toml"
+          cp Cargo.lock "$staging/stock-Cargo.lock"
+          cargo --config "$staging/cargo.toml" update -p smithay --precise 0.7.0
+          cargo --config "$staging/cargo.toml" rustc --locked -p melania-native --bin melania-native --features installed-session-preview -- --cfg melania_staged_xwayland
+          mkdir -p reports/installed-native-runtime
+          sha256sum Cargo.lock > reports/installed-native-runtime/staged-cargo-lock.sha256
+          cp "$staging/stock-Cargo.lock" Cargo.lock
+          LC_ALL=C grep -aFq -- '--packaged-session-xwayland-preview' target/debug/melania-native
           if [[ "${{ steps.variant.outputs.name }}" == greetd-graphical-lock || "${{ steps.variant.outputs.name }}" == greetd-panel-lock || "${{ steps.variant.outputs.name }}" == greetd-shell-startup || "${{ steps.variant.outputs.name }}" == greetd-desktop-startup || "${{ steps.variant.outputs.name }}" == greetd-desktop-pointer || "${{ steps.variant.outputs.name }}" == greetd-start-pointer || "${{ steps.variant.outputs.name }}" == greetd-start-settings || "${{ steps.variant.outputs.name }}" == greetd-start-search || "${{ steps.variant.outputs.name }}" == greetd-start-lock || "${{ steps.variant.outputs.name }}" == greetd-desktop-lock || "${{ steps.variant.outputs.name }}" == greetd-empty-shell-lock ]]; then
             cargo build --locked -p melania-native --bin qemu-continuous-two-windows
           fi
