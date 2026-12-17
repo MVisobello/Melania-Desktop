@@ -154,6 +154,7 @@ record_drm_inventory after >> "$work/render.log"
 [[ ! -e "$XDG_RUNTIME_DIR/$socket" && ! -e "/proc/$panel" && ! -e "/proc/$desktop" ]] ||
   fail packaged_preview_resources_not_retired
 awk -v heads="$expected_outputs" '
+  /^MELANIA_INSTALLED_XWAYLAND_QEMU_SHELL_READY_FOR_WINDOW=true$/ {shellready=NR; shellready_count++}
   /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=[1-9][0-9]* verified=[1-9][0-9]*$/ {
     split($2,a,"="); split($3,b,"="); if(a[2]==heads && b[2]==heads) boot=NR; boots++
   }
@@ -191,7 +192,7 @@ awk -v heads="$expected_outputs" '
   END {exit !(boots==1 && modes==heads && !duplicates && panels==1 && desktops==1 &&
               boot && boot<panel && panel<desktop && desktop<restore && restore<released &&
               (heads==1 || (starts==1 && finishes==1 && desktop<app && app<appdone &&
-               appdone<restore && xwindow && xwindow<app && coexist>=1 && appframes==12 && !invalid)))}
+               appdone<restore && shellready_count==1 && desktop<shellready && shellready<xwindow && xwindow<app && coexist>=1 && appframes==12 && !invalid)))}
 ' "$work/render.log" || fail packaged_preview_missing_ordered_KMS_and_restore
 printf 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_OUTPUTS=%s\n' "$expected_outputs"
 printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_SESSION_PASS=true'

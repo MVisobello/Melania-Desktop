@@ -64,7 +64,7 @@ pub(super) fn start(display:&super::DisplayHandle,
     use super::{X11Wm,XWayland,XWaylandEvent};
     use std::process::Stdio;
     let runtime=PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(refuse)?);
-    let credential=StagedAuthority::prepare(&runtime,317)?;
+    let credential=std::sync::Arc::new(StagedAuthority::prepare(&runtime,317)?);
     let (server,client)=XWayland::spawn(display,Some(317u32),std::iter::empty::<(&str,&str)>(),
         credential.local_server_args(),false,Stdio::null(),Stdio::inherit(),|_|{})?;
     let wm_handle=loop_handle.clone();
@@ -83,24 +83,44 @@ pub(super) fn start(display:&super::DisplayHandle,
                     return;
                 }
                 println!("MELANIA_INSTALLED_XWAYLAND_QEMU_WM_READY=true");
-                let mut child=Command::new("/usr/bin/timeout");
-                child.args(["--kill-after=1s","4s","/usr/bin/xdpyinfo"])
-                    .env_clear().env("LC_ALL","C").stdin(Stdio::null())
-                    .stdout(Stdio::null()).stderr(Stdio::null());
-                let mut window=Command::new("/usr/bin/timeout");
-                window.args(["--kill-after=1s","55s","/usr/bin/xmessage","-name","melania-installed-x11",
-                    "-geometry","320x192+120+130","-bg","#264c80","-fg","#ffffff",
-                    "-buttons","Close:0","Melania native X11"])
-                    .env_clear().env("LC_ALL","C").stdin(Stdio::null())
-                    .stdout(Stdio::null()).stderr(Stdio::null());
-                if credential.configure_child(display_number,&mut child).is_ok() &&
-                    credential.configure_child(display_number,&mut window).is_ok() {
-                    let _=std::thread::Builder::new().name("melania-qemu-x11-auth-client".into()).spawn(move || {
-                        if child.status().is_ok_and(|status|status.success()) {
-                            println!("MELANIA_INSTALLED_XWAYLAND_QEMU_AUTH_CLIENT_PASS=true");
-                            let _=window.status();
+                // Panel and desktop own the first two slots. A mapped client
+                // may not claim one until both protected shell receipts finish.
+                use calloop::timer::{Timer,TimeoutAction};
+                let opened=std::time::Instant::now();
+                let credential=std::sync::Arc::clone(&credential);
+                if wm_handle.insert_source(Timer::from_duration(std::time::Duration::from_millis(25)),
+                    move |_,_,state|{
+                        if state.native_clipboard_epoch()!=Some(epoch) || state.gpu_watch.revoked() ||
+                            !state.persistent_gpu_resize() || opened.elapsed()>std::time::Duration::from_secs(30) {
+                            eprintln!("MELANIA_INSTALLED_XWAYLAND_QEMU_WINDOW_START_REFUSED=true");
+                            return TimeoutAction::Drop;
                         }
-                    });
+                        if !(state.native_shell_bootstrap_painted && state.native_desktop_bootstrap_painted) {
+                            return TimeoutAction::ToDuration(std::time::Duration::from_millis(25));
+                        }
+                        println!("MELANIA_INSTALLED_XWAYLAND_QEMU_SHELL_READY_FOR_WINDOW=true");
+                        let mut child=Command::new("/usr/bin/timeout");
+                        child.args(["--kill-after=1s","4s","/usr/bin/xdpyinfo"])
+                            .env_clear().env("LC_ALL","C").stdin(Stdio::null())
+                            .stdout(Stdio::null()).stderr(Stdio::null());
+                        let mut window=Command::new("/usr/bin/timeout");
+                        window.args(["--kill-after=1s","55s","/usr/bin/xmessage","-name","melania-installed-x11",
+                            "-geometry","320x192+120+130","-bg","#264c80","-fg","#ffffff",
+                            "-buttons","Close:0","Melania native X11"])
+                            .env_clear().env("LC_ALL","C").stdin(Stdio::null())
+                            .stdout(Stdio::null()).stderr(Stdio::null());
+                        if credential.configure_child(display_number,&mut child).is_ok() &&
+                            credential.configure_child(display_number,&mut window).is_ok() {
+                            let _=std::thread::Builder::new().name("melania-qemu-x11-auth-client".into()).spawn(move || {
+                                if child.status().is_ok_and(|status|status.success()) {
+                                    println!("MELANIA_INSTALLED_XWAYLAND_QEMU_AUTH_CLIENT_PASS=true");
+                                    let _=window.status();
+                                }
+                            });
+                        }
+                        TimeoutAction::Drop
+                    }).is_err() {
+                    eprintln!("MELANIA_INSTALLED_XWAYLAND_QEMU_WINDOW_TIMER_FAILED=true");
                 }
             }
         }
