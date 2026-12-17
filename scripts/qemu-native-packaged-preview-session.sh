@@ -136,6 +136,10 @@ if [[ "$expected_outputs" == 2 ]]; then
      "$(readlink "/proc/$panel/exe")" == "$shell_root/melania-panel" &&
      "$(readlink "/proc/$desktop/exe")" == "$shell_root/melania-desktop-surface" ]] ||
     fail packaged_runtime_retired_during_app
+  grep -Fxq 'MELANIA_INSTALLED_XWAYLAND_QEMU_S3_ORIGINAL_ROLE_PINNED=true' "$work/render.log" ||
+    fail packaged_x11_s3_original_role_not_pinned
+  grep -Fxq 'MELANIA_INSTALLED_XWAYLAND_QEMU_S3_ORIGINAL_ROLE_RESTORED=true' "$work/render.log" ||
+    fail packaged_x11_s3_original_role_not_restored
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_CALLBACKS=12' >> "$work/render.log"
   deadline=$((SECONDS+8))
   until grep -Fxq 'MELANIA_INSTALLED_XWAYLAND_QEMU_AUTH_CLIENT_PASS=true' "$work/render.log"; do
