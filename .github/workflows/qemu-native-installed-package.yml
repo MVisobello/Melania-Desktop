@@ -98,7 +98,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$GITHUB_REF_NAME" = probe/packaging/native-greetd-packaged-preview-s3-awake/08a43a1
+          test "$GITHUB_REF_NAME" = probe/packaging/native-greetd-packaged-preview-s3-awake/09a43a1
           git show HEAD:melania-native/src/wayland_bridge.rs >/dev/null
           python3 -m unittest discover -s tests -p test_native_installed_qemu_runtime.py -v
           python3 -m unittest discover -s tests -p test_native_display_manager.py -v
@@ -118,8 +118,8 @@ jobs:
           printf '%s  %s\n' 9c5899b8f77d46564dda981ee0d326155f2c6ba9f1643940201c293de16fa11f "$smithay/extra.patch" | sha256sum -c
           git -C "$smithay" apply --include=src/xwayland/xserver.rs "$smithay/extra.patch"
           test "$(git -C "$smithay" diff --name-only)" = src/xwayland/xserver.rs
-          curl -fsSL https://raw.githubusercontent.com/MVisobello/Melania-Desktop/8863a89d72af97025fd027afa4861aae321ece93/.github/workflows/native-xwayland-spawn-compat.yml -o scripts/verified-fixture.yml
-          test "$(git hash-object scripts/verified-fixture.yml)" = efab8fc67e28ea75b5c6488ad93fda01fc9e7690
+          test "$(git hash-object melania-native/src/native_x11_authority.rs)" = 6a92b17c7319b37234c6375dcdbd8c6765846122
+          test "$(git hash-object melania-native/src/wayland_bridge.rs)" = e0fd88aafb313a17cc542c1f8be96b32d4ff25e2
           python3 scripts/stage-installed-xwayland-probe.py . "$smithay"
           cargo generate-lockfile
           cargo build --locked -p melania-native --bin melania-native --bin qemu-continuous-client "${native_features[@]}"

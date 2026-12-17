@@ -52,6 +52,7 @@ pub mod framebuffer_lease;
 pub mod input_registry;
 pub mod native_lock_gesture;
 pub mod native_presentation_guard;
+pub mod native_x11_authority;
 #[path = "../auth/supervisor.rs"]
 pub mod native_wake_auth;
 pub mod native_system_sleep;

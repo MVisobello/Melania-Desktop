@@ -1,14 +1,14 @@
 """Stage the installed-preview-only XWayland QEMU source probe; never use for releases."""
 import sys
-import textwrap
 from pathlib import Path
 
 root = Path(sys.argv[1])
-fixture = Path(__file__).with_name("verified-fixture.yml").read_text()
-authority = textwrap.dedent(fixture.split("<<'RUST'\n", 1)[1].split("\n          RUST", 1)[0])
-authority = authority.split("\nfn main()", 1)[0]
-authority = authority.replace("ffi::OsStr, ", "ffi::OsStr, ").replace("unix::{ffi::OsStrExt, fs::{", "unix::{fs::{")
-assert "impl Drop for StagedAuthority" in authority
+authority = """use melania_native::native_x11_authority::LocalXAuthority;
+use std::{os::unix::fs::MetadataExt, path::PathBuf, process::Command};
+fn refuse()->std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput,"missing scoped native runtime")
+}
+"""
 bridge = root / "melania-native/src/wayland_bridge.rs"
 text = bridge.read_text()
 
@@ -135,7 +135,7 @@ pub(super) fn start(display:&super::DisplayHandle,
     use super::{X11Wm,XWayland,XWaylandEvent};
     use std::process::Stdio;
     let runtime=PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(refuse)?);
-    let credential=std::sync::Arc::new(StagedAuthority::prepare(&runtime,317)?);
+    let credential=std::sync::Arc::new(LocalXAuthority::prepare(&runtime,317)?);
     let (server,client)=XWayland::spawn(display,Some(317u32),std::iter::empty::<(&str,&str)>(),
         credential.local_server_args(),false,Stdio::null(),Stdio::inherit(),|_|{})?;
     let wm_handle=loop_handle.clone();
