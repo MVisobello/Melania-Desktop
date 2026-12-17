@@ -1487,7 +1487,7 @@ fn verified_installed_seat()->Result<(),Box<dyn std::error::Error>> {
 /// without diagnostic compositor environment, magic console stdin or
 /// a synthetic UID. The stock executable has no such entry.
 #[cfg(feature="installed-session-preview")]
-fn run_installed_session_preview()->Result<(),Box<dyn std::error::Error>> {
+fn run_installed_session_preview(xwayland:bool)->Result<(),Box<dyn std::error::Error>> {
     let vendor=fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
     let model=fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default();
     if !["QEMU","Bochs","KVM"].iter().any(|name|vendor.contains(name)||model.contains(name)) {
@@ -1514,7 +1514,7 @@ fn run_installed_session_preview()->Result<(),Box<dyn std::error::Error>> {
         Ok(())
     };
     verify(None)?;
-    wayland_bridge::run_for_verified_package(&|seat|verify(Some(seat)),login.clone())
+    wayland_bridge::run_for_verified_package(&|seat|verify(Some(seat)),login.clone(),xwayland)
 }
 
 fn main() {
@@ -1572,8 +1572,15 @@ fn main() {
         }
         #[cfg(feature="installed-session-preview")]
         [flag] if flag=="--packaged-session" =>{
-            if let Err(error)=run_installed_session_preview() {
+            if let Err(error)=run_installed_session_preview(false) {
                 eprintln!("Melania packaged session validation: {error}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(all(feature="installed-session-preview",melania_staged_xwayland))]
+        [flag] if flag=="--packaged-session-xwayland-preview"=>{
+            if let Err(error)=run_installed_session_preview(true) {
+                eprintln!("Melania packaged XWayland preview: {error}");
                 std::process::exit(1);
             }
         }
