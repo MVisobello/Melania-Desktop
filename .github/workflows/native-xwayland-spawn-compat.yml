@@ -48,13 +48,26 @@ jobs:
           bridge.write_text(text.replace(old, new))
           PY
           cargo generate-lockfile
-          cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/smithay-probe-metadata.json"
+          cargo metadata --locked --format-version 1 --features melania-native/installed-session-preview > "$RUNNER_TEMP/smithay-probe-metadata.json"
           python3 - "$RUNNER_TEMP/smithay-probe-metadata.json" <<'PY'
           import json, sys
-          packages = [p for p in json.load(open(sys.argv[1]))["packages"] if p["name"] == "smithay"]
+          graph = json.load(open(sys.argv[1]))
+          packages = {p["id"]: p for p in graph["packages"]}
+          nodes = {n["id"]: n for n in graph["resolve"]["nodes"]}
+          native, = (i for i in graph["workspace_members"] if packages[i]["name"] == "melania-native")
+          direct, = (d["pkg"] for d in nodes[native]["deps"] if d["name"] == "smithay")
+          reachable, todo = set(), [native]
+          while todo:
+              node = todo.pop()
+              if node not in reachable:
+                  reachable.add(node)
+                  todo.extend(dep["pkg"] for dep in nodes[node]["deps"])
+          used = {i for i in reachable if packages[i]["name"] == "smithay"}
           wanted = "b6e1120da13c54f0bdd63ead78ddca3dc71db703"
-          if len(packages) != 1 or not packages[0]["source"].endswith("#" + wanted):
-              raise SystemExit("Wrong Smithay source")
+          source = packages[direct]["source"] or ""
+          expected = "git+https://github.com/Smithay/smithay?rev=" + wanted + "#" + wanted
+          if used != {direct} or source != expected:
+              raise SystemExit(f"Wrong native Smithay graph: {[(packages[i]['version'], packages[i]['source']) for i in sorted(used)]}")
           print("MELANIA_XWAYLAND_PIN_VERIFIED=" + wanted)
           PY
           cargo test --locked -p melania-native --lib --features installed-session-preview
