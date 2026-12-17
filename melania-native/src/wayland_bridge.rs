@@ -1403,8 +1403,20 @@ impl BridgeState {
                 self.direct_gpu_shm_inflight.take();
                 println!("MELANIA_NATIVE_RETAINED_SHM_KMS_ACK={}",self.continuous_frame_count);
                 if self.installed_renderer_transport {
-                    println!("MELANIA_NATIVE_INSTALLED_SHM_KMS_ACK_TICKET={} {} {}",
-                        planned.ticket.epoch,planned.ticket.sequence,planned.generation);
+                    #[cfg(all(feature="installed-session-preview",melania_staged_xwayland))]
+                    let x11=self.native_x11_roles.iter().any(|(surface,window)|
+                        surface==&completed.key && surface.is_alive() && window.alive() &&
+                        window.is_mapped() && !window.is_override_redirect() &&
+                        self.native_x11_admitted(surface));
+                    #[cfg(not(all(feature="installed-session-preview",melania_staged_xwayland)))]
+                    let x11=false;
+                    if x11 {
+                        println!("MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET={} {} {}",
+                            planned.ticket.epoch,planned.ticket.sequence,planned.generation);
+                    } else {
+                        println!("MELANIA_NATIVE_INSTALLED_SHM_KMS_ACK_TICKET={} {} {}",
+                            planned.ticket.epoch,planned.ticket.sequence,planned.generation);
+                    }
                 }
             }
             let newer_gpu_update=persistent_direct &&

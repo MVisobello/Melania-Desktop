@@ -25,8 +25,13 @@ shell_root=/usr/lib/melania-desktop-preview/target/debug
    -x "$shell_root/melania-panel" && -x "$shell_root/melania-desktop-surface" ]] ||
   fail missing_real_packaged_preview_binaries
 child=
+xclient=
 shutdown_packaged_child() {
   local code=$?
+  if [[ -n "$xclient" ]]; then
+    kill -TERM "$xclient" 2>/dev/null || true
+    wait "$xclient" || true
+  fi
   if [[ -n "$child" ]]; then
     kill -TERM "$child" 2>/dev/null || true
     wait "$child" || true
@@ -111,6 +116,18 @@ test_x11 "$authority" || fail packaged_authorized_x11_client_refused
 if test_x11 /dev/null; then fail packaged_unauthenticated_x11_client_accepted; fi
 test_x11 "$authority" || fail packaged_x11_unavailable_after_negative_case
 printf '%s\n' 'MELANIA_PACKAGED_X11_LOCAL_AUTH_PASS=true' >> "$work/render.log"
+[[ -x /usr/bin/xmessage ]] || fail missing_x11_window_witness
+timeout -k 2s 65s env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$HOME" \
+  DISPLAY=:317 XAUTHORITY="$authority" /usr/bin/xmessage \
+  -title 'Melania packaged X11 witness' -geometry 320x192+100+138 -buttons Close:0 \
+  'Melania native X11 display witness' > "$work/x11-window.log" 2>&1 &
+xclient=$!
+deadline=$((SECONDS+18))
+until grep -Eq '^MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$' "$work/render.log"; do
+  (( SECONDS < deadline )) || fail missing_x11_window_scanout
+  kill -0 "$xclient" "$child" || fail x11_window_witness_exited
+  sleep .1
+done
 if [[ "$expected_outputs" == 2 ]]; then
   # The hash-checked disposable payload is a separate ordinary XDG client.
   # Only the client gets the test opt-in; the compositor stays unchanged.
@@ -155,6 +172,10 @@ if [[ "$expected_outputs" == 2 ]]; then
     fail packaged_runtime_retired_during_app
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_CALLBACKS=12' >> "$work/render.log"
 fi
+kill -0 "$xclient" || fail mapped_x11_window_not_live_after_wayland
+kill -TERM "$xclient"
+wait "$xclient" || :
+xclient=
 kill -TERM "$child"
 wait "$child" || fail packaged_preview_did_not_restore_console
 child=
@@ -183,10 +204,13 @@ awk -v heads="$expected_outputs" '
   /^MELANIA_PACKAGED_X11_LOCAL_AUTH_PASS=true$/ {xauth=NR; x11auth++}
   /^MELANIA_QEMU_DM_PACKAGED_APP_START=true$/ {app=NR; starts++}
   /^MELANIA_NATIVE_INSTALLED_SHM_SCANOUT_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
-    if (app && !appdone) {
-      split($1, v, "=")
-      scanouts[v[2],$2,$3]=1
-    }
+    split($1, v, "=")
+    if (xauth && !app) x11scanouts[v[2],$2,$3]=1
+    if (app && !appdone) scanouts[v[2],$2,$3]=1
+  }
+  /^MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
+    split($1,v,"=")
+    if (!app && x11scanouts[v[2],$2,$3] && !x11paint) x11paint=NR
   }
   /^MELANIA_NATIVE_INSTALLED_SHM_KMS_ACK_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
     if (app && !appdone) {
@@ -203,7 +227,7 @@ awk -v heads="$expected_outputs" '
   END {exit !(boots==1 && modes==heads && !duplicates && panels==1 && desktops==1 &&
               boot && boot<panel && panel<desktop && desktop<x11 && x11<xauth &&
               xauth<restore && restore<released && x11ready==1 && x11auth==1 &&
-              (heads==1 || (starts==1 && finishes==1 && desktop<app && app<appdone &&
+              (heads==1 || (starts==1 && finishes==1 && xauth<x11paint && x11paint<app && app<appdone &&
                appdone<restore && appframes==12 && !invalid)))}
 ' "$work/render.log" || fail packaged_preview_missing_ordered_KMS_and_restore
 printf 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_OUTPUTS=%s\n' "$expected_outputs"
