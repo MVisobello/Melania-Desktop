@@ -114,6 +114,52 @@ replace_once('''roles.iter().any(|(slot,surface)|surface==role &&''',
 replace_once('''                        println!("MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_SESSION_RESTORED=true");''',
              '''                        println!("MELANIA_INSTALLED_XWAYLAND_QEMU_S3_ORIGINAL_ROLE_RESTORED=true");
                         println!("MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_SESSION_RESTORED=true");''')
+# Locate the S3 stall without changing lease, lock, input, or timing policy.
+replace_once('''    run_with_profile(Some(check),Some(&package))
+}''','''    let result=run_with_profile(Some(check),Some(&package));
+    if let Err(ref error)=result {
+        eprintln!("MELANIA_INSTALLED_XWAYLAND_S3_PROBE_STOP={error}");
+    }
+    result
+}''')
+replace_once('''                Msg(SleepDispatch::Preparing(preparation))=>{
+                    let mut pending=pending.borrow_mut();''','''                Msg(SleepDispatch::Preparing(preparation))=>{
+                    eprintln!("MELANIA_INSTALLED_XWAYLAND_S3_PHASE=prepare_received locked={}",
+                        state.lock_input.input_blocked());
+                    let mut pending=pending.borrow_mut();''')
+replace_once('''                    revoke_wayland_input_for_lost_seat(state);
+                    sleep_input_context.suspend();
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_OLD_EPOCH_REVOKED=true");''',
+             '''                    eprintln!("MELANIA_INSTALLED_XWAYLAND_S3_PHASE=retire_command accepted={}",retire.is_ok());
+                    revoke_wayland_input_for_lost_seat(state);
+                    eprintln!("MELANIA_INSTALLED_XWAYLAND_S3_PHASE=client_input_revoked");
+                    sleep_input_context.suspend();
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_OLD_EPOCH_REVOKED=true");''')
+replace_once('''            if installed_resume_notice.get() && !installed_wake_protected && session.is_active() {
+                installed_resume_notice.set(false);''','''            if installed_resume_notice.get() && !installed_wake_protected && session.is_active() {
+                eprintln!("MELANIA_INSTALLED_XWAYLAND_S3_PHASE=resume_with_active_seat");
+                installed_resume_notice.set(false);''')
+replace_once('''                installed_sleep_roles=installed_sleep_scene.as_ref()
+                    .map(|snapshot|installed_sleep_live_shm_roles(&state,snapshot)).transpose()?;''',
+             '''                eprintln!("MELANIA_INSTALLED_XWAYLAND_S3_PHASE=retired_renderer_confirmed_scene");
+                installed_sleep_roles=installed_sleep_scene.as_ref()
+                    .map(|snapshot|installed_sleep_live_shm_roles(&state,snapshot)).transpose()?;''')
+replace_once('''    state.native_x11_clipboard_offer=None;
+    state.native_wayland_clipboard=None;
+    state.drain_native_x11_initial_buffers();
+    state.sync_native_wayland_clipboard();
+    set_data_device_focus(&state.display_handle,&state.seat,None);''',
+             '''    state.native_x11_clipboard_offer=None;
+    state.native_wayland_clipboard=None;
+    state.drain_native_x11_initial_buffers();
+    if state.installed_renderer_transport && state.native_xwm.is_some() {
+        eprintln!("MELANIA_INSTALLED_XWAYLAND_S3_PHASE=clipboard_revocation_started");
+    }
+    state.sync_native_wayland_clipboard();
+    if state.installed_renderer_transport && state.native_xwm.is_some() {
+        eprintln!("MELANIA_INSTALLED_XWAYLAND_S3_PHASE=clipboard_revocation_finished");
+    }
+    set_data_device_focus(&state.display_handle,&state.seat,None);''')
 support = '''
 pub(super) fn start(display:&super::DisplayHandle,
     loop_handle:calloop::LoopHandle<'static,super::BridgeState>,
