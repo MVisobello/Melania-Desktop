@@ -63,6 +63,60 @@ jobs:
               raise SystemExit("Unexpected native XWayland spawn call")
           bridge.write_text(text.replace(old, new))
           PY
+          # This fixture binary is only present in the disposable build tree.
+          cat > melania-native/src/bin/xwayland-fixture-authority.rs <<'RUST'
+          use std::{fs::{self, File, OpenOptions}, io::{self, Read, Write},
+              os::unix::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}}, path::Path};
+
+          fn refuse() -> io::Error {
+              io::Error::new(io::ErrorKind::InvalidInput, "invalid fixture display or private authority directory")
+          }
+
+          fn field(file: &mut File, data: &[u8]) -> io::Result<()> {
+              let length = u16::try_from(data.len()).map_err(|_| refuse())?;
+              file.write_all(&length.to_be_bytes())?;
+              file.write_all(data)
+          }
+
+          fn write_authority(directory: &Path, display: u16) -> io::Result<()> {
+              let properties = fs::symlink_metadata(directory)?;
+              if !directory.is_absolute() || !properties.is_dir()
+                  || properties.uid() != unsafe { libc::geteuid() }
+                  || properties.mode() & 0o777 != 0o700 {
+                  return Err(refuse());
+              }
+              let mut hostname = [0u8; 256];
+              if unsafe { libc::gethostname(hostname.as_mut_ptr().cast(), hostname.len()) } != 0 {
+                  return Err(io::Error::last_os_error());
+              }
+              let length = hostname.iter().position(|byte| *byte == 0).filter(|n| *n > 0).ok_or_else(refuse)?;
+              let mut cookie = [0u8; 16];
+              File::open("/dev/urandom")?.read_exact(&mut cookie)?;
+              let number = display.to_string();
+              let path = directory.join("accepted");
+              let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600)
+                  .custom_flags(libc::O_NOFOLLOW).open(&path)?;
+              let result = (|| {
+                  // Xauthority FamilyLocal, host + exact display, not a wildcard.
+                  file.write_all(&256u16.to_be_bytes())?;
+                  field(&mut file, &hostname[..length])?;
+                  field(&mut file, number.as_bytes())?;
+                  field(&mut file, b"MIT-MAGIC-COOKIE-1")?;
+                  field(&mut file, &cookie)?;
+                  file.sync_all()
+              })();
+              if result.is_err() { let _ = fs::remove_file(path); }
+              result
+          }
+
+          fn main() -> io::Result<()> {
+              let mut args = std::env::args_os().skip(1);
+              let directory = args.next().ok_or_else(refuse)?;
+              let display = args.next().ok_or_else(refuse)?;
+              if args.next().is_some() || display.as_bytes() != b"317" { return Err(refuse()); }
+              write_authority(Path::new(&directory), 317)
+          }
+          RUST
           cargo generate-lockfile
           cargo metadata --locked --format-version 1 --features melania-native/installed-session-preview > "$RUNNER_TEMP/smithay-probe-metadata.json"
           python3 - "$RUNNER_TEMP/smithay-probe-metadata.json" "$smithay" <<'PY'
@@ -89,6 +143,8 @@ jobs:
           PY
           cargo test --locked -p melania-native --lib --features installed-session-preview
           cargo build --locked -p melania-native --bin melania-native --features installed-session-preview
+          cargo build --locked -p melania-native --bin xwayland-fixture-authority
+          install -m 0700 target/debug/xwayland-fixture-authority "$RUNNER_TEMP/xwayland-fixture-authority"
           echo MELANIA_XWAYLAND_EXPLICIT_ARGS_BUILD_PASS=true
       - name: Check cookie enforcement with isolated local XWayland and Weston
         run: |
@@ -128,7 +184,16 @@ jobs:
               unauthenticated = directory / "empty"
               denied = directory / "wrong"
               unauthenticated.touch(mode=0o600, exist_ok=False)
-              for path in (accepted, denied):
+              writer = Path(os.environ["RUNNER_TEMP"]) / "xwayland-fixture-authority"
+              result = subprocess.run([str(writer), work, str(number)], env=env, timeout=4,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              if result.returncode or not accepted.stat().st_size or stat.S_IMODE(accepted.stat().st_mode) != 0o600:
+                  raise SystemExit("Native Rust fixture authority could not be created")
+              retry = subprocess.run([str(writer), work, str(number)], env=env, timeout=4,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              if not retry.returncode:
+                  raise SystemExit("Native Rust fixture authority unexpectedly overwritten")
+              for path in (denied,):
                   path.touch(mode=0o600, exist_ok=False)
                   result = subprocess.run(
                       ["xauth", "-q", "-f", str(path)], env=env, timeout=4,
@@ -177,7 +242,7 @@ jobs:
                           conn.settimeout(1)
                           if conn.connect_ex(("127.0.0.1", 6000 + number)) != errno.ECONNREFUSED:
                               raise SystemExit("The fixture X11 TCP port was not refused")
-                      print("MELANIA_XWAYLAND_LOCAL_AUTH_CANARY_PASS=true")
+                      print("MELANIA_XWAYLAND_RUST_AUTH_CANARY_PASS=true")
                   finally:
                       stop(server)
                       stop(weston)
