@@ -65,8 +65,9 @@ jobs:
           PY
           # This fixture binary is only present in the disposable build tree.
           cat > melania-native/src/bin/xwayland-fixture-authority.rs <<'RUST'
-          use std::{fs::{self, File, OpenOptions}, io::{self, Read, Write},
-              os::unix::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}}, path::Path};
+          use std::{ffi::OsStr, fs::{self, DirBuilder, File, OpenOptions}, io::{self, Read, Write},
+              os::unix::{ffi::OsStrExt, fs::{DirBuilderExt, MetadataExt, OpenOptionsExt}},
+              path::{Path, PathBuf}, process::Command};
 
           fn refuse() -> io::Error {
               io::Error::new(io::ErrorKind::InvalidInput, "invalid fixture display or private authority directory")
@@ -109,12 +110,82 @@ jobs:
               result
           }
 
+          struct StagedAuthority {
+              directory: PathBuf,
+              path: PathBuf,
+              display: u16,
+          }
+
+          impl StagedAuthority {
+              fn prepare(runtime: &Path, display: u16) -> io::Result<Self> {
+                  let attributes = fs::symlink_metadata(runtime)?;
+                  if !runtime.is_absolute() || !attributes.is_dir()
+                      || attributes.uid() != unsafe { libc::geteuid() }
+                      || attributes.mode() & 0o777 != 0o700 {
+                      return Err(refuse());
+                  }
+                  let mut nonce = [0u8; 16];
+                  File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+                  let suffix: String = nonce.iter().map(|n| format!("{n:02x}")).collect();
+                  let directory = runtime.join(format!("melania-xauth-{suffix}"));
+                  DirBuilder::new().mode(0o700).create(&directory)?;
+                  let path = directory.join("accepted");
+                  let authority = Self { directory, path, display };
+                  write_authority(&authority.directory, display)?;
+                  Ok(authority)
+              }
+
+              fn local_server_args(&self) -> [&OsStr; 4] {
+                  [OsStr::new("-nolisten"), OsStr::new("tcp"), OsStr::new("-auth"),
+                      self.path.as_os_str()]
+              }
+
+              // Called only after WM-ready; require the display in the receipt to
+              // match this authority and configure only this child, not ambient env.
+              fn configure_child(&self, reported_display: u32, child: &mut Command) -> io::Result<()> {
+                  if reported_display != u32::from(self.display) {
+                      return Err(refuse());
+                  }
+                  child.env("DISPLAY", format!(":{}", self.display));
+                  child.env("XAUTHORITY", &self.path);
+                  Ok(())
+              }
+          }
+
+          impl Drop for StagedAuthority {
+              fn drop(&mut self) {
+                  let _ = fs::remove_file(&self.path);
+                  let _ = fs::remove_dir(&self.directory);
+              }
+          }
+
           fn main() -> io::Result<()> {
               let mut args = std::env::args_os().skip(1);
               let directory = args.next().ok_or_else(refuse)?;
               let display = args.next().ok_or_else(refuse)?;
               if args.next().is_some() || display.as_bytes() != b"317" { return Err(refuse()); }
-              write_authority(Path::new(&directory), 317)
+              let runtime = Path::new(&directory);
+              let authority = StagedAuthority::prepare(runtime, 317)?;
+              let mut child = Command::new("xdpyinfo");
+              if authority.configure_child(318, &mut child).is_ok() || child.get_envs().next().is_some() {
+                  return Err(refuse());
+              }
+              authority.configure_child(317, &mut child)?;
+              let local_args = authority.local_server_args();
+              if local_args[3] != authority.path.as_os_str()
+                  || !child.get_envs().any(|(key, value)| key == OsStr::new("XAUTHORITY")
+                      && value == Some(authority.path.as_os_str()))
+                  || write_authority(&authority.directory, 317).is_ok() {
+                  return Err(refuse());
+              }
+              let relative = authority.path.strip_prefix(runtime).map_err(|_| refuse())?;
+              println!("{}", relative.display());
+              io::stdout().flush()?;
+              let mut unused = [0u8; 1];
+              if io::stdin().read(&mut unused)? != 0 {
+                  return Err(refuse());
+              }
+              Ok(())
           }
           RUST
           cargo generate-lockfile
@@ -151,7 +222,7 @@ jobs:
           set -euo pipefail
           sudo apt-get install -y --no-install-recommends weston xwayland xauth x11-utils
           timeout 40s python3 - <<'PY'
-          import errno, os, secrets, select, socket, stat, subprocess, tempfile, time
+          import errno, os, re, secrets, select, socket, stat, subprocess, tempfile, time
           from pathlib import Path
 
           def stop(proc):
@@ -180,19 +251,10 @@ jobs:
               directory = Path(work)
               env = {"PATH": "/usr/bin:/bin", "HOME": work, "LC_ALL": "C",
                      "XDG_RUNTIME_DIR": work, "WAYLAND_DISPLAY": "wayland-auth-probe"}
-              accepted = directory / "accepted"
               unauthenticated = directory / "empty"
               denied = directory / "wrong"
               unauthenticated.touch(mode=0o600, exist_ok=False)
               writer = Path(os.environ["RUNNER_TEMP"]) / "xwayland-fixture-authority"
-              result = subprocess.run([str(writer), work, str(number)], env=env, timeout=4,
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-              if result.returncode or not accepted.stat().st_size or stat.S_IMODE(accepted.stat().st_mode) != 0o600:
-                  raise SystemExit("Native Rust fixture authority could not be created")
-              retry = subprocess.run([str(writer), work, str(number)], env=env, timeout=4,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-              if not retry.returncode:
-                  raise SystemExit("Native Rust fixture authority unexpectedly overwritten")
               for path in (denied,):
                   path.touch(mode=0o600, exist_ok=False)
                   result = subprocess.run(
@@ -201,9 +263,19 @@ jobs:
                       text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                   if result.returncode or not path.stat().st_size or stat.S_IMODE(path.stat().st_mode) != 0o600:
                       raise SystemExit("Private fixture authority could not be created")
-              weston = server = None
+              weston = server = lease = None
               with (directory / "weston.log").open("wb") as wlog, (directory / "xwayland.log").open("wb") as xlog:
                   try:
+                      lease = subprocess.Popen([str(writer), work, str(number)], env=env,
+                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                               stderr=subprocess.DEVNULL)
+                      readable, _, _ = select.select([lease.stdout], [], [], 5)
+                      receipt = lease.stdout.readline(96).strip() if readable else b""
+                      if not re.fullmatch(rb"melania-xauth-[a-f0-9]{32}/accepted", receipt):
+                          raise SystemExit("Private Rust lease did not provide a valid receipt")
+                      accepted = directory / receipt.decode("ascii")
+                      if stat.S_IMODE(accepted.parent.stat().st_mode) != 0o700 or stat.S_IMODE(accepted.stat().st_mode) != 0o600:
+                          raise SystemExit("Unexpected private authority permissions")
                       weston = subprocess.Popen(
                           ["weston", "--backend=headless-backend.so", "--socket=wayland-auth-probe",
                            "--idle-time=0", "--no-config"], env=env, stdout=wlog, stderr=wlog)
@@ -242,8 +314,15 @@ jobs:
                           conn.settimeout(1)
                           if conn.connect_ex(("127.0.0.1", 6000 + number)) != errno.ECONNREFUSED:
                               raise SystemExit("The fixture X11 TCP port was not refused")
-                      print("MELANIA_XWAYLAND_RUST_AUTH_CANARY_PASS=true")
+                      stop(server)
+                      lease.stdin.close()
+                      if lease.wait(timeout=4) or accepted.exists() or accepted.parent.exists():
+                          raise SystemExit("Rust authority lease did not retire on owner EOF")
+                      print("MELANIA_XWAYLAND_RUST_AUTH_LEASE_PASS=true")
                   finally:
                       stop(server)
                       stop(weston)
+                      if lease is not None and lease.stdin is not None and not lease.stdin.closed:
+                          lease.stdin.close()
+                      stop(lease)
           PY
