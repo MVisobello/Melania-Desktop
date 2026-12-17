@@ -15,7 +15,7 @@ on:
       - 'probe/packaging/native-greetd-desktop-startup/**'
       - 'probe/packaging/native-greetd-packaged-preview/**'
       - 'probe/packaging/native-greetd-packaged-preview-dual/**'
-      - 'probe/packaging/native-greetd-packaged-preview-s3-awake/14a43b1'
+      - 'probe/packaging/native-greetd-packaged-preview-s3-awake/15a43b1'
       - 'probe/packaging/native-greetd-packaged-preview-lock/**'
       - 'probe/packaging/native-greetd-packaged-preview-s3/**'
       - 'probe/packaging/native-greetd-packaged-preview-s3-awake/**'
@@ -48,7 +48,7 @@ permissions:
   contents: read
 jobs:
   installed:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/probe/packaging/native-greetd-packaged-preview-s3-awake/14a43b1'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/probe/packaging/native-greetd-packaged-preview-s3-awake/15a43b1'
     # Keep every ordinary/Noble install lane unchanged. Only the dedicated
     # S3 probe gets the same newer host as the existing Forky sleep gate.
     runs-on: ${{ (startsWith(github.ref, 'refs/heads/probe/packaging/native-greetd-packaged-preview-s3/') || startsWith(github.ref, 'refs/heads/probe/packaging/native-greetd-packaged-preview-s3-awake/')) && 'ubuntu-26.04' || 'ubuntu-24.04' }}
@@ -109,7 +109,7 @@ jobs:
             native_features=(--features installed-session-preview)
           fi
           cargo build --locked -p melania-native --bin melania-native --bin qemu-continuous-client "${native_features[@]}"
-          test "$GITHUB_REF_NAME" = probe/packaging/native-greetd-packaged-preview-s3-awake/14a43b1
+          test "$GITHUB_REF_NAME" = probe/packaging/native-greetd-packaged-preview-s3-awake/15a43b1
           staging="$(mktemp -d "$RUNNER_TEMP/smithay-stage.XXXXXXXX")"
           crate="$staging/smithay.crate"
           curl -fsSL --retry 3 https://static.crates.io/crates/smithay/smithay-0.7.0.crate -o "$crate"
@@ -193,10 +193,28 @@ jobs:
             sudo mmdebstrap --mode=root --variant=minbase --architectures=amd64 \
               --aptopt='Acquire::Retries "3"' \
               --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
-              --include=build-essential,dpkg-dev,libpam0g-dev \
+              --include=build-essential,dpkg-dev,libpam0g-dev,libx11-dev \
               bookworm "$sysroot" https://deb.debian.org/debian
             sudo install -d "$sysroot/src/scripts" "$sysroot/src/melania-native/auth" "$sysroot/out"
-            sudo install -m 0644 scripts/package-native-lock-support-deb.sh "$sysroot/src/scripts/"
+            sudo install -m 0644 scripts/package-native-lock-support-deb.sh \
+              scripts/qemu-native-x11-paint-probe.c "$sysroot/src/scripts/"
+            # Use the same signed, baseline Debian build root for the small
+            # Xlib witness: the noble+ runner CRT may demand CPU extensions
+            # absent from the QEMU guest even when the source has none.
+            sudo chroot "$sysroot" /usr/bin/cc -std=c17 -march=x86-64 -mtune=generic \
+              -O2 -Wall -Wextra -Werror /src/scripts/qemu-native-x11-paint-probe.c \
+              -lX11 -o /out/melania-x11-paint-probe
+            proof="$(readelf -W -n "$sysroot/out/melania-x11-paint-probe")"
+            grep -q 'x86-64-baseline' <<< "$proof"
+            if grep -Eq 'x86-64-v[234]' <<< "$proof"; then exit 78; fi
+            fixture="$(mktemp -d "$RUNNER_TEMP/melania-x11-fixture.XXXXXXXX")"
+            trap 'sudo rm -rf -- "$sysroot"; rm -rf -- "$fixture"' EXIT
+            dpkg-deb --raw-extract "$out/melania-packaged-preview-fixture.deb" "$fixture/root"
+            install -m 0755 "$sysroot/out/melania-x11-paint-probe" \
+              "$fixture/root/usr/lib/melania-desktop-preview/target/debug/melania-x11-paint-probe"
+            dpkg-deb --root-owner-group --build "$fixture/root" "$fixture/rebuilt.deb"
+            mv -T -- "$fixture/rebuilt.deb" "$out/melania-packaged-preview-fixture.deb"
+            printf '%s\n' 'MELANIA_INSTALLED_XWAYLAND_QEMU_PAINT_X86_64_BASELINE=true'
             sudo install -m 0644 melania-native/auth/{pam-verifier.c,melania-native-lock.pam} \
               "$sysroot/src/melania-native/auth/"
             sudo chroot "$sysroot" /usr/bin/env MELANIA_QEMU_PAM_CONTROL_DIAGNOSTICS=YES_DISPOSABLE_QEMU \

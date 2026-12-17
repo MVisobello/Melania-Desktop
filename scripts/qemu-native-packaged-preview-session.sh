@@ -116,13 +116,18 @@ test_x11 "$authority" || fail packaged_authorized_x11_client_refused
 if test_x11 /dev/null; then fail packaged_unauthenticated_x11_client_accepted; fi
 test_x11 "$authority" || fail packaged_x11_unavailable_after_negative_case
 printf '%s\n' 'MELANIA_PACKAGED_X11_LOCAL_AUTH_PASS=true' >> "$work/render.log"
-[[ -x /usr/bin/xmessage ]] || fail missing_x11_window_witness
-x11_budget=65s
-if [[ -f "$payload/packaged-preview-s3" ]]; then x11_budget=165s; fi
-timeout -k 2s "$x11_budget" env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$HOME" \
-  DISPLAY=:317 XAUTHORITY="$authority" /usr/bin/xmessage \
-  -title 'Melania packaged X11 witness' -geometry 320x192+100+138 -buttons Close:0 \
-  'Melania native X11 display witness' > "$work/x11-window.log" 2>&1 &
+[[ -f "$payload/packaged-preview-s3" && "$continuity" == YES_DISPOSABLE_QEMU ]] ||
+  fail missing_protected_x11_witness_scope
+witness="$shell_root/melania-x11-paint-probe"
+[[ "$(stat -c '%u:%a:%F' "$witness")" == '0:755:regular file' ]] ||
+  fail untrusted_x11_paint_witness
+fifo="$work/x11-witness-command"
+mkfifo -m 0600 "$fifo"
+exec {x11_control}<>"$fifo"
+rm -- "$fifo"
+timeout -k 2s 165s env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$HOME" \
+  DISPLAY=:317 XAUTHORITY="$authority" "$witness" <&"$x11_control" {x11_control}>&- \
+  >> "$work/render.log" 2>&1 &
 xclient=$!
 deadline=$((SECONDS+18))
 until grep -Eq '^MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$' "$work/render.log"; do
@@ -132,7 +137,7 @@ until grep -Eq '^MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET=[1-9][0-9]* [1-9][0-
 done
 read_x11_id() {
   timeout -k 1s 4s env -i PATH=/usr/bin:/bin LC_ALL=C DISPLAY=:317 XAUTHORITY="$authority" \
-    /usr/bin/xwininfo -name 'Melania packaged X11 witness' |
+    /usr/bin/xwininfo -name 'Melania X11 repaint witness' |
     awk '/Window id:/ {id=$4; ids++} /Map State: IsViewable/ {maps++}
          END {if(ids!=1 || maps!=1 || id !~ /^0x[0-9a-f]+$/) exit 1; print id}'
 }
@@ -197,9 +202,36 @@ if [[ -f "$payload/packaged-preview-s3" ]]; then
     END {exit !(kept && kept<retired && retired<slept && slept<count && count<same && same<resumed)}
   ' "$work/render.log" || fail packaged_x11_missing_protected_role_continuity
   printf '%s\n' 'MELANIA_PACKAGED_X11_ORIGINAL_VIEWABLE_XID_AFTER_S3=true' >> "$work/render.log"
+  printf '%s\n' 'MELANIA_PACKAGED_X11_POST_S3_REPAINT_REQUEST=true' >> "$work/render.log"
+  printf R >&"$x11_control"
+  deadline=$((SECONDS+38))
+  until awk '
+    /^MELANIA_PACKAGED_X11_POST_S3_REPAINT_REQUEST=true$/ {request=NR}
+    /^MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_REDRAW_CLIENT_PASS=true$/ {green_client=NR}
+    /^MELANIA_INSTALLED_XWAYLAND_QEMU_POST_S3_X11_CLICK_RECEIVED=true$/ {click=NR}
+    /^MELANIA_NATIVE_INSTALLED_SHM_SCANOUT_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
+      if(request) {split($1,v,"="); seen[v[2],$2,$3]=1}
+    }
+    /^MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
+      split($1,v,"=");
+      if(request && seen[v[2],$2,$3] && seen[v[2],$2,$3]++==1) {
+        if(!click) {green=NR; epoch=v[2]; last=$2+0}
+        else if(green && v[2]==epoch && $2+0>last) amber=NR
+      }
+    }
+    END {exit !(request && green_client>request && green>request && click>green_client &&
+                 click>green && amber>click)}
+  ' "$work/render.log"; do
+    (( SECONDS < deadline )) || fail packaged_original_x11_missing_fresh_post_s3_scanout
+    kill -0 "$xclient" "$child" || fail packaged_x11_paint_witness_exited
+    sleep .1
+  done
+  printf '%s\n' 'MELANIA_PACKAGED_X11_POST_S3_CLICK_AND_FRESH_KMS_PASS=true' >> "$work/render.log"
+  sleep 4
 fi
-kill -TERM "$xclient"
-wait "$xclient" || :
+printf Q >&"$x11_control"
+exec {x11_control}>&-
+wait "$xclient" || fail packaged_x11_paint_witness_did_not_exit
 xclient=
 kill -TERM "$child"
 wait "$child" || fail packaged_preview_did_not_restore_console
