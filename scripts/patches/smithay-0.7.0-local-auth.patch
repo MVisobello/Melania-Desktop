@@ -1,0 +1,85 @@
+--- a/src/xwayland/xserver.rs
++++ b/src/xwayland/xserver.rs
+@@ -124,17 +124,69 @@
+         V: AsRef<OsStr>,
+         F: FnOnce(&UserDataMap),
+     {
++        Self::spawn_inner(dh, display.into(), envs, open_abstract_socket,
++            stdout, stderr, user_data, OsStr::new("Xwayland"), None)
++    }
++
++    /// Spawn a Unix-socket-only XWayland instance from explicit absolute
++    /// binary and authority paths supplied by the session owner.
++    ///
++    /// The caller is responsible for a private authority file and for
++    /// keeping it alive until the server has terminated.
++    #[allow(clippy::too_many_arguments)]
++    pub fn spawn_local_authenticated<K, V, I, F>(
++        dh: &DisplayHandle,
++        display: u32,
++        envs: I,
++        stdout: impl Into<std::process::Stdio>,
++        stderr: impl Into<std::process::Stdio>,
++        user_data: F,
++        binary: &std::path::Path,
++        authority: &std::path::Path,
++    ) -> std::io::Result<(Self, Client)>
++    where
++        I: IntoIterator<Item = (K, V)>,
++        K: AsRef<OsStr>,
++        V: AsRef<OsStr>,
++        F: FnOnce(&UserDataMap),
++    {
++        if !binary.is_absolute() || !authority.is_absolute() {
++            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
++                "authenticated XWayland requires absolute binary and authority paths"));
++        }
++        Self::spawn_inner(dh, Some(display), envs, false, stdout, stderr,
++            user_data, binary.as_os_str(), Some(authority))
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn spawn_inner<K, V, I, F>(
++        dh: &DisplayHandle,
++        display: Option<u32>,
++        envs: I,
++        open_abstract_socket: bool,
++        stdout: impl Into<std::process::Stdio>,
++        stderr: impl Into<std::process::Stdio>,
++        user_data: F,
++        binary: &OsStr,
++        authority: Option<&std::path::Path>,
++    ) -> std::io::Result<(Self, Client)>
++    where
++        I: IntoIterator<Item = (K, V)>,
++        K: AsRef<OsStr>,
++        V: AsRef<OsStr>,
++        F: FnOnce(&UserDataMap),
++    {
+         let (x_wm_x11, x_wm_me) = UnixStream::pair()?;
+         let (wl_x11, wl_me) = UnixStream::pair()?;
+ 
+-        let (lock, listen_sockets) = prepare_x11_sockets(display.into(), open_abstract_socket)?;
++        let (lock, listen_sockets) = prepare_x11_sockets(display, open_abstract_socket)?;
+         let display_number = lock.display_number();
+ 
+         // XWayland writes the the display number and a newline to this pipe when it's ready.
+         let (displayfd_recv, displayfd_send) =
+             rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK | rustix::pipe::PipeFlags::CLOEXEC)?;
+ 
+-        let mut command = Command::new("Xwayland");
++        let mut command = Command::new(binary);
+ 
+         command
+             .stdout(stdout)
+@@ -152,6 +204,10 @@
+             command.arg("-listenfd").arg(socket.as_raw_fd().to_string());
+         }
+ 
++        if let Some(authority) = authority {
++            command.arg("-nolisten").arg("tcp").arg("-auth").arg(authority);
++        }
++
+         // Setup the environment; clear everything except PATH and XDG_RUNTIME_DIR.
+         command.env_clear();
+         for (key, value) in env::vars_os() {
