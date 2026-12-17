@@ -98,7 +98,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$GITHUB_REF_NAME" = probe/packaging/native-greetd-packaged-preview-s3-awake/05a43a7
+          test "$GITHUB_REF_NAME" = probe/packaging/native-greetd-packaged-preview-s3-awake/08a43a1
           git show HEAD:melania-native/src/wayland_bridge.rs >/dev/null
           python3 -m unittest discover -s tests -p test_native_installed_qemu_runtime.py -v
           python3 -m unittest discover -s tests -p test_native_display_manager.py -v

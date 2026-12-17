@@ -57,60 +57,15 @@ replace_once('''                if self.installed_renderer_transport {
                         }
                     }
                 }''')
-# One copied-SHM X11 toplevel can participate in the installed VM
-# recovery snapshot, but it never opens protected input/render authority.
-replace_once('/// Pin the actual installed Wayland resources in confirmed render order.',
-    '''type InstalledProbeSleepRole=(u64,WlSurface,Option<(X11Surface,u32)>);
-
-/// Pin actual Wayland and X11 resources in confirmed render order.''')
-replace_once("->Result<Vec<(u64,WlSurface)>,&'static str>{",
-             "->Result<Vec<InstalledProbeSleepRole>,&'static str>{")
-replace_once('original_roles:&[(u64,WlSurface)],','original_roles:&[InstalledProbeSleepRole],')
-replace_once('''        if let Some(index)=state.retained_shell_index(surface) {
-            let role=state.retained_panel_probe[index].as_ref()
-                .ok_or("installed sleep lost the retained shell binding")?;''','''        let xdg=state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface);
-        let x11=state.native_x11_roles.iter().find(|(role,_)|role==surface).map(|(_,window)|window);
-        let mut pinned_x11=None;
-        if let Some(index)=state.retained_shell_index(surface) {
-            if x11.is_some() || xdg {return Err("installed sleep shell has multiple role families");}
-            let role=state.retained_panel_probe[index].as_ref()
-                .ok_or("installed sleep lost the retained shell binding")?;''')
-replace_once('''        } else if saved.band()!=NativeSceneBand::Toplevel || saved.layer_output().is_some() ||
-            !state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) ||
-            state.direct_gpu_layout.geometry(saved.id)!=Some(saved.rect) ||
-            state.direct_gpu_layout.is_visible(saved.id)!=Some(saved.visible) {
-            return Err("installed sleep app no longer matches its confirmed SHM placement");
-        }
-        Ok((saved.id,surface.clone()))''','''        } else {
-            if saved.band()!=NativeSceneBand::Toplevel || saved.layer_output().is_some() ||
-                state.direct_gpu_layout.geometry(saved.id)!=Some(saved.rect) ||
-                state.direct_gpu_layout.is_visible(saved.id)!=Some(saved.visible) {
-                return Err("installed sleep app no longer matches its confirmed SHM placement");
-            }
-            if let Some(window)=x11 {
-                let xwm=state.native_xwm.as_ref().map(|wm|wm.id());
-                if !state.installed_renderer_transport || !saved.visible || xdg ||
-                    !state.direct_gpu_slots.contains(&saved.id) || state.native_x11_roles.len()!=1 ||
-                    !window.alive() || !window.is_mapped() || window.is_override_redirect() ||
-                    xwm.is_none() || window.xwm_id()!=xwm || window.wl_surface().as_ref()!=Some(surface) ||
-                    !surface.client().is_some_and(|c|
-                        c.get_data::<smithay::xwayland::XWaylandClientData>().is_some()) {
-                    return Err("installed sleep lost the mapped X11 resource");
-                }
-                pinned_x11=Some((window.clone(),window.window_id()));
-            } else if !xdg {
-                return Err("installed sleep app has no original XDG or X11 role");
-            }
-        }
-        Ok((saved.id,surface.clone(),pinned_x11))''')
+# Integration branch already carries the ordinary typed role inventory.
+# The probe only adds fixture evidence and exact cohort assertions.
+assert "struct InstalledSleepX11" in text
 replace_once('''                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_RETAINED_SHM_ROLES={}",roles.len());''',
-             '''                    if roles.iter().filter(|(_,_,x11)|x11.is_some()).count()!=1 || roles.len()!=4 {
+             '''                    if roles.iter().filter(|saved|saved.x11.is_some()).count()!=1 || roles.len()!=4 {
                         return Err("installed X11 sleep probe requires exact panel/desktop/X11/XDG cohort".into());
                     }
                     println!("MELANIA_INSTALLED_XWAYLAND_QEMU_S3_ORIGINAL_ROLE_PINNED=true");
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_RETAINED_SHM_ROLES={}",roles.len());''')
-replace_once('''roles.iter().any(|(slot,surface)|surface==role &&''',
-             '''roles.iter().any(|(slot,surface,_)|surface==role &&''')
 replace_once('''                        println!("MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_SESSION_RESTORED=true");''',
              '''                        println!("MELANIA_INSTALLED_XWAYLAND_QEMU_S3_ORIGINAL_ROLE_RESTORED=true");
                         println!("MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_SESSION_RESTORED=true");''')
