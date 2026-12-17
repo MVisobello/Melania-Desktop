@@ -1,0 +1,49 @@
+name: Packaged native XWayland opt-in build
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'melania-native/**'
+      - 'scripts/stage-native-xwayland-smithay.py'
+      - '.github/workflows/native-xwayland-opt-in.yml'
+permissions:
+  contents: read
+jobs:
+  compile:
+    name: Compare stock and staged XWayland preview builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get -o Acquire::http::No-Cache=true update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev libpam0g-dev
+      - name: Build unmodified registry dependency with ordinary package preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -f Cargo.lock || cargo generate-lockfile
+          cargo build --locked -p melania-native --bin melania-native --all-features
+          if LC_ALL=C grep -aFq -- '--packaged-session-xwayland-preview' target/debug/melania-native; then
+            echo "unexpected staged entry in the ordinary build" >&2
+            exit 1
+          fi
+          echo "MELANIA_STOCK_XWAYLAND_ENTRY_ABSENT=true"
+      - name: Build explicit preview with exact staged Smithay release
+        shell: bash
+        run: |
+          set -euo pipefail
+          staging="$(mktemp -d "$RUNNER_TEMP/smithay-stage.XXXXXXXX")"
+          crate="$staging/smithay.crate"
+          curl -fsSL --retry 3 https://static.crates.io/crates/smithay/smithay-0.7.0.crate -o "$crate"
+          python3 scripts/stage-native-xwayland-smithay.py --archive "$crate" --output "$staging/adapter"
+          printf '\n[patch.crates-io]\nsmithay = { path = "%s" }\n' "$staging/adapter" > "$staging/cargo.toml"
+          cargo --config "$staging/cargo.toml" update -p smithay --precise 0.7.0
+          cargo --config "$staging/cargo.toml" rustc --locked -p melania-native --bin melania-native --features installed-session-preview -- --cfg melania_staged_xwayland
+          LC_ALL=C grep -aFq -- '--packaged-session-xwayland-preview' target/debug/melania-native
+          echo "MELANIA_STAGED_XWAYLAND_ENTRY_PRESENT=true"

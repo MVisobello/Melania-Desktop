@@ -1403,8 +1403,20 @@ impl BridgeState {
                 self.direct_gpu_shm_inflight.take();
                 println!("MELANIA_NATIVE_RETAINED_SHM_KMS_ACK={}",self.continuous_frame_count);
                 if self.installed_renderer_transport {
-                    println!("MELANIA_NATIVE_INSTALLED_SHM_KMS_ACK_TICKET={} {} {}",
-                        planned.ticket.epoch,planned.ticket.sequence,planned.generation);
+                    #[cfg(all(feature="installed-session-preview",melania_staged_xwayland))]
+                    let x11=self.native_x11_roles.iter().any(|(surface,window)|
+                        surface==&completed.key && surface.is_alive() && window.alive() &&
+                        window.is_mapped() && !window.is_override_redirect() &&
+                        self.native_x11_admitted(surface));
+                    #[cfg(not(all(feature="installed-session-preview",melania_staged_xwayland)))]
+                    let x11=false;
+                    if x11 {
+                        println!("MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET={} {} {}",
+                            planned.ticket.epoch,planned.ticket.sequence,planned.generation);
+                    } else {
+                        println!("MELANIA_NATIVE_INSTALLED_SHM_KMS_ACK_TICKET={} {} {}",
+                            planned.ticket.epoch,planned.ticket.sequence,planned.generation);
+                    }
                 }
             }
             let newer_gpu_update=persistent_direct &&
@@ -9733,7 +9745,7 @@ pub fn run_for_installed_login(check:&InstalledLoginCheck<'_>) -> Result<(),Box<
 }
 
 fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<(),Box<dyn Error>> {
-    run_with_profile(installed_login,None)
+    run_with_profile(installed_login,None,false)
 }
 
 /// Validate this same authenticated seat and the root-owned shell assets.
@@ -9742,14 +9754,19 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
 pub(crate) fn run_for_verified_package(
     check:&InstalledLoginCheck<'_>,
     login:Arc<melania_native::native_logind_session::NativeLoginSnapshot>,
+    xwayland:bool,
 )->Result<(),Box<dyn Error>> {
     let package=native_shell_child::PackagedShell::observe(login)?;
-    run_with_profile(Some(check),Some(&package))
+    run_with_profile(Some(check),Some(&package),xwayland)
 }
 
 fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     package:Option<&native_shell_child::PackagedShell>,
+    xwayland:bool,
 )->Result<(),Box<dyn Error>> {
+    if xwayland && (!cfg!(all(feature="installed-session-preview",melania_staged_xwayland)) || package.is_none()) {
+        return Err("XWayland preview requires the explicit authenticated package entry".into());
+    }
     let installed_renderer=package.is_some();
     if installed_renderer && std::env::vars_os().any(|(name,_)|{
         let name=name.as_encoded_bytes();
@@ -11236,6 +11253,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             control_listener.is_some() || frame_listener.is_some()) {
         return Err("readiness wake requires the isolated direct SHM session without VT or control IPC".into());
     }
+    #[cfg(all(feature="installed-session-preview",melania_staged_xwayland))]
+    let mut packaged_x11:Option<PackagedX11Startup>=None;
     let copied_scene_scope=!idle_wake_probe && persistent_kms && integrated_kms &&
         !direct_gpu && !explicit_sync_probe && !prepared_vt_enabled && !qemu_system_sleep &&
         control_listener.is_none() && frame_listener.is_none() && !state.gtk_layer_mode &&
@@ -12144,6 +12163,23 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             state.native_desktop_child_pid=Some(child.pid());
             println!("MELANIA_NATIVE_DESKTOP_BOOTSTRAP_CHILD_PID={}",child.pid());
             native_desktop_child=Some(child);
+        }
+        #[cfg(all(feature="installed-session-preview",melania_staged_xwayland))]
+        if xwayland {
+            if let Some(startup)=packaged_x11.as_ref() {
+                if startup.result.get()==Some(false) ||
+                    (startup.result.get().is_none() && startup.since.elapsed()>Duration::from_secs(8)) {
+                    return Err("packaged XWayland failed to establish a live window manager".into());
+                }
+            } else if state.native_shell_bootstrap_painted && state.native_desktop_bootstrap_painted {
+                let package=package.ok_or("missing verified XWayland package profile")?;
+                package.check_renderer_seat(&seat_name)?;
+                installed_login.ok_or("missing verified XWayland login check")?(&seat_name)?;
+                let epoch=state.native_clipboard_epoch().filter(|_| state.persistent_gpu_resize() &&
+                    !state.gpu_watch.revoked()).ok_or("packaged XWayland needs an active presentation epoch")?;
+                state.native_xwayland_shell=Some(XWaylandShellState::new::<BridgeState>(&handle));
+                packaged_x11=Some(start_packaged_xwayland(&handle,events.handle(),epoch)?);
+            }
         }
         while let Some(stream)=listener.accept()? {
             let mut kernel_peer_pid=None;
@@ -13201,6 +13237,76 @@ fn start_native_xwayland(display:&DisplayHandle,loop_handle:calloop::LoopHandle<
         }
     }).map_err(|error|error.error)?;
     Ok(())
+}
+
+#[cfg(all(feature="installed-session-preview",melania_staged_xwayland))]
+struct PackagedX11Startup {
+    result:std::rc::Rc<std::cell::Cell<Option<bool>>>,
+    since:Instant,
+    event_loop:calloop::LoopHandle<'static,BridgeState>,
+    server_source:calloop::RegistrationToken,
+    _authority:melania_native::native_x11_authority::LocalXAuthority,
+}
+
+#[cfg(all(feature="installed-session-preview",melania_staged_xwayland))]
+impl Drop for PackagedX11Startup {
+    fn drop(&mut self) {
+        // A disabled Ready source still holds its callback and the server.
+        // Remove it explicitly to break the callback's loop reference.
+        self.event_loop.remove(self.server_source);
+    }
+}
+
+#[cfg(all(feature="installed-session-preview",melania_staged_xwayland))]
+fn start_packaged_xwayland(display:&DisplayHandle,
+    loop_handle:calloop::LoopHandle<'static,BridgeState>, epoch:PresentationToken)
+    ->Result<PackagedX11Startup,Box<dyn Error>> {
+    use melania_native::native_x11_authority::LocalXAuthority;
+    use std::{os::unix::fs::MetadataExt, path::Path, process::Stdio};
+    // Only the fixed distribution binary in trusted, non-writable directories.
+    let binary=Path::new("/usr/bin/Xwayland");
+    for path in [Path::new("/"),Path::new("/usr"),Path::new("/usr/bin"),binary] {
+        let attr=fs::symlink_metadata(path)?;
+        if attr.uid()!=0 || attr.mode()&0o022!=0 ||
+            if path==binary {!attr.is_file() || attr.mode()&0o111==0 || attr.mode()&0o6000!=0}
+            else {!attr.is_dir()} {
+            return Err("untrusted distribution XWayland binary".into());
+        }
+    }
+    let runtime=PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")
+        .ok_or("missing verified runtime for XWayland")?);
+    // Private preview display; no scanning or connection to an existing server.
+    const PREVIEW_DISPLAY:u16=317;
+    let authority=LocalXAuthority::prepare(&runtime,PREVIEW_DISPLAY)?;
+    let argument=authority.local_server_args();
+    let (server,client)=XWayland::spawn_local_authenticated(display,u32::from(PREVIEW_DISPLAY),
+        std::iter::empty::<(&str,&str)>(),Stdio::null(),Stdio::inherit(),|_|{},
+        binary,Path::new(argument[3]))?;
+    let result=std::rc::Rc::new(std::cell::Cell::new(None));
+    let completion=result.clone();
+    let wm_handle=loop_handle.clone();
+    let server_source=loop_handle.insert_source(server,move |event,_,state|{
+        let XWaylandEvent::Ready{x11_socket,display_number}=event else {
+            completion.set(Some(false));
+            return;
+        };
+        if state.native_clipboard_epoch()!=Some(epoch) || state.gpu_watch.revoked() ||
+            display_number!=u32::from(PREVIEW_DISPLAY) || state.native_xwm.is_some() {
+            completion.set(Some(false));
+            return;
+        }
+        match X11Wm::start_wm(wm_handle.clone(),x11_socket,client.clone()) {
+            Ok(wm)=>{
+                state.native_xwm=Some(wm);
+                state.native_x11_clipboard_loop=Some(wm_handle.clone());
+                state.sync_native_wayland_clipboard();
+                completion.set(Some(true));
+                println!("MELANIA_PACKAGED_X11_READY=true");
+            }
+            Err(_)=>completion.set(Some(false)),
+        }
+    }).map_err(|error|error.error)?;
+    Ok(PackagedX11Startup{result,since:Instant::now(),event_loop:loop_handle,server_source,_authority:authority})
 }
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
