@@ -13255,7 +13255,7 @@ fn start_packaged_xwayland(display:&DisplayHandle,
     const PREVIEW_DISPLAY:u16=317;
     let authority=LocalXAuthority::prepare(&runtime,PREVIEW_DISPLAY)?;
     let argument=authority.local_server_args();
-    let (server,client)=XWayland::spawn_local_authenticated(display,PREVIEW_DISPLAY,
+    let (server,client)=XWayland::spawn_local_authenticated(display,u32::from(PREVIEW_DISPLAY),
         std::iter::empty::<(&str,&str)>(),Stdio::null(),Stdio::inherit(),|_|{},
         binary,Path::new(argument[3]))?;
     let result=std::rc::Rc::new(std::cell::Cell::new(None));
