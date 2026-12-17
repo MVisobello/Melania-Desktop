@@ -176,6 +176,18 @@ kill -0 "$xclient" || fail mapped_x11_window_not_live_after_wayland
 kill -TERM "$xclient"
 wait "$xclient" || :
 xclient=
+if [[ -e "$payload/packaged-clipboard-opt-in" ]]; then
+  [[ "$continuity" == no && "$expected_outputs" == 2 &&
+     "$(stat -c '%u:%a:%F' "$payload/packaged-clipboard-opt-in")" == '0:444:regular file' &&
+     "$(cat "$payload/packaged-clipboard-opt-in")" == clipboard-only &&
+     "$(grep -Ec '^[a-f0-9]{64}  packaged-clipboard-opt-in$' "$payload/SHA256SUMS")" == 1 &&
+     "$(stat -c '%u:%a:%F' "$shell_root/qemu-packaged-clipboard-guest.sh")" == '0:755:regular file' ]] ||
+    fail untrusted_clipboard_fixture
+  MELANIA_QEMU_PACKAGED_CLIPBOARD=YES_DISPOSABLE_QEMU \
+    "$shell_root/qemu-packaged-clipboard-guest.sh" "$shell_root/melania-clipboard-witness" \
+    "$socket" "$authority" "$work" "$child" >> "$work/render.log" 2>&1 ||
+    fail clipboard_clients_did_not_complete
+fi
 kill -TERM "$child"
 wait "$child" || fail packaged_preview_did_not_restore_console
 child=

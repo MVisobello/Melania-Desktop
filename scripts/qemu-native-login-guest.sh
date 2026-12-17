@@ -39,7 +39,13 @@ cleanup() {
     loginctl list-sessions --no-legend || true
   fi
   for name in greeter/trace user/native.log user/render.log user/client.log user/panel.log user/labwc.log user/labwc-server.log; do
-    if [[ -f "$base/$name" && ! -L "$base/$name" ]]; then cat "$base/$name"; fi
+    if [[ -f "$base/$name" && ! -L "$base/$name" ]]; then
+      if [[ "$name" == user/render.log && -f "$payload/packaged-clipboard-opt-in" ]]; then
+        runuser -u "$guest" -- grep -Ev '^MELANIA_(QEMU_CLIP_(X11|WAYLAND)_(CLIENT_READY|COPY_REQUEST|PEER_BYTES_VERIFIED|CLOSE_REQUEST)|NATIVE_(X11|WAYLAND)_PLAIN_CLIPBOARD_OFFER_READY)=true$' "$base/$name" || :
+      else
+        cat "$base/$name"
+      fi
+    fi
   done
   if [[ "${preview_shell_owned:-0}" == 1 ]]; then
     dpkg --purge melania-packaged-preview-fixture >/dev/null 2>&1 || true
@@ -740,11 +746,23 @@ PYAUTH
 fi
 # The authenticated workload has its own explicit bounds; keep the
 # already-tested finite login deadline and false-release policy unchanged.
+declare -A clipboard_seen=()
+relay_clipboard() {
+  [[ -f "$payload/packaged-clipboard-opt-in" ]] || return 0
+  local line
+  # Read as the fixture account and expose only exact nonsecret receipts.
+  while IFS= read -r line; do
+    [[ -z "${clipboard_seen[$line]+seen}" ]] || continue
+    clipboard_seen[$line]=1
+    printf '%s\n' "$line"
+  done < <(runuser -u "$guest" -- grep -Ex '^MELANIA_(QEMU_CLIP_(X11|WAYLAND)_(CLIENT_READY|COPY_REQUEST|PEER_BYTES_VERIFIED|CLOSE_REQUEST)|NATIVE_(X11|WAYLAND)_PLAIN_CLIPBOARD_OFFER_READY)=true$' "$base/user/render.log" 2>/dev/null || :)
+}
 window=210
 [[ "$workload" != persistent ]] || window=350
 deadline=$((SECONDS+window))
 until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>/dev/null; do
   (( SECONDS < deadline )) || die two_login_sessions_did_not_return_to_greeter
+  relay_clipboard
   systemctl is-active --quiet "$session_unit" || die actual_greetd_not_running
   [[ ! -e "$base/greeter/abort" ]] || die fixture_greeter_aborted
   if grep -Fqs MELANIA_QEMU_DM_SESSION_FAIL= "$base/user/native.log" "$base/user/labwc.log"; then

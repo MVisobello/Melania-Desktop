@@ -64,6 +64,16 @@ fi
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 preview_shell_deb="${MELANIA_QEMU_PACKAGED_PREVIEW_SHELL_DEB:-}"
 preview_outputs="${MELANIA_QEMU_PACKAGED_PREVIEW_OUTPUTS:-}"
+clipboard="${MELANIA_QEMU_PACKAGED_CLIPBOARD:-no}"
+case "$clipboard" in
+  no) ;;
+  YES_DISPOSABLE_QEMU)
+    [[ "$login_load" == packaged-preview && "$preview_outputs" == 2 &&
+       "$ordinary_lock" == no && "$ordinary_s3" == no ]] ||
+      die 'Clipboard fixture requires the awake two-output packaged preview'
+    ;;
+  *) die 'Invalid clipboard fixture selector' ;;
+esac
 if [[ "$login_load" == packaged-preview ]]; then
   preview_outputs="${preview_outputs:-1}"
   [[ "$preview_outputs" =~ ^[12]$ && -n "$preview_shell_deb" &&
@@ -224,6 +234,11 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     install -m 0444 "$preview_shell_deb" payload/packaged-preview-shell.deb
     printf '%s\n' "$preview_outputs" > payload/packaged-preview-outputs
     files+=(login-workload login-packaged-preview-session.sh packaged-preview-shell.deb packaged-preview-outputs)
+    if [[ "$clipboard" == YES_DISPOSABLE_QEMU ]]; then
+      printf '%s\n' clipboard-only > payload/packaged-clipboard-opt-in
+      chmod 0444 payload/packaged-clipboard-opt-in
+      files+=(packaged-clipboard-opt-in)
+    fi
     if [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
       printf '%s\n' ordinary-lock > payload/packaged-preview-lock
       chmod 0444 payload/packaged-preview-lock
@@ -365,6 +380,13 @@ if [[ "$preview_outputs" == 2 ]]; then
 fi
 lock_device=()
 phase_serial=()
+if [[ "$clipboard" == YES_DISPOSABLE_QEMU ]]; then
+  lock_device=(-qmp "unix:$work/melania-qmp.sock,server=on,wait=off")
+  python3 "$root/scripts/qemu-packaged-clipboard-host.py" --serial "$report/serial.log" \
+    --qmp "$work/melania-qmp.sock" --output "$report/clipboard-heads" --ready-timeout 850 \
+    --transport "$root/scripts/qemu-live-lock-hold-host.py" > "$report/qmp-clipboard.log" 2>&1 &
+  observer=$!
+fi
 if [[ "$login_load" == graphical-lock ]]; then
   display=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
   lock_device=(-qmp "unix:$work/melania-qmp.sock,server=on,wait=off"
@@ -477,6 +499,18 @@ if [[ -n "$display_observer" ]]; then
   display_observer=
   [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_SECOND_DISPLAY_HOST_CONNECTED=true' "$report/second-display-host.log")" == 1 ]] ||
     die 'Missing bounded host connection receipt for the second virtual monitor'
+fi
+if [[ "$clipboard" == YES_DISPOSABLE_QEMU ]]; then
+  grep -Fqx 'MELANIA_QEMU_INSTALLED_NATIVE_GUEST_EXIT=0' "$report/serial.normalized.log" ||
+    die 'Clipboard guest failed; inspect serial evidence'
+  wait "$observer" || die 'Clipboard host observer failed; inspect QMP evidence'
+  observer=
+  for receipt in MELANIA_PACKAGED_CLIP_BOTH_VISIBLE MELANIA_PACKAGED_CLIP_NATIVE_BIDIRECTIONAL MELANIA_PACKAGED_CLIP_X11_GONE_WAYLAND_VISIBLE; do
+    [[ "$(grep -Fxc "$receipt=true" "$report/qmp-clipboard.log")" == 1 ]] || die "Missing $receipt"
+  done
+  for receipt in MELANIA_PACKAGED_CLIP_CLIENTS_EXITED_NORMALLY MELANIA_PACKAGED_X11_RESOURCES_RETIRED MELANIA_QEMU_DM_LABWC_CLIENT_AND_LOGOUT; do
+    [[ "$(grep -Fxc "$receipt=true" "$report/serial.normalized.log")" == 1 ]] || die "Missing $receipt"
+  done
 fi
 if [[ -n "$observer" ]]; then
   if [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
