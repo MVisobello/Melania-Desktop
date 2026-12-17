@@ -117,7 +117,9 @@ if test_x11 /dev/null; then fail packaged_unauthenticated_x11_client_accepted; f
 test_x11 "$authority" || fail packaged_x11_unavailable_after_negative_case
 printf '%s\n' 'MELANIA_PACKAGED_X11_LOCAL_AUTH_PASS=true' >> "$work/render.log"
 [[ -x /usr/bin/xmessage ]] || fail missing_x11_window_witness
-timeout -k 2s 65s env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$HOME" \
+x11_budget=65s
+if [[ -f "$payload/packaged-preview-s3" ]]; then x11_budget=165s; fi
+timeout -k 2s "$x11_budget" env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$HOME" \
   DISPLAY=:317 XAUTHORITY="$authority" /usr/bin/xmessage \
   -title 'Melania packaged X11 witness' -geometry 320x192+100+138 -buttons Close:0 \
   'Melania native X11 display witness' > "$work/x11-window.log" 2>&1 &
@@ -128,6 +130,15 @@ until grep -Eq '^MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET=[1-9][0-9]* [1-9][0-
   kill -0 "$xclient" "$child" || fail x11_window_witness_exited
   sleep .1
 done
+read_x11_id() {
+  timeout -k 1s 4s env -i PATH=/usr/bin:/bin LC_ALL=C DISPLAY=:317 XAUTHORITY="$authority" \
+    /usr/bin/xwininfo -name 'Melania packaged X11 witness' |
+    awk '/Window id:/ {id=$4; ids++} /Map State: IsViewable/ {maps++}
+         END {if(ids!=1 || maps!=1 || id !~ /^0x[0-9a-f]+$/) exit 1; print id}'
+}
+if [[ -f "$payload/packaged-preview-s3" ]]; then
+  x11_before="$(read_x11_id)" || fail packaged_original_x11_xid_missing
+fi
 if [[ "$expected_outputs" == 2 ]]; then
   # The hash-checked disposable payload is a separate ordinary XDG client.
   # Only the client gets the test opt-in; the compositor stays unchanged.
@@ -173,6 +184,20 @@ if [[ "$expected_outputs" == 2 ]]; then
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_CALLBACKS=12' >> "$work/render.log"
 fi
 kill -0 "$xclient" || fail mapped_x11_window_not_live_after_wayland
+if [[ -f "$payload/packaged-preview-s3" ]]; then
+  x11_after="$(read_x11_id)" || fail packaged_original_x11_xid_missing_after_s3
+  [[ "$x11_before" == "$x11_after" ]] || fail packaged_x11_window_replaced_after_s3
+  awk '
+    /^MELANIA_NATIVE_INSTALLED_SLEEP_RETAINED_SHM_ROLES=4$/ {kept=NR}
+    /^MELANIA_NATIVE_INSTALLED_SLEEP_DRM_RETIRED=true$/ {retired=NR}
+    /^MELANIA_NATIVE_INSTALLED_SLEEP_EVIDENCE kernel=true clock=true$/ {slept=NR}
+    /^MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_SHM_ROLES=4$/ {count=NR}
+    /^MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_ORIGINAL_ROLE_SET_VERIFIED=true$/ {same=NR}
+    /^MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_SESSION_RESTORED=true$/ {resumed=NR}
+    END {exit !(kept && kept<retired && retired<slept && slept<count && count<same && same<resumed)}
+  ' "$work/render.log" || fail packaged_x11_missing_protected_role_continuity
+  printf '%s\n' 'MELANIA_PACKAGED_X11_ORIGINAL_VIEWABLE_XID_AFTER_S3=true' >> "$work/render.log"
+fi
 kill -TERM "$xclient"
 wait "$xclient" || :
 xclient=

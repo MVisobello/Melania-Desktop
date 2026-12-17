@@ -15,7 +15,7 @@ on:
       - 'probe/packaging/native-greetd-desktop-startup/**'
       - 'probe/packaging/native-greetd-packaged-preview/**'
       - 'probe/packaging/native-greetd-packaged-preview-dual/**'
-      - 'probe/packaging/native-greetd-packaged-preview-dual/12a43b1'
+      - 'probe/packaging/native-greetd-packaged-preview-s3-awake/14a43b1'
       - 'probe/packaging/native-greetd-packaged-preview-lock/**'
       - 'probe/packaging/native-greetd-packaged-preview-s3/**'
       - 'probe/packaging/native-greetd-packaged-preview-s3-awake/**'
@@ -48,7 +48,7 @@ permissions:
   contents: read
 jobs:
   installed:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/probe/packaging/native-greetd-packaged-preview-dual/12a43b1'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/probe/packaging/native-greetd-packaged-preview-s3-awake/14a43b1'
     # Keep every ordinary/Noble install lane unchanged. Only the dedicated
     # S3 probe gets the same newer host as the existing Forky sleep gate.
     runs-on: ${{ (startsWith(github.ref, 'refs/heads/probe/packaging/native-greetd-packaged-preview-s3/') || startsWith(github.ref, 'refs/heads/probe/packaging/native-greetd-packaged-preview-s3-awake/')) && 'ubuntu-26.04' || 'ubuntu-24.04' }}
@@ -109,7 +109,7 @@ jobs:
             native_features=(--features installed-session-preview)
           fi
           cargo build --locked -p melania-native --bin melania-native --bin qemu-continuous-client "${native_features[@]}"
-          test "$GITHUB_REF_NAME" = probe/packaging/native-greetd-packaged-preview-dual/12a43b1
+          test "$GITHUB_REF_NAME" = probe/packaging/native-greetd-packaged-preview-s3-awake/14a43b1
           staging="$(mktemp -d "$RUNNER_TEMP/smithay-stage.XXXXXXXX")"
           crate="$staging/smithay.crate"
           curl -fsSL --retry 3 https://static.crates.io/crates/smithay/smithay-0.7.0.crate -o "$crate"
