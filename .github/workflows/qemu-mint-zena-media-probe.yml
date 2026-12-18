@@ -45,14 +45,15 @@ jobs:
           qemu-system-x86_64 -machine "q35,accel=$accel" -m 4096 -smp 4 \
             -device virtio-vga -device qemu-xhci -device usb-tablet -device usb-kbd \
             -drive "file=$temp/empty.qcow2,if=virtio,format=qcow2" \
-            -cdrom linuxmint-22.3-xfce-64bit.iso -boot order=d \
+            -drive if=none,id=mint_iso,media=cdrom,format=raw,readonly=on,file=linuxmint-22.3-xfce-64bit.iso \
+            -device ide-cd,drive=mint_iso,id=mint_cd -boot order=d -no-reboot \
             -nic none -display none -qmp "unix:$qmp,server=on,wait=off" \
             > "$out/qemu.log" 2>&1 &
           vm=$!
           trap 'kill "$vm" 2>/dev/null || true; wait "$vm" 2>/dev/null || true; rm -rf "$temp"' EXIT
-          python3 - "$qmp" "$out" <<'PY'
-          import csv, io, json, pathlib, secrets, string, re, socket, subprocess, sys, time
-          qmp, out = sys.argv[1], pathlib.Path(sys.argv[2])
+          python3 - "$qmp" "$out" "$vm" <<'PY'
+          import csv, io, json, os, pathlib, secrets, string, re, socket, subprocess, sys, time
+          qmp, out, guest_pid = sys.argv[1], pathlib.Path(sys.argv[2]), int(sys.argv[3])
           for _ in range(60):
               try:
                   s = socket.socket(socket.AF_UNIX)
@@ -73,7 +74,10 @@ jobs:
               f.write(json.dumps(req).encode() + b"\n")
               f.flush()
               while True:
-                  reply = json.loads(f.readline())
+                  line = f.readline()
+                  if not line:
+                      raise EOFError("QMP closed")
+                  reply = json.loads(line)
                   if "error" in reply:
                       raise RuntimeError(reply["error"])
                   if "return" in reply:
@@ -390,16 +394,84 @@ jobs:
               time.sleep(12)
           else:
               raise SystemExit("installer did not show completion within 110 minutes")
-          # Graceful guest halt after the installer reports completion; never
-          # disconnect the backing disk while the installer is writing it.
-          call("system_powerdown")
+          # Complete the installer through its witnessed Restart Now button.
+          # QEMU exits on guest reset (-no-reboot); the next process uses the same disk alone.
+          restart_frame = pathlib.Path(qmp).parent / "restart-private.ppm"
+          def candidate_restart(frame):
+              lines = {}
+              tsv = subprocess.check_output(["tesseract", str(frame), "stdout", "--psm", "11", "tsv"],
+                                            text=True, stderr=subprocess.DEVNULL, timeout=20)
+              for row in csv.DictReader(io.StringIO(tsv), delimiter="\t"):
+                  if row["level"] == "5" and float(row["conf"]) >= 35 and row["text"].strip():
+                      key = tuple(row[k] for k in ("block_num", "par_num", "line_num"))
+                      lines.setdefault(key, []).append(row)
+              for rows in lines.values():
+                  for left, right in zip(rows, rows[1:]):
+                      if left["text"].strip().lower() == "restart" and right["text"].strip().lower() == "now":
+                          x0, y0 = int(left["left"]), int(left["top"])
+                          x1 = int(right["left"]) + int(right["width"])
+                          y1 = max(y0+int(left["height"]), int(right["top"])+int(right["height"]))
+                          if 370 <= x0 < x1 <= 1110 and 280 <= y0 < y1 <= 700 and x1-x0 <= 145:
+                              yield (x0, y0, x1, y1)
+          for _ in range(10):
+              try:
+                  raw = read_prompt(restart_frame)
+                  if frame_size(restart_frame) != (1280,800):
+                      raise SystemExit("unexpected geometry for restart")
+                  if not (re.search(r"installation\s+(?:is\s+)?complete", raw, re.I) or
+                          re.search(r"continue\s+testing", raw, re.I)):
+                      time.sleep(2); continue
+                  boxes = list(candidate_restart(restart_frame))
+              except subprocess.TimeoutExpired:
+                  time.sleep(2); continue
+              if len(boxes) == 1:
+                  x0,y0,x1,y1 = boxes[0]
+                  crop_ppm(restart_frame, out / "restart-button.ppm", (x0-12,y0-8,x1-x0+24,y1-y0+16), 2)
+                  move((x0+x1)//2, (y0+y1)//2, 1280, 800)
+                  click()
+                  print("MELANIA_MINT_ZENA_GUI_RESTART_CLICKED=true", flush=True)
+                  break
+              time.sleep(2)
+          else:
+              raise SystemExit("completed installer did not expose a unique Restart Now button")
+          for _ in range(90):
+              try:
+                  os.kill(guest_pid, 0)
+              except ProcessLookupError:
+                  break
+              try:
+                  raw = read_prompt(restart_frame)
+              except (subprocess.TimeoutExpired, TimeoutError):
+                  time.sleep(2); continue
+              except (ConnectionError, EOFError):
+                  # Only the parent process's clean wait and the next disk-only boot prove success.
+                  break
+              if (re.search(r"remove\s+(?:the\s+)?installation\s+medium", raw, re.I) and
+                      re.search(r"press\s+enter", raw, re.I)):
+                  blocks = call("query-block")
+                  inserted = [b for b in blocks if b.get("inserted")]
+                  iso = [b for b in inserted if b.get("removable") and b["inserted"]["file"].endswith("linuxmint-22.3-xfce-64bit.iso")]
+                  disks = [b for b in inserted if not b.get("removable") and b["inserted"]["file"].endswith("/empty.qcow2")]
+                  if len(inserted) != 2 or len(iso) != 1 or len(disks) != 1 or not iso[0]["inserted"].get("ro"):
+                      raise SystemExit("refusing eject: readonly Mint ISO + disposable disk inventory did not match")
+                  call("eject", {"id":"mint_cd", "force":True})
+                  remaining = [b for b in call("query-block") if b.get("inserted")]
+                  assert len(remaining) == 1 and remaining[0]["inserted"]["file"] == disks[0]["inserted"]["file"]
+                  print("MELANIA_MINT_ZENA_CASPER_OPTICAL_EJECT=true", flush=True)
+                  try:
+                      send("ret")
+                  except (ConnectionError, EOFError):
+                      pass
+                  break
+              time.sleep(2)
           PY
           for _ in $(seq 1 90); do
             kill -0 "$vm" 2>/dev/null || break
             sleep 2
           done
-          if kill -0 "$vm" 2>/dev/null; then echo "Guest did not shut down cleanly" >&2; exit 74; fi
+          if kill -0 "$vm" 2>/dev/null; then echo "Guest did not exit after verified installer restart" >&2; exit 74; fi
           wait "$vm"
+          grep -q "installer reported completed" "$out/result.txt"
           qmp="$temp/installed-qmp"
           qemu-system-x86_64 -machine "q35,accel=$accel" -m 4096 -smp 4 \
             -device virtio-vga -device qemu-xhci -device usb-tablet -device usb-kbd \
