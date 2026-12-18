@@ -181,9 +181,10 @@ report="$(realpath -e "$7")"
 [[ ! -e "$report/serial.log" ]] || die 'Use a fresh report directory'
 work="$(mktemp -d)"
 observer=
+stock_observer=
 display_bus_pid=
 display_observer=
-trap 'for pid in "$observer" "$display_observer" "$display_bus_pid"; do
+trap 'for pid in "$observer" "$stock_observer" "$display_observer" "$display_bus_pid"; do
   if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
 done; rm -rf "$work"' EXIT
 cd "$work"
@@ -407,7 +408,7 @@ lock_device=()
 if [[ "$stock" == YES_DISPOSABLE_QEMU ]]; then
   lock_device=(-qmp "unix:$work/melania-qmp.sock,server=on,wait=off")
   python3 "$fixture/stock-lightdm-host.py" "$work/melania-qmp.sock" "$report/serial.log" "$report" "$work/fixture-password" > "$report/lightdm-host.log" 2>&1 &
-  observer=$!
+  stock_observer=$!
 fi
 phase_serial=()
 if [[ "$clipboard" == YES_DISPOSABLE_QEMU ]]; then
@@ -631,8 +632,13 @@ if [[ -n "$observer" ]]; then
   fi
 fi
 if [[ "$stock" == YES_DISPOSABLE_QEMU ]]; then
-  wait "$observer" || die 'Stock LightDM host input or guest receipts failed'
-  observer=
+  [[ -n "$stock_observer" ]] || die 'Missing stock LightDM host observer'
+  wait "$stock_observer" || die 'Stock LightDM host input or guest receipts failed'
+  stock_observer=
+  for session in native labwc; do
+    [[ "$(grep -Fxc "MELANIA_STOCK_HOST_SUBMITTED=$session" "$report/lightdm-host.log")" == 1 ]] ||
+      die "No exact graphical submission receipt for $session"
+  done
 fi
 normalized="$report/serial.normalized.log"
 proof=MELANIA_QEMU_INSTALLED_NATIVE_KMS_RETURNED=true
