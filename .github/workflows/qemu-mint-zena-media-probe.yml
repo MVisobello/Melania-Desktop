@@ -277,10 +277,10 @@ jobs:
           frame = pathlib.Path(qmp).parent / "account-private.ppm"
           call("screendump", {"filename": str(frame)})
           crop_ppm(frame, pathlib.Path(qmp).parent / "account-radio.ppm", (473, 406, 205, 24), 4)
-          with frame.open("rb") as f:
-              assert f.readline().strip() == b"P6" and f.readline().split() == [b"1280", b"800"]
-              assert f.readline().strip() == b"255"
-              pixels = f.read()
+          with frame.open("rb") as picture:
+              assert picture.readline().strip() == b"P6" and picture.readline().split() == [b"1280", b"800"]
+              assert picture.readline().strip() == b"255"
+              pixels = picture.read()
           def selected(cy):
               colors = [pixels[(y * 1280 + x) * 3:(y * 1280 + x) * 3 + 3]
                         for y in range(cy - 6, cy + 7) for x in range(478, 491)]
