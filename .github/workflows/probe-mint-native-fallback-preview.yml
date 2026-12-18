@@ -27,6 +27,12 @@ jobs:
           bash scripts/build-mint-layer-shell.sh "$GITHUB_WORKSPACE/target/mint-runtime"
           echo "PKG_CONFIG_PATH=$GITHUB_WORKSPACE/target/mint-runtime/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/target/mint-runtime/lib" >> "$GITHUB_ENV"
+      - name: Record the dependency lock for the exact checkout
+        run: |
+          set -euo pipefail
+          test -f Cargo.lock || cargo generate-lockfile
+          install -Dm644 Cargo.lock reports/fallback-inputs/Cargo.lock
+          (cd reports/fallback-inputs && sha256sum Cargo.lock > cargo-lock.sha256)
       - name: Build all required labwc components
         run: cargo build --locked -p melania-panel -p melania-desktop-surface -p melania-files -p melania-settings -p melania-services -p melania-notifyd -p melania-notifyctl
       - name: Build Debian package with versioned runtime dependencies
@@ -115,6 +121,8 @@ jobs:
           test ! -e /usr/lib/melania-desktop-preview
           find /usr/share/wayland-sessions /usr/share/xsessions -type f -print 2>/dev/null | sort > "$after" || true
           cmp "$before" "$after"
+          cmp Cargo.lock reports/fallback-inputs/Cargo.lock
+          install -m 0644 reports/fallback-inputs/{Cargo.lock,cargo-lock.sha256} reports/labwc-deb/
           (cd reports/labwc-deb && sha256sum *.deb > SHA256SUMS)
           echo MELANIA_DEB_INSTALL_REMOVE_PASS=true
       - uses: actions/upload-artifact@v4
@@ -122,6 +130,7 @@ jobs:
         with:
           name: melania-mint22-installed-session-diagnostics
           path: |
+            reports/fallback-inputs/
             reports/labwc-deb/installed-session.log
             reports/labwc-deb/rollback-session.log
             reports/melania-labwc-session.log
