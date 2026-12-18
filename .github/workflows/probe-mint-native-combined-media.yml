@@ -1,0 +1,72 @@
+name: Seal verified native and fallback packages for the Mint guest
+on:
+  push:
+    branches:
+      - probe/packaging/mint-native-combined-media
+permissions:
+  contents: read
+  actions: read
+jobs:
+  media:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Install ISO tooling
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends xorriso
+      - name: Verify the two prior build artifacts and stage passive media
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = MVisobello/Melania-Desktop
+          source=a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
+          work="$(mktemp -d "$RUNNER_TEMP/melania-combined.XXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -p "$work/native" "$work/fallback" "$work/stage" reports/mint-validation
+          download() {
+            local dir="$1" id="$2" digest="$3"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$work/$dir.zip"
+            echo "$digest  $work/$dir.zip" | sha256sum -c
+            unzip -q "$work/$dir.zip" -d "$work/$dir"
+          }
+          download native 17239515228 a6a5800ca4296a946856c2760ed9517cf1ba138e9839f12b459bfe844a609870
+          download fallback 17253628522 d3cc52cf9473692dbddbae0cff550120d5feb9aead4d1500ad51aa61b83b53d3
+          unset GH_TOKEN
+          stage() {
+            local dir="$1" package="$2" digest="$3" marker="$4" label="$5" pick
+            mapfile -d '' -t candidates < <(find "$work/$dir" -type f -name "$package"'_*.deb' -print0)
+            test "${#candidates[@]}" = 1
+            pick="${candidates[0]}"
+            echo "$digest  $pick" | sha256sum -c
+            test "$(dpkg-deb -f "$pick" Package)" = "$package"
+            test "$(dpkg-deb -f "$pick" Architecture)" = amd64
+            dpkg-deb --fsys-tarfile "$pick" | tar -xOf - "$marker" > "$work/$label.commit"
+            test "$(cat "$work/$label.commit")" = "$source"
+            dpkg-deb --contents "$pick" > "$work/$label.contents"
+            if grep -Eq '\./usr/share/(wayland-sessions|xsessions)/|\./etc/(lightdm|greetd)/' "$work/$label.contents"; then
+              echo 'Package unexpectedly installs session configuration' >&2
+              exit 1
+            fi
+            install -m 0644 "$pick" "$work/stage/$label.deb"
+            dpkg-deb -f "$pick" Package Version Architecture Depends > "reports/mint-validation/$label.control"
+          }
+          stage native melania-native-diagnostic 36677642a01c1f22ad026317c66080a045bb3241e886c976ce593ef631873e2f ./usr/lib/melania-native-diagnostic/COMMIT native
+          stage fallback melania-desktop-preview 4ed0752a1127d2ec73666a8e8523bdad139ffc4a7f1808c8a4dcbac333839818 ./usr/lib/melania-desktop-preview/COMMIT fallback
+          printf '%s\n' "$source" > "$work/stage/SOURCE-COMMIT"
+          (cd "$work/stage" && sha256sum native.deb fallback.deb SOURCE-COMMIT > SHA256SUMS)
+          cp "$work/stage/SHA256SUMS" "$work/stage/SOURCE-COMMIT" reports/mint-validation/
+          iso="$PWD/reports/mint-validation/melania-mint-validation-inputs.iso"
+          xorriso -as mkisofs -quiet -J -R -V MELANIA_MINT_QA -o "$iso" "$work/stage"
+          mkdir "$work/reopened"
+          xorriso -osirrox on -indev "$iso" -extract / "$work/reopened"
+          (cd "$work/reopened" && sha256sum -c SHA256SUMS)
+          diff -qr "$work/stage" "$work/reopened"
+          (cd reports/mint-validation && sha256sum melania-mint-validation-inputs.iso > ISO-SHA256)
+          printf '%s\n' MELANIA_MINT_PASSIVE_TWO_PACKAGE_ISO_VERIFIED=true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: melania-mint-validation-inputs
+          path: reports/mint-validation/
+          if-no-files-found: error
