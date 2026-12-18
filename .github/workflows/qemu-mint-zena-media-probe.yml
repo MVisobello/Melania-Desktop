@@ -397,34 +397,46 @@ jobs:
           # Complete the installer through its witnessed Restart Now button.
           # QEMU exits on guest reset (-no-reboot); the next process uses the same disk alone.
           restart_frame = pathlib.Path(qmp).parent / "restart-private.ppm"
-          def candidate_restart(frame):
-              lines = {}
-              tsv = subprocess.check_output(["tesseract", str(frame), "stdout", "--psm", "11", "tsv"],
+          def candidate_restart(frame, psm, dx=0, dy=0, scale=1):
+              tsv = subprocess.check_output(["tesseract", str(frame), "stdout", "--psm", str(psm), "tsv"],
                                             text=True, stderr=subprocess.DEVNULL, timeout=20)
-              for row in csv.DictReader(io.StringIO(tsv), delimiter="\t"):
-                  if row["level"] == "5" and float(row["conf"]) >= 35 and row["text"].strip():
-                      key = tuple(row[k] for k in ("block_num", "par_num", "line_num"))
-                      lines.setdefault(key, []).append(row)
-              for rows in lines.values():
-                  for left, right in zip(rows, rows[1:]):
-                      if left["text"].strip().lower() == "restart" and right["text"].strip().lower() == "now":
-                          x0, y0 = int(left["left"]), int(left["top"])
-                          x1 = int(right["left"]) + int(right["width"])
-                          y1 = max(y0+int(left["height"]), int(right["top"])+int(right["height"]))
-                          if 370 <= x0 < x1 <= 1110 and 280 <= y0 < y1 <= 700 and x1-x0 <= 145:
-                              yield (x0, y0, x1, y1)
-          for _ in range(10):
+              rows = [(row["text"].strip().casefold(), int(row["left"]), int(row["top"]),
+                       int(row["width"]), int(row["height"]))
+                      for row in csv.DictReader(io.StringIO(tsv), delimiter="\t")
+                      if row["level"] == "5" and float(row["conf"]) >= 35 and row["text"].strip()]
+              for word,x,y,w,h in rows:
+                  if word != "restart":
+                      continue
+                  for word2,u,v,j,k in rows:
+                      if word2 != "now" or not 0 <= u-(x+w) <= 24*scale or abs(y-v) > 5*scale:
+                          continue
+                      x0,y0 = dx+x//scale,dy+min(y,v)//scale
+                      x1,y1 = dx+(u+j+scale-1)//scale,dy+(max(y+h,v+k)+scale-1)//scale
+                      if 260 <= x0 < x1 <= 1110 and 210 <= y0 < y1 <= 735 and x1-x0 <= 145:
+                          yield (x0,y0,x1,y1)
+          completion_witnessed = False
+          for _ in range(5):
               try:
                   raw = read_prompt(restart_frame)
                   if frame_size(restart_frame) != (1280,800):
                       raise SystemExit("unexpected geometry for restart")
-                  if not (re.search(r"installation\s+(?:is\s+)?complete", raw, re.I) or
-                          re.search(r"continue\s+testing", raw, re.I)):
+                  if not re.search(r"installation\s+(?:is\s+)?complete", raw, re.I) and not (
+                      re.search(r"continue\s+testing", raw, re.I) and re.search(r"restart\s+now", raw, re.I)
+                  ):
                       time.sleep(2); continue
-                  boxes = list(candidate_restart(restart_frame))
+                  completion_witnessed = True
+                  area = (228,117,820,616)
+                  crop = pathlib.Path(qmp).parent / "restart-modal-private.ppm"
+                  crop_ppm(restart_frame, out / "install-complete-modal.ppm", area, 1)
+                  crop_ppm(restart_frame, crop, area, 2)
+                  boxes = list(candidate_restart(restart_frame, 11))
+                  if not boxes:
+                      boxes = list(candidate_restart(crop, 11, area[0], area[1], 2))
+                  if not boxes:
+                      boxes = list(candidate_restart(crop, 6, area[0], area[1], 2))
               except subprocess.TimeoutExpired:
                   time.sleep(2); continue
-              if len(boxes) == 1:
+              if len(set(boxes)) == 1:
                   x0,y0,x1,y1 = boxes[0]
                   crop_ppm(restart_frame, out / "restart-button.ppm", (x0-12,y0-8,x1-x0+24,y1-y0+16), 2)
                   move((x0+x1)//2, (y0+y1)//2, 1280, 800)
@@ -433,7 +445,38 @@ jobs:
                   break
               time.sleep(2)
           else:
-              raise SystemExit("completed installer did not expose a unique Restart Now button")
+              if not completion_witnessed:
+                  raise SystemExit("completion dialog could not be witnessed again; refusing reboot")
+              # If OCR cannot point to exactly one button, use XFCE's verified Run
+              # dialog to ask the live guest itself to reboot, not a hard reset.
+              send("alt", "f2")
+              for _ in range(12):
+                  raw = read_prompt(restart_frame)
+                  if re.search(r"app(?:lication)?\s*finder|run\s+program|enter\s+a\s+command", raw, re.I):
+                      break
+                  time.sleep(2)
+              else:
+                  raise SystemExit("XFCE Run dialog unavailable after installer completion")
+              send("ctrl","a")
+              for char in "systemctl reboot":
+                  send("spc" if char == " " else char)
+              reboot_field = pathlib.Path(qmp).parent / "reboot-field-private.ppm"
+              for _ in range(12):
+                  call("screendump", {"filename": str(restart_frame)})
+                  crop_ppm(restart_frame, reboot_field, (420,392,217,25), 4)
+                  lines = subprocess.check_output(["tesseract", str(reboot_field), "stdout", "--psm", "7"],
+                                                  stderr=subprocess.DEVNULL, text=True, timeout=20)
+                  if re.sub(r"\s+", "", lines).rstrip("|") == "systemctlreboot":
+                      (out / "reboot-command.txt").write_text(lines)
+                      try:
+                          send("ret")
+                      except (ConnectionError, EOFError):
+                          pass
+                      print("MELANIA_MINT_ZENA_LIVE_SYSTEMCTL_REBOOT_SUBMITTED=true", flush=True)
+                      break
+                  time.sleep(2)
+              else:
+                  raise SystemExit("verified XFCE command field did not show exact reboot command")
           for _ in range(90):
               try:
                   os.kill(guest_pid, 0)
