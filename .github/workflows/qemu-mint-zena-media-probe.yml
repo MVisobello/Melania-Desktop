@@ -1,4 +1,4 @@
-name: Linux Mint 22.3 Xfce stock media probe
+name: Linux Mint 22.3 Xfce stock installer walkthrough
 on:
   push:
     branches:
@@ -28,7 +28,7 @@ jobs:
           printf '%s  %s\n' "$expected" "$iso" | sha256sum --strict -c | tee reports/mint-media/checksum.txt
           sha256sum "$iso" >> reports/mint-media/checksum.txt
           printf '%s\n' "$GITHUB_SHA" > reports/mint-media/source-commit.txt
-      - name: Boot the unmodified ISO and record the live installer entry
+      - name: Open the stock installer with genuine VM input; stop before storage changes
         shell: bash
         run: |
           set -euo pipefail
@@ -49,7 +49,7 @@ jobs:
           vm=$!
           trap 'kill "$vm" 2>/dev/null || true; wait "$vm" 2>/dev/null || true; rm -rf "$temp"' EXIT
           python3 - "$qmp" "$out" <<'PY'
-          import json, pathlib, re, socket, subprocess, sys, time
+          import csv, io, json, pathlib, re, socket, subprocess, sys, time
           qmp, out = sys.argv[1], pathlib.Path(sys.argv[2])
           for _ in range(60):
               try:
@@ -94,11 +94,57 @@ jobs:
               time.sleep(15)
           else:
               raise SystemExit("Live desktop installer entry not confirmed by OCR")
+          def frame_size(frame):
+              with frame.open("rb") as picture:
+                  assert picture.readline().strip() == b"P6"
+                  return tuple(map(int, picture.readline().split()))
+          def move(x, y, width, height):
+              call("input-send-event", {"events": [
+                  {"type": "abs", "data": {"axis": "x", "value": round(32767 * x / (width - 1))}},
+                  {"type": "abs", "data": {"axis": "y", "value": round(32767 * y / (height - 1))}}]})
+          def click():
+              for down in (True, False):
+                  call("input-send-event", {"events": [{"type": "btn", "data": {"button": "left", "down": down}}]})
+          desktop = out / "live-desktop.ppm"
+          if frame_size(desktop) != (1280, 800):
+              raise SystemExit("unexpected geometry for verified desktop icon")
+          move(70, 46, 1280, 800)
+          time.sleep(.2)
+          click()
+          time.sleep(.12)
+          click()
+          def wait_page(name, heading, button=None):
+              frame = out / f"{name}.ppm"
+              for _ in range(24):
+                  call("screendump", {"filename": str(frame)})
+                  raw = subprocess.check_output(["tesseract", str(frame), "stdout", "--psm", "11", "tsv"], stderr=subprocess.DEVNULL, text=True, timeout=20)
+                  rows = list(csv.DictReader(io.StringIO(raw), delimiter="\t"))
+                  line = " ".join(row["text"] for row in rows if row.get("text"))
+                  if re.search(heading, line, re.I):
+                      candidates = [row for row in rows if (row.get("text") or "").strip().casefold() == (button or "").casefold() and row.get("level") == "5"]
+                      if button is None or len(candidates) == 1:
+                          (out / f"{name}.tsv").write_text(raw)
+                          print(f"MINT_INSTALLER_SCREEN={name}", flush=True)
+                          if button is not None:
+                              a = candidates[0]
+                              x, y = (int(a[pos]) + int(a[size]) // 2 for pos, size in (("left", "width"), ("top", "height")))
+                              move(x, y, *frame_size(frame))
+                              time.sleep(.25)
+                              click()
+                          return
+                  time.sleep(3)
+              (out / f"{name}.tsv").write_text(raw)
+              raise SystemExit(f"Installer screen not verified: {name}")
+          wait_page("01-welcome", r"welcome.*english", "Continue")
+          wait_page("02-keyboard", r"keyboard\s+layout", "Continue")
+          wait_page("03-codecs", r"multimedia\s+codecs", "Continue")
+          wait_page("04-storage", r"installation\s+type|erase\s+disk")
+          (out / "result.txt").write_text("stock installer reached storage; disk changes explicitly NOT permitted in this probe\n")
           PY
       - name: Preserve boot evidence even on failure
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mint-zena-xfce-stock-media
+          name: mint-zena-xfce-installer-walkthrough
           path: reports/mint-media/
           if-no-files-found: warn
