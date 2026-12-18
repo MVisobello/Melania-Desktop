@@ -220,11 +220,21 @@ jobs:
               part = pathlib.Path(qmp).parent / (name + ".ppm")
               crop_ppm(frame, part, box, 4)
               return subprocess.check_output(["tesseract", str(part), "stdout", "--psm", "7"], stderr=subprocess.DEVNULL, text=True, timeout=20).strip()
-          labels = [field_text(account, "name-label", (385,198,85,23)),
-                    field_text(account, "password-label", (330,317,140,24)),
-                    field_text(account, "confirm-label", (317,350,152,26))]
-          if not ("name" in labels[0].lower() and all("password" in x.lower() for x in labels[1:])):
-              raise SystemExit("installer account controls not verified")
+          # Known label pixels match two independently captured stock Zena installer runs.
+          # Fail closed on layout drift before entering any value.
+          import hashlib
+          known_labels = [
+              ((385,198,85,23), "e391b6238a7c3ed6b35507f49cfc589efa9fb843b6f53a66186336058ffc6779"),
+              ((330,317,140,24), "1c7c1a581ed4a25913370be52a49085b2b16bbda31723929833d70f227d6c4e7"),
+              ((317,350,152,26), "1844050f1225165c68a35925898ec2ac790ff6e7e01bdbb408357fecb804d986"),
+          ]
+          for index, (box, expected) in enumerate(known_labels):
+              part = pathlib.Path(qmp).parent / ("verified-label-" + str(index) + ".ppm")
+              crop_ppm(account, part, box, 1)
+              colors = part.read_bytes().split(b"\n", 3)[3]
+              if hashlib.sha256(colors).hexdigest() != expected:
+                  raise SystemExit(f"stock account label {index} did not match the observed layout")
+          print("MELANIA_MINT_ZENA_ACCOUNT_LAYOUT_CONFIRMED=true", flush=True)
           def fill(x, y, value):
               move(x, y, *frame_size(account))
               time.sleep(.25)
@@ -235,7 +245,16 @@ jobs:
           fill(520, 208, "mintqa")
           fill(520, 244, "minttest")
           fill(520, 295, "mintqa")
-          wait_page("08-account-named", r"\bmintqa\b|\bminttest\b")
+          named = out / "08-account-named.ppm"
+          for _ in range(12):
+              call("screendump", {"filename": str(named)})
+              host = field_text(named, "typed-host", (476,231,141,23))
+              user = field_text(named, "typed-user", (476,282,123,24))
+              if re.sub("[^a-z]", "", host.lower()) == "minttest" and re.sub("[^a-z]", "", user.lower()) == "mintqa":
+                  break
+              time.sleep(2)
+          else:
+              raise SystemExit("disposable hostname and username not verified")
           alphabet = "abcdefghijkmnopqrstuvwxyz23456789"
           password = "".join(secrets.choice(alphabet) for _ in range(20))
           fill(520, 328, password)
@@ -254,7 +273,20 @@ jobs:
               return sum(b > 135 and b - r > 55 and g > r + 30 for r, g, b in colors) > 25
           if not selected(417) or selected(392):
               raise SystemExit("password login radio not selected or autologin selected")
-          wait_page("10-account-submit", r"who\s+are\s+you", "Continue")
+          # Never publish a frame after typing passwords. Verify the unchanged
+          # title and the enabled button before clicking on the account screen.
+          for _ in range(12):
+              call("screendump", {"filename": str(frame)})
+              title = field_text(frame, "private-title", (241,117,166,45))
+              button = field_text(frame, "private-button", (945,582,87,30))
+              if re.search(r"who\s+are\s+you", title, re.I) and button.casefold() == "continue":
+                  move(989, 597, *frame_size(frame))
+                  time.sleep(.25)
+                  click()
+                  break
+              time.sleep(2)
+          else:
+              raise SystemExit("confirmed account page did not expose Continue")
           (out / "result.txt").write_text("stock installer account submitted; waiting for finish. No installed boot claimed.\n")
           for _ in range(60):
               frame = out / "11-install-status.ppm"
