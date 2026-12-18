@@ -43,7 +43,7 @@ cleanup() {
   set +e
   if ((code)); then
     tail -n 100 /var/log/lightdm/lightdm.log /var/log/lightdm/seat0-greeter.log 2>/dev/null || true
-    for name in native.log render.log labwc.log labwc-server.log; do
+    for name in native.log render.log x11-window.log labwc.log labwc-server.log; do
       [[ ! -L "$work/$name" ]] && tail -n 100 "$work/$name" 2>/dev/null || true
     done
   fi

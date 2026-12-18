@@ -387,9 +387,9 @@ impl RetainedGpuLayout {
         self.rects.insert(slot,rect);
         Ok(rect)
     }
-    /// Initial placement for the two-head SHM experiment. Assign new
-    /// roles alternately to confirmed heads in west-to-east order, and
-    /// leave later client resizes and drags on the committed placement.
+    /// Initial placement on one or two confirmed SHM heads. Alternate
+    /// new roles west to east with two heads; keep committed placement
+    /// for later resizes and drags.
     pub fn place_multihead_buffer(&mut self,slot:u64,width:i32,height:i32,
         outputs:&[crate::output_scale::ScaledOutput])->Result<GpuRect,&'static str> {
         self.place_multihead_buffer_on(slot,width,height,outputs,None)
@@ -406,12 +406,18 @@ impl RetainedGpuLayout {
             }
             return self.update_buffer(slot,width,height);
         }
-        if outputs.len()!=2 || slot==0 {return Err("invalid two-head SHM placement inventory");}
-        let mut heads=[outputs[0],outputs[1]];
-        heads.sort_unstable_by_key(|head|(head.logical_x,head.id));
+        if slot==0 {return Err("invalid SHM placement slot");}
+        let (first,second)=match outputs {
+            [single]=>(single,None),
+            [a,b] if (a.logical_x,a.id)<=(b.logical_x,b.id)=>(a,Some(b)),
+            [a,b]=>(b,Some(a)),
+            _=>return Err("invalid SHM placement inventory"),
+        };
         let chosen=match preferred {
-            Some(id)=>heads.iter().find(|head|head.id==id).ok_or("preferred SHM output is not active")?,
-            None=>&heads[((slot-1)%2) as usize],
+            Some(id) if first.id==id=>first,
+            Some(id)=>second.filter(|head|head.id==id).ok_or("preferred SHM output is not active")?,
+            None if slot%2==0=>second.unwrap_or(first),
+            None=>first,
         };
         let head=chosen.logical_rect().ok_or("invalid SHM placement head")?;
         let (x,y)=retained_gpu_position(slot).ok_or("unallocated SHM placement role")?;
@@ -749,6 +755,25 @@ mod tests {
         assert_eq!(staged.bottom_to_top().map(|(id,_)|id).collect::<Vec<_>>(),[1,2]);
         assert!(stage_horizontal_mode_layout(&original_outputs,&[(43,same),(43,same)]).is_err());
         assert!(stage_horizontal_mode_layout(&original_outputs,&[(42,same),(36,same)]).is_err());
+    }
+
+    #[test]
+    fn new_shm_roles_fit_the_only_confirmed_output() {
+        use crate::output_scale::{OutputScale120,ScaledOutput};
+        let heads=[ScaledOutput{id:36,logical_x:0,logical_y:0,
+            physical_width:1280,physical_height:800,scale:OutputScale120::new(120).unwrap()}];
+        let mut scene=RetainedGpuLayout::with_viewport(GpuViewport::new(1280,800).unwrap());
+        assert!(scene.place_multihead_buffer(1,320,192,&[]).is_err());
+        assert!(scene.place_multihead_buffer_on(1,320,192,&heads,Some(43)).is_err());
+        assert!(scene.place_multihead_buffer(1,1270,192,&heads).is_err());
+        assert!(scene.geometry(1).is_none());
+        for (slot,preferred) in [(1,None),(2,Some(36))] {
+            let rect=scene.place_multihead_buffer_on(slot,320,192,&heads,preferred).unwrap();
+            assert_eq!(scene.geometry(slot),Some(rect));
+            assert_eq!((rect.width,rect.height),(320,192));
+            assert!(rect.x>=6 && rect.x+rect.width<=1274 && rect.y>=6 && rect.y+rect.height<=794);
+        }
+        assert_eq!(scene.bottom_to_top().map(|(slot,_)|slot).collect::<Vec<_>>(),[1,2]);
     }
 
     #[test]
