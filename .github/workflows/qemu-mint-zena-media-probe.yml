@@ -108,11 +108,29 @@ jobs:
           desktop = out / "live-desktop.ppm"
           if frame_size(desktop) != (1280, 800):
               raise SystemExit("unexpected geometry for verified desktop icon")
-          move(70, 46, 1280, 800)
-          time.sleep(.2)
-          click()
-          time.sleep(.12)
-          click()
+          def send(*keys):
+              call("send-key", {"keys": [{"type": "qcode", "data": key} for key in keys], "hold-time": 100})
+              time.sleep(.15)
+          def read_prompt(frame):
+              call("screendump", {"filename": str(frame)})
+              return subprocess.check_output(["tesseract", str(frame), "stdout", "--psm", "11"],
+                                             stderr=subprocess.DEVNULL, text=True, timeout=20)
+          # Launch the stock desktop entry via XFCE appfinder.
+          send("alt", "f2")
+          prompt_frame = out / "00-appfinder.ppm"
+          for _ in range(12):
+              lines = read_prompt(prompt_frame)
+              if re.search(r"app(?:lication)?\s*finder|run\s+program|enter\s+a\s+command", lines, re.I):
+                  break
+              time.sleep(2)
+          else:
+              raise SystemExit("XFCE Run dialog not confirmed")
+          for char in "gtk-launch ubiquity":
+              send({" ": "spc", "-": "minus"}.get(char, char))
+          lines = read_prompt(out / "00-launch-command.ppm")
+          if not re.search(r"gtk.launch\s+ubiquity", lines, re.I):
+              raise SystemExit("Run dialog does not contain expected installer command")
+          send("ret")
           def wait_page(name, heading, button=None):
               frame = out / f"{name}.ppm"
               for _ in range(24):
