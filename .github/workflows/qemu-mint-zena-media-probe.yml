@@ -16,6 +16,14 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils seabios imagemagick libguestfs-tools tesseract-ocr tesseract-ocr-eng
+      - name: Preflight the read-only disk inspection appliance
+        run: |
+          set -euo pipefail
+          temp="$(mktemp -d "$RUNNER_TEMP/guestfish-smoke.XXXXXX")"
+          trap 'rm -rf -- "$temp"' EXIT
+          qemu-img create -f qcow2 "$temp/disposable.qcow2" 64M
+          receipt="$(sudo -E env LIBGUESTFS_BACKEND=direct LIBGUESTFS_BACKEND_SETTINGS=force_tcg timeout 360 guestfish --ro -a "$temp/disposable.qcow2" run : list-devices)"
+          test "$receipt" = /dev/sda
       - name: Fetch and verify official Mint Xfce ISO
         shell: bash
         run: |
@@ -495,7 +503,24 @@ jobs:
                   print("MELANIA_MINT_ZENA_CASPER_OPTICAL_EJECT=true", flush=True)
                   try:
                       send("ret")
-                  except (ConnectionError, EOFError):
+                      # A restart keystroke can be swallowed while Casper
+                      # reopens its console. Retry once only after the same
+                      # prompt is still visible and the verified ISO is gone.
+                      time.sleep(8)
+                      retry = out / "casper-after-first-enter.ppm"
+                      prompt = read_prompt(retry)
+                      remaining = [b for b in call("query-block") if b.get("inserted")]
+                      if (len(remaining) == 1 and remaining[0]["inserted"]["file"] == disks[0]["inserted"]["file"]
+                              and re.search(r"remove\s+(?:the\s+)?installation\s+medium", prompt, re.I)
+                              and re.search(r"press\s+enter", prompt, re.I)):
+                          for down in (True, False):
+                              call("input-send-event", {"events":[{"type":"key","data":{
+                                  "down":down,"key":{"type":"qcode","data":"ret"}}}]})
+                              time.sleep(.25)
+                          print("MELANIA_MINT_ZENA_CASPER_STILL_VISIBLE_ENTER_RETRIED=true", flush=True)
+                      else:
+                          retry.unlink(missing_ok=True)
+                  except (ConnectionError, EOFError, subprocess.TimeoutExpired, TimeoutError):
                       pass
                   break
               time.sleep(2)
