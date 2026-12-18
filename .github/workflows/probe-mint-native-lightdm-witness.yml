@@ -43,7 +43,10 @@ jobs:
           printf '%s\n' 1 > "$out/packaged-preview-outputs"
           chmod 0444 "$out/lightdm-stock-witness" "$out/login-workload" "$out/packaged-preview-outputs"
           install -m 0755 scripts/vm-fixtures/stage-mint-validation-inputs.sh "$out/stage-mint-validation-inputs.sh"
-          for name in lightdm-session login-stock-labwc-witness.sh login-packaged-preview-session.sh login-labwc-client.sh stage-mint-validation-inputs.sh; do
+          install -m 0755 scripts/vm-fixtures/stock-mint-lightdm-sessions.sh "$out/stock-mint-lightdm-sessions.sh"
+          if sudo bash "$out/stock-mint-lightdm-sessions.sh" cleanup > guard.log 2>&1; then exit 1; fi
+          grep -Eq '^MINT_LIGHTDM_TEST_FAIL=(outside_disposable_qemu|unexpected_guest_hostname)$' guard.log
+          for name in lightdm-session login-stock-labwc-witness.sh login-packaged-preview-session.sh login-labwc-client.sh stage-mint-validation-inputs.sh stock-mint-lightdm-sessions.sh; do
             bash -n "$out/$name"
           done
           test "$(grep -Fxc 'X-LightDM-Session-Type=wayland' "$out/melania-native-vm.desktop")" = 1
