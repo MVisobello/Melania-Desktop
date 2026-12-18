@@ -1,0 +1,57 @@
+name: Reuse the verified stock LightDM session witnesses for Mint
+on:
+  push:
+    branches:
+      - probe/packaging/mint-native-lightdm-witness
+permissions:
+  contents: read
+jobs:
+  witnesses:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Seal exact upstream-in-project witnesses and Mint-specific inputs
+        run: |
+          set -euo pipefail
+          ref=81eb1e6d49977774546f21e04d7f3c300486c098
+          source=https://raw.githubusercontent.com/MVisobello/Melania-Desktop/$ref/scripts
+          out=reports/mint-lightdm-witness
+          mkdir -p "$out"
+          fetch() {
+            local path="$1" file="$2" hash="$3" mode="$4"
+            curl --fail --silent --show-error --retry 3 "$source/$path" -o "$out/$file"
+            test "$(git hash-object "$out/$file")" = "$hash"
+            printf '%s  %s\n' "$hash" "$path" >> "$out/SOURCE-BLOBS"
+            chmod "$mode" "$out/$file"
+          }
+          fetch qemu-lightdm-full/lightdm-session lightdm-session efdc6e644b25c433321d5c802410dbe068e312bb 0755
+          fetch qemu-lightdm-full/login-stock-labwc-witness.sh login-stock-labwc-witness.sh b48bb1ac5f09eb7ca6bf68272a18cde5e9de5b06 0755
+          fetch qemu-lightdm-full/melania-native-vm.desktop melania-native-vm.desktop 945b6c39551629143d3cfa76bbe72585388391ab 0444
+          fetch qemu-lightdm-full/melania-labwc-vm.desktop melania-labwc-vm.desktop a8e8c0d27d08ebbab5ab012c941e911233bccbd8 0444
+          fetch qemu-native-packaged-preview-session.sh login-packaged-preview-session.sh 9eccf712acfe440046eceac399d5ec541d6d1dcd 0755
+          fetch qemu-native-labwc-client.sh login-labwc-client.sh 3e31ce292445ddf0cb1db8ca6bdc5e34d8bd70be 0755
+          for name in lightdm-session login-labwc-client.sh; do
+            test "$(grep -o 'melania-vm-user' "$out/$name" | wc -l)" = 1
+            sed -i 's/melania-vm-user/mintqa/' "$out/$name"
+            test "$(grep -o 'mintqa' "$out/$name" | wc -l)" = 1
+          done
+          printf '%s\n' installed-lightdm-manual > "$out/lightdm-stock-witness"
+          printf '%s\n' packaged-preview > "$out/login-workload"
+          printf '%s\n' 1 > "$out/packaged-preview-outputs"
+          chmod 0444 "$out/lightdm-stock-witness" "$out/login-workload" "$out/packaged-preview-outputs"
+          install -m 0755 scripts/vm-fixtures/stage-mint-validation-inputs.sh "$out/stage-mint-validation-inputs.sh"
+          for name in lightdm-session login-stock-labwc-witness.sh login-packaged-preview-session.sh login-labwc-client.sh stage-mint-validation-inputs.sh; do
+            bash -n "$out/$name"
+          done
+          test "$(grep -Fxc 'X-LightDM-Session-Type=wayland' "$out/melania-native-vm.desktop")" = 1
+          test "$(grep -Fxc 'X-LightDM-Session-Type=wayland' "$out/melania-labwc-vm.desktop")" = 1
+          printf '%s\n' "$ref" > "$out/SOURCE-COMMIT"
+          (cd "$out" && sha256sum -- * > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mint-lightdm-witness-inputs
+          path: reports/mint-lightdm-witness/
+          if-no-files-found: error

@@ -58,10 +58,10 @@ aptopts=(-o Acquire::AllowInsecureRepositories=false -o Acquire::AllowDowngradeT
 if [[ "$mode" = --install ]]; then
   apt-get "${aptopts[@]}" update
 fi
-apt-get "${aptopts[@]}" --simulate --no-remove --no-install-recommends install "$work/native.deb" "$work/fallback.deb" xauth xterm wayland-utils | tee "$work/apt.plan"
+apt-get "${aptopts[@]}" --simulate --no-remove --no-install-recommends install "$work/native.deb" "$work/fallback.deb" xauth xterm wayland-utils x11-utils | tee "$work/apt.plan"
 if grep -Eq '^Remv\s|^Purg\s' "$work/apt.plan"; then fail "Dependency resolution attempted removal"; fi
 [[ "$mode" = --install ]] || exit 0
-DEBIAN_FRONTEND=noninteractive apt-get "${aptopts[@]}" -y --no-remove --no-install-recommends install "$work/native.deb" "$work/fallback.deb" xauth xterm wayland-utils
+DEBIAN_FRONTEND=noninteractive apt-get "${aptopts[@]}" -y --no-remove --no-install-recommends install "$work/native.deb" "$work/fallback.deb" xauth xterm wayland-utils x11-utils
 for item in native:melania-native-diagnostic fallback:melania-desktop-preview; do
   label="${item%%:*}"
   package="${item#*:}"
