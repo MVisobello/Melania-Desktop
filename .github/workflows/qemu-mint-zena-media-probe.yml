@@ -8,7 +8,9 @@ permissions:
 jobs:
   media:
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 95
+    env:
+      OMP_THREAD_LIMIT: "1"
     steps:
       - name: Install host emulator and OCR tools
         run: |
@@ -316,19 +318,24 @@ jobs:
               # Frontend devices, not query-nodes, expose the matching device.
               device = disks[0].get("device")
               match = [item for item in call("query-blockstats") if device and item.get("device") == device]
-              byte_count = match[0].get("stats", {}).get("wr_bytes", 0) if len(match) == 1 else None
+              byte_count = match[0].get("stats", {}).get("wr_bytes") if len(match) == 1 else None
               return byte_count, disk_path.stat().st_blocks * 512
           last = None
           started = time.monotonic()
-          while time.monotonic() - started < 1800:
+          while time.monotonic() - started < 2400:
               # XFCE live blanked at minute 10 on the preceding exact run.
               # Real absolute pointer motion to the far margin keeps video
               # awake without clicking a control or typing into the guest.
               move(23 + int(time.monotonic()) % 11, 700, 1280, 800)
               time.sleep(.6)
               frame = pathlib.Path(qmp).parent / "install-status-private.ppm"
-              raw = read_prompt(frame)
-              header = field_text(frame, "install-header", (241,117,500,48))
+              try:
+                  raw = read_prompt(frame)
+                  header = field_text(frame, "install-header", (241,117,500,48)) if re.search(r"who|you", raw, re.I) else ""
+              except subprocess.TimeoutExpired:
+                  # A slow host OCR sample does not stop or complete the guest install.
+                  print("MINT_INSTALLER_OCR_SAMPLE_TIMEOUT=true", flush=True)
+                  raw = header = ""
               stage = ("account" if re.search(r"who\s+are\s+you", header, re.I) else
                        "installer" if re.search(r"install|copying|configur|system|file", raw, re.I) else
                        "unclassified")
@@ -353,7 +360,7 @@ jobs:
                   raise SystemExit("Continue did not advance beyond the verified account screen")
               time.sleep(12)
           else:
-              raise SystemExit("installer did not show completion within 30 minutes")
+              raise SystemExit("installer did not show completion within 40 minutes")
           # Graceful guest halt after the installer reports completion; never
           # disconnect the backing disk while the installer is writing it.
           call("system_powerdown")
@@ -405,8 +412,13 @@ jobs:
           for _ in range(56):
               frame = out / "12-installed-greeter.ppm"
               call("screendump", {"filename": str(frame)})
-              raw = subprocess.check_output(["tesseract", str(frame), "stdout", "--psm", "11"],
-                                            text=True, stderr=subprocess.DEVNULL, timeout=20)
+              try:
+                  raw = subprocess.check_output(["tesseract", str(frame), "stdout", "--psm", "11"],
+                                                text=True, stderr=subprocess.DEVNULL, timeout=20)
+              except subprocess.TimeoutExpired:
+                  print("MINT_INSTALLED_GREETER_OCR_SAMPLE_TIMEOUT=true", flush=True)
+                  time.sleep(12)
+                  continue
               if re.search(r"mint\s*qa", raw, re.I) and re.search(r"password|log\s*in", raw, re.I):
                   (out / "result.txt").write_text("Linux Mint installed disk alone booted to the stock password greeter\n")
                   (out / "12-installed-greeter.txt").write_text(raw)
