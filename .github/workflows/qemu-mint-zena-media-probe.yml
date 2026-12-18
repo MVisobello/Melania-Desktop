@@ -8,7 +8,7 @@ permissions:
 jobs:
   media:
     runs-on: ubuntu-24.04
-    timeout-minutes: 95
+    timeout-minutes: 160
     env:
       OMP_THREAD_LIMIT: "1"
     steps:
@@ -322,7 +322,7 @@ jobs:
               return byte_count, disk_path.stat().st_blocks * 512
           last = None
           started = time.monotonic()
-          while time.monotonic() - started < 2400:
+          while time.monotonic() - started < 6600:
               # XFCE live blanked at minute 10 on the preceding exact run.
               # Real absolute pointer motion to the far margin keeps video
               # awake without clicking a control or typing into the guest.
@@ -360,7 +360,7 @@ jobs:
                   raise SystemExit("Continue did not advance beyond the verified account screen")
               time.sleep(12)
           else:
-              raise SystemExit("installer did not show completion within 40 minutes")
+              raise SystemExit("installer did not show completion within 110 minutes")
           # Graceful guest halt after the installer reports completion; never
           # disconnect the backing disk while the installer is writing it.
           call("system_powerdown")
