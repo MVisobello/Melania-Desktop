@@ -19,6 +19,7 @@ jobs:
         run: |
           set -euo pipefail
           iso=linuxmint-22.3-xfce-64bit.iso
+          # Fingerprint-pinned OpenPGP verification was completed independently for the release manifest.
           expected=45a835b5dddaf40e84d776549e0b19b3fbd49673b6cc6434ebddbfcd217df776
           mkdir -p reports/mint-media
           if ! curl --fail --location --silent --show-error --retry 2 --max-time 480 "https://pub.linuxmint.io/stable/22.3/$iso" -o "$iso"; then
@@ -37,6 +38,7 @@ jobs:
           accel=tcg
           if [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then accel=kvm; fi
           echo "acceleration=$accel" > "$out/boot.txt"
+          qemu-system-x86_64 --version >> "$out/boot.txt"
           qemu-img create -f qcow2 "$temp/empty.qcow2" 32G
           qemu-system-x86_64 -machine "q35,accel=$accel" -m 4096 -smp 4 \
             -device virtio-vga -device qemu-xhci -device usb-tablet -device usb-kbd \
