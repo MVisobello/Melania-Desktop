@@ -40,7 +40,9 @@ jobs:
           strip --strip-debug target/debug/melania-native
           out="$GITHUB_WORKSPACE/mint-qa-package"
           mkdir -p "$out"
-          pkg=$(python3 scripts/package-native-diagnostic-deb.py --binary target/debug/melania-native --commit "$PINNED_MELANIA_REVISION" --version 0.1~vm2 --output "$out")
+          python3 scripts/package-native-diagnostic-deb.py --binary target/debug/melania-native --commit "$PINNED_MELANIA_REVISION" --version 0.1~vm2 --output "$out"
+          pkg="$out/melania-native-diagnostic_0.1~vm2_amd64.deb"
+          test -f "$pkg"
           test "$(dpkg-deb -f "$pkg" Package)" = melania-native-diagnostic
           digest=$(sha256sum "$pkg" | cut -d' ' -f1)
           bash "$GITHUB_WORKSPACE/probe/qa/mint/make-mint-acceptance-media.sh" "$pkg" "$digest" "$PINNED_MELANIA_REVISION" "$out/melania-test.iso"
