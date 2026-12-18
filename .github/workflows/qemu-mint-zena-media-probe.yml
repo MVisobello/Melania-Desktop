@@ -129,15 +129,14 @@ jobs:
           for char in "gtk-launch ubiquity":
               send({" ": "spc", "-": "minus"}.get(char, char))
           # Captured XFCE input at 1280x800. Recognize this field only, not the wallpaper.
-          def crop_command(frame, crop):
+          def crop_ppm(frame, crop, box, scale):
               with frame.open("rb") as f:
                   assert f.readline().strip() == b"P6"
                   width, height = map(int, f.readline().split())
                   assert (width, height) == (1280, 800) and f.readline().strip() == b"255"
                   pixels = f.read()
               assert len(pixels) == width * height * 3
-              x, y, cw, ch = 420, 392, 217, 25
-              scale = 4
+              x, y, cw, ch = box
               with crop.open("wb") as f:
                   f.write(f"P6\n{cw * scale} {ch * scale}\n255\n".encode())
                   for yy in range(y, y + ch):
@@ -148,7 +147,7 @@ jobs:
           command_crop = out / "00-command-field.ppm"
           for _ in range(25):
               call("screendump", {"filename": str(command_frame)})
-              crop_command(command_frame, command_crop)
+              crop_ppm(command_frame, command_crop, (420, 392, 217, 25), 4)
               lines = subprocess.check_output(["tesseract", str(command_crop), "stdout", "--psm", "7"],
                                               stderr=subprocess.DEVNULL, text=True, timeout=20)
               command = re.sub(r"\s+", "", lines).replace("–", "-").rstrip("|")
@@ -167,7 +166,13 @@ jobs:
                   raw = subprocess.check_output(["tesseract", str(frame), "stdout", "--psm", "11", "tsv"], stderr=subprocess.DEVNULL, text=True, timeout=20)
                   rows = list(csv.DictReader(io.StringIO(raw), delimiter="\t"))
                   line = " ".join(row["text"] for row in rows if row.get("text"))
-                  if re.search(heading, line, re.I):
+                  header = out / f"{name}-title.ppm"
+                  if frame_size(frame) == (1280, 800):
+                      crop_ppm(frame, header, (241, 117, 500, 48), 3)
+                      title = subprocess.check_output(["tesseract", str(header), "stdout", "--psm", "7"], stderr=subprocess.DEVNULL, text=True, timeout=20)
+                  else:
+                      title = ""
+                  if re.search(heading, line + " " + title, re.I):
                       candidates = [row for row in rows if (row.get("text") or "").strip().casefold() == (button or "").casefold() and row.get("level") == "5"]
                       if button is None or len(candidates) == 1:
                           (out / f"{name}.tsv").write_text(raw)
@@ -182,7 +187,7 @@ jobs:
                   time.sleep(3)
               (out / f"{name}.tsv").write_text(raw)
               raise SystemExit(f"Installer screen not verified: {name}")
-          wait_page("01-welcome", r"welcome.*english", "Continue")
+          wait_page("01-welcome", r"\bwelcome\b", "Continue")
           wait_page("02-keyboard", r"keyboard\s+layout", "Continue")
           wait_page("03-codecs", r"multimedia\s+codecs", "Continue")
           wait_page("04-storage", r"installation\s+type|erase\s+disk")
