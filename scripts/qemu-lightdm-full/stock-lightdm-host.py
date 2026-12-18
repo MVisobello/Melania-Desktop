@@ -58,7 +58,20 @@ def login(mode, y):
                 qmp("input-send-event", events=[{"type":"btn","data":{"button":"left","down":down}}])
                 time.sleep(.12)
         qmp("qmp_capabilities")
-        before = dump("before")
+        # VT retirement and greeter process creation precede the new
+        # Xorg paint. Refuse all pointer/key input while the login card
+        # is still black, even if its display mode already matches.
+        deadline = time.monotonic() + 55
+        while True:
+            before = dump("before")
+            bright = sum(min(before[(y*1280+x)*3:(y*1280+x)*3+3]) >= 170
+                         for y in range(390,426) for x in range(100,381))
+            if bright >= 1000:
+                print(f"MELANIA_STOCK_HOST_GREETER_CARD_PAINTED={mode} white_pixels={bright}", flush=True)
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"{mode}: no visible greeter password card")
+            time.sleep(.8)
         click(363,352)
         time.sleep(2)
         menu = dump("menu")
