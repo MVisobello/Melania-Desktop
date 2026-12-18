@@ -105,12 +105,13 @@ jobs:
           def click():
               for down in (True, False):
                   call("input-send-event", {"events": [{"type": "btn", "data": {"button": "left", "down": down}}]})
+                  time.sleep(.2)
           desktop = out / "live-desktop.ppm"
           if frame_size(desktop) != (1280, 800):
               raise SystemExit("unexpected geometry for verified desktop icon")
           def send(*keys):
-              call("send-key", {"keys": [{"type": "qcode", "data": key} for key in keys], "hold-time": 100})
-              time.sleep(.15)
+              call("send-key", {"keys": [{"type": "qcode", "data": key} for key in keys], "hold-time": 160})
+              time.sleep(.35)
           def read_prompt(frame):
               call("screendump", {"filename": str(frame)})
               return subprocess.check_output(["tesseract", str(frame), "stdout", "--psm", "11"],
@@ -127,13 +128,21 @@ jobs:
               raise SystemExit("XFCE Run dialog not confirmed")
           for char in "gtk-launch ubiquity":
               send({" ": "spc", "-": "minus"}.get(char, char))
-          lines = read_prompt(out / "00-launch-command.ppm")
-          if not re.search(r"gtk.launch\s+ubiquity", lines, re.I):
-              raise SystemExit("Run dialog does not contain expected installer command")
+          expected = re.compile(r"gtk[-– ]launch\s+ubiquity", re.I)
+          command_frame = out / "00-launch-command.ppm"
+          for _ in range(25):
+              lines = read_prompt(command_frame)
+              if expected.search(lines):
+                  (out / "00-launch-command.txt").write_text(lines)
+                  break
+              time.sleep(2)
+          else:
+              (out / "00-launch-command.txt").write_text(lines)
+              raise SystemExit("The complete launcher command did not become visible")
           send("ret")
           def wait_page(name, heading, button=None):
               frame = out / f"{name}.ppm"
-              for _ in range(24):
+              for _ in range(40):
                   call("screendump", {"filename": str(frame)})
                   raw = subprocess.check_output(["tesseract", str(frame), "stdout", "--psm", "11", "tsv"], stderr=subprocess.DEVNULL, text=True, timeout=20)
                   rows = list(csv.DictReader(io.StringIO(raw), delimiter="\t"))
