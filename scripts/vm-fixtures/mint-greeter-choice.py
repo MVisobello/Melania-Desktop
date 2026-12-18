@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Locate one explicit temporary LightDM session label in a QMP screenshot."""
+from __future__ import annotations
+
+import csv
+import io
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class Word:
+    text: str
+    x: int
+    y: int
+    w: int
+    h: int
+
+    @property
+    def middle(self) -> float:
+        return self.y + self.h / 2
+
+
+def candidates(tsv: str, mode: str, region: tuple[int, int, int, int]) -> list[tuple[int, int]]:
+    if mode not in {"native", "labwc"}:
+        raise ValueError("unapproved session")
+    x0, y0, x1, y1 = region
+    if not (0 <= x0 < x1 <= 1280 and 0 <= y0 < y1 <= 800):
+        raise ValueError("menu region outside supported viewport")
+    words: list[Word] = []
+    for row in csv.DictReader(io.StringIO(tsv), delimiter="\t"):
+        if row.get("level") != "5" or not row.get("text", "").strip():
+            continue
+        w = Word(re.sub(r"[^a-z]", "", row["text"].casefold()),
+                 *(int(row[k]) for k in ("left", "top", "width", "height")))
+        if w.text and x0 <= w.x < w.x + w.w <= x1 and y0 <= w.y < w.y + w.h <= y1:
+            words.append(w)
+    result: set[tuple[int, int]] = set()
+    for a in words:
+        if a.text != "melania":
+            continue
+        aligned = sorted((b for b in words if 0 <= b.x - (a.x + a.w) <= 35
+                          and abs(a.middle - b.middle) <= min(a.h,b.h) * .55),
+                         key=lambda w: w.x)
+        if not aligned or aligned[0].text != mode:
+            continue
+        b = aligned[0]
+        result.add(((a.x + b.x + b.w) // 2, int((a.middle + b.middle) / 2)))
+    return sorted(result)
+
+
+def locate(frame: Path, mode: str, region: tuple[int, int, int, int]) -> tuple[int, int]:
+    with frame.open("rb") as f:
+        if f.readline().strip() != b"P6" or f.readline().split() != [b"1280", b"800"]:
+            raise ValueError("frame is not the expected QMP display")
+    options = candidates(subprocess.check_output(
+        ["tesseract", str(frame), "stdout", "--psm", "11", "tsv"],
+        text=True, stderr=subprocess.DEVNULL, timeout=20), mode, region)
+    if len(options) != 1:
+        raise ValueError("session label absent or ambiguous")
+    return options[0]
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 7:
+        raise SystemExit("usage: greeter-choice.py FRAME MODE X0 Y0 X1 Y1")
+    print(*locate(Path(sys.argv[1]), sys.argv[2], tuple(map(int, sys.argv[3:]))))

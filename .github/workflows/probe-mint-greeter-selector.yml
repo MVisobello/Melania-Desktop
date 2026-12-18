@@ -1,0 +1,16 @@
+name: Check stock Mint greeter choice detection
+on:
+  push:
+    branches:
+      - probe/packaging/mint-greeter-selector
+permissions:
+  contents: read
+jobs:
+  selector:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 tests/test_mint_greeter_choice.py
