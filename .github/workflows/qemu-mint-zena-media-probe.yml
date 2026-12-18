@@ -518,6 +518,25 @@ jobs:
                                   "down":down,"key":{"type":"qcode","data":"ret"}}}]})
                               time.sleep(.25)
                           print("MELANIA_MINT_ZENA_CASPER_STILL_VISIBLE_ENTER_RETRIED=true", flush=True)
+                          before = written()
+                          time.sleep(20)
+                          retry_last = out / "casper-stalled-before-controlled-qemu-exit.ppm"
+                          last_prompt = read_prompt(retry_last)
+                          inserted = [b for b in call("query-block") if b.get("inserted")]
+                          after = written()
+                          if (len(inserted) == 1 and inserted[0]["inserted"]["file"] == str(disk_path)
+                                  and before == after and isinstance(after[0], int) and after[0] > 8_000_000_000
+                                  and re.search(r"remove\s+(?:the\s+)?installation\s+medium", last_prompt, re.I)
+                                  and re.search(r"press\s+enter", last_prompt, re.I)):
+                              bridge = out / "casper-controlled-exit.txt"
+                              bridge.write_text("completed installer; ISO removed; prompt unchanged and disk write counters stable for 20 seconds\n")
+                              print("MINT_CASPER_STALLED_USING_CONTROLLED_QEMU_EXIT=true", flush=True)
+                              # Controlled QEMU exit, not a clean guest restart.
+                              # Inspect the disk read-only before the new boot.
+                              call("quit")
+                          else:
+                              retry_last.unlink(missing_ok=True)
+
                       else:
                           retry.unlink(missing_ok=True)
                   except (ConnectionError, EOFError, subprocess.TimeoutExpired, TimeoutError):
@@ -532,6 +551,17 @@ jobs:
           if kill -0 "$vm" 2>/dev/null; then echo "Guest did not exit after verified installer restart" >&2; exit 74; fi
           wait "$vm"
           grep -q "installer reported completed" "$out/result.txt"
+          if [[ -f "$out/casper-controlled-exit.txt" ]]; then
+            qemu-img check -f qcow2 "$temp/empty.qcow2"
+            sudo -E env LIBGUESTFS_BACKEND=direct LIBGUESTFS_BACKEND_SETTINGS=force_tcg \
+              timeout 360 guestfish --ro -a "$temp/empty.qcow2" -i \
+              cat /etc/os-release : is-file /boot/grub/grub.cfg > "$temp/installed-root.txt"
+            grep -qx 'ID=linuxmint' "$temp/installed-root.txt"
+            grep -Eq '^VERSION_ID="?22\.3"?$' "$temp/installed-root.txt"
+            test "$(tail -n1 "$temp/installed-root.txt")" = true
+            printf '%s\n' 'qcow2 consistent; Linux Mint 22.3 root and installed GRUB read without modification' >> "$out/casper-controlled-exit.txt"
+            echo MINT_CASPER_CONTROLLED_EXIT_DISK_CHECKS_PASS=true
+          fi
           qmp="$temp/installed-qmp"
           qemu-system-x86_64 -machine "q35,accel=$accel" -m 4096 -smp 4 \
             -device virtio-vga -device qemu-xhci -device usb-tablet -device usb-kbd \
