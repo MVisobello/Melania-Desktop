@@ -165,9 +165,9 @@ jobs:
               (out / "00-launch-command.txt").write_text(lines)
               raise SystemExit("Full verified command did not become visible in the command field")
           send("ret")
-          def wait_page(name, heading, button=None):
+          def wait_page(name, heading, button=None, attempts=40):
               frame = out / f"{name}.ppm"
-              for _ in range(40):
+              for _ in range(attempts):
                   call("screendump", {"filename": str(frame)})
                   raw = subprocess.check_output(["tesseract", str(frame), "stdout", "--psm", "11", "tsv"], stderr=subprocess.DEVNULL, text=True, timeout=20)
                   rows = list(csv.DictReader(io.StringIO(raw), delimiter="\t"))
@@ -222,19 +222,34 @@ jobs:
                       and 20 <= int(row["left"]) < 115 and 60 <= int(row["top"]) < 110]
               label = " ".join(row["text"] for row in icon).casefold()
               other = " ".join(row["text"] for row in rows if row.get("text"))
-              if label != "install linux mint" or re.search(r"welcome|installation type|continue", other, re.I):
+              # A wizard shell can be visible while the language pane initializes.
+              # Wait on the same window rather than launching a duplicate. Every
+              # successful advance still requires witnessed Welcome AND Continue.
+              title_frame = out / "01-launch-fallback-title.ppm"
+              crop_ppm(fallback, title_frame, (550,109,155,27), 3)
+              window_title = subprocess.check_output(["tesseract", str(title_frame), "stdout", "--psm", "7"],
+                                                     stderr=subprocess.DEVNULL, text=True, timeout=20)
+              live_words = [row["text"].strip().casefold() for row in rows if row.get("level") == "5" and row.get("text")]
+              wizard_open = (re.search(r"\bwelcome\b|installation type|\bcontinue\b", other, re.I) or
+                             ("install" in live_words and "quit" in live_words and "skip" in live_words) or
+                             (re.search(r"\binstall\b", window_title, re.I) and "quit" in live_words))
+              if wizard_open:
+                  print("MINT_INSTALLER_WELCOME_ALREADY_OPEN_WAITING_FOR_CONTINUE=true", flush=True)
+                  wait_page("01-welcome", r"\bwelcome\b", "Continue", attempts=110)
+              elif label != "install linux mint":
                   raise
-              left = min(int(row["left"]) for row in icon[:2])
-              right = max(int(row["left"]) + int(row["width"]) for row in icon[:2])
-              top = min(int(row["top"]) for row in icon[:2])
-              bottom = max(int(row["top"]) + int(row["height"]) for row in icon[:2])
-              move((left + right) // 2, (top + bottom) // 2, *frame_size(fallback))
-              time.sleep(.25)
-              for down in (True, False, True, False):
-                  call("input-send-event", {"events": [{"type": "btn", "data": {"button": "left", "down": down}}]})
-                  time.sleep(.06)
-              print("MINT_INSTALLER_VERIFIED_DESKTOP_ICON_RETRY=true", flush=True)
-              wait_page("01-welcome", r"\bwelcome\b", "Continue")
+              else:
+                  left = min(int(row["left"]) for row in icon[:2])
+                  right = max(int(row["left"]) + int(row["width"]) for row in icon[:2])
+                  top = min(int(row["top"]) for row in icon[:2])
+                  bottom = max(int(row["top"]) + int(row["height"]) for row in icon[:2])
+                  move((left + right) // 2, (top + bottom) // 2, *frame_size(fallback))
+                  time.sleep(.25)
+                  for down in (True, False, True, False):
+                      call("input-send-event", {"events": [{"type": "btn", "data": {"button": "left", "down": down}}]})
+                      time.sleep(.06)
+                  print("MINT_INSTALLER_VERIFIED_DESKTOP_ICON_RETRY=true", flush=True)
+                  wait_page("01-welcome", r"\bwelcome\b", "Continue")
           wait_page("02-keyboard", r"keyboard\s+layout", "Continue")
           wait_page("03-codecs", r"multimedia\s+codecs", "Continue")
           # The verified ISO is read-only. Prove the only writable backend is
