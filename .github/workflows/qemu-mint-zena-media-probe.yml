@@ -8,7 +8,7 @@ permissions:
 jobs:
   media:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: Install host emulator and OCR tools
         run: |
@@ -28,7 +28,7 @@ jobs:
           printf '%s  %s\n' "$expected" "$iso" | sha256sum --strict -c | tee reports/mint-media/checksum.txt
           sha256sum "$iso" >> reports/mint-media/checksum.txt
           printf '%s\n' "$GITHUB_SHA" > reports/mint-media/source-commit.txt
-      - name: Open the stock installer with genuine VM input; stop before storage changes
+      - name: Run stock installer on one disposable guest disk
         shell: bash
         run: |
           set -euo pipefail
@@ -174,13 +174,21 @@ jobs:
                       title = ""
                   if re.search(heading, line + " " + title, re.I):
                       candidates = [row for row in rows if (row.get("text") or "").strip().casefold() == (button or "").casefold() and row.get("level") == "5"]
-                      if button is None or len(candidates) == 1:
+                      button_pos = None
+                      if button is not None and frame_size(frame) == (1280, 800):
+                          button_frame = out / f"{name}-button.ppm"
+                          crop_ppm(frame, button_frame, (945, 582, 87, 30), 4)
+                          label = subprocess.check_output(["tesseract", str(button_frame), "stdout", "--psm", "7"], stderr=subprocess.DEVNULL, text=True, timeout=20)
+                          if label.strip().casefold() == button.casefold():
+                              button_pos = (989, 597)
+                      if button_pos is None and len(candidates) == 1 and button is not None:
+                          token = candidates[0]
+                          button_pos = tuple(int(token[pos]) + int(token[size]) // 2 for pos, size in (("left", "width"), ("top", "height")))
+                      if button is None or button_pos is not None:
                           (out / f"{name}.tsv").write_text(raw)
                           print(f"MINT_INSTALLER_SCREEN={name}", flush=True)
-                          if button is not None:
-                              a = candidates[0]
-                              x, y = (int(a[pos]) + int(a[size]) // 2 for pos, size in (("left", "width"), ("top", "height")))
-                              move(x, y, *frame_size(frame))
+                          if button_pos is not None:
+                              move(*button_pos, *frame_size(frame))
                               time.sleep(.25)
                               click()
                           return
@@ -190,13 +198,23 @@ jobs:
           wait_page("01-welcome", r"\bwelcome\b", "Continue")
           wait_page("02-keyboard", r"keyboard\s+layout", "Continue")
           wait_page("03-codecs", r"multimedia\s+codecs", "Continue")
-          wait_page("04-storage", r"installation\s+type|erase\s+disk")
-          (out / "result.txt").write_text("stock installer reached storage; disk changes explicitly NOT permitted in this probe\n")
+          # The verified ISO is read-only. Prove the only writable backend is
+          # this run's dedicated empty qcow2 before accepting partitioning.
+          inventory = call("query-block")
+          writable = [d["inserted"] for d in inventory if d.get("inserted") and not d["inserted"].get("ro", False)]
+          expected_disk = pathlib.Path(qmp).parent / "empty.qcow2"
+          if len(writable) != 1 or pathlib.Path(writable[0]["file"]).resolve() != expected_disk.resolve() or writable[0]["drv"] != "qcow2":
+              raise SystemExit("not a single disposable writable qcow2")
+          (out / "disposable-backend.txt").write_text("one writable qcow2 inside temporary VM directory\n")
+          wait_page("04-storage", r"installation\s+type.*erase\s+disk|erase\s+disk\s+and\s+install", "Install Now")
+          wait_page("05-commit-partitions", r"write\s+the\s+changes.*(?:vda|virtio)", "Continue")
+          wait_page("06-timezone", r"where\s+are\s+you")
+          (out / "result.txt").write_text("partition confirmation accepted on the dedicated disposable guest; reached timezone. Installation not complete.\n")
           PY
       - name: Preserve boot evidence even on failure
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mint-zena-xfce-installer-walkthrough
+          name: mint-zena-xfce-installer-disk
           path: reports/mint-media/
           if-no-files-found: warn
