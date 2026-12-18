@@ -1,0 +1,69 @@
+name: Assemble the passive Mint session validation medium
+on:
+  push:
+    branches:
+      - probe/packaging/mint-native-full-validation-media
+permissions:
+  contents: read
+  actions: read
+jobs:
+  media:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Install ISO tooling
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends xorriso
+      - name: Verify the prior package and test harness artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = MVisobello/Melania-Desktop
+          work="$(mktemp -d "$RUNNER_TEMP/melania-full-validation.XXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -p "$work/packages" "$work/stage/witnesses" reports/mint-validation
+          download() {
+            local dir="$1" id="$2" digest="$3"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$work/$id.zip"
+            echo "$digest  $work/$id.zip" | sha256sum -c
+            unzip -q "$work/$id.zip" -d "$dir"
+          }
+          download "$work/packages" 17258399955 9f89e693b2371ed4fec6496bb4bb3e21b251f63643aa662d9b93bc3776255483
+          download "$work/stage/witnesses" 17269751995 b6e12c4e6a8ef6982b1b7db04badeabd957f8939fc7c0b89f5ad9d6ccf7f8aee
+          unset GH_TOKEN
+          package_iso="$work/packages/melania-mint-validation-inputs.iso"
+          echo "ade36681450fa64064269507885f7172002d13ed5196007bbdc14803f9623ff8  $package_iso" | sha256sum -c
+          mkdir "$work/stage/archives"
+          xorriso -osirrox on -indev "$package_iso" -extract / "$work/stage/archives"
+          (cd "$work/stage/archives" && sha256sum --strict -c SHA256SUMS)
+          (cd "$work/stage/witnesses" && sha256sum --strict -c SHA256SUMS)
+          test "$(cat "$work/stage/archives/SOURCE-COMMIT")" = a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
+          test "$(cat "$work/stage/witnesses/SOURCE-COMMIT")" = 81eb1e6d49977774546f21e04d7f3c300486c098
+          for name in stock-mint-lightdm-sessions.sh stage-mint-validation-inputs.sh; do
+            bash -n "$work/stage/witnesses/$name"
+          done
+          # Root of the mounted ISO supplies the archive paths requested by stage-mint.
+          mv "$work/stage/archives/"* "$work/stage/"
+          rmdir "$work/stage/archives"
+          (
+            cd "$work/stage"
+            find . -type f -print0 | sort -z | xargs -0 sha256sum > "$work/MEDIA-MANIFEST"
+            mv "$work/MEDIA-MANIFEST" MEDIA-MANIFEST
+            sha256sum --strict -c MEDIA-MANIFEST
+          )
+          iso="$PWD/reports/mint-validation/melania-full-mint-qa.iso"
+          xorriso -as mkisofs -quiet -J -R -V MELANIA_MINT_QA -o "$iso" "$work/stage"
+          mkdir "$work/reopened"
+          xorriso -osirrox on -indev "$iso" -extract / "$work/reopened"
+          diff -qr "$work/stage" "$work/reopened"
+          (cd "$work/reopened" && sha256sum --strict -c MEDIA-MANIFEST)
+          cp "$work/reopened/MEDIA-MANIFEST" reports/mint-validation/
+          (cd reports/mint-validation && sha256sum melania-full-mint-qa.iso > ISO-SHA256)
+          printf '%s\n' MELANIA_FULL_MINT_QA_PASSIVE_MEDIA_VERIFIED=true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: melania-full-mint-qa
+          path: reports/mint-validation/
+          if-no-files-found: error
