@@ -306,41 +306,43 @@ jobs:
           # Capture diagnostics from private frames but export only state
           # flags, numeric I/O counters, and the header/footer outside any
           # account/password fields. Never upload an unredacted full screen.
-          disk_suffix = "/empty.qcow2"
+          disk_path = pathlib.Path(qmp).parent / "empty.qcow2"
           def written():
-              def visit(node):
-                  if node.get("node-name") in disk_nodes:
-                      yield node.get("stats", {}).get("wr_bytes", 0)
-                  for child in ("parent", "backing"):
-                      if isinstance(node.get(child), dict):
-                          yield from visit(node[child])
               inventory = call("query-block")
-              disk_nodes = {item["inserted"]["node-name"]
-                            for item in inventory
-                            if item.get("inserted", {}).get("file", "").endswith(disk_suffix)
-                            and not item["inserted"].get("ro", True)}
-              if len(disk_nodes) != 1:
+              disks = [item for item in inventory if not item.get("inserted", {}).get("ro", True)
+                       and pathlib.Path(item["inserted"].get("file", "")) == disk_path]
+              if len(disks) != 1:
                   raise SystemExit("installer disk write telemetry lost the disposable backend")
-              return max((value for item in call("query-blockstats", {"query-nodes": True}) for value in visit(item)), default=0)
+              # Frontend devices, not query-nodes, expose the matching device.
+              device = disks[0].get("device")
+              match = [item for item in call("query-blockstats") if device and item.get("device") == device]
+              byte_count = match[0].get("stats", {}).get("wr_bytes", 0) if len(match) == 1 else None
+              return byte_count, disk_path.stat().st_blocks * 512
           last = None
           started = time.monotonic()
           while time.monotonic() - started < 1800:
+              # XFCE live blanked at minute 10 on the preceding exact run.
+              # Real absolute pointer motion to the far margin keeps video
+              # awake without clicking a control or typing into the guest.
+              move(23 + int(time.monotonic()) % 11, 700, 1280, 800)
+              time.sleep(.6)
               frame = pathlib.Path(qmp).parent / "install-status-private.ppm"
               raw = read_prompt(frame)
               header = field_text(frame, "install-header", (241,117,500,48))
               stage = ("account" if re.search(r"who\s+are\s+you", header, re.I) else
                        "installer" if re.search(r"install|copying|configur|system|file", raw, re.I) else
                        "unclassified")
-              if re.search(r"installation\s+complete|restart\s+now", raw, re.I):
+              if re.search(r"installation\s+(?:is\s+)?complete", raw, re.I) or (re.search(r"restart\s+now", raw, re.I) and re.search(r"continue\s+testing", raw, re.I)):
                   stage = "complete"
               elif re.search(r"installation\s+failed|installer\s+crashed", raw, re.I):
                   stage = "error"
               if stage != last or int(time.monotonic() - started) // 60 != minute:
                   minute = int(time.monotonic() - started) // 60
                   last = stage
-                  print(f"MINT_INSTALLER_AFTER_SUBMIT={stage} WRITTEN_BYTES={written()} MINUTES={minute}", flush=True)
-                  crop_ppm(frame, out / "install-observed-header.ppm", (241,117,500,48), 1)
-                  crop_ppm(frame, out / "install-observed-footer.ppm", (235,530,805,106), 1)
+                  wr, alloc = written()
+                  print(f"MINT_INSTALLER_AFTER_SUBMIT={stage} WRITTEN_BYTES={wr} ALLOCATED_BYTES={alloc} MINUTES={minute}", flush=True)
+                  crop_ppm(frame, out / f"install-observed-{minute:02d}-{stage}-header.ppm", (241,117,500,48), 1)
+                  crop_ppm(frame, out / f"install-observed-{minute:02d}-{stage}-footer.ppm", (235,530,805,106), 1)
               if stage == "complete":
                   print("MELANIA_MINT_ZENA_INSTALL_COMPLETE=true", flush=True)
                   (out / "result.txt").write_text("installer reported completed; installed disk boot not yet verified\n")
