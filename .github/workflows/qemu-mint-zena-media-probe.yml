@@ -49,7 +49,7 @@ jobs:
           vm=$!
           trap 'kill "$vm" 2>/dev/null || true; wait "$vm" 2>/dev/null || true; rm -rf "$temp"' EXIT
           python3 - "$qmp" "$out" <<'PY'
-          import csv, io, json, pathlib, re, socket, subprocess, sys, time
+          import csv, io, json, pathlib, secrets, string, re, socket, subprocess, sys, time
           qmp, out = sys.argv[1], pathlib.Path(sys.argv[2])
           for _ in range(60):
               try:
@@ -177,10 +177,14 @@ jobs:
                       button_pos = None
                       if button is not None and frame_size(frame) == (1280, 800):
                           button_frame = out / f"{name}-button.ppm"
-                          crop_ppm(frame, button_frame, (945, 582, 87, 30), 4)
+                          if name == "05-commit-partitions":
+                              button_box, center = (913, 522, 75, 28), (950, 536)
+                          else:
+                              button_box, center = (945, 582, 87, 30), (989, 597)
+                          crop_ppm(frame, button_frame, button_box, 4)
                           label = subprocess.check_output(["tesseract", str(button_frame), "stdout", "--psm", "7"], stderr=subprocess.DEVNULL, text=True, timeout=20)
                           if label.strip().casefold() == button.casefold():
-                              button_pos = (989, 597)
+                              button_pos = center
                       if button_pos is None and len(candidates) == 1 and button is not None:
                           token = candidates[0]
                           button_pos = tuple(int(token[pos]) + int(token[size]) // 2 for pos, size in (("left", "width"), ("top", "height")))
@@ -208,13 +212,56 @@ jobs:
           (out / "disposable-backend.txt").write_text("one writable qcow2 inside temporary VM directory\n")
           wait_page("04-storage", r"installation\s+type.*erase\s+disk|erase\s+disk\s+and\s+install", "Install Now")
           wait_page("05-commit-partitions", r"write\s+the\s+changes.*(?:vda|virtio)", "Continue")
-          wait_page("06-timezone", r"where\s+are\s+you")
-          (out / "result.txt").write_text("partition confirmation accepted on the dedicated disposable guest; reached timezone. Installation not complete.\n")
+          wait_page("06-timezone", r"where\s+are\s+you", "Continue")
+          wait_page("07-account-empty", r"who\s+are\s+you")
+          account = out / "07-account-empty.ppm"
+          # Advance only if the real stock form has its expected labels.
+          fields = read_prompt(account)
+          if not re.search(r"your\s+name", fields, re.I) or not re.search(r"password", fields, re.I):
+              raise SystemExit("installer account controls not verified")
+          # Form has initial focus in Your name; prove that the name is rendered
+          # before doing anything with passwords. Only a disposable VM account.
+          for c in "mintqa":
+              send(c)
+          wait_page("08-account-named", r"\bmintqa\b")
+          # GTK Ubiquity order: name, host, user, password, password confirmation.
+          for _ in range(3):
+              send("tab")
+          alphabet = "abcdefghijkmnopqrstuvwxyz23456789"
+          password = "".join(secrets.choice(alphabet) for _ in range(20))
+          for c in password:
+              send(c)
+          send("tab")
+          for c in password:
+              send(c)
+          # Never keep later screens if text landed in the wrong field.
+          # The mask should not contain the generated test credential.
+          time.sleep(2)
+          frame = out / "09-account-checked.ppm"
+          raw = read_prompt(frame)
+          if password in re.sub(r"\s+", "", raw) or not re.search(r"require.*password.*log\s*in", raw, re.I):
+              frame.unlink(missing_ok=True)
+              raise SystemExit("could not confirm normal password-based account")
+          wait_page("10-account-submit", r"who\s+are\s+you", "Continue")
+          (out / "result.txt").write_text("stock installer account submitted; waiting for finish. No installed boot claimed.\n")
+          for _ in range(60):
+              frame = out / "11-install-status.ppm"
+              raw = read_prompt(frame)
+              if re.search(r"installation\s+complete|restart\s+now", raw, re.I):
+                  print("MELANIA_MINT_ZENA_INSTALL_COMPLETE=true", flush=True)
+                  (out / "result.txt").write_text("installer reported completed; installed disk boot not yet verified\n")
+                  break
+              time.sleep(15)
+          else:
+              raise SystemExit("installer did not show completion within 15 minutes")
           PY
       - name: Preserve boot evidence even on failure
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: mint-zena-xfce-installer-disk
-          path: reports/mint-media/
+          path: |
+            reports/mint-media/
+            !reports/mint-media/09-*
+            !reports/mint-media/10-*
           if-no-files-found: warn
