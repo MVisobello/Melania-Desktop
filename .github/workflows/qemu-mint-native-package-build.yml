@@ -1,0 +1,61 @@
+name: Build pinned Melania package for disposable Mint
+on:
+  push:
+    branches:
+      - probe/packaging/mint-native-media-build
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PINNED_MELANIA_REVISION: a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: probe
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: melania
+          ref: a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build tools, not Melania
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config dpkg-dev libwayland-dev libxkbcommon-dev libegl-dev libgles-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev libpam0g-dev xorriso
+      - name: Build exact opt-in diagnostic binary and verify the optical medium
+        working-directory: melania
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PINNED_MELANIA_REVISION"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          test -f Cargo.lock || cargo generate-lockfile
+          cargo build --locked -p melania-native --bin melania-native --features installed-session-preview
+          strip --strip-debug target/debug/melania-native
+          out="$GITHUB_WORKSPACE/mint-qa-package"
+          mkdir -p "$out"
+          pkg=$(python3 scripts/package-native-diagnostic-deb.py --binary target/debug/melania-native --commit "$PINNED_MELANIA_REVISION" --version 0.1~vm2 --output "$out")
+          test "$(dpkg-deb -f "$pkg" Package)" = melania-native-diagnostic
+          digest=$(sha256sum "$pkg" | cut -d' ' -f1)
+          bash "$GITHUB_WORKSPACE/probe/qa/mint/make-mint-acceptance-media.sh" "$pkg" "$digest" "$PINNED_MELANIA_REVISION" "$out/melania-test.iso"
+          mkdir "$RUNNER_TEMP/extracted-mint-media"
+          xorriso -osirrox on -indev "$out/melania-test.iso" -extract / "$RUNNER_TEMP/extracted-mint-media"
+          cmp "$pkg" "$RUNNER_TEMP/extracted-mint-media/melania.deb"
+          (cd "$RUNNER_TEMP/extracted-mint-media" && sha256sum -c SHA256SUMS)
+          cp "$RUNNER_TEMP/extracted-mint-media/IDENTITY" "$out/IDENTITY"
+          grep -Fx "source_revision=$PINNED_MELANIA_REVISION" "$out/IDENTITY"
+          sha256sum Cargo.lock | cut -d' ' -f1 > "$out/cargo-lock.sha256"
+          (cd "$out" && sha256sum -- *.deb melania-test.iso > SHA256SUMS)
+          printf '%s\n' 'Opt-in test build only. Login, fallback, and physical GPU behavior are not tested by this job.' > "$out/SCOPE.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mint-native-opt-in-diagnostic-media
+          path: mint-qa-package/
+          if-no-files-found: error
+          retention-days: 7
