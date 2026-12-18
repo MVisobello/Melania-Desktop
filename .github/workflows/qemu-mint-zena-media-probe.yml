@@ -8,7 +8,7 @@ permissions:
 jobs:
   media:
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 75
     steps:
       - name: Install host emulator and OCR tools
         run: |
@@ -303,16 +303,55 @@ jobs:
               raise SystemExit("confirmed account page did not expose Continue")
           print("MELANIA_MINT_ZENA_ACCOUNT_CONTINUE_CLICKED=true", flush=True)
           (out / "result.txt").write_text("Clicked Continue; waiting for install completion. No installed boot claimed.\n")
-          for _ in range(60):
-              frame = out / "11-install-status.ppm"
+          # Capture diagnostics from private frames but export only state
+          # flags, numeric I/O counters, and the header/footer outside any
+          # account/password fields. Never upload an unredacted full screen.
+          disk_suffix = "/empty.qcow2"
+          def written():
+              def visit(node):
+                  if node.get("node-name") in disk_nodes:
+                      yield node.get("stats", {}).get("wr_bytes", 0)
+                  for child in ("parent", "backing"):
+                      if isinstance(node.get(child), dict):
+                          yield from visit(node[child])
+              inventory = call("query-block")
+              disk_nodes = {item["inserted"]["node-name"]
+                            for item in inventory
+                            if item.get("inserted", {}).get("file", "").endswith(disk_suffix)
+                            and not item["inserted"].get("ro", True)}
+              if len(disk_nodes) != 1:
+                  raise SystemExit("installer disk write telemetry lost the disposable backend")
+              return max((value for item in call("query-blockstats", {"query-nodes": True}) for value in visit(item)), default=0)
+          last = None
+          started = time.monotonic()
+          while time.monotonic() - started < 1800:
+              frame = pathlib.Path(qmp).parent / "install-status-private.ppm"
               raw = read_prompt(frame)
+              header = field_text(frame, "install-header", (241,117,500,48))
+              stage = ("account" if re.search(r"who\s+are\s+you", header, re.I) else
+                       "installer" if re.search(r"install|copying|configur|system|file", raw, re.I) else
+                       "unclassified")
               if re.search(r"installation\s+complete|restart\s+now", raw, re.I):
+                  stage = "complete"
+              elif re.search(r"installation\s+failed|installer\s+crashed", raw, re.I):
+                  stage = "error"
+              if stage != last or int(time.monotonic() - started) // 60 != minute:
+                  minute = int(time.monotonic() - started) // 60
+                  last = stage
+                  print(f"MINT_INSTALLER_AFTER_SUBMIT={stage} WRITTEN_BYTES={written()} MINUTES={minute}", flush=True)
+                  crop_ppm(frame, out / "install-observed-header.ppm", (241,117,500,48), 1)
+                  crop_ppm(frame, out / "install-observed-footer.ppm", (235,530,805,106), 1)
+              if stage == "complete":
                   print("MELANIA_MINT_ZENA_INSTALL_COMPLETE=true", flush=True)
                   (out / "result.txt").write_text("installer reported completed; installed disk boot not yet verified\n")
                   break
-              time.sleep(15)
+              if stage == "error":
+                  raise SystemExit("stock installer visibly reported an error")
+              if stage == "account" and time.monotonic() - started > 45:
+                  raise SystemExit("Continue did not advance beyond the verified account screen")
+              time.sleep(12)
           else:
-              raise SystemExit("installer did not show completion within 15 minutes")
+              raise SystemExit("installer did not show completion within 30 minutes")
           # Graceful guest halt after the installer reports completion; never
           # disconnect the backing disk while the installer is writing it.
           call("system_powerdown")
