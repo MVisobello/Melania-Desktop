@@ -1,0 +1,25 @@
+name: Check safety guards for the disposable Mint staging script
+on:
+  push:
+    branches:
+      - probe/packaging/mint-guest-staging-plan
+permissions:
+  contents: read
+jobs:
+  guards:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require syntax and fail-closed behavior outside Mint
+        run: |
+          set -euo pipefail
+          script=scripts/vm-fixtures/stage-mint-validation-inputs.sh
+          bash -n "$script"
+          if bash "$script" > failure.log 2>&1; then exit 1; fi
+          grep -q '^Usage:' failure.log
+          if sudo bash "$script" --install / > failure.log 2>&1; then exit 1; fi
+          grep -Eq '^Not a QEMU/KVM guest$|^Not Linux Mint$' failure.log
+          echo 'MINT_GUEST_STAGING_GUARDS_PASS=true'
