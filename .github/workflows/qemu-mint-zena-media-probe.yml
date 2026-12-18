@@ -122,19 +122,6 @@ jobs:
               call("screendump", {"filename": str(frame)})
               return subprocess.check_output(["tesseract", str(frame), "stdout", "--psm", "11"],
                                              stderr=subprocess.DEVNULL, text=True, timeout=20)
-          # Launch the stock desktop entry via XFCE appfinder.
-          send("alt", "f2")
-          prompt_frame = out / "00-appfinder.ppm"
-          for _ in range(12):
-              lines = read_prompt(prompt_frame)
-              if re.search(r"app(?:lication)?\s*finder|run\s+program|enter\s+a\s+command", lines, re.I):
-                  break
-              time.sleep(2)
-          else:
-              raise SystemExit("XFCE Run dialog not confirmed")
-          for char in "gtk-launch ubiquity":
-              send({" ": "spc", "-": "minus"}.get(char, char))
-          # Captured XFCE input at 1280x800. Recognize this field only, not the wallpaper.
           def crop_ppm(frame, crop, box, scale):
               with frame.open("rb") as f:
                   assert f.readline().strip() == b"P6"
@@ -149,25 +136,42 @@ jobs:
                       start = (yy * width + x) * 3
                       row = b"".join(pixels[i:i+3] * scale for i in range(start, start + cw * 3, 3))
                       f.write(row * scale)
-          command_frame = out / "00-launch-command.ppm"
-          command_crop = out / "00-command-field.ppm"
-          for _ in range(25):
-              call("screendump", {"filename": str(command_frame)})
-              crop_ppm(command_frame, command_crop, (420, 392, 217, 25), 4)
-              lines = subprocess.check_output(["tesseract", str(command_crop), "stdout", "--psm", "7"],
-                                              stderr=subprocess.DEVNULL, text=True, timeout=20)
-              command = re.sub(r"\s+", "", lines).replace("–", "-").rstrip("|")
-              if command == "gtk-launchubiquity":
-                  (out / "00-launch-command.txt").write_text(lines)
-                  break
-              time.sleep(2)
-          else:
-              (out / "00-launch-command.txt").write_text(lines)
-              raise SystemExit("Full verified command did not become visible in the command field")
-          send("ret")
+          # Launch the single desktop entry from its witnessed icon. Do not mix
+          # two launch mechanisms; delayed duplicate windows obscure the target.
+          raw = subprocess.check_output(["tesseract", str(desktop), "stdout", "--psm", "11", "tsv"],
+                                        stderr=subprocess.DEVNULL, text=True, timeout=20)
+          rows = list(csv.DictReader(io.StringIO(raw), delimiter="\t"))
+          icon = [row for row in rows if row.get("level") == "5" and row.get("text")
+                  and 20 <= int(row["left"]) < 115 and 60 <= int(row["top"]) < 110]
+          if " ".join(row["text"] for row in icon).casefold() != "install linux mint":
+              raise SystemExit("stock desktop installer icon not uniquely confirmed")
+          left = min(int(row["left"]) for row in icon[:2])
+          right = max(int(row["left"]) + int(row["width"]) for row in icon[:2])
+          top = min(int(row["top"]) for row in icon[:2])
+          bottom = max(int(row["top"]) + int(row["height"]) for row in icon[:2])
+          move((left + right) // 2, (top + bottom) // 2, *frame_size(desktop))
+          time.sleep(.25)
+          for down in (True, False, True, False):
+              call("input-send-event", {"events": [{"type": "btn", "data": {"button": "left", "down": down}}]})
+              time.sleep(.06)
+          print("MINT_INSTALLER_SINGLE_VERIFIED_DESKTOP_LAUNCH=true", flush=True)
+          def welcome_enabled(frame, center):
+              # In the stock light theme, enabled label pixels are dark and
+              # disabled ones gray. Sample the glyphs, not the button border.
+              probe = out / "welcome-label-check.ppm"
+              x, y = center
+              crop_ppm(frame, probe, (x-29, y-7, 58, 14), 3)
+              pixels = probe.read_bytes().split(b"\n", 3)[3]
+              label_frame = out / "welcome-label-ocr.ppm"
+              crop_ppm(frame, label_frame, (x-44, y-15, 87, 30), 4)
+              label = subprocess.check_output(["tesseract", str(label_frame), "stdout", "--psm", "7"],
+                                             stderr=subprocess.DEVNULL, text=True, timeout=20)
+              return label.strip().casefold() == "continue" and sum(
+                  max(pixels[n:n+3]) < 105 for n in range(0, len(pixels), 3)) >= 40
           def wait_page(name, heading, button=None, attempts=40):
               frame = out / f"{name}.ppm"
-              for _ in range(attempts):
+              retried_welcome = False
+              for attempt in range(attempts):
                   call("screendump", {"filename": str(frame)})
                   raw = subprocess.check_output(["tesseract", str(frame), "stdout", "--psm", "11", "tsv"], stderr=subprocess.DEVNULL, text=True, timeout=20)
                   rows = list(csv.DictReader(io.StringIO(raw), delimiter="\t"))
@@ -178,6 +182,16 @@ jobs:
                       title = subprocess.check_output(["tesseract", str(header), "stdout", "--psm", "7"], stderr=subprocess.DEVNULL, text=True, timeout=20)
                   else:
                       title = ""
+                  if (name == "02-keyboard" and attempt >= 7 and not retried_welcome
+                          and re.fullmatch(r"\s*welcome\s*", title, re.I)
+                          and welcome_enabled(frame, (989, 597))):
+                      retried_welcome = True
+                      print("MINT_INSTALLER_RETRY_WITNESSED_STILL_ENABLED_WELCOME=true", flush=True)
+                      move(989, 597, *frame_size(frame))
+                      time.sleep(.45)
+                      click()
+                      time.sleep(3)
+                      continue
                   if re.search(heading, line + " " + title, re.I):
                       candidates = [row for row in rows if (row.get("text") or "").strip().casefold() == (button or "").casefold() and row.get("level") == "5"]
                       button_pos = None
@@ -194,6 +208,9 @@ jobs:
                       if button_pos is None and len(candidates) == 1 and button is not None:
                           token = candidates[0]
                           button_pos = tuple(int(token[pos]) + int(token[size]) // 2 for pos, size in (("left", "width"), ("top", "height")))
+                      if name == "01-welcome" and (button_pos is None or not welcome_enabled(frame, button_pos)):
+                          time.sleep(3)
+                          continue
                       if button is None or button_pos is not None:
                           (out / f"{name}.tsv").write_text(raw)
                           print(f"MINT_INSTALLER_SCREEN={name}", flush=True)
@@ -205,51 +222,7 @@ jobs:
                   time.sleep(3)
               (out / f"{name}.tsv").write_text(raw)
               raise SystemExit(f"Installer screen not verified: {name}")
-          try:
-              wait_page("01-welcome", r"\bwelcome\b", "Continue")
-          except SystemExit as exc:
-              if str(exc) != "Installer screen not verified: 01-welcome":
-                  raise
-              # A previous exact attempt returned to the stock desktop with
-              # no installer window. Retry once only on the witnessed icon.
-              fallback = out / "01-launch-fallback.ppm"
-              call("screendump", {"filename": str(fallback)})
-              assert frame_size(fallback) == (1280, 800)
-              raw = subprocess.check_output(["tesseract", str(fallback), "stdout", "--psm", "11", "tsv"],
-                                            stderr=subprocess.DEVNULL, text=True, timeout=20)
-              rows = list(csv.DictReader(io.StringIO(raw), delimiter="\t"))
-              icon = [row for row in rows if row.get("level") == "5" and row.get("text")
-                      and 20 <= int(row["left"]) < 115 and 60 <= int(row["top"]) < 110]
-              label = " ".join(row["text"] for row in icon).casefold()
-              other = " ".join(row["text"] for row in rows if row.get("text"))
-              # A wizard shell can be visible while the language pane initializes.
-              # Wait on the same window rather than launching a duplicate. Every
-              # successful advance still requires witnessed Welcome AND Continue.
-              title_frame = out / "01-launch-fallback-title.ppm"
-              crop_ppm(fallback, title_frame, (550,109,155,27), 3)
-              window_title = subprocess.check_output(["tesseract", str(title_frame), "stdout", "--psm", "7"],
-                                                     stderr=subprocess.DEVNULL, text=True, timeout=20)
-              live_words = [row["text"].strip().casefold() for row in rows if row.get("level") == "5" and row.get("text")]
-              wizard_open = (re.search(r"\bwelcome\b|installation type|\bcontinue\b", other, re.I) or
-                             ("install" in live_words and "quit" in live_words and "skip" in live_words) or
-                             (re.search(r"\binstall\b", window_title, re.I) and "quit" in live_words))
-              if wizard_open:
-                  print("MINT_INSTALLER_WELCOME_ALREADY_OPEN_WAITING_FOR_CONTINUE=true", flush=True)
-                  wait_page("01-welcome", r"\bwelcome\b", "Continue", attempts=110)
-              elif label != "install linux mint":
-                  raise
-              else:
-                  left = min(int(row["left"]) for row in icon[:2])
-                  right = max(int(row["left"]) + int(row["width"]) for row in icon[:2])
-                  top = min(int(row["top"]) for row in icon[:2])
-                  bottom = max(int(row["top"]) + int(row["height"]) for row in icon[:2])
-                  move((left + right) // 2, (top + bottom) // 2, *frame_size(fallback))
-                  time.sleep(.25)
-                  for down in (True, False, True, False):
-                      call("input-send-event", {"events": [{"type": "btn", "data": {"button": "left", "down": down}}]})
-                      time.sleep(.06)
-                  print("MINT_INSTALLER_VERIFIED_DESKTOP_ICON_RETRY=true", flush=True)
-                  wait_page("01-welcome", r"\bwelcome\b", "Continue")
+          wait_page("01-welcome", r"\bwelcome\b", "Continue", attempts=110)
           wait_page("02-keyboard", r"keyboard\s+layout", "Continue")
           wait_page("03-codecs", r"multimedia\s+codecs", "Continue")
           # The verified ISO is read-only. Prove the only writable backend is
