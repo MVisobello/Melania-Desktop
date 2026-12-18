@@ -128,17 +128,37 @@ jobs:
               raise SystemExit("XFCE Run dialog not confirmed")
           for char in "gtk-launch ubiquity":
               send({" ": "spc", "-": "minus"}.get(char, char))
-          expected = re.compile(r"gtk[-– ]launch\s+ubiquity", re.I)
+          # Captured XFCE input at 1280x800. Recognize this field only, not the wallpaper.
+          def crop_command(frame, crop):
+              with frame.open("rb") as f:
+                  assert f.readline().strip() == b"P6"
+                  width, height = map(int, f.readline().split())
+                  assert (width, height) == (1280, 800) and f.readline().strip() == b"255"
+                  pixels = f.read()
+              assert len(pixels) == width * height * 3
+              x, y, cw, ch = 420, 392, 217, 25
+              scale = 4
+              with crop.open("wb") as f:
+                  f.write(f"P6\n{cw * scale} {ch * scale}\n255\n".encode())
+                  for yy in range(y, y + ch):
+                      start = (yy * width + x) * 3
+                      row = b"".join(pixels[i:i+3] * scale for i in range(start, start + cw * 3, 3))
+                      f.write(row * scale)
           command_frame = out / "00-launch-command.ppm"
+          command_crop = out / "00-command-field.ppm"
           for _ in range(25):
-              lines = read_prompt(command_frame)
-              if expected.search(lines):
+              call("screendump", {"filename": str(command_frame)})
+              crop_command(command_frame, command_crop)
+              lines = subprocess.check_output(["tesseract", str(command_crop), "stdout", "--psm", "7"],
+                                              stderr=subprocess.DEVNULL, text=True, timeout=20)
+              command = re.sub(r"\s+", "", lines).replace("–", "-").rstrip("|")
+              if command == "gtk-launchubiquity":
                   (out / "00-launch-command.txt").write_text(lines)
                   break
               time.sleep(2)
           else:
               (out / "00-launch-command.txt").write_text(lines)
-              raise SystemExit("The complete launcher command did not become visible")
+              raise SystemExit("Full verified command did not become visible in the command field")
           send("ret")
           def wait_page(name, heading, button=None):
               frame = out / f"{name}.ppm"
