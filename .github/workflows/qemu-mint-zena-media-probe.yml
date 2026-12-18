@@ -201,7 +201,36 @@ jobs:
                   time.sleep(3)
               (out / f"{name}.tsv").write_text(raw)
               raise SystemExit(f"Installer screen not verified: {name}")
-          wait_page("01-welcome", r"\bwelcome\b", "Continue")
+          try:
+              wait_page("01-welcome", r"\bwelcome\b", "Continue")
+          except SystemExit as exc:
+              if str(exc) != "Installer screen not verified: 01-welcome":
+                  raise
+              # A previous exact attempt returned to the stock desktop with
+              # no installer window. Retry once only on the witnessed icon.
+              fallback = out / "01-launch-fallback.ppm"
+              call("screendump", {"filename": str(fallback)})
+              assert frame_size(fallback) == (1280, 800)
+              raw = subprocess.check_output(["tesseract", str(fallback), "stdout", "--psm", "11", "tsv"],
+                                            stderr=subprocess.DEVNULL, text=True, timeout=20)
+              rows = list(csv.DictReader(io.StringIO(raw), delimiter="\t"))
+              icon = [row for row in rows if row.get("level") == "5" and row.get("text")
+                      and 20 <= int(row["left"]) < 115 and 60 <= int(row["top"]) < 110]
+              label = " ".join(row["text"] for row in icon).casefold()
+              other = " ".join(row["text"] for row in rows if row.get("text"))
+              if label != "install linux mint" or re.search(r"welcome|installation type|continue", other, re.I):
+                  raise
+              left = min(int(row["left"]) for row in icon[:2])
+              right = max(int(row["left"]) + int(row["width"]) for row in icon[:2])
+              top = min(int(row["top"]) for row in icon[:2])
+              bottom = max(int(row["top"]) + int(row["height"]) for row in icon[:2])
+              move((left + right) // 2, (top + bottom) // 2, *frame_size(fallback))
+              time.sleep(.25)
+              for down in (True, False, True, False):
+                  call("input-send-event", {"events": [{"type": "btn", "data": {"button": "left", "down": down}}]})
+                  time.sleep(.06)
+              print("MINT_INSTALLER_VERIFIED_DESKTOP_ICON_RETRY=true", flush=True)
+              wait_page("01-welcome", r"\bwelcome\b", "Continue")
           wait_page("02-keyboard", r"keyboard\s+layout", "Continue")
           wait_page("03-codecs", r"multimedia\s+codecs", "Continue")
           # The verified ISO is read-only. Prove the only writable backend is
