@@ -1,0 +1,102 @@
+name: Linux Mint 22.3 Xfce stock media probe
+on:
+  push:
+    branches:
+      - probe/packaging/mint-zena-media-v1
+permissions:
+  contents: read
+jobs:
+  media:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Install host emulator and OCR tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils seabios tesseract-ocr tesseract-ocr-eng
+      - name: Fetch and verify official Mint Xfce ISO
+        shell: bash
+        run: |
+          set -euo pipefail
+          iso=linuxmint-22.3-xfce-64bit.iso
+          expected=45a835b5dddaf40e84d776549e0b19b3fbd49673b6cc6434ebddbfcd217df776
+          mkdir -p reports/mint-media
+          if ! curl --fail --location --silent --show-error --retry 2 --max-time 480 "https://pub.linuxmint.io/stable/22.3/$iso" -o "$iso"; then
+            curl --fail --location --silent --show-error --retry 1 --max-time 480 "https://mirrors.kernel.org/linuxmint/stable/22.3/$iso" -o "$iso"
+          fi
+          printf '%s  %s\n' "$expected" "$iso" | sha256sum --strict -c | tee reports/mint-media/checksum.txt
+          sha256sum "$iso" >> reports/mint-media/checksum.txt
+          printf '%s\n' "$GITHUB_SHA" > reports/mint-media/source-commit.txt
+      - name: Boot the unmodified ISO and record the live installer entry
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$PWD/reports/mint-media"
+          temp=$(mktemp -d)
+          qmp="$temp/qmp"
+          accel=tcg
+          if [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then accel=kvm; fi
+          echo "acceleration=$accel" > "$out/boot.txt"
+          qemu-img create -f qcow2 "$temp/empty.qcow2" 32G
+          qemu-system-x86_64 -machine "q35,accel=$accel" -m 4096 -smp 4 \
+            -device virtio-vga -device qemu-xhci -device usb-tablet -device usb-kbd \
+            -drive "file=$temp/empty.qcow2,if=virtio,format=qcow2" \
+            -cdrom linuxmint-22.3-xfce-64bit.iso -boot order=d \
+            -nic none -display none -qmp "unix:$qmp,server=on,wait=off" \
+            > "$out/qemu.log" 2>&1 &
+          vm=$!
+          trap 'kill "$vm" 2>/dev/null || true; wait "$vm" 2>/dev/null || true; rm -rf "$temp"' EXIT
+          python3 - "$qmp" "$out" <<'PY'
+          import json, pathlib, re, socket, subprocess, sys, time
+          qmp, out = sys.argv[1], pathlib.Path(sys.argv[2])
+          for _ in range(60):
+              try:
+                  s = socket.socket(socket.AF_UNIX)
+                  s.settimeout(12)
+                  s.connect(qmp)
+                  break
+              except OSError:
+                  s.close()
+                  time.sleep(1)
+          else:
+              raise SystemExit("QMP socket not ready")
+          f = s.makefile("rwb")
+          assert "QMP" in json.loads(f.readline())
+          def call(command, arguments=None):
+              req = {"execute": command}
+              if arguments is not None:
+                  req["arguments"] = arguments
+              f.write(json.dumps(req).encode() + b"\n")
+              f.flush()
+              while True:
+                  reply = json.loads(f.readline())
+                  if "error" in reply:
+                      raise RuntimeError(reply["error"])
+                  if "return" in reply:
+                      return reply["return"]
+          call("qmp_capabilities")
+          assert call("query-status")["running"]
+          for n in range(36):
+              frame = out / "current.ppm"
+              call("screendump", {"filename": str(frame)})
+              ocr = subprocess.run(["tesseract", str(frame), "stdout", "--psm", "11"],
+                                   capture_output=True, text=True, timeout=20)
+              with (out / "ocr.txt").open("a") as log:
+                  log.write(f"\n[{n}] {ocr.stdout.strip()}\n")
+              # Require the installation launcher, never the boot menu ("Start ...").
+              if re.search(r"install\s+linux\s+mint", ocr.stdout, re.I):
+                  frame.rename(out / "live-desktop.ppm")
+                  print("MELANIA_MINT_ZENA_LIVE_INSTALLER_ENTRY=true")
+                  (out / "result.txt").write_text("live installer entry visible; no installation attempted\n")
+                  break
+              time.sleep(15)
+          else:
+              raise SystemExit("Live desktop installer entry not confirmed by OCR")
+          PY
+      - name: Preserve boot evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mint-zena-xfce-stock-media
+          path: reports/mint-media/
+          if-no-files-found: warn
