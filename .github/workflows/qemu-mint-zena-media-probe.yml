@@ -8,7 +8,7 @@ permissions:
 jobs:
   media:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 55
     steps:
       - name: Install host emulator and OCR tools
         run: |
@@ -215,33 +215,45 @@ jobs:
           wait_page("06-timezone", r"where\s+are\s+you", "Continue")
           wait_page("07-account-empty", r"who\s+are\s+you")
           account = out / "07-account-empty.ppm"
-          # Advance only if the real stock form has its expected labels.
-          fields = read_prompt(account)
-          if not re.search(r"your\s+name", fields, re.I) or not re.search(r"password", fields, re.I):
+          # Exact boxes are from the captured official installer, not guesses.
+          def field_text(frame, name, box):
+              part = pathlib.Path(qmp).parent / (name + ".ppm")
+              crop_ppm(frame, part, box, 4)
+              return subprocess.check_output(["tesseract", str(part), "stdout", "--psm", "7"], stderr=subprocess.DEVNULL, text=True, timeout=20).strip()
+          labels = [field_text(account, "name-label", (385,198,85,23)),
+                    field_text(account, "password-label", (330,317,140,24)),
+                    field_text(account, "confirm-label", (317,350,152,26))]
+          if not ("name" in labels[0].lower() and all("password" in x.lower() for x in labels[1:])):
               raise SystemExit("installer account controls not verified")
-          # Form has initial focus in Your name; prove that the name is rendered
-          # before doing anything with passwords. Only a disposable VM account.
-          for c in "mintqa":
-              send(c)
-          wait_page("08-account-named", r"\bmintqa\b")
-          # GTK Ubiquity order: name, host, user, password, password confirmation.
-          for _ in range(3):
-              send("tab")
+          def fill(x, y, value):
+              move(x, y, *frame_size(account))
+              time.sleep(.25)
+              click()
+              send("ctrl", "a")
+              for c in value:
+                  send(c)
+          fill(520, 208, "mintqa")
+          fill(520, 244, "minttest")
+          fill(520, 295, "mintqa")
+          wait_page("08-account-named", r"\bmintqa\b|\bminttest\b")
           alphabet = "abcdefghijkmnopqrstuvwxyz23456789"
           password = "".join(secrets.choice(alphabet) for _ in range(20))
-          for c in password:
-              send(c)
-          send("tab")
-          for c in password:
-              send(c)
-          # Never keep later screens if text landed in the wrong field.
-          # The mask should not contain the generated test credential.
-          time.sleep(2)
-          frame = out / "09-account-checked.ppm"
-          raw = read_prompt(frame)
-          if password in re.sub(r"\s+", "", raw) or not re.search(r"require.*password.*log\s*in", raw, re.I):
-              frame.unlink(missing_ok=True)
-              raise SystemExit("could not confirm normal password-based account")
+          fill(520, 328, password)
+          fill(520, 362, password)
+          time.sleep(3)
+          frame = pathlib.Path(qmp).parent / "account-private.ppm"
+          call("screendump", {"filename": str(frame)})
+          crop_ppm(frame, pathlib.Path(qmp).parent / "account-radio.ppm", (473, 406, 205, 24), 4)
+          with frame.open("rb") as f:
+              assert f.readline().strip() == b"P6" and f.readline().split() == [b"1280", b"800"]
+              assert f.readline().strip() == b"255"
+              pixels = f.read()
+          def selected(cy):
+              colors = [pixels[(y * 1280 + x) * 3:(y * 1280 + x) * 3 + 3]
+                        for y in range(cy - 6, cy + 7) for x in range(478, 491)]
+              return sum(b > 135 and b - r > 55 and g > r + 30 for r, g, b in colors) > 25
+          if not selected(417) or selected(392):
+              raise SystemExit("password login radio not selected or autologin selected")
           wait_page("10-account-submit", r"who\s+are\s+you", "Continue")
           (out / "result.txt").write_text("stock installer account submitted; waiting for finish. No installed boot claimed.\n")
           for _ in range(60):
@@ -254,6 +266,67 @@ jobs:
               time.sleep(15)
           else:
               raise SystemExit("installer did not show completion within 15 minutes")
+          # Graceful guest halt after the installer reports completion; never
+          # disconnect the backing disk while the installer is writing it.
+          call("system_powerdown")
+          PY
+          for _ in $(seq 1 90); do
+            kill -0 "$vm" 2>/dev/null || break
+            sleep 2
+          done
+          if kill -0 "$vm" 2>/dev/null; then echo "Guest did not shut down cleanly" >&2; exit 74; fi
+          wait "$vm"
+          qmp="$temp/installed-qmp"
+          qemu-system-x86_64 -machine "q35,accel=$accel" -m 4096 -smp 4 \
+            -device virtio-vga -device qemu-xhci -device usb-tablet -device usb-kbd \
+            -drive "file=$temp/empty.qcow2,if=virtio,format=qcow2" -boot order=c \
+            -nic none -display none -qmp "unix:$qmp,server=on,wait=off" \
+            > "$out/disk-boot.log" 2>&1 &
+          vm=$!
+          python3 - "$qmp" "$out" <<'PY'
+          import json, pathlib, re, socket, subprocess, sys, time
+          qmp, out = sys.argv[1], pathlib.Path(sys.argv[2])
+          for _ in range(60):
+              try:
+                  s = socket.socket(socket.AF_UNIX)
+                  s.settimeout(12)
+                  s.connect(qmp)
+                  break
+              except OSError:
+                  s.close()
+                  time.sleep(1)
+          else:
+              raise SystemExit("installed guest QMP unavailable")
+          f = s.makefile("rwb")
+          assert "QMP" in json.loads(f.readline())
+          def call(command, arguments=None):
+              req = {"execute": command}
+              if arguments is not None:
+                  req["arguments"] = arguments
+              f.write(json.dumps(req).encode() + b"\n")
+              f.flush()
+              while True:
+                  reply = json.loads(f.readline())
+                  if "error" in reply:
+                      raise RuntimeError(reply["error"])
+                  if "return" in reply:
+                      return reply["return"]
+          call("qmp_capabilities")
+          attached = [d["inserted"] for d in call("query-block") if d.get("inserted")]
+          assert len(attached) == 1 and attached[0]["drv"] == "qcow2" and attached[0]["file"].endswith("/empty.qcow2")
+          for _ in range(56):
+              frame = out / "12-installed-greeter.ppm"
+              call("screendump", {"filename": str(frame)})
+              raw = subprocess.check_output(["tesseract", str(frame), "stdout", "--psm", "11"],
+                                            text=True, stderr=subprocess.DEVNULL, timeout=20)
+              if re.search(r"mint\s*qa", raw, re.I) and re.search(r"password|log\s*in", raw, re.I):
+                  (out / "result.txt").write_text("Linux Mint installed disk alone booted to the stock password greeter\n")
+                  (out / "12-installed-greeter.txt").write_text(raw)
+                  print("MELANIA_MINT_ZENA_DISK_ONLY_GREETER=true", flush=True)
+                  break
+              time.sleep(12)
+          else:
+              raise SystemExit("stock installed greeter not verified without ISO")
           PY
       - name: Preserve boot evidence even on failure
         if: always()
@@ -264,4 +337,5 @@ jobs:
             reports/mint-media/
             !reports/mint-media/09-*
             !reports/mint-media/10-*
+            !reports/mint-media/11-*
           if-no-files-found: warn
