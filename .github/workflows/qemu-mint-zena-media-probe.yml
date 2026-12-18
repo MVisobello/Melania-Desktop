@@ -246,15 +246,29 @@ jobs:
           fill(520, 244, "minttest")
           fill(520, 295, "mintqa")
           named = out / "08-account-named.ppm"
+          # Exact observed text and Mint validation checks; keep the blinking
+          # username caret out of the acceptance gate.
+          named_checks = [
+              ((477,236,64,16), "f9fa99733a0f4ecd5be8496f57f9cf93c918f27874ea4be5ba8c57cbfdadf160"),
+              ((646,234,19,21), "2b852e5c9fc0f6e39430465a3e62c8daab7954a96e3a58caf4b071d984fcb1a3"),
+              ((616,285,20,20), "d17562c4c6296229428345531a206ea0624da61d5f532b1300b86acab8ea5ab5"),
+              ((815,200,22,22), "fbcfa1c605bba18093d0d984a9f86e62ebfccf29b10f4452b40f62664d854b64"),
+          ]
+          def check_pixels(frame, checks):
+              part = pathlib.Path(qmp).parent / "check-pixels.ppm"
+              for box, expected in checks:
+                  crop_ppm(frame, part, box, 1)
+                  if hashlib.sha256(part.read_bytes().split(b"\n", 3)[3]).hexdigest() != expected:
+                      return False
+              return True
           for _ in range(12):
               call("screendump", {"filename": str(named)})
-              host = field_text(named, "typed-host", (476,231,141,23))
-              user = field_text(named, "typed-user", (476,282,123,24))
-              if re.sub("[^a-z]", "", host.lower()) == "minttest" and re.sub("[^a-z]", "", user.lower()) == "mintqa":
+              if check_pixels(named, named_checks):
                   break
               time.sleep(2)
           else:
-              raise SystemExit("disposable hostname and username not verified")
+              raise SystemExit("installer did not validate the disposable account names")
+          print("MELANIA_MINT_ZENA_ACCOUNT_NAMES_ACCEPTED=true", flush=True)
           alphabet = "abcdefghijkmnopqrstuvwxyz23456789"
           password = "".join(secrets.choice(alphabet) for _ in range(20))
           fill(520, 328, password)
@@ -277,7 +291,7 @@ jobs:
           # title and the enabled button before clicking on the account screen.
           for _ in range(12):
               call("screendump", {"filename": str(frame)})
-              title = field_text(frame, "private-title", (241,117,166,45))
+              title = field_text(frame, "private-title", (241,117,500,48))
               button = field_text(frame, "private-button", (945,582,87,30))
               if re.search(r"who\s+are\s+you", title, re.I) and button.casefold() == "continue":
                   move(989, 597, *frame_size(frame))
@@ -287,7 +301,8 @@ jobs:
               time.sleep(2)
           else:
               raise SystemExit("confirmed account page did not expose Continue")
-          (out / "result.txt").write_text("stock installer account submitted; waiting for finish. No installed boot claimed.\n")
+          print("MELANIA_MINT_ZENA_ACCOUNT_CONTINUE_CLICKED=true", flush=True)
+          (out / "result.txt").write_text("Clicked Continue; waiting for install completion. No installed boot claimed.\n")
           for _ in range(60):
               frame = out / "11-install-status.ppm"
               raw = read_prompt(frame)
