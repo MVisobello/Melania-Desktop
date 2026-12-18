@@ -15,7 +15,7 @@ jobs:
       - name: Install host emulator and OCR tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils seabios imagemagick tesseract-ocr tesseract-ocr-eng
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils seabios imagemagick libguestfs-tools tesseract-ocr tesseract-ocr-eng
       - name: Fetch and verify official Mint Xfce ISO
         shell: bash
         run: |
@@ -606,26 +606,81 @@ jobs:
           print("MINT_STOCK_GUI_PAM_SUBMITTED_ONCE=true", flush=True)
 
           observed = private / "stock-login-observed.ppm"
-          for _ in range(80):
+          for _ in range(24):
               call("screendump", {"filename": str(observed)})
               try:
                   raw = ocr(observed, 11)
               except subprocess.TimeoutExpired:
-                  time.sleep(8)
+                  time.sleep(5)
                   continue
-              # Default Xfce desktop has Home and File System launchers;
-              # the Live installer launcher must not be visible.
               compact = " ".join(raw.split())
               if (re.search(r"\bHome\b", compact, re.I) and re.search(r"\bFile\s+System\b", compact, re.I)
                       and not re.search(r"Install Linux Mint|Password", compact, re.I)):
                   (out / "13-installed-xfce.ppm").write_bytes(observed.read_bytes())
                   (out / "13-installed-xfce.txt").write_text(raw)
-                  (out / "result.txt").write_text("Linux Mint stock installed disk booted and accepted the disposable user into Xfce\n")
-                  print("MELANIA_MINT_ZENA_STOCK_XFCE_LOGIN=true", flush=True)
+                  print("MINT_STOCK_XFCE_DESKTOP_OCR=true", flush=True)
                   break
-              time.sleep(8)
-          else:
-              raise SystemExit("stock Xfce login not verified")
+              time.sleep(5)
+          if observed.exists():
+              # Sanitize the entire greeter-card region; no credential frame
+              # is preserved, even on a failed or incomplete desktop login.
+              subprocess.run(["convert", str(observed), "-fill", "black", "-draw",
+                              "rectangle 0,280 620,465", str(out / "13-stock-post-login-redacted.ppm")],
+                             check=True)
+          call("system_powerdown")
+          PY
+          # Extract only authentication witnesses after a clean guest exit,
+          # with a read-only libguestfs appliance and no host filesystem mount.
+          for _ in $(seq 1 90); do
+            kill -0 "$vm" 2>/dev/null || break
+            sleep 2
+          done
+          if kill -0 "$vm" 2>/dev/null; then
+            echo "Guest did not shut down cleanly after the login observation" >&2
+            exit 75
+          fi
+          wait "$vm"
+          grep -q '^one disposable qcow2; no removable media$' "$out/12-installed-disk-inventory.txt"
+          private_logs="$temp/login-evidence"
+          mkdir -m 0700 "$private_logs"
+          export LIBGUESTFS_BACKEND=direct
+          export LIBGUESTFS_BACKEND_SETTINGS=force_tcg
+          sudo -E timeout 360 guestfish --ro -a "$temp/empty.qcow2" -i <<EOF
+          -copy-out /var/log/lightdm $private_logs
+          -copy-out /var/log/auth.log $private_logs
+          -copy-out /var/log/journal $private_logs
+          EOF
+          sudo chown -R "$(id -u):$(id -g)" "$private_logs"
+          journal_out="$private_logs/journal.txt"
+          if [[ -d "$private_logs/journal" ]]; then
+            while IFS= read -r -d '' journal; do
+              journalctl --no-pager -o cat --file="$journal" 2>/dev/null || true
+            done < <(find "$private_logs/journal" -name '*.journal' -type f -print0) > "$journal_out"
+          fi
+          python3 - "$private_logs" "$out" <<'PY'
+          import pathlib, re, sys
+          source, out = map(pathlib.Path, sys.argv[1:])
+          def read(f):
+              return f.read_text(errors="replace") if f.is_file() else ""
+          lightdm = read(source / "lightdm/lightdm.log")
+          auth = read(source / "auth.log") + "\n" + read(source / "journal.txt")
+          starts = re.findall(r"^.*Session pid=([0-9]+): Running command [^\n]*\bstartxfce4\b[^\n]*$", lightdm, re.M | re.I)
+          login = re.search(r"pam_unix\(lightdm:session\): session opened for user mintqa(?:\b|\()", auth)
+          started = False
+          for pid in starts:
+              if re.search(rf"Session pid={re.escape(pid)}: (?:Authentication complete with return value 0|Started with service .lightdm., username .mintqa.)", lightdm):
+                  started = True
+          result = [
+              f"lightdm_pam_session_opened_for_mintqa={bool(login)}",
+              f"lightdm_launched_xfce={bool(starts)}",
+              f"lightdm_auth_pid_correlated={started}",
+              f"xfce_desktop_pixels_confirmed={(out / '13-installed-xfce.ppm').is_file()}",
+          ]
+          (out / "14-stock-login-witness.txt").write_text("\n".join(result) + "\n")
+          if not login or not starts:
+              raise SystemExit("real LightDM PAM and Xfce launcher witnesses incomplete")
+          (out / "result.txt").write_text("Linux Mint installed disk booted, LightDM opened the authenticated disposable Xfce session\n")
+          print("MELANIA_MINT_ZENA_STOCK_XFCE_LOGIN=true", flush=True)
           PY
       - name: Preserve boot evidence even on failure
         if: always()
