@@ -131,7 +131,7 @@ for i in $(seq 1 150); do
     authenticated=1
     receipt MELANIA_TRIXIE_NATIVE_PAM_AND_VT_VALIDATED=true
   fi
-  if [[ "${desktop:-0}" = 0 ]] && seen render.log '^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true$'; then
+  if [[ "${desktop:-0}" = 0 ]] && seen render.log '^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true width=[1-9][0-9]* height=[1-9][0-9]*$'; then
     desktop=1
     receipt MELANIA_TRIXIE_NATIVE_DESKTOP_FIRST_FRAME=true
   fi
