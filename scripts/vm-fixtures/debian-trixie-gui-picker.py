@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-qmp, out = map(Path, sys.argv[1:])
+qmp, out, fixture_password = map(Path, sys.argv[1:])
 before = out / "provisioned-debian-greeter.ppm"
 after = out / "debian-session-picker.ppm"
 
@@ -88,3 +88,43 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
             break
     else:
         raise SystemExit("TRIXIE_QA_PICKER_LABELS_NOT_RECOGNIZED")
+
+    # Verified menu geometry on the stock GTK greeter, 1280×800.
+    # Do not type unless both expected labels and the login form were observed.
+    def click(x, y):
+        execute("input-send-event", events=[
+            {"type": "abs", "data": {"axis": "x", "value": round(32767 * x / 800)}},
+            {"type": "abs", "data": {"axis": "y", "value": round(32767 * y / 500)}},
+        ])
+        time.sleep(0.25)
+        for down in (True, False):
+            execute("input-send-event", events=[
+                {"type": "btn", "data": {"down": down, "button": "left"}},
+            ])
+
+    def type_fixture(chars):
+        for char in chars:
+            for down in (True, False):
+                execute("input-send-event", events=[
+                    {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": char}}},
+                ])
+
+    if (w, h) != (1280, 800):
+        raise SystemExit("TRIXIE_QA_GUI_LOGIN_UNEXPECTED_GEOMETRY")
+    menu = ocr(after, (0.78, 0.02, 1, 0.21), "6")
+    if not (re.search(r"melania\s+labw[ce].*fallback", menu) and
+            re.search(r"melania\s+native.*acceptance", menu)):
+        raise SystemExit("TRIXIE_QA_GUI_LOGIN_LABELS_NOT_RECOGNIZED")
+    click(704, 53)
+    time.sleep(0.5)
+    click(409, 224)
+    type_fixture("debianqa")
+    click(409, 249)
+    secret = fixture_password.read_text().strip()
+    if not re.fullmatch(r"[a-f0-9]{32}", secret):
+        raise SystemExit("TRIXIE_QA_GUI_LOGIN_INVALID_FIXTURE")
+    type_fixture(secret)
+    del secret
+    # The disposable password is never printed, passed via argv, or captured.
+    click(471, 278)
+    print("MELANIA_TRIXIE_GUI_NATIVE_LOGIN_SUBMITTED=true")

@@ -96,9 +96,35 @@ for i in $(seq 1 70); do
     [[ "$(loginctl show-session "$sid" -p Active --value)" = yes ]] || continue
     systemctl is-active --quiet lightdm.service
     receipt MELANIA_TRIXIE_DISK_GUEST_ENTRIES_READY=true
-    exit 0
+    ready=1
+    break 2
   done < <(loginctl list-sessions --no-legend --no-pager)
   sleep 2
 done
-receipt "TRIXIE_QA_LIGHTDM_SERVICE=$(systemctl is-active lightdm.service || true)"
+test "${ready:-0}" = 1
+
+phase=native_login_and_first_frames
+seen() {
+  runuser -u debianqa -- grep -Eq -- "$2" "$base/user/$1" 2>/dev/null
+}
+for i in $(seq 1 150); do
+  if [[ "${authenticated:-0}" = 0 ]] && seen native.log '^MELANIA_QEMU_LIGHTDM_MANUAL_SESSION=native uid=[0-9]+ id=[A-Za-z0-9]+ vt=[1-9][0-9]*$'; then
+    authenticated=1
+    receipt MELANIA_TRIXIE_NATIVE_PAM_AND_VT_VALIDATED=true
+  fi
+  if [[ "${desktop:-0}" = 0 ]] && seen render.log '^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true$'; then
+    desktop=1
+    receipt MELANIA_TRIXIE_NATIVE_DESKTOP_FIRST_FRAME=true
+  fi
+  if [[ "${authenticated:-0}" = 1 && "${desktop:-0}" = 1 ]] &&
+     seen render.log '^MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$'; then
+    receipt MELANIA_TRIXIE_NATIVE_GRAPHICS_AND_XWAYLAND=true
+    exit 0
+  fi
+  if seen native.log '^MELANIA_QEMU_DM_SESSION_FAIL=[a-zA-Z0-9_]+$'; then
+    phase=native_witness_exited
+    false
+  fi
+  sleep 2
+done
 false

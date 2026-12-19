@@ -147,4 +147,19 @@ grep -Fqx 'MELANIA_TRIXIE_DISK_GUEST_TEST_ENTRIES_REGISTERED=true' "$serial"
 if ((greeter_failed)); then exit 78; fi
 grep -Fqx 'MELANIA_TRIXIE_DISK_GUEST_ENTRIES_READY=true' "$serial"
 echo MELANIA_TRIXIE_INSTALLED_GUEST_PROVISIONED=true
-python3 "$OLDPWD/scripts/vm-fixtures/debian-trixie-gui-picker.py" "$qmp" "$out"
+python3 "$OLDPWD/scripts/vm-fixtures/debian-trixie-gui-picker.py" "$qmp" "$out" "$temp/credential"
+
+for i in $(seq 1 155); do
+  if grep -Fqx 'MELANIA_TRIXIE_NATIVE_GRAPHICS_AND_XWAYLAND=true' "$serial"; then
+    echo MELANIA_TRIXIE_NATIVE_GRAPHICS_AND_XWAYLAND=true
+    exit 0
+  fi
+  if grep -q '^TRIXIE_QA_STAGE_FAILED=' "$serial"; then
+    grep '^TRIXIE_QA_STAGE_FAILED=' "$serial" | tail -1
+    exit 78
+  fi
+  kill -0 "$vm" 2>/dev/null || exit 78
+  sleep 2
+done
+echo TRIXIE_QA_HOST_RUNTIME_TIMEOUT
+exit 78
