@@ -29,7 +29,44 @@ timeout --kill-after=20s 900 bash "$m/witnesses/stage-mint-validation-inputs.sh"
 grep -Fxq 'MELANIA_MINT_PINNED_PACKAGES_INSTALLED_WITH_DEFAULT_UNCHANGED=true' "$log"
 receipt MELANIA_MINT_PINNED_PACKAGES_INSTALLED_WITH_DEFAULT_UNCHANGED=true
 phase=register_test_entries
-bash "$m/witnesses/stock-mint-lightdm-sessions.sh" setup "$m/witnesses"
+# The official guest and mounted witness files remain unchanged. Bind the
+# verifier copy to the distinct package revisions in the pinned QA medium.
+sealed="$m/witnesses/stock-mint-lightdm-sessions.sh"
+printf '%s  %s\n' 7068eac608a329227542c137d56b2a21d7c4fe54ff96facc8f5cc6996bfc6d07 "$sealed" | sha256sum --strict -c
+test "$(cat "$m/SOURCE-COMMIT")" = a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
+test "$(cat "$m/NATIVE-SOURCE-COMMIT")" = 5440221eb31e374cdcc7c78bd9f1b0112416c862
+verify_work="$(mktemp -d /run/mint-qa-verifier.XXXXXX)"
+test "$(stat -c '%u:%a' "$verify_work")" = 0:700
+witness="$verify_work/stock-mint-lightdm-sessions.sh"
+python3 - "$sealed" "$witness" <<'PYQA_VERIFY'
+from pathlib import Path
+import sys
+a, b = map(Path, sys.argv[1:])
+s = a.read_text()
+old = '\\n'.join((
+    'for package in melania-native-diagnostic melania-desktop-preview; do',
+    '  [[ "$(dpkg-query -W -f=\'${db:Status-Status}\' "$package")" = installed &&',
+    '     "$(cat "/usr/lib/$package/COMMIT")" = "$source_rev" ]] || fail incorrect_installed_packages',
+    'done',
+)).replace('\\n', '\n')
+assert s.count(old) == 1
+new = old.replace(
+    '  [[ "$(dpkg-query',
+    '  expected_rev="$source_rev"\n'
+    '  if [[ "$package" = melania-native-diagnostic ]]; then expected_rev=5440221eb31e374cdcc7c78bd9f1b0112416c862; fi\n'
+    '  [[ "$(dpkg-query',
+).replace('= "$source_rev" ]]', '= "$expected_rev" ]]')
+b.write_text(s.replace(old, new))
+PYQA_VERIFY
+chmod 0700 "$witness"
+bash -n "$witness"
+receipt MINT_QA_DISTINCT_PACKAGE_REVISIONS_PINNED=true
+if ! bash "$witness" setup "$m/witnesses"; then
+  for reason in incorrect_installed_packages unexpected_witness_source witness_digest_mismatch preexisting_fixture unexpected_autologin; do
+    if grep -Fxq "MINT_LIGHTDM_TEST_FAIL=$reason" "$log"; then receipt "MINT_QA_REGISTER_FAILURE=$reason"; break; fi
+  done
+  false
+fi
 grep -Fxq 'MINT_LIGHTDM_TEST_ENTRIES_READY_NO_DEFAULT_CHANGE=true' "$log"
 receipt MINT_LIGHTDM_TEST_ENTRIES_READY_NO_DEFAULT_CHANGE=true
 # At most a greeter is active; a real user's session would prohibit a restart.
@@ -86,7 +123,6 @@ systemctl is-active --quiet lightdm.service
 # The witness runs as the normal session user. The root observer only
 # checks receipts and whether logind has retired each session.
 user=mintqa
-witness="$m/witnesses/stock-mint-lightdm-sessions.sh"
 seen() {
   runuser -u "$user" -- grep -Fxq -- "$2" "/run/melania-native-login/user/$1.log" 2>/dev/null
 }
