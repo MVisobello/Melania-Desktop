@@ -79,17 +79,26 @@ chmod 0755 "$entry"
 for name in melania-native-vm.desktop melania-labwc-vm.desktop; do
   install -m 0644 "$input/$name" "$sessions/$name"
 done
-phase=greeter
+receipt MELANIA_TRIXIE_DISK_GUEST_TEST_ENTRIES_REGISTERED=true
+phase=greeter_safety_guard
 while read -r sid _; do
-  [[ -n "$sid" ]] || continue
+  [[ "$sid" =~ ^[A-Za-z0-9]+$ ]] || continue
   test "$(loginctl show-session "$sid" -p Class --value)" != user
 done < <(loginctl list-sessions --no-legend --no-pager)
+phase=greeter_restart
 systemctl restart lightdm.service
+phase=greeter_ready
 for i in $(seq 1 70); do
-  if pgrep -f '^[^ ]*lightdm-gtk-greeter([[:space:]]|$)' >/dev/null && systemctl is-active --quiet lightdm.service; then
+  while read -r sid _; do
+    [[ "$sid" =~ ^[A-Za-z0-9]+$ ]] || continue
+    [[ "$(loginctl show-session "$sid" -p Class --value)" = greeter ]] || continue
+    [[ "$(loginctl show-session "$sid" -p Seat --value)" = seat0 ]] || continue
+    [[ "$(loginctl show-session "$sid" -p Active --value)" = yes ]] || continue
+    systemctl is-active --quiet lightdm.service
     receipt MELANIA_TRIXIE_DISK_GUEST_ENTRIES_READY=true
     exit 0
-  fi
+  done < <(loginctl list-sessions --no-legend --no-pager)
   sleep 2
 done
+receipt "TRIXIE_QA_LIGHTDM_SERVICE=$(systemctl is-active lightdm.service || true)"
 false

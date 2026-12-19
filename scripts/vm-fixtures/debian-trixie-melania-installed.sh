@@ -107,15 +107,13 @@ qemu-system-x86_64 -machine "q35,accel=$accel" -m 4096 -smp 4 \
   -device ide-cd,drive=qanative,id=qacd -boot order=c \
   -serial "file:$serial" -qmp "unix:$qmp,server=on,wait=off" > "$out/provision-qemu.log" 2>&1 &
 vm=$!
+greeter_failed=0
 for i in $(seq 1 400); do
   if grep -Fqx 'MELANIA_TRIXIE_DISK_GUEST_ENTRIES_READY=true' "$serial" 2>/dev/null; then break; fi
-  if grep -q '^TRIXIE_QA_STAGE_FAILED=' "$serial" 2>/dev/null; then exit 78; fi
+  if grep -q '^TRIXIE_QA_STAGE_FAILED=' "$serial" 2>/dev/null; then greeter_failed=1; break; fi
   kill -0 "$vm" 2>/dev/null || exit 78
   sleep 3
 done
-grep -Fqx 'MELANIA_TRIXIE_DISK_GUEST_PACKAGES_INSTALLED=true' "$serial"
-grep -Fqx 'MELANIA_TRIXIE_DISK_GUEST_ENTRIES_READY=true' "$serial"
-echo MELANIA_TRIXIE_INSTALLED_GUEST_PROVISIONED=true
 python3 - "$qmp" "$out" <<'PY'
 import json
 import socket
@@ -143,3 +141,9 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
     execute("qmp_capabilities")
     execute("screendump", filename=str(out / "provisioned-debian-greeter.ppm"))
 PY
+
+grep -Fqx 'MELANIA_TRIXIE_DISK_GUEST_PACKAGES_INSTALLED=true' "$serial"
+grep -Fqx 'MELANIA_TRIXIE_DISK_GUEST_TEST_ENTRIES_REGISTERED=true' "$serial"
+if ((greeter_failed)); then exit 78; fi
+grep -Fqx 'MELANIA_TRIXIE_DISK_GUEST_ENTRIES_READY=true' "$serial"
+echo MELANIA_TRIXIE_INSTALLED_GUEST_PROVISIONED=true
