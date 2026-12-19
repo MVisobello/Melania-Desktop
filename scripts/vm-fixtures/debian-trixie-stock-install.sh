@@ -41,7 +41,7 @@ accel=tcg
 [[ ! -r /dev/kvm || ! -w /dev/kvm ]] || accel=kvm
 qemu-img create -f qcow2 "$temp/empty.qcow2" 32G
 qemu-system-x86_64 -machine "q35,accel=$accel" -m 4096 -smp 4 \
-  -device virtio-vga -nic user,model=virtio-net-pci -display none \
+  -device virtio-vga -device qemu-xhci -device usb-tablet -nic user,model=virtio-net-pci -display none \
   -drive "file=$temp/empty.qcow2,if=virtio,format=qcow2" \
   -drive "file=$temp/$iso,format=raw,media=cdrom,readonly=on" \
   -kernel linux -initrd initrd.gz \
