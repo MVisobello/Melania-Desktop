@@ -55,15 +55,76 @@ witness="$m/witnesses/stock-mint-lightdm-sessions.sh"
 seen() {
   runuser -u "$user" -- grep -Fxq -- "$2" "/run/melania-native-login/user/$1.log" 2>/dev/null
 }
+diag() {
+  # Only emit fixed phase labels and known enum values. Never copy the
+  # greeter log, credentials, command lines or user content to the host.
+  local mode="$1" sid kind service active failure state
+  state=none
+  while read -r sid _; do
+    [[ "$sid" =~ ^[A-Za-z0-9]+$ ]] || continue
+    [[ "$(loginctl show-session "$sid" -p Name --value)" = "$user" ]] || continue
+    [[ "$(loginctl show-session "$sid" -p Class --value)" = user ]] || continue
+    kind="$(loginctl show-session "$sid" -p Type --value)"
+    service="$(loginctl show-session "$sid" -p Service --value)"
+    active="$(loginctl show-session "$sid" -p Active --value)"
+    [[ "$kind" =~ ^(x11|wayland|tty|unspecified)$ ]] || kind=other
+    [[ "$service" = lightdm ]] || service=other
+    [[ "$active" = yes ]] || active=no
+    state="$service:$kind:$active"
+  done < <(loginctl list-sessions --no-legend --no-pager)
+  receipt "MINT_QA_DIAG_SESSION=$mode:$state"
+  if [[ -r /var/log/lightdm/lightdm.log ]]; then
+    for pattern in 'Authentication complete with return value 0: Success' 'Authentication complete with return value [1-9]' 'Starting session using' 'Failed to start session' 'Session exited with return value'; do
+      if grep -Eq "$pattern" /var/log/lightdm/lightdm.log; then
+        case "$pattern" in
+          'Authentication complete with return value 0: Success') receipt MINT_QA_DIAG_PAM_OK=true ;;
+          'Authentication complete with return value [1-9]') receipt MINT_QA_DIAG_PAM_NONZERO=true ;;
+          'Starting session using') receipt MINT_QA_DIAG_LIGHTDM_START_REQUEST=true ;;
+          'Failed to start session') receipt MINT_QA_DIAG_LIGHTDM_START_FAILED=true ;;
+          'Session exited with return value') receipt MINT_QA_DIAG_LIGHTDM_SESSION_EXITED=true ;;
+        esac
+      fi
+    done
+  fi
+  local base=/run/melania-native-login/user
+  failure="$(runuser -u "$user" -- grep -m1 -E '^MELANIA_QEMU_DM_SESSION_FAIL=[a-zA-Z0-9_]+
+phase=native_login_and_retirement
+observe native MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true retire-native MINT_LIGHTDM_NATIVE_SESSION_RETIRED=true
+phase=labwc_login_and_retirement
+observe labwc MELANIA_QEMU_LIGHTDM_FRESH_LABWC_CLIENT_AND_LOGOUT=true finish MINT_LIGHTDM_TWO_MANUAL_SESSIONS_RETIRED=true
+phase=cleanup
+bash "$witness" cleanup
+receipt MINT_LIGHTDM_TEST_ENTRIES_REMOVED=true
+ "$base/$mode.log" 2>/dev/null || true)"
+  if [[ "$failure" =~ ^MELANIA_QEMU_DM_SESSION_FAIL=[a-zA-Z0-9_]+$ ]]; then
+    receipt "$failure"
+  fi
+  if runuser -u "$user" -- grep -Eq '^MELANIA_QEMU_LIGHTDM_MANUAL_SESSION=(native|labwc) uid=[0-9]+ id=[A-Za-z0-9]+ vt=[1-9][0-9]*
+phase=native_login_and_retirement
+observe native MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true retire-native MINT_LIGHTDM_NATIVE_SESSION_RETIRED=true
+phase=labwc_login_and_retirement
+observe labwc MELANIA_QEMU_LIGHTDM_FRESH_LABWC_CLIENT_AND_LOGOUT=true finish MINT_LIGHTDM_TWO_MANUAL_SESSIONS_RETIRED=true
+phase=cleanup
+bash "$witness" cleanup
+receipt MINT_LIGHTDM_TEST_ENTRIES_REMOVED=true
+ "$base/$mode.log" 2>/dev/null; then
+    receipt "MINT_QA_DIAG_ENTRY_PAM_AND_VT_VALIDATED=$mode"
+  fi
+  for bit in MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME MELANIA_PACKAGED_X11_READY MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET MELANIA_NATIVE_LIBSEAT_DRM_RELEASED; do
+    if runuser -u "$user" -- grep -q "^$bit=" "$base/render.log" 2>/dev/null; then receipt "MINT_QA_DIAG_RUNTIME_STEP=$bit"; fi
+  done
+}
 observe() {
   local mode="$1" marker="$2" action="$3" complete="$4" i
-  for ((i=0;i<230;i++)); do
+  for ((i=0;i<190;i++)); do
     if seen "$mode" "$marker" && bash "$witness" "$action"; then
       receipt "$complete"
       return 0
     fi
+    if (( i % 7 == 0 )); then diag "$mode"; fi
     sleep 2
   done
+  diag "$mode"
   return 1
 }
 phase=native_login_and_retirement
