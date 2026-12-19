@@ -28,7 +28,7 @@ awk -v f="$iso" '($2==f || $2=="*"f) && $1 ~ /^[0-9a-f]+$/ && length($1)==128 {p
 fetch "$url/$iso" "$iso"
 sha512sum --strict -c exact.sha512
 cp exact.sha512 "$out/verified-installer.sha512"
-xorriso -osirrox on -indev "$iso" -extract /install.amd/vmlinuz linux -extract /install.amd/initrd.gz orig.gz
+xorriso -osirrox on -indev "$iso" -extract /install.amd/vmlinuz linux -extract /install.amd/gtk/initrd.gz orig.gz
 openssl rand -hex 16 > credential
 digest="$(openssl passwd -6 -stdin < credential)"
 sed "s|@FIXTURE_HASH@|$digest|" preseed.template > preseed.cfg
@@ -45,7 +45,7 @@ qemu-system-x86_64 -machine "q35,accel=$accel" -m 4096 -smp 4 \
   -drive "file=$temp/empty.qcow2,if=virtio,format=qcow2" \
   -drive "file=$temp/$iso,format=raw,media=cdrom,readonly=on" \
   -kernel linux -initrd initrd.gz \
-  -append 'auto=true priority=critical console=ttyS0,115200n8 console=tty0 ---' \
+  -append 'auto=true priority=critical console=tty0 ---' \
   -no-reboot -serial "file:$temp/install.serial" -qmp "unix:$temp/installer-qmp,server=on,wait=off" &
 vm=$!
 if ! python3 "$OLDPWD/scripts/vm-fixtures/debian-trixie-install-watch.py" "$temp/installer-qmp" "$out" "$vm"; then
@@ -57,6 +57,7 @@ fi
 wait "$vm"
 vm=""
 grep -Fq 'MELANIA_DEBIAN_INSTALLER_WROTE_LIGHTDM_XFCE=true' install.serial
+echo MELANIA_DEBIAN_STOCK_INSTALLER_FINISHED=true
 qemu-img check -f qcow2 "$temp/empty.qcow2"
 sudo env LIBGUESTFS_BACKEND=direct LIBGUESTFS_BACKEND_SETTINGS=force_tcg \
   timeout 480 guestfish --ro -a "$temp/empty.qcow2" -i \

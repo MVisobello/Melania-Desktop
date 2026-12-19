@@ -28,8 +28,9 @@ for _ in range(90):
 
 phases = (
     ("apt", r"\b(configure the package manager|apt configuration|choose a mirror)\b"),
-    ("network", r"\b(configure the network|network autoconfiguration)\b"),
-    ("disk", r"\b(partition disks|guided partitioning|write the changes to disks)\b"),
+    ("network", r"\b(configure the network|network autoconfiguration|select a network interface)\b"),
+    ("disk", r"\b(partition disks|guided partitioning|write the changes to disks|partitioning method|select disk to partition)\b"),
+    ("boot_console", r"\b(qemu dvd-rom|drm.*initialized virtio|fbcon.*virtio)\b"),
     ("packages", r"\b(select and install software|installing the base system|retrieving file)\b"),
     ("failure_prompt", r"\b(installation step failed|failed to download|no kernel modules were found)\b"),
     ("menu", r"\b(debian installer main menu|debian gnu/linux installer)\b"),
@@ -88,5 +89,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         last_phase = phase
         if phase == "failure_prompt" and repeat >= 3:
             raise SystemExit("installer error prompt persisted")
+        if phase == "boot_console" and repeat >= 4 and elapsed >= 240:
+            raise SystemExit("installer display remained on kernel text")
         if elapsed >= 4500:
             raise SystemExit("installer did not exit within 75 minutes")
