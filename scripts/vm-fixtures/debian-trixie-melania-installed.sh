@@ -147,3 +147,4 @@ grep -Fqx 'MELANIA_TRIXIE_DISK_GUEST_TEST_ENTRIES_REGISTERED=true' "$serial"
 if ((greeter_failed)); then exit 78; fi
 grep -Fqx 'MELANIA_TRIXIE_DISK_GUEST_ENTRIES_READY=true' "$serial"
 echo MELANIA_TRIXIE_INSTALLED_GUEST_PROVISIONED=true
+python3 "$OLDPWD/scripts/vm-fixtures/debian-trixie-gui-picker.py" "$qmp" "$out"
