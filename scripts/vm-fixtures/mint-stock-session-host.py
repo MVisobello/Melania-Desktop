@@ -63,14 +63,14 @@ def login(mode):
         qmp("qmp_capabilities")
         def words(frame):
             tsv = subprocess.check_output(
-                ["tesseract", str(frame), "stdout", "--psm", "11", "tsv"],
+                ["tesseract", str(frame), "stdout", "--psm", "3", "tsv"],
                 text=True, stderr=subprocess.DEVNULL, timeout=20)
             return list(csv.DictReader(io.StringIO(tsv), delimiter="\t"))
         def anchors(frame):
             def find(label, lo, hi):
                 points = []
                 for item in words(frame):
-                    if item.get("level") != "5" or item["text"].strip().casefold() not in label:
+                    if item.get("level") != "5" or re.sub(r"[^a-z]", "", item["text"].casefold()) not in label:
                         continue
                     x, y, w, h = (int(item[k]) for k in ("left", "top", "width", "height"))
                     if 65 <= x < 340 and lo <= y < hi:
@@ -102,7 +102,7 @@ def login(mode):
         # Slick Greeter places the badge to the right of the named user
         # row. Never submit the password unless both exact session rows
         # were visible in the same frame and we selected the requested one.
-        for x in (363, 381, 398, 415, 427, 346):
+        for x in (404, 398, 415):
             click(x, account[1])
             time.sleep(1.0)
             menu = dump(f"menu-{x}")
