@@ -1,0 +1,69 @@
+--- a/melania-native/src/wayland_bridge.rs
++++ b/melania-native/src/wayland_bridge.rs
+@@ -6084,6 +6084,9 @@
+             Some(BufferAssignment::NewBuffer(source))=>Some(source),
+             _=>None,
+         };
++        if !self.native_desktop_bootstrap_painted && panel.role==RetainedShellSurface::Desktop && source_ref.is_some() {
++            eprintln!("MELANIA_QA_DESKTOP_NEW_BUFFER");
++        }
+         if visible.is_none() {
+             if let Some(source)=source_ref {
+                 if !panel.owns_inflight_buffer(source){source.release();}
+@@ -6109,6 +6112,9 @@
+             }
+             panel.surface.with_pending_state(|state|state.size=Some(extent.into()));
+             let serial=panel.surface.send_configure();
++            if panel.role==RetainedShellSurface::Desktop && !self.native_desktop_bootstrap_painted {
++                eprintln!("MELANIA_QA_DESKTOP_CONFIGURE_SENT");
++            }
+             panel.configure=Some((serial,extent));
+             panel.acknowledged=None;
+             let number:u32=serial.into();
+@@ -6299,8 +6305,12 @@
+         if self.retained_panel_probe_enabled {
+             let peer=surface.wl_surface().client().and_then(|client|
+                 client.get_data::<BridgeClientState>().and_then(|data|data.kernel_peer_pid));
++            let desktop_bootstrap_peer=self.native_desktop_child_pid.is_some_and(|pid| peer==Some(pid)) &&
++                !self.native_desktop_bootstrap_painted;
++            if desktop_bootstrap_peer { eprintln!("MELANIA_QA_DESKTOP_LAYER_REQUEST"); }
+             let (role,open)=if let Some(pid)=self.native_shell_child_pid {
+                 let Some(role) = RetainedShellSurface::from_namespace(&namespace) else {
++                    if desktop_bootstrap_peer { eprintln!("MELANIA_QA_DESKTOP_LAYER_REJECT_NAMESPACE"); }
+                     surface.send_close();
+                     return;
+                 };
+@@ -6318,6 +6328,7 @@
+             } else {(RetainedShellSurface::Panel,self.continuous_frame_count>=12)};
+             let index=role.index();
+             if self.retained_panel_probe[index].is_some() || !open || layer!=role.wire_layer() {
++                if desktop_bootstrap_peer { eprintln!("MELANIA_QA_DESKTOP_LAYER_REJECT_COHORT_OR_BAND"); }
+                 surface.send_close();
+                 return;
+             }
+@@ -6327,6 +6338,7 @@
+                 .map(|head|head.id);
+             let Ok(binding)=self.presented_output_membership.bind_layer_output(
+                 surface.wl_surface(),requested_output.as_ref(),primary,&live.layout) else {
++                if desktop_bootstrap_peer { eprintln!("MELANIA_QA_DESKTOP_LAYER_REJECT_OUTPUT"); }
+                 surface.send_close();return;
+             };
+             if self.native_shell_child_pid.is_some() && Some(binding.connector())!=primary {
+@@ -6343,6 +6355,7 @@
+             let Ok(slot)=self.known_window_surfaces.register(surface.wl_surface().clone()) else {
+                 surface.send_close();return;
+             };
++            if desktop_bootstrap_peer { eprintln!("MELANIA_QA_DESKTOP_LAYER_ADMITTED"); }
+             self.retained_panel_probe[index]=Some(RetainedPanelProbe{role,surface,binding,slot,
+                 configure:None,acknowledged:None,deferred:None,pending:None,inflight:None,mapped:false,
+                 destroyed:false,pointer_area:None,above_panel});
+@@ -6405,6 +6418,9 @@
+             if let Some((serial,extent))=panel.configure {
+                 if configure.serial==serial && configure.state.size.is_some_and(|s|(s.w,s.h)==extent) {
+                     panel.acknowledged=Some(extent);
++                    if panel.role==RetainedShellSurface::Desktop && !self.native_desktop_bootstrap_painted {
++                        eprintln!("MELANIA_QA_DESKTOP_CONFIGURE_ACK");
++                    }
+                     let number:u32=serial.into();
+                     println!("MELANIA_NATIVE_RETAINED_PANEL_CONFIGURE_ACK serial={number} width={} height={}",
+                         extent.0,extent.1);
