@@ -1,0 +1,35 @@
+name: Linux session resource sampler checks
+on:
+  push:
+    branches:
+      - probe/qa/native-hardware-acceptance
+permissions:
+  contents: read
+jobs:
+  sampler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate fixture math and exercise real procfs
+        run: |
+          set -euo pipefail
+          cd scripts/qa
+          python3 -m unittest -v test_session_cpu_pss
+          sleep 20 &
+          probe=$!
+          trap 'kill "$probe" 2>/dev/null || true' EXIT
+          python3 session_cpu_pss.py --pid "$probe" --seconds 2 --interval 1 > "$RUNNER_TEMP/cpu-pss-smoke.json"
+          python3 - "$RUNNER_TEMP/cpu-pss-smoke.json" <<'PY'
+          from pathlib import Path
+          import json, sys
+          sample = json.loads(Path(sys.argv[1]).read_text())
+          assert sample["samples"] == 3
+          assert sample["elapsed_seconds"] >= 1.8
+          assert sample["pss_complete_samples"] == 3
+          assert sample["pss_kib_total_peak"] > 0
+          assert sample["cpu_percent_of_one_core_total"] < 5
+          print("MELANIA_CPU_PSS_PROCFS_SMOKE_PASS=true")
+          PY
