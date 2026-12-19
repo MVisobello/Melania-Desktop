@@ -104,16 +104,16 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                 {"type": "btn", "data": {"down": down, "button": "left"}},
             ])
 
-    def send_key(char):
+    def send_key(char, hold_ms=110, pause=0.20):
         # QEMU holds the virtual key down before releasing it. Separate
         # immediate down/up events can be too brief in a busy TCG guest.
         execute("send-key", keys=[{"type": "qcode", "data": char}],
-                **{"hold-time": 110})
-        time.sleep(0.20)
+                **{"hold-time": hold_ms})
+        time.sleep(pause)
 
-    def type_fixture(chars):
+    def type_fixture(chars, hold_ms=110, pause=0.20):
         for char in chars:
-            send_key(char)
+            send_key(char, hold_ms, pause)
 
     if (w, h) != (1280, 800):
         raise SystemExit("TRIXIE_QA_GUI_LOGIN_UNEXPECTED_GEOMETRY")
@@ -150,7 +150,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
     secret = fixture_password.read_text().strip()
     if not re.fullmatch(r"[a-f0-9]{32}", secret):
         raise SystemExit("TRIXIE_QA_GUI_LOGIN_INVALID_FIXTURE")
-    type_fixture(secret)
+    # Deliberately serialize the disposable passphrase on slow TCG.
+    type_fixture(secret, hold_ms=180, pause=0.35)
     del secret
     # The disposable password is never printed, passed via argv, or captured.
     time.sleep(0.5)
