@@ -68,6 +68,14 @@ grep -Eq '^VERSION_CODENAME="?trixie"?$' "$out/installed-root.txt"
 test "$(tail -n2 "$out/installed-root.txt" | grep -c '^true$')" = 2
 echo MELANIA_DEBIAN_STOCK_LIGHTDM_XFCE_DISK_VERIFIED=true
 
+# Reload the exact encrypted record from the private preseed sent to
+# the installer. Its original shell variable was deliberately cleared.
+digest="$(sed -n 's|^d-i passwd/user-password-crypted password ||p' "$temp/preseed.cfg")"
+if [[ ! "$digest" =~ ^\$6\$[./a-zA-Z0-9]+\$[./a-zA-Z0-9]+$ ]]; then
+  echo MELANIA_TRIXIE_QA_PRESEED_HASH_NOT_AVAILABLE=true
+  exit 78
+fi
+
 # Verify the disposable preseed credential made it to the real guest account.
 # Read the stock disk only; the hash is never written to reports or serial.
 # Pass the expected hash on a private anonymous fd, not argv or the environment.
@@ -129,6 +137,7 @@ sync
 EOF
   )
 fi
+unset digest
 sudo chown "$(id -u):$(id -g)" "$overlay"
 serial="$out/provision-receipts.log"
 qmp="$temp/trixie-firstboot-qmp"
