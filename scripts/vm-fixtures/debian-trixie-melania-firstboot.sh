@@ -74,6 +74,25 @@ for name in login-stock-labwc-witness.sh login-labwc-client.sh login-packaged-pr
   sed 's/\bmintqa\b/debianqa/g' "$input/$name" > "$payload/$name"
   chmod 0755 "$payload/$name"
 done
+# On authenticated VM start, preserve the exit code of the unmodified binary.
+# Patch only the exact root-owned copy made above from the verified media.
+witness="$payload/login-packaged-preview-session.sh"
+anchor='  kill -0 "$child" || fail installed_packaged_compositor_exited'
+phase=install_native_exit_diagnostic
+[[ -f "$witness" && ! -L "$witness" && "$(stat -c '%u:%a' "$witness")" = 0:755 ]]
+cmp -s "$witness" <(sed 's/\bmintqa\b/debianqa/g' "$input/login-packaged-preview-session.sh")
+[[ "$(grep -Fxc "$anchor" "$witness")" = 1 ]]
+sed -i '/^  kill -0 "\$child" || fail installed_packaged_compositor_exited$/c\
+  if ! kill -0 "$child"; then\
+    child_status=0\
+    wait "$child" || child_status=$?\
+    printf "MELANIA_VM_NATIVE_CHILD_STATUS=%d\\n" "$child_status" >> "$work/render.log"\
+    child=\
+    fail installed_packaged_compositor_exited\
+  fi' "$witness"
+bash -n "$witness"
+grep -Fq 'MELANIA_VM_NATIVE_CHILD_STATUS=%d' "$witness"
+receipt MELANIA_TRIXIE_NATIVE_EXIT_DIAGNOSTIC_READY=true
 sed 's/\bmintqa\b/debianqa/g' "$input/lightdm-session" > "$entry"
 chmod 0755 "$entry"
 for name in melania-native-vm.desktop melania-labwc-vm.desktop; do
@@ -122,6 +141,17 @@ for i in $(seq 1 150); do
     exit 0
   fi
   if seen native.log '^MELANIA_QEMU_DM_SESSION_FAIL=[a-zA-Z0-9_]+$'; then
+    for reason in installed_packaged_compositor_exited packaged_panel_first_scanout_timeout \
+      packaged_desktop_first_scanout_timeout missing_real_packaged_preview_binaries; do
+      if seen native.log "^MELANIA_QEMU_DM_SESSION_FAIL=$reason$"; then
+        receipt "MELANIA_TRIXIE_NATIVE_FAILURE_REASON=$reason"
+        break
+      fi
+    done
+    child_status="$(runuser -u debianqa -- sed -nE 's/^MELANIA_VM_NATIVE_CHILD_STATUS=([0-9]{1,3})$/\1/p' "$base/user/render.log" 2>/dev/null | tail -n 1)" || child_status=
+    if [[ "$child_status" =~ ^[0-9]{1,3}$ ]] && (( 10#$child_status <= 255 )); then
+      receipt "MELANIA_TRIXIE_NATIVE_CHILD_EXIT_STATUS=$child_status"
+    fi
     phase=native_witness_exited
     false
   fi
