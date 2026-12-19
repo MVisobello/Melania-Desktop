@@ -53,9 +53,14 @@ jobs:
             test "$(dpkg-query -W -f='${db:Status-Status}' "$package")" = installed
             test "$(cat "/usr/lib/$package/COMMIT")" = a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
           done
+          private=/usr/lib/melania-desktop-preview/target/melania-labwc-session/lib
+          test -f "$private/libgtk4-layer-shell.so.0"
           for bin in /usr/lib/melania-native-diagnostic/melania-native /usr/lib/melania-desktop-preview/target/debug/melania-{panel,desktop-surface}; do
             test -x "$bin"
-            ldd -r "$bin" > /tmp/linked
+            LD_LIBRARY_PATH="$private" ldd -r "$bin" > /tmp/linked
+            if [[ "$bin" = */melania-panel ]]; then
+              grep -F "libgtk4-layer-shell.so.0 => $private/libgtk4-layer-shell.so.0" /tmp/linked
+            fi
             if grep -Eq 'not found|undefined symbol' /tmp/linked; then
               echo "Unresolved dependency in $bin" >&2
               grep -E 'not found|undefined symbol' /tmp/linked >&2
