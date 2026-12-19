@@ -22,13 +22,13 @@ def read_ppm(path):
         raise ValueError("unexpected QMP PPM frame length")
     return w, h, data
 
-def ocr(path, crop=None, psm="11"):
+def ocr(path, crop=None, psm="11", *, keep_crop=None):
     w, h, data = read_ppm(path)
     if crop:
         a, b, c, d = crop
         x1, y1, x2, y2 = (round(a*w), round(b*h), round(c*w), round(d*h))
         rows = [data[3*(y*w+x1):3*(y*w+x2)] for y in range(y1, y2)]
-        if psm == "6":
+        if psm in {"6", "7"}:
             rows = [b"".join(row[i:i+3]*2 for i in range(0,len(row),3)) for row in rows]
             rows = [row for line in rows for row in (line,line)]
             pixels, dx, dy = b"".join(rows), 2*(x2-x1), 2*(y2-y1)
@@ -37,6 +37,8 @@ def ocr(path, crop=None, psm="11"):
     else:
         pixels, dx, dy = data, w, h
     img = f"P6\n{dx} {dy}\n255\n".encode() + pixels
+    if keep_crop is not None:
+        keep_crop.write_bytes(img)
     return subprocess.check_output(
         ["tesseract", "stdin", "stdout", "--psm", psm],
         input=img, stderr=subprocess.DEVNULL, timeout=20,
@@ -103,11 +105,11 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
             ])
 
     def send_key(char):
-        for down in (True, False):
-            execute("input-send-event", events=[
-                {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": char}}},
-            ])
-            time.sleep(0.06)
+        # QEMU holds the virtual key down before releasing it. Separate
+        # immediate down/up events can be too brief in a busy TCG guest.
+        execute("send-key", keys=[{"type": "qcode", "data": char}],
+                **{"hold-time": 110})
+        time.sleep(0.20)
 
     def type_fixture(chars):
         for char in chars:
@@ -131,14 +133,18 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         for _ in range(3):
             time.sleep(0.35)
             execute("screendump", filename=str(user_frame))
-            visible_user = ocr(user_frame, (0.462, 0.428, 0.616, 0.469), "6")
-            if re.search(r"debianq[a4]", visible_user):
+            visible_user = ocr(user_frame, (0.466, 0.437, 0.610, 0.464), "7",
+                               keep_crop=out / "debian-username-field-before-secret.ppm")
+            if re.sub(r"[^a-z0-9]", "", visible_user.strip()) in {"debianqa", "debianq4", "debianga"}:
                 print("MELANIA_TRIXIE_GUI_USERNAME_VERIFIED=true")
                 break
         else:
             raise SystemExit("TRIXIE_QA_GUI_USERNAME_NOT_VERIFIED")
     finally:
         user_frame.unlink(missing_ok=True)
+    # Persist only the username-only crop when the test stops at that
+    # challenge; on success remove it before reading the fixture secret.
+    (out / "debian-username-field-before-secret.ppm").unlink(missing_ok=True)
     click(409, 249)
     time.sleep(0.4)
     secret = fixture_password.read_text().strip()
