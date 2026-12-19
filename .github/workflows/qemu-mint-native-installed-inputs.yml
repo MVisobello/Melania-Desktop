@@ -23,10 +23,10 @@ jobs:
           set -euo pipefail
           temp="$(mktemp -d "$RUNNER_TEMP/melania-mint-qa.XXXXXX")"
           trap 'rm -rf -- "$temp"' EXIT
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17317915191/zip" > "$temp/media.zip"
-          echo "9f78df10e572d65cadc35f55b8b71b43df12af597d8028739af0fd11f4e4663f  $temp/media.zip" | sha256sum -c
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17333515726/zip" > "$temp/media.zip"
+          echo "774ff30450e344cb9de0b37ddaf9693a76e0604134801f867aa4611bc52ccf96  $temp/media.zip" | sha256sum -c
           unzip -p "$temp/media.zip" melania-full-mint-qa.iso > melania-full-mint-qa.iso
-          echo "71bd2b6a5048df40de01cc9dce73eb8e48fd21cbded241f13af03175f83ff09a  melania-full-mint-qa.iso" | sha256sum -c
+          echo "54f38fd0f816cc295e2292cfcbb9970d2d3b89021df366006463cbe8e6e27f00  melania-full-mint-qa.iso" | sha256sum -c
           bash -n scripts/vm-fixtures/mint-provision-firstboot.sh
           python3 -m py_compile scripts/vm-fixtures/mint-{stock-session-host,greeter-choice}.py
       - name: Install host emulator and OCR tools

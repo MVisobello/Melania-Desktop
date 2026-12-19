@@ -34,7 +34,7 @@ phase=register_test_entries
 sealed="$m/witnesses/stock-mint-lightdm-sessions.sh"
 printf '%s  %s\n' 7068eac608a329227542c137d56b2a21d7c4fe54ff96facc8f5cc6996bfc6d07 "$sealed" | sha256sum --strict -c
 test "$(cat "$m/SOURCE-COMMIT")" = a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
-test "$(cat "$m/NATIVE-SOURCE-COMMIT")" = 5440221eb31e374cdcc7c78bd9f1b0112416c862
+test "$(cat "$m/NATIVE-SOURCE-COMMIT")" = 78148c995a2f6aff943b1c8ac0d3132bcf6ba7c7
 verify_work="$(mktemp -d /run/mint-qa-verifier.XXXXXX)"
 test "$(stat -c '%u:%a' "$verify_work")" = 0:700
 witness="$verify_work/stock-mint-lightdm-sessions.sh"
@@ -53,7 +53,7 @@ assert s.count(old) == 1
 new = old.replace(
     '  [[ "$(dpkg-query',
     '  expected_rev="$source_rev"\n'
-    '  if [[ "$package" = melania-native-diagnostic ]]; then expected_rev=5440221eb31e374cdcc7c78bd9f1b0112416c862; fi\n'
+    '  if [[ "$package" = melania-native-diagnostic ]]; then expected_rev=78148c995a2f6aff943b1c8ac0d3132bcf6ba7c7; fi\n'
     '  [[ "$(dpkg-query',
 ).replace('= "$source_rev" ]]', '= "$expected_rev" ]]')
 b.write_text(s.replace(old, new))
@@ -167,6 +167,12 @@ diag() {
   fi
   for bit in MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME MELANIA_NATIVE_DESKTOP_BOOTSTRAP_CHILD_PID MELANIA_NATIVE_DESKTOP_BOOTSTRAP_KERNEL_PEER MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME MELANIA_PACKAGED_X11_READY MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET MELANIA_NATIVE_LIBSEAT_DRM_RELEASED; do
     if runuser -u "$user" -- grep -q "^$bit=" "$base/render.log" 2>/dev/null; then receipt "MINT_QA_DIAG_RUNTIME_STEP=$bit"; fi
+  done
+  local stage
+  for stage in LAYER_REQUEST LAYER_REJECT_NAMESPACE LAYER_REJECT_COHORT_OR_BAND LAYER_REJECT_OUTPUT LAYER_ADMITTED CONFIGURE_SENT CONFIGURE_ACK NEW_BUFFER; do
+    if runuser -u "$user" -- grep -Fxq -- "MELANIA_QA_DESKTOP_$stage" "$base/render.log" 2>/dev/null; then
+      receipt "MINT_QA_DIAG_DESKTOP_STAGE=$stage"
+    fi
   done
 }
 emit_render_error() {
