@@ -41,8 +41,35 @@ systemctl restart lightdm.service
 for i in $(seq 1 75); do
   if pgrep -x slick-greeter >/dev/null && systemctl is-active --quiet lightdm.service; then
     receipt MINT_QA_FIRSTBOOT_COMPLETE
-    exit 0
+    break
   fi
   sleep 2
 done
-false
+pgrep -x slick-greeter >/dev/null
+systemctl is-active --quiet lightdm.service
+
+# The witness runs as the normal session user. The root observer only
+# checks receipts and whether logind has retired each session.
+user=mintqa
+witness="$m/witnesses/stock-mint-lightdm-sessions.sh"
+seen() {
+  runuser -u "$user" -- grep -Fxq -- "$2" "/run/melania-native-login/user/$1.log" 2>/dev/null
+}
+observe() {
+  local mode="$1" marker="$2" action="$3" complete="$4" i
+  for ((i=0;i<230;i++)); do
+    if seen "$mode" "$marker" && bash "$witness" "$action"; then
+      receipt "$complete"
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+phase=native_login_and_retirement
+observe native MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true retire-native MINT_LIGHTDM_NATIVE_SESSION_RETIRED=true
+phase=labwc_login_and_retirement
+observe labwc MELANIA_QEMU_LIGHTDM_FRESH_LABWC_CLIENT_AND_LOGOUT=true finish MINT_LIGHTDM_TWO_MANUAL_SESSIONS_RETIRED=true
+phase=cleanup
+bash "$witness" cleanup
+receipt MINT_LIGHTDM_TEST_ENTRIES_REMOVED=true
