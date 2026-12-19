@@ -581,9 +581,36 @@ jobs:
           # Preserve the untouched installer disk and mutate only a VM overlay.
           overlay="$temp/mint-qa-overlay.qcow2"
           qemu-img create -f qcow2 -F qcow2 -b "$temp/empty.qcow2" "$overlay"
+          # libguestfs opens only the disposable overlay. Install one
+          # test-specific systemd unit; do not modify distro identity, PAM,
+          # default target, stock session configuration or the base image.
+          cat > "$temp/melania-mint-qa-provision.service" <<'UNIT'
+          [Unit]
+          Description=Provision disposable Mint VM for Melania QA
+          Wants=network-online.target
+          After=network-online.target display-manager.service
+          ConditionHost=minttest
+
+          [Service]
+          Type=oneshot
+          ExecStart=/bin/bash /usr/local/libexec/melania-mint-qa-provision.sh
+          TimeoutStartSec=1250
+          RemainAfterExit=yes
+
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
           sudo -E env LIBGUESTFS_BACKEND=direct LIBGUESTFS_BACKEND_SETTINGS=force_tcg \
-            timeout 360 virt-customize --no-network -a "$overlay" \
-            --firstboot "$PWD/scripts/vm-fixtures/mint-provision-firstboot.sh"
+            timeout 360 guestfish --rw -a "$overlay" -i <<EOF
+          mkdir-p /usr/local/libexec
+          mkdir-p /etc/systemd/system/multi-user.target.wants
+          upload $PWD/scripts/vm-fixtures/mint-provision-firstboot.sh /usr/local/libexec/melania-mint-qa-provision.sh
+          chmod 0755 /usr/local/libexec/melania-mint-qa-provision.sh
+          upload $temp/melania-mint-qa-provision.service /etc/systemd/system/melania-mint-qa-provision.service
+          chmod 0644 /etc/systemd/system/melania-mint-qa-provision.service
+          ln-s ../melania-mint-qa-provision.service /etc/systemd/system/multi-user.target.wants/melania-mint-qa-provision.service
+          sync
+          EOF
           sudo chown "$(id -u):$(id -g)" "$overlay"
           qmp="$temp/validation-qmp"
           serial="$out/installed-validation-serial.log"
