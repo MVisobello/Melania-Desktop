@@ -99,7 +99,47 @@ diag() {
   done
 }
 emit_render_error() {
-  local render=/run/melania-native-login/user/render.log reading
+  local render=/run/melania-native-login/user/render.log reading category pattern
+  local entry=/run/melania-native-login/user/native.log
+  local exe=/usr/lib/melania-native-diagnostic/melania-native
+  if runuser -u "$user" -- test -s "$render"; then
+    receipt MINT_QA_DIAG_RENDER_LOG_PRESENT=true
+    for category in loader libseat drm panic; do
+      case "$category" in
+        loader) pattern='(error while loading shared libraries|GLIBC_[0-9.]+.*not found|symbol lookup error)' ;;
+        libseat) pattern='(libseat|seatd|logind).*(failed|Failed|error|denied)' ;;
+        drm) pattern='(DRM|KMS|GBM|EGL).*(failed|Failed|error|denied)' ;;
+        panic) pattern='panicked at|stack overflow' ;;
+      esac
+      if runuser -u "$user" -- grep -Eq -- "$pattern" "$render" 2>/dev/null; then
+        receipt "MINT_QA_DIAG_RENDER_MATCH=$category"
+      fi
+    done
+  else
+    receipt MINT_QA_DIAG_RENDER_LOG_PRESENT=false
+  fi
+  for category in segfault abort killed; do
+    case "$category" in
+      segfault) pattern='Segmentation fault|Bus error|Illegal instruction' ;;
+      abort) pattern='Aborted' ;;
+      killed) pattern='Killed|Terminated' ;;
+    esac
+    if runuser -u "$user" -- awk -v p="$pattern" '$0 ~ p && /--packaged-session/ { found=1 } END { exit !found }' "$entry" 2>/dev/null; then
+      receipt "MINT_QA_DIAG_SESSION_JOB_SIGNAL=$category"
+    fi
+  done
+  if journalctl -b -k --no-pager -o cat | grep -Ei 'melania-native' | grep -Ei 'segfault|general protection|out of memory|oom-kill|trap' >/dev/null; then
+    receipt MINT_QA_DIAG_KERNEL_REPORTED_PROCESS_FAULT=true
+  fi
+  if [[ -f "$exe" && ! -L "$exe" && "$(stat -c '%u:%a' "$exe")" == 0:755 ]]; then
+    local linked
+    linked="$(runuser -u "$user" -- env -i PATH=/usr/bin:/bin ldd "$exe" 2>&1 || true)"
+    if grep -Eq 'not found' <<< "$linked"; then
+      receipt MINT_QA_DIAG_LOADER_DEPENDENCY_MISSING=true
+    elif grep -q 'ld-linux' <<< "$linked"; then
+      receipt MINT_QA_DIAG_LOADER_DEPENDENCIES_RESOLVED=true
+    fi
+  fi
   # Witness emits an English reason on these exact diagnostic prefixes.
   # Permit only one short line and redact home/runtime paths and cookie-like blobs.
   reading="$(runuser -u "$user" -- grep -m1 -E '^(Melania packaged XWayland preview:|Melania packaged session validation:|NATIVE_STAGE1_BLOCKED:|[[:graph:]]+.*error while loading shared libraries:)' "$render" 2>/dev/null || true)"
