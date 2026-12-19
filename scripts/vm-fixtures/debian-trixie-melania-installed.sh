@@ -68,6 +68,22 @@ grep -Eq '^VERSION_CODENAME="?trixie"?$' "$out/installed-root.txt"
 test "$(tail -n2 "$out/installed-root.txt" | grep -c '^true$')" = 2
 echo MELANIA_DEBIAN_STOCK_LIGHTDM_XFCE_DISK_VERIFIED=true
 
+# Verify the disposable preseed credential made it to the real guest account.
+# Read the stock disk only; the hash is never written to reports or serial.
+# Pass the expected hash on a private anonymous fd, not argv or the environment.
+if sudo env LIBGUESTFS_BACKEND=direct LIBGUESTFS_BACKEND_SETTINGS=force_tcg \
+  timeout 480 guestfish --ro -a "$temp/empty.qcow2" -i cat /etc/shadow 2>/dev/null |
+  python3 -c 'import hmac,os,sys
+expected=os.fdopen(3).read().strip()
+rows=[line.split(":",2)[1] for line in sys.stdin if line.startswith("debianqa:")]
+sys.exit(0 if len(rows)==1 and expected and hmac.compare_digest(rows[0],expected) else 1)' \
+  3<<<"$digest"; then
+  echo MELANIA_TRIXIE_INSTALLED_QA_CREDENTIAL_MATCH=true
+else
+  echo MELANIA_TRIXIE_INSTALLED_QA_CREDENTIAL_MATCH=false
+  exit 78
+fi
+
 overlay="$temp/melania-overlay.qcow2"
 qemu-img create -f qcow2 -F qcow2 -b "$temp/empty.qcow2" "$overlay"
 cat > "$temp/qa.service" <<'UNIT'
