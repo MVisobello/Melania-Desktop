@@ -42,13 +42,24 @@ def candidates(tsv: str, mode: str, region: tuple[int, int, int, int]) -> list[t
     for a in words:
         if a.text != "melania":
             continue
-        aligned = sorted((b for b in words if 0 <= b.x - (a.x + a.w) <= 35
-                          and abs(a.middle - b.middle) <= min(a.h,b.h) * .55),
-                         key=lambda w: w.x)
-        if not aligned or aligned[0].text != mode:
+        # The labwc terminal 'c' is consistently recognized as 'e'
+        # on Mint's real menu. Accept that one known alternate only
+        # when the full test-only suffix is also present on its row.
+        row = sorted((b for b in words if b.x >= a.x + a.w
+                      and abs(a.middle - b.middle) <= min(a.h,b.h) * .55),
+                     key=lambda w: w.x)
+        row = row[:3]
+        if len(row) != 3:
             continue
-        b = aligned[0]
-        result.add(((a.x + b.x + b.w) // 2, int((a.middle + b.middle) / 2)))
+        label, vm, purpose = row
+        allowed = {"native"} if mode == "native" else {"labwc", "labwe"}
+        expected = "acceptance" if mode == "native" else "fallback"
+        if label.text not in allowed or vm.text != "vm" or purpose.text != expected:
+            continue
+        if not all(0 <= right.x - (left.x + left.w) <= 35
+                   for left, right in zip([a, label, vm], [label, vm, purpose])):
+            continue
+        result.add(((a.x + purpose.x + purpose.w) // 2, int((a.middle + label.middle) / 2)))
     return sorted(result)
 
 
