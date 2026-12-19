@@ -1,0 +1,47 @@
+name: Build the native XWayland QA package
+on:
+  push:
+    branches: [probe/packaging/native-xwayland-validation-media]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build dependencies
+        run: |
+          sudo apt-get -o Acquire::http::No-Cache=true update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config dpkg-dev libwayland-dev libxkbcommon-dev libegl-dev libgles-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev libpam0g-dev
+      - name: Stage and verify the actual installed-session binary
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
+          work="$(mktemp -d "$RUNNER_TEMP/smithay-stage.XXXXXXXX")"
+          curl -fsSL --retry 3 https://static.crates.io/crates/smithay/smithay-0.7.0.crate -o "$work/smithay.crate"
+          python3 scripts/stage-native-xwayland-smithay.py --archive "$work/smithay.crate" --output "$work/adapter"
+          printf '[patch.crates-io]\nsmithay = { path = "%s" }\n' "$work/adapter" > "$work/cargo.toml"
+          test -f Cargo.lock || cargo generate-lockfile
+          cargo --config "$work/cargo.toml" update -p smithay --precise 0.7.0
+          cargo --config "$work/cargo.toml" rustc --locked -p melania-native --bin melania-native --features installed-session-preview -- --cfg melania_staged_xwayland
+          mkdir -p reports/native-xwayland-package
+          sha256sum Cargo.lock > reports/native-xwayland-package/staged-cargo-lock.sha256
+          strip --strip-debug target/debug/melania-native
+          python3 scripts/package-native-diagnostic-deb.py --binary target/debug/melania-native --commit "$GITHUB_SHA" --version 0.1~vm3 --output reports/native-xwayland-package
+          dpkg-deb -x reports/native-xwayland-package/melania-native-diagnostic_0.1~vm3_amd64.deb "$work/extracted"
+          exe="$work/extracted/usr/lib/melania-native-diagnostic/melania-native"
+          cmp "$exe" target/debug/melania-native
+          LC_ALL=C grep -aFq -- '--packaged-session-xwayland-preview' "$exe"
+          printf '%s\n' "$GITHUB_SHA" > reports/native-xwayland-package/SOURCE-COMMIT
+          (cd reports/native-xwayland-package && sha256sum -- *.deb > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-xwayland-validation-package
+          path: reports/native-xwayland-package/
+          if-no-files-found: error
