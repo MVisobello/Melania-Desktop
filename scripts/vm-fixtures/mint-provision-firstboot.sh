@@ -87,27 +87,11 @@ diag() {
     done
   fi
   local base=/run/melania-native-login/user
-  failure="$(runuser -u "$user" -- grep -m1 -E '^MELANIA_QEMU_DM_SESSION_FAIL=[a-zA-Z0-9_]+
-phase=native_login_and_retirement
-observe native MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true retire-native MINT_LIGHTDM_NATIVE_SESSION_RETIRED=true
-phase=labwc_login_and_retirement
-observe labwc MELANIA_QEMU_LIGHTDM_FRESH_LABWC_CLIENT_AND_LOGOUT=true finish MINT_LIGHTDM_TWO_MANUAL_SESSIONS_RETIRED=true
-phase=cleanup
-bash "$witness" cleanup
-receipt MINT_LIGHTDM_TEST_ENTRIES_REMOVED=true
- "$base/$mode.log" 2>/dev/null || true)"
+  failure="$(runuser -u "$user" -- grep -m1 -E '^MELANIA_QEMU_DM_SESSION_FAIL=[a-zA-Z0-9_]+$' "$base/$mode.log" 2>/dev/null || true)"
   if [[ "$failure" =~ ^MELANIA_QEMU_DM_SESSION_FAIL=[a-zA-Z0-9_]+$ ]]; then
     receipt "$failure"
   fi
-  if runuser -u "$user" -- grep -Eq '^MELANIA_QEMU_LIGHTDM_MANUAL_SESSION=(native|labwc) uid=[0-9]+ id=[A-Za-z0-9]+ vt=[1-9][0-9]*
-phase=native_login_and_retirement
-observe native MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true retire-native MINT_LIGHTDM_NATIVE_SESSION_RETIRED=true
-phase=labwc_login_and_retirement
-observe labwc MELANIA_QEMU_LIGHTDM_FRESH_LABWC_CLIENT_AND_LOGOUT=true finish MINT_LIGHTDM_TWO_MANUAL_SESSIONS_RETIRED=true
-phase=cleanup
-bash "$witness" cleanup
-receipt MINT_LIGHTDM_TEST_ENTRIES_REMOVED=true
- "$base/$mode.log" 2>/dev/null; then
+  if runuser -u "$user" -- grep -Eq '^MELANIA_QEMU_LIGHTDM_MANUAL_SESSION=(native|labwc) uid=[0-9]+ id=[A-Za-z0-9]+ vt=[1-9][0-9]*$' "$base/$mode.log" 2>/dev/null; then
     receipt "MINT_QA_DIAG_ENTRY_PAM_AND_VT_VALIDATED=$mode"
   fi
   for bit in MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME MELANIA_PACKAGED_X11_READY MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET MELANIA_NATIVE_LIBSEAT_DRM_RELEASED; do
