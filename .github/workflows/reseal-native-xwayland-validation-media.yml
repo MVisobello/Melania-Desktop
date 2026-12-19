@@ -1,0 +1,100 @@
+name: Reseal native XWayland VM media
+on:
+  push:
+    branches: [probe/packaging/native-xwayland-resealed-media]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  media:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Install ISO tooling
+        run: |
+          sudo apt-get -o Acquire::http::No-Cache=true update
+          sudo apt-get install -y --no-install-recommends xorriso
+      - name: Verify the two pinned inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$GITHUB_REPOSITORY" = MVisobello/Melania-Desktop
+          work="$RUNNER_TEMP/reseal"
+          install -d -m 0700 "$work" "$work/stage" "$work/new"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17272056854/zip" > "$work/old.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17315792058/zip" > "$work/new.zip"
+          unset GH_TOKEN
+          cd "$work"
+          sha256sum -c <<'DIGESTS'
+          3db45bdb1bffd535288b4d431cff11b50f7293ffc4379437aedc90559d10b3ad  old.zip
+          dd52674a6a42782d67268b83de206c5c407744dab87353b0bf5b958fb995ef87  new.zip
+          DIGESTS
+          unzip -p old.zip melania-full-mint-qa.iso > exact.iso
+          echo '48916c41d51cf50eeca872694a8256287e0d093fd2f758d451451e7d9cd2ae61  exact.iso' | sha256sum -c
+          unzip -q new.zip -d new
+          (cd new; sha256sum -c SHA256SUMS)
+          xorriso -osirrox on -indev exact.iso -extract / stage
+          (cd stage; sha256sum --strict -c MEDIA-MANIFEST)
+      - name: Replace only the incompatible native diagnostic package and its pins
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$RUNNER_TEMP/reseal"
+          native_commit=5440221eb31e374cdcc7c78bd9f1b0112416c862
+          native_sha=e7c94cae9bb26a183ae335193e7b2f68d0006c1a2c96aa518234487912548a14
+          old_sha=36677642a01c1f22ad026317c66080a045bb3241e886c976ce593ef631873e2f
+          fallback_commit=a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
+          test "$(cat new/SOURCE-COMMIT)" = "$native_commit"
+          test "$(cat stage/SOURCE-COMMIT)" = "$fallback_commit"
+          test "$(cat stage/witnesses/SOURCE-COMMIT)" = 81eb1e6d49977774546f21e04d7f3c300486c098
+          install -m 0644 new/melania-native-diagnostic_0.1~vm3_amd64.deb stage/native.deb
+          printf '%s  %s\n' "$native_sha" stage/native.deb | sha256sum -c
+          dpkg-deb -x stage/native.deb extracted
+          test "$(cat extracted/usr/lib/melania-native-diagnostic/COMMIT)" = "$native_commit"
+          LC_ALL=C grep -aFq -- '--packaged-session-xwayland-preview' extracted/usr/lib/melania-native-diagnostic/melania-native
+          printf '%s\n' "$native_commit" > stage/NATIVE-SOURCE-COMMIT
+          witness=stage/witnesses/stage-mint-validation-inputs.sh
+          grep -Fxq "native_sha=$old_sha" "$witness"
+          sed -i "s/^native_sha=$old_sha$/native_sha=$native_sha\nnative_revision=$native_commit/" "$witness"
+          python3 - "$witness" <<'PY'
+          import sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          data = p.read_text()
+          pin = '[[ -f "$media/SOURCE-COMMIT" && "$(cat "$media/SOURCE-COMMIT")" = "$source_revision" ]] || fail "Incorrect source commit"'
+          assert data.count(pin) == 1
+          data = data.replace(pin, pin + '\n[[ -f "$media/NATIVE-SOURCE-COMMIT" && "$(cat "$media/NATIVE-SOURCE-COMMIT")" = "$native_revision" ]] || fail "Incorrect native source commit"')
+          old = '  test "$(cat "/usr/lib/$package/COMMIT")" = "$source_revision"'
+          assert data.count(old) == 1
+          data = data.replace(old, '  expected_revision="$source_revision"\n  if [[ "$label" = native ]]; then expected_revision="$native_revision"; fi\n  test "$(cat "/usr/lib/$package/COMMIT")" = "$expected_revision"')
+          p.write_text(data)
+          PY
+          bash -n "$witness"
+          (
+            cd stage/witnesses
+            # Preserve the measured source snapshot, but independently seal the
+            # harness-only pin update alongside the unmodified login witnesses.
+            cp SHA256SUMS SEALED-INPUT-SHA256SUMS
+            sed -i '/  stage-mint-validation-inputs\.sh$/d' SHA256SUMS
+            sha256sum stage-mint-validation-inputs.sh >> SHA256SUMS
+            sha256sum --strict -c SHA256SUMS
+          )
+          cd stage
+          sha256sum native.deb fallback.deb SOURCE-COMMIT NATIVE-SOURCE-COMMIT > SHA256SUMS
+          find . -type f ! -path './MEDIA-MANIFEST' -print0 | sort -z | xargs -0 sha256sum > MEDIA-MANIFEST
+          sha256sum --strict -c MEDIA-MANIFEST
+          mkdir -p "$GITHUB_WORKSPACE/reports"
+          iso="$GITHUB_WORKSPACE/reports/melania-full-mint-qa.iso"
+          xorriso -as mkisofs -quiet -J -R -V MELANIA_MINT_QA -o "$iso" .
+          cd ..
+          xorriso -osirrox on -indev "$iso" -extract / reopened
+          (cd reopened; sha256sum --strict -c MEDIA-MANIFEST)
+          cp reopened/MEDIA-MANIFEST "$GITHUB_WORKSPACE/reports/"
+          (cd "$GITHUB_WORKSPACE/reports"; sha256sum melania-full-mint-qa.iso > ISO-SHA256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: melania-native-xwayland-resealed-iso
+          path: reports/
+          if-no-files-found: error
