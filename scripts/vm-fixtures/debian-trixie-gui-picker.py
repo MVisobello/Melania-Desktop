@@ -102,12 +102,16 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                 {"type": "btn", "data": {"down": down, "button": "left"}},
             ])
 
+    def send_key(char):
+        for down in (True, False):
+            execute("input-send-event", events=[
+                {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": char}}},
+            ])
+            time.sleep(0.06)
+
     def type_fixture(chars):
         for char in chars:
-            for down in (True, False):
-                execute("input-send-event", events=[
-                    {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": char}}},
-                ])
+            send_key(char)
 
     if (w, h) != (1280, 800):
         raise SystemExit("TRIXIE_QA_GUI_LOGIN_UNEXPECTED_GEOMETRY")
@@ -118,13 +122,16 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
     click(704, 53)
     time.sleep(0.5)
     click(409, 224)
+    time.sleep(0.4)
     type_fixture("debianqa")
     click(409, 249)
+    time.sleep(0.4)
     secret = fixture_password.read_text().strip()
     if not re.fullmatch(r"[a-f0-9]{32}", secret):
         raise SystemExit("TRIXIE_QA_GUI_LOGIN_INVALID_FIXTURE")
     type_fixture(secret)
     del secret
     # The disposable password is never printed, passed via argv, or captured.
-    click(471, 278)
+    time.sleep(0.5)
+    send_key("ret")
     print("MELANIA_TRIXIE_GUI_NATIVE_LOGIN_SUBMITTED=true")

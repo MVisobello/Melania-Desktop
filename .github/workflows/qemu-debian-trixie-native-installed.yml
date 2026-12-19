@@ -26,10 +26,10 @@ jobs:
         run: |
           set -Eeuo pipefail
           zip="$RUNNER_TEMP/trixie-melania.iso.zip"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17272056854/zip" > "$zip"
-          echo "3db45bdb1bffd535288b4d431cff11b50f7293ffc4379437aedc90559d10b3ad  $zip" | sha256sum -c
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17317915191/zip" > "$zip"
+          echo "9f78df10e572d65cadc35f55b8b71b43df12af597d8028739af0fd11f4e4663f  $zip" | sha256sum -c
           unzip -p "$zip" melania-full-mint-qa.iso > "$RUNNER_TEMP/trixie-melania.iso"
-          echo "48916c41d51cf50eeca872694a8256287e0d093fd2f758d451451e7d9cd2ae61  $RUNNER_TEMP/trixie-melania.iso" | sha256sum -c
+          echo "71bd2b6a5048df40de01cc9dce73eb8e48fd21cbded241f13af03175f83ff09a  $RUNNER_TEMP/trixie-melania.iso" | sha256sum -c
           bash -n scripts/vm-fixtures/debian-trixie-melania-firstboot.sh
       - name: Install stock Debian, then provision the candidate inside an overlay
         run: bash scripts/vm-fixtures/debian-trixie-melania-installed.sh

@@ -23,10 +23,11 @@ mount -t iso9660 -o ro,nosuid,nodev,noexec "$disc" "$m"
 phase=verify_media
 (cd "$m" && sha256sum --strict -c MEDIA-MANIFEST)
 test "$(cat "$m/SOURCE-COMMIT")" = a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
+test "$(cat "$m/NATIVE-SOURCE-COMMIT")" = 5440221eb31e374cdcc7c78bd9f1b0112416c862
 (
   cd "$m"
   cat <<'DIGESTS' | sha256sum -c
-36677642a01c1f22ad026317c66080a045bb3241e886c976ce593ef631873e2f  native.deb
+e7c94cae9bb26a183ae335193e7b2f68d0006c1a2c96aa518234487912548a14  native.deb
 4ed0752a1127d2ec73666a8e8523bdad139ffc4a7f1808c8a4dcbac333839818  fallback.deb
 DIGESTS
 )
@@ -43,7 +44,9 @@ if grep -Eq '^Remv\s|^Purg\s' /run/melania-apt.plan; then exit 65; fi
 apt-get "${opts[@]}" -y --no-install-recommends --no-remove install "$m/native.deb" "$m/fallback.deb" xauth xterm x11-utils wayland-utils
 for package in melania-native-diagnostic melania-desktop-preview; do
   test "$(dpkg-query -W -f='${db:Status-Status}' "$package")" = installed
-  test "$(cat "/usr/lib/$package/COMMIT")" = a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
+  expected=a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
+  if [[ "$package" = melania-native-diagnostic ]]; then expected=5440221eb31e374cdcc7c78bd9f1b0112416c862; fi
+  test "$(cat "/usr/lib/$package/COMMIT")" = "$expected"
 done
 # Ensure original authentication/UI config is unmodified. Additional owned
 # PAM entries shipped by the candidate must not replace any stock paths.
