@@ -13,6 +13,30 @@ receipt() { printf '%s\n' "$*" > /dev/ttyS0; }
 phase=mount
 trap 'receipt "TRIXIE_QA_STAGE_FAILED=$phase"' ERR
 exec >/var/log/melania-trixie-qa.log 2>&1
+phase=enroll_disposable_qa_user
+seed=/root/.melania-trixie-qa-enrollment
+if [[ -e "$seed" ]]; then
+  set +x
+  [[ ! -L "$seed" && -f "$seed" && "$(stat -c '%u:%a' "$seed")" == 0:600 ]]
+  [[ "$(wc -l < "$seed")" == 1 ]]
+  grep -Eq '^debianqa:\$6\$[./a-zA-Z0-9]+\$[./a-zA-Z0-9]+$' "$seed"
+  if ! chpasswd --encrypted < "$seed" >/dev/null 2>&1; then
+    rm -f -- "$seed"
+    exit 78
+  fi
+  IFS=: read -r qa_user qa_value < "$seed"
+  rm -f -- "$seed"
+  test "$qa_user" = debianqa
+  (
+    while IFS=: read -r account shadow rest; do
+      if [[ "$account" == debianqa ]]; then [[ "$shadow" == "$qa_value" ]]; exit; fi
+    done < /etc/shadow
+    exit 1
+  )
+  unset qa_value qa_user
+  receipt MELANIA_TRIXIE_DISPOSABLE_QA_USER_ENROLLED=true
+fi
+phase=mount
 disc=/dev/disk/by-label/MELANIA_MINT_QA
 for i in $(seq 1 50); do [[ -b "$disc" ]] && break; sleep 2; done
 test -b "$disc"

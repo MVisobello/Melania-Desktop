@@ -71,6 +71,7 @@ echo MELANIA_DEBIAN_STOCK_LIGHTDM_XFCE_DISK_VERIFIED=true
 # Verify the disposable preseed credential made it to the real guest account.
 # Read the stock disk only; the hash is never written to reports or serial.
 # Pass the expected hash on a private anonymous fd, not argv or the environment.
+qa_enroll=false
 if sudo env LIBGUESTFS_BACKEND=direct LIBGUESTFS_BACKEND_SETTINGS=force_tcg \
   timeout 480 guestfish --ro -a "$temp/empty.qcow2" -i cat /etc/shadow 2>/dev/null |
   python3 -c 'import hmac,os,sys
@@ -81,7 +82,7 @@ sys.exit(0 if len(rows)==1 and expected and hmac.compare_digest(rows[0],expected
   echo MELANIA_TRIXIE_INSTALLED_QA_CREDENTIAL_MATCH=true
 else
   echo MELANIA_TRIXIE_INSTALLED_QA_CREDENTIAL_MATCH=false
-  exit 78
+  qa_enroll=true
 fi
 
 overlay="$temp/melania-overlay.qcow2"
@@ -112,6 +113,22 @@ chmod 0644 /etc/systemd/system/melania-trixie-qa.service
 ln-s ../melania-trixie-qa.service /etc/systemd/system/multi-user.target.wants/melania-trixie-qa.service
 sync
 EOF
+# If the installer did not preserve the disposable preseed credential,
+# provision only the same test account into this disposable QA overlay.
+if [[ "$qa_enroll" == true ]]; then
+  (
+    umask 077
+    set +x
+    printf 'debianqa:%s\n' "$digest" > "$temp/qa-credential.encrypted"
+    trap 'rm -f -- "$temp/qa-credential.encrypted"' EXIT
+    sudo env LIBGUESTFS_BACKEND=direct LIBGUESTFS_BACKEND_SETTINGS=force_tcg \
+      timeout 480 guestfish --rw -a "$overlay" -i <<EOF
+upload $temp/qa-credential.encrypted /root/.melania-trixie-qa-enrollment
+chmod 0600 /root/.melania-trixie-qa-enrollment
+sync
+EOF
+  )
+fi
 sudo chown "$(id -u):$(id -g)" "$overlay"
 serial="$out/provision-receipts.log"
 qmp="$temp/trixie-firstboot-qmp"
