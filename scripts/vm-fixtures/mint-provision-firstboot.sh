@@ -98,6 +98,19 @@ diag() {
     if runuser -u "$user" -- grep -q "^$bit=" "$base/render.log" 2>/dev/null; then receipt "MINT_QA_DIAG_RUNTIME_STEP=$bit"; fi
   done
 }
+emit_render_error() {
+  local render=/run/melania-native-login/user/render.log reading
+  # Witness emits an English reason on these exact diagnostic prefixes.
+  # Permit only one short line and redact home/runtime paths and cookie-like blobs.
+  reading="$(runuser -u "$user" -- grep -m1 -E '^(Melania packaged XWayland preview:|Melania packaged session validation:|NATIVE_STAGE1_BLOCKED:|[[:graph:]]+.*error while loading shared libraries:)' "$render" 2>/dev/null || true)"
+  if [[ -z "$reading" ]]; then
+    receipt MINT_QA_DIAG_RENDER_EXIT_REASON_UNAVAILABLE=true
+    return 0
+  fi
+  reading="$(printf '%s\n' "$reading" | LC_ALL=C tr -cd '[:print:]\n' | sed -E 's#(/home|/run/user|/tmp)/[^[:space:]]+#<private-path>#g;s/[[:xdigit:]]{24,}/<redacted>/g' | cut -c1-220)"
+  receipt "MINT_QA_DIAG_RENDER_EXIT_REASON=$reading"
+}
+
 observe() {
   local mode="$1" marker="$2" action="$3" complete="$4" i
   for ((i=0;i<190;i++)); do
@@ -105,7 +118,13 @@ observe() {
       receipt "$complete"
       return 0
     fi
-    if (( i % 7 == 0 )); then diag "$mode"; fi
+    if (( i % 7 == 0 )); then
+      diag "$mode"
+      if [[ "$mode" = native ]] && seen "$mode" MELANIA_QEMU_DM_SESSION_FAIL=installed_packaged_compositor_exited; then
+        emit_render_error
+        return 1
+      fi
+    fi
     sleep 2
   done
   diag "$mode"
