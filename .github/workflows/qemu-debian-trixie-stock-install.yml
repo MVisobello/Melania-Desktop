@@ -1,0 +1,29 @@
+name: Install baseline Debian 13 Xfce for native Melania QA
+on:
+  push:
+    branches:
+      - probe/packaging/debian-trixie-stock-install
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
+    env:
+      OMP_THREAD_LIMIT: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install disposable VM tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso cpio libguestfs-tools tesseract-ocr tesseract-ocr-eng
+      - name: Verify the official installer and boot the installed system
+        run: bash scripts/vm-fixtures/debian-trixie-stock-install.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trixie-stock-xfce-evidence
+          path: reports/trixie-stock/
+          if-no-files-found: warn
