@@ -36,6 +36,41 @@ receipt MINT_LIGHTDM_TEST_ENTRIES_READY_NO_DEFAULT_CHANGE=true
 for sid in $(loginctl list-sessions --no-legend --no-pager | awk '{print $1}'); do
   test "$(loginctl show-session "$sid" -p Class --value)" != user
 done
+# Add one wait-status receipt to the sealed QA witness copy only. Neither
+# the installed compositor nor the real PAM/LightDM entry is modified.
+phase=instrument_disposable_witness
+qa_payload=/mnt/melania-native-package
+qa_child="$qa_payload/login-packaged-preview-session.sh"
+qa_master="$m/witnesses/login-packaged-preview-session.sh"
+if [[ -f "$qa_child" && ! -L "$qa_child" &&
+      "$(stat -c '%u:%a' "$qa_child")" = 0:755 &&
+      -f "$qa_master" && ! -L "$qa_master" ]] &&
+   cmp -s -- "$qa_child" "$qa_master"; then
+  qa_tmp="$(mktemp "$qa_payload/.status-witness.XXXXXX")"
+  python3 - "$qa_child" "$qa_tmp" <<'PYQA'
+import sys
+from pathlib import Path
+src, target = map(Path, sys.argv[1:])
+old = '  kill -0 "$child" || fail installed_packaged_compositor_exited\n'
+new = """  if ! kill -0 "$child" 2>/dev/null; then
+    observed_status=0
+    wait "$child" || observed_status=$?
+    printf 'MELANIA_VM_NATIVE_CHILD_STATUS=%d\\n' "$observed_status" >> "$work/render.log"
+    fail installed_packaged_compositor_exited
+  fi
+"""
+text = src.read_text()
+if text.count(old) != 1:
+    raise SystemExit("sealed witness has unexpected wait path")
+target.write_text(text.replace(old, new))
+PYQA
+  bash -n "$qa_tmp"
+  chmod 0755 "$qa_tmp"
+  mv -fT -- "$qa_tmp" "$qa_child"
+  receipt MINT_QA_DIAG_CHILD_WAIT_INSTALLED=true
+else
+  receipt MINT_QA_DIAG_CHILD_WAIT_INSTALLED=false
+fi
 phase=refresh_unused_greeter
 systemctl restart lightdm.service
 for i in $(seq 1 75); do
@@ -100,6 +135,11 @@ diag() {
 }
 emit_render_error() {
   local render=/run/melania-native-login/user/render.log reading category pattern
+  local child_status
+  child_status="$(runuser -u "$user" -- grep -m1 -E '^MELANIA_VM_NATIVE_CHILD_STATUS=[0-9]{1,3}$' "$render" 2>/dev/null || true)"
+  if [[ "$child_status" =~ ^MELANIA_VM_NATIVE_CHILD_STATUS=([0-9]{1,3})$ ]]; then
+    receipt "MINT_QA_DIAG_CHILD_EXIT_STATUS=${BASH_REMATCH[1]}"
+  fi
   local entry=/run/melania-native-login/user/native.log
   local exe=/usr/lib/melania-native-diagnostic/melania-native
   if runuser -u "$user" -- test -s "$render"; then
