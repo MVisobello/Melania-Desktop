@@ -35,17 +35,27 @@ sed "s|@FIXTURE_HASH@|$digest|" preseed.template > preseed.cfg
 unset digest
 gzip -dc orig.gz > initrd
 printf 'preseed.cfg\n' | cpio --quiet --append --create --format=newc -F initrd
+cpio --quiet --list -F initrd | grep -Fx preseed.cfg
 gzip -2 initrd
 accel=tcg
 [[ ! -r /dev/kvm || ! -w /dev/kvm ]] || accel=kvm
 qemu-img create -f qcow2 "$temp/empty.qcow2" 32G
-timeout --kill-after=15s 4500 qemu-system-x86_64 -machine "q35,accel=$accel" -m 4096 -smp 4 \
+qemu-system-x86_64 -machine "q35,accel=$accel" -m 4096 -smp 4 \
   -device virtio-vga -nic user,model=virtio-net-pci -display none \
   -drive "file=$temp/empty.qcow2,if=virtio,format=qcow2" \
   -drive "file=$temp/$iso,format=raw,media=cdrom,readonly=on" \
   -kernel linux -initrd initrd.gz \
-  -append 'auto=true priority=critical console=ttyS0,115200n8 DEBIAN_FRONTEND=text ---' \
-  -no-reboot -serial "file:$temp/install.serial"
+  -append 'auto=true priority=critical console=ttyS0,115200n8 console=tty0 ---' \
+  -no-reboot -serial "file:$temp/install.serial" -qmp "unix:$temp/installer-qmp,server=on,wait=off" &
+vm=$!
+if ! python3 "$OLDPWD/scripts/vm-fixtures/debian-trixie-install-watch.py" "$temp/installer-qmp" "$out" "$vm"; then
+  for key in MELANIA_DEBIAN_PRESEED_LOADED=true MELANIA_DEBIAN_VM_DISK_GUARD_PASS=true MELANIA_DEBIAN_REFUSED_DISK_LAYOUT MELANIA_DEBIAN_INSTALLER_WROTE_LIGHTDM_XFCE=true; do
+    if grep -Fq -- "$key" "$temp/install.serial"; then echo "$key"; fi
+  done
+  exit 78
+fi
+wait "$vm"
+vm=""
 grep -Fq 'MELANIA_DEBIAN_INSTALLER_WROTE_LIGHTDM_XFCE=true' install.serial
 qemu-img check -f qcow2 "$temp/empty.qcow2"
 sudo env LIBGUESTFS_BACKEND=direct LIBGUESTFS_BACKEND_SETTINGS=force_tcg \
