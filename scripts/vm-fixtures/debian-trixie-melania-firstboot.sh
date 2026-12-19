@@ -179,6 +179,13 @@ for i in $(seq 1 90); do
   sleep 2
 done
 if [[ "${authenticated:-0}" = 0 ]]; then
+  # Emit fixed classifications only. Do not export the raw journal.
+  if journalctl -b --no-pager -t lightdm -o cat | grep -E 'pam_unix\(lightdm:auth\): authentication failure' >/dev/null; then
+    receipt MELANIA_TRIXIE_LIGHTDM_AUTH_FAILURE_OBSERVED=true
+  fi
+  if journalctl -b --no-pager -t lightdm -o cat | grep -E 'pam_unix\(lightdm:session\): session opened for user debianqa([[:space:]]|$)' >/dev/null; then
+    receipt MELANIA_TRIXIE_LIGHTDM_PAM_SESSION_OPENED=true
+  fi
   phase=native_pam_and_vt_not_observed
 elif [[ "${desktop:-0}" = 0 ]]; then
   phase=native_first_frame_not_observed

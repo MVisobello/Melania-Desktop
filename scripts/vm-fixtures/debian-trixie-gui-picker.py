@@ -124,6 +124,21 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
     click(409, 224)
     time.sleep(0.4)
     type_fixture("debianqa")
+    # Verify that QMP text landed in the intended field before entering
+    # the fixture secret. This temporary frame never contains a password.
+    user_frame = out / ".qa-username-before-password.ppm"
+    try:
+        for _ in range(3):
+            time.sleep(0.35)
+            execute("screendump", filename=str(user_frame))
+            visible_user = ocr(user_frame, (0.462, 0.428, 0.616, 0.469), "6")
+            if re.search(r"debianq[a4]", visible_user):
+                print("MELANIA_TRIXIE_GUI_USERNAME_VERIFIED=true")
+                break
+        else:
+            raise SystemExit("TRIXIE_QA_GUI_USERNAME_NOT_VERIFIED")
+    finally:
+        user_frame.unlink(missing_ok=True)
     click(409, 249)
     time.sleep(0.4)
     secret = fixture_password.read_text().strip()
@@ -133,5 +148,5 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
     del secret
     # The disposable password is never printed, passed via argv, or captured.
     time.sleep(0.5)
-    send_key("ret")
+    click(471, 278)
     print("MELANIA_TRIXIE_GUI_NATIVE_LOGIN_SUBMITTED=true")
