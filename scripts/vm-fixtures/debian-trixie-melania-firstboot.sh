@@ -126,7 +126,25 @@ phase=native_login_and_first_frames
 seen() {
   runuser -u debianqa -- grep -Eq -- "$2" "$base/user/$1" 2>/dev/null
 }
-for i in $(seq 1 150); do
+# End with an explicit guest-side phase before the host's watchdog.
+# Emit only fixed state labels, never account names or greeter logs.
+for i in $(seq 1 90); do
+  if (( i == 5 || i == 15 || i == 35 )); then
+    login_state=none
+    while read -r sid _; do
+      [[ "$sid" =~ ^[A-Za-z0-9]+$ ]] || continue
+      [[ "$(loginctl show-session "$sid" -p Seat --value)" = seat0 ]] || continue
+      [[ "$(loginctl show-session "$sid" -p Active --value)" = yes ]] || continue
+      case "$(loginctl show-session "$sid" -p Class --value):$(loginctl show-session "$sid" -p Type --value)" in
+        user:wayland) login_state=wayland ;;
+        user:x11) login_state=x11 ;;
+        greeter:*) login_state=greeter ;;
+        *) login_state=other ;;
+      esac
+      break
+    done < <(loginctl list-sessions --no-legend --no-pager)
+    receipt "MELANIA_TRIXIE_NATIVE_LOGIN_STATE_${i}=${login_state}"
+  fi
   if [[ "${authenticated:-0}" = 0 ]] && seen native.log '^MELANIA_QEMU_LIGHTDM_MANUAL_SESSION=native uid=[0-9]+ id=[A-Za-z0-9]+ vt=[1-9][0-9]*$'; then
     authenticated=1
     receipt MELANIA_TRIXIE_NATIVE_PAM_AND_VT_VALIDATED=true
@@ -157,4 +175,11 @@ for i in $(seq 1 150); do
   fi
   sleep 2
 done
+if [[ "${authenticated:-0}" = 0 ]]; then
+  phase=native_pam_and_vt_not_observed
+elif [[ "${desktop:-0}" = 0 ]]; then
+  phase=native_first_frame_not_observed
+else
+  phase=native_x11_scanout_not_observed
+fi
 false
