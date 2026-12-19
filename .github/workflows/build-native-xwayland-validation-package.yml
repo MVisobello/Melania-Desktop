@@ -12,6 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 3
       - uses: dtolnay/rust-toolchain@stable
       - name: Install build dependencies
         run: |
@@ -22,7 +23,9 @@ jobs:
         run: |
           set -Eeuo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
+          base=a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
+          git merge-base --is-ancestor "$base" HEAD
+          test "$(git diff --name-only "$base" HEAD)" = .github/workflows/build-native-xwayland-validation-package.yml
           work="$(mktemp -d "$RUNNER_TEMP/smithay-stage.XXXXXXXX")"
           curl -fsSL --retry 3 https://static.crates.io/crates/smithay/smithay-0.7.0.crate -o "$work/smithay.crate"
           python3 scripts/stage-native-xwayland-smithay.py --archive "$work/smithay.crate" --output "$work/adapter"
