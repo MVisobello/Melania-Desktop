@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Executed only in the overlay of the named disposable Debian 13 guest.
+set -Eeuo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive
+[[ "$(systemd-detect-virt --vm)" =~ ^(kvm|qemu)$ && "$(cat /etc/hostname)" = debianqatest ]]
+grep -qx 'ID=debian' /etc/os-release
+grep -qx 'VERSION_CODENAME=trixie' /etc/os-release
+[[ "$(dpkg --print-architecture)" = amd64 ]]
+[[ "$(readlink -f /etc/systemd/system/display-manager.service)" = */lightdm.service ]]
+getent passwd debianqa >/dev/null
+stty -F /dev/ttyS0 -opost
+receipt() { printf '%s\n' "$*" > /dev/ttyS0; }
+phase=mount
+trap 'receipt "TRIXIE_QA_STAGE_FAILED=$phase"' ERR
+exec >/var/log/melania-trixie-qa.log 2>&1
+disc=/dev/disk/by-label/MELANIA_MINT_QA
+for i in $(seq 1 50); do [[ -b "$disc" ]] && break; sleep 2; done
+test -b "$disc"
+[[ "$(lsblk --noheadings --nodeps -o TYPE "$disc" | xargs)" = rom ]]
+m=/mnt/melania-trixie-qa-verified
+install -d -m 0755 "$m"
+mount -t iso9660 -o ro,nosuid,nodev,noexec "$disc" "$m"
+phase=verify_media
+(cd "$m" && sha256sum --strict -c MEDIA-MANIFEST)
+test "$(cat "$m/SOURCE-COMMIT")" = a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
+(
+  cd "$m"
+  cat <<'DIGESTS' | sha256sum -c
+36677642a01c1f22ad026317c66080a045bb3241e886c976ce593ef631873e2f  native.deb
+4ed0752a1127d2ec73666a8e8523bdad139ffc4a7f1808c8a4dcbac333839818  fallback.deb
+DIGESTS
+)
+snapshot() {
+  find /etc/lightdm /etc/pam.d -type f -print0 | sort -z | xargs -0 sha256sum
+  readlink -f /etc/systemd/system/display-manager.service
+}
+before="$(snapshot)"
+phase=install_signed_packages
+opts=(-o Acquire::AllowInsecureRepositories=false -o Acquire::AllowDowngradeToInsecureRepositories=false -o APT::Get::AllowUnauthenticated=false)
+apt-get "${opts[@]}" update
+apt-get "${opts[@]}" -s --no-install-recommends --no-remove install "$m/native.deb" "$m/fallback.deb" xauth xterm x11-utils wayland-utils > /run/melania-apt.plan
+if grep -Eq '^Remv\s|^Purg\s' /run/melania-apt.plan; then exit 65; fi
+apt-get "${opts[@]}" -y --no-install-recommends --no-remove install "$m/native.deb" "$m/fallback.deb" xauth xterm x11-utils wayland-utils
+for package in melania-native-diagnostic melania-desktop-preview; do
+  test "$(dpkg-query -W -f='${db:Status-Status}' "$package")" = installed
+  test "$(cat "/usr/lib/$package/COMMIT")" = a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
+done
+# Ensure original authentication/UI config is unmodified. Additional owned
+# PAM entries shipped by the candidate must not replace any stock paths.
+while read -r signature path; do
+  [[ "$signature" =~ ^[0-9a-f]{64}$ ]] || continue
+  test "$(sha256sum -- "$path" | cut -d' ' -f1)" = "$signature"
+done <<< "$before"
+[[ "$(readlink -f /etc/systemd/system/display-manager.service)" = */lightdm.service ]]
+receipt MELANIA_TRIXIE_DISK_GUEST_PACKAGES_INSTALLED=true
+phase=register_test_entries
+input="$m/witnesses"
+(cd "$input" && sha256sum --strict -c SHA256SUMS)
+base=/run/melania-native-login
+payload=/mnt/melania-native-package
+entry=/usr/libexec/melania-vm-acceptance/lightdm-session
+sessions=/usr/share/wayland-sessions
+for path in "$base" "$payload" "$entry" "$sessions/melania-native-vm.desktop" "$sessions/melania-labwc-vm.desktop"; do
+  [[ ! -e "$path" && ! -L "$path" ]]
+done
+install -d -m 0755 "$base" "$payload" "${entry%/*}" "$sessions"
+install -d -o debianqa -m 0700 "$base/user" "$base/user/empty-config"
+printf '%s\n' installed-lightdm-manual > "$base/DISPOSABLE"
+chmod 0444 "$base/DISPOSABLE"
+for name in lightdm-stock-witness login-workload packaged-preview-outputs; do
+  install -m 0444 "$input/$name" "$payload/$name"
+done
+for name in login-stock-labwc-witness.sh login-labwc-client.sh login-packaged-preview-session.sh; do
+  sed 's/\bmintqa\b/debianqa/g' "$input/$name" > "$payload/$name"
+  chmod 0755 "$payload/$name"
+done
+sed 's/\bmintqa\b/debianqa/g' "$input/lightdm-session" > "$entry"
+chmod 0755 "$entry"
+for name in melania-native-vm.desktop melania-labwc-vm.desktop; do
+  install -m 0644 "$input/$name" "$sessions/$name"
+done
+phase=greeter
+while read -r sid _; do
+  [[ -n "$sid" ]] || continue
+  test "$(loginctl show-session "$sid" -p Class --value)" != user
+done < <(loginctl list-sessions --no-legend --no-pager)
+systemctl restart lightdm.service
+for i in $(seq 1 70); do
+  if pgrep -f '^[^ ]*lightdm-gtk-greeter([[:space:]]|$)' >/dev/null && systemctl is-active --quiet lightdm.service; then
+    receipt MELANIA_TRIXIE_DISK_GUEST_ENTRIES_READY=true
+    exit 0
+  fi
+  sleep 2
+done
+false
