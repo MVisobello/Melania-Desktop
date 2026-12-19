@@ -45,8 +45,8 @@ def login(mode):
                 if "return" not in result:
                     raise RuntimeError(f"QMP {command} failed")
                 return result["return"]
-        def dump(name):
-            path = directory / f"{mode}-{name}.ppm"
+        def dump(name, private=False):
+            path = (qmp_path.parent if private else directory) / f"{mode}-{name}.ppm"
             qmp("screendump", filename=str(path.resolve()))
             signature, dimensions, maxval, rgb = path.read_bytes().split(b"\n", 3)
             if (signature, dimensions, maxval, len(rgb)) != (b"P6", b"1280 800", b"255", 1280*800*3):
@@ -116,9 +116,39 @@ def login(mode):
                     raise RuntimeError("session menu did not close on selection")
                 _, field = anchors(final)
                 click(*field)
-                for key in (*credential, "ret"):
+                def secret_area(path):
+                    pixels = path.read_bytes().split(b"\n", 3)[3]
+                    return b"".join(pixels[(r*1280+100)*3:(r*1280+423)*3] for r in range(391,428))
+                pre_input = secret_area(final)
+                for key in credential:
                     press(key)
+                filled = dump("local-only-input", private=True)
+                try:
+                    changed = sum(a != b for a, b in zip(pre_input, secret_area(filled)))
+                finally:
+                    filled.unlink(missing_ok=True)
+                if changed < 80:
+                    raise RuntimeError(f"{mode}: no visible response in the password field")
+                press("ret")
                 print(f"MINT_STOCK_HOST_SUBMITTED={mode}", flush=True)
+                time.sleep(8)
+                try:
+                    raw = dump("local-only-after", private=True)
+                except RuntimeError:
+                    (qmp_path.parent / f"{mode}-local-only-after.ppm").unlink(missing_ok=True)
+                    return
+                try:
+                    magic, dimensions, maxval, pixels = raw.read_bytes().split(b"\n", 3)
+                    pixels = bytearray(pixels)
+                    # Hide the left login card and any characters the greeter
+                    # may still be showing. No original frame is published.
+                    for row in range(320,490):
+                        start = (row*1280+64)*3
+                        pixels[start:start+400*3] = bytes(400*3)
+                    (directory / f"{mode}-after-submission-redacted.ppm").write_bytes(
+                        b"\n".join((magic, dimensions, maxval)) + b"\n" + pixels)
+                finally:
+                    raw.unlink(missing_ok=True)
                 return
             press("esc")
             time.sleep(.4)
