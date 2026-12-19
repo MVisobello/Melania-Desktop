@@ -165,7 +165,7 @@ diag() {
   if runuser -u "$user" -- grep -Eq '^MELANIA_QEMU_LIGHTDM_MANUAL_SESSION=(native|labwc) uid=[0-9]+ id=[A-Za-z0-9]+ vt=[1-9][0-9]*$' "$base/$mode.log" 2>/dev/null; then
     receipt "MINT_QA_DIAG_ENTRY_PAM_AND_VT_VALIDATED=$mode"
   fi
-  for bit in MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME MELANIA_PACKAGED_X11_READY MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET MELANIA_NATIVE_LIBSEAT_DRM_RELEASED; do
+  for bit in MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME MELANIA_NATIVE_DESKTOP_BOOTSTRAP_CHILD_PID MELANIA_NATIVE_DESKTOP_BOOTSTRAP_KERNEL_PEER MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME MELANIA_PACKAGED_X11_READY MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET MELANIA_NATIVE_LIBSEAT_DRM_RELEASED; do
     if runuser -u "$user" -- grep -q "^$bit=" "$base/render.log" 2>/dev/null; then receipt "MINT_QA_DIAG_RUNTIME_STEP=$bit"; fi
   done
 }
@@ -180,12 +180,13 @@ emit_render_error() {
   local exe=/usr/lib/melania-native-diagnostic/melania-native
   if runuser -u "$user" -- test -s "$render"; then
     receipt MINT_QA_DIAG_RENDER_LOG_PRESENT=true
-    for category in loader libseat drm panic; do
+    for category in loader libseat drm panic surface; do
       case "$category" in
         loader) pattern='(error while loading shared libraries|GLIBC_[0-9.]+.*not found|symbol lookup error)' ;;
         libseat) pattern='(libseat|seatd|logind).*(failed|Failed|error|denied)' ;;
         drm) pattern='(DRM|KMS|GBM|EGL).*(failed|Failed|error|denied)' ;;
         panic) pattern='panicked at|stack overflow' ;;
+        surface) pattern='(melania-desktop-surface|desktop bootstrap|desktop surface|layer shell|layer-shell).*(failed|Failed|error|denied|timed out|not found)' ;;
       esac
       if runuser -u "$user" -- grep -Eq -- "$pattern" "$render" 2>/dev/null; then
         receipt "MINT_QA_DIAG_RENDER_MATCH=$category"
@@ -236,9 +237,15 @@ observe() {
     fi
     if (( i % 7 == 0 )); then
       diag "$mode"
-      if [[ "$mode" = native ]] && seen "$mode" MELANIA_QEMU_DM_SESSION_FAIL=installed_packaged_compositor_exited; then
-        emit_render_error
-        return 1
+      if [[ "$mode" = native ]]; then
+        local failure_case
+        for failure_case in installed_packaged_compositor_exited packaged_panel_first_scanout_timeout packaged_desktop_first_scanout_timeout packaged_shell_not_owned_by_installed_compositor packaged_x11_ready_timeout packaged_x11_compositor_exited; do
+          if seen "$mode" "MELANIA_QEMU_DM_SESSION_FAIL=$failure_case"; then
+            receipt "MINT_QA_DIAG_KNOWN_NATIVE_FAILURE=$failure_case"
+            emit_render_error
+            return 1
+          fi
+        done
       fi
     fi
     sleep 2
