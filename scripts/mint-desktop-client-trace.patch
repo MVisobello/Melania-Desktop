@@ -63,8 +63,66 @@
  }
  
  
-@@ -665,6 +677,22 @@
+@@ -663,8 +675,86 @@
+     }
+ }
  
++fn registration_bus_probe() -> Option<(gio::DBusConnection, std::sync::Arc<std::sync::atomic::AtomicBool>)> {
++    use gio::{BusType, DBusMessageType};
++    use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
++    eprintln!("MELANIA_QA_GTK_BUS_OPEN_BEGIN");
++    // Match GApplication's shared session bus. Opening it here changes timing,
++    // so this is a disposable diagnostic, not a product change.
++    let Ok(bus) = gio::bus_get_sync(BusType::Session, None::<&gio::Cancellable>) else {
++        eprintln!("MELANIA_QA_GTK_BUS_OPEN_FAILED");
++        return None;
++    };
++    eprintln!("MELANIA_QA_GTK_BUS_OPEN_FINISHED");
++    let enabled = Arc::new(AtomicBool::new(true));
++    let live = Arc::clone(&enabled);
++    let pending = Mutex::new((0usize, Vec::<(u32, &'static str)>::new()));
++    bus.add_filter(move |_, message, incoming| {
++        if live.load(Ordering::Relaxed) {
++            if let Ok(mut state) = pending.lock() {
++                if !incoming && message.message_type() == DBusMessageType::MethodCall {
++                    // Only emit allowlisted labels. Never log any message
++                    // body, identifiers, address, names or error messages.
++                    let destination = message.destination();
++                    let member = message.member();
++                    let tag = match (destination.as_deref(), member.as_deref()) {
++                        (Some("org.freedesktop.DBus"), Some("RequestName")) => Some("BROKER_REQUEST_NAME"),
++                        (Some("org.freedesktop.DBus"), Some("GetId")) => Some("BROKER_GET_ID"),
++                        (Some("org.freedesktop.DBus"), Some("GetNameOwner")) => Some("BROKER_GET_OWNER"),
++                        (Some("org.freedesktop.DBus"), Some("StartServiceByName")) => Some("BROKER_START_SERVICE"),
++                        (Some("org.gnome.SessionManager"), _) => Some("GNOME_SESSION"),
++                        (Some("org.xfce.SessionManager"), _) => Some("XFCE_SESSION"),
++                        (Some("org.freedesktop.portal.Desktop"), _) => Some("PORTAL_DESKTOP"),
++                        (Some("org.freedesktop.impl.portal.desktop.gtk"), _) => Some("PORTAL_GTK_BACKEND"),
++                        _ => None,
++                    };
++                    if let Some(tag) = tag {
++                        let serial = message.serial();
++                        if serial != 0 && state.0 < 24 {
++                            state.0 += 1;
++                            state.1.push((serial, tag));
++                            eprintln!("MELANIA_QA_DBUS_BEGIN_{tag}");
++                        }
++                    }
++                } else if incoming && matches!(message.message_type(), DBusMessageType::MethodReturn | DBusMessageType::Error) {
++                    if let Some(i) = state.1.iter().position(|(id, _)| *id == message.reply_serial()) {
++                        let (_, tag) = state.1.swap_remove(i);
++                        let outcome = if message.message_type() == DBusMessageType::Error { "ERROR" } else { "REPLY" };
++                        eprintln!("MELANIA_QA_DBUS_{outcome}_{tag}");
++                    }
++                }
++            }
++        }
++        // Never mutate/drop/delay any request or reply intentionally.
++        Some(message.clone())
++    });
++    Some((bus, enabled))
++}
++
  fn main() -> gtk::glib::ExitCode {
 +    // Disposable Mint diagnostic: separate display setup from GApplication
 +    // registration without changing the app id, bus, backend or auth policy.
@@ -77,8 +135,14 @@
      let app = Application::builder().application_id(APP_ID).build();
 +    app.connect_startup(|_| eprintln!("MELANIA_QA_GTK_STARTUP"));
      app.connect_activate(build);
++    let bus_probe = registration_bus_probe();
 +    eprintln!("MELANIA_QA_GTK_REGISTER_BEGIN");
-+    if app.register(None::<&gtk::gio::Cancellable>).is_err() {
++    let registered = app.register(None::<&gtk::gio::Cancellable>);
++    if let Some((_, enabled)) = &bus_probe {
++        enabled.store(false, std::sync::atomic::Ordering::Relaxed);
++    }
++    drop(bus_probe);
++    if registered.is_err() {
 +        eprintln!("MELANIA_QA_GTK_REGISTER_FAILED");
 +        return gtk::glib::ExitCode::FAILURE;
 +    }
