@@ -75,6 +75,43 @@ for sid in $(loginctl list-sessions --no-legend --no-pager | awk '{print $1}'); 
 done
 # Add one wait-status receipt to the sealed QA witness copy only. Neither
 # the installed compositor nor the real PAM/LightDM entry is modified.
+# This is a throwaway overlay only, never the stock disk or a distributed .deb.
+# Verify the unmodified package and both byte hashes, then swap only its
+# desktop executable for the build with fixed phase receipts.
+phase=prepare_gtk_trace_overlay
+trace=/usr/local/libexec/melania-mint-gtk-trace-input
+stock=/usr/lib/melania-desktop-preview/target/debug/melania-desktop-surface
+stock_sha=2ce358334b260455c98c4ade13b33fa22a86acbcf163ce6e15f0f90bc0f181b9
+trace_sha=7ae6496f34193bea954766edb82a54ddb94023d8b89ec819b2c6b480759b04dc
+[[ -f "$trace" && ! -L "$trace" && "$(stat -c '%u:%a' "$trace")" = 0:600 ]]
+[[ -f "$stock" && ! -L "$stock" && "$(stat -c '%u:%a' "$stock")" = 0:755 ]]
+[[ "$(dpkg-query -S -- "$stock")" = "melania-desktop-preview: $stock" ]]
+printf '%s  %s\n' "$trace_sha" "$trace" "$stock_sha" "$stock" | sha256sum --strict -c
+trace_work="$(mktemp -d /run/mint-qa-gtk-trace.XXXXXX)"
+test "$(stat -c '%u:%a' "$trace_work")" = 0:700
+install -m 0600 -- "$stock" "$trace_work/original"
+replace_trace_binary() {
+  local source="$1" digest="$2" tmp
+  tmp="$(mktemp "${stock%/*}/.qa-desktop.XXXXXX")" || return 1
+  if ! install -m 0755 -- "$source" "$tmp" ||
+     ! printf '%s  %s\n' "$digest" "$tmp" | sha256sum --strict -c >/dev/null ||
+     ! mv -Tf -- "$tmp" "$stock"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+trace_active=1
+restore_stock_desktop() {
+  [[ "$trace_active" = 1 ]] || return 0
+  replace_trace_binary "$trace_work/original" "$stock_sha" || return 1
+  trace_active=0
+  rm -f -- "$trace_work/original" "$trace"
+  rmdir -- "$trace_work"
+  receipt MINT_QA_GTK_TRACE_OVERLAY_RESTORED=true
+}
+trap 'restore_stock_desktop || receipt MINT_QA_GTK_TRACE_OVERLAY_RESTORE_FAILED=true' EXIT
+replace_trace_binary "$trace" "$trace_sha"
+receipt MINT_QA_GTK_TRACE_OVERLAY_INSTALLED=true
 phase=instrument_disposable_witness
 qa_payload=/mnt/melania-native-package
 qa_child="$qa_payload/login-packaged-preview-session.sh"
@@ -199,6 +236,11 @@ diag() {
     receipt MINT_QA_DIAG_RENDERER_TRACE_PRESENT=true
   fi
   local stage
+  for stage in RUN_BEGIN STARTUP ACTIVATE THEMES_READY LAYER_SUPPORTED LAYER_UNSUPPORTED WINDOW_BUILT LAYER_INITIALIZED WALLPAPER_CREATED DIRECTORY_READY MONITOR_BEGIN MONITOR_FINISHED PRESENT_BEGIN PRESENT_FINISHED; do
+    if runuser -u "$user" -- grep -Fxq -- "MELANIA_QA_GTK_$stage" "$base/render.log" 2>/dev/null; then
+      receipt "MINT_QA_DIAG_GTK_STAGE=$stage"
+    fi
+  done
   for stage in LAYER_REQUEST LAYER_REJECT_NAMESPACE LAYER_REJECT_COHORT_OR_BAND LAYER_REJECT_OUTPUT LAYER_ADMITTED CONFIGURE_SENT CONFIGURE_ACK NEW_BUFFER; do
     if runuser -u "$user" -- grep -Fxq -- "MELANIA_QA_DESKTOP_$stage" "$base/render.log" 2>/dev/null; then
       receipt "MINT_QA_DIAG_DESKTOP_STAGE=$stage"
@@ -291,6 +333,8 @@ observe() {
 }
 phase=native_login_and_retirement
 observe native MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true retire-native MINT_LIGHTDM_NATIVE_SESSION_RETIRED=true
+phase=restore_unmodified_desktop_before_fallback
+restore_stock_desktop
 phase=labwc_login_and_retirement
 observe labwc MELANIA_QEMU_LIGHTDM_FRESH_LABWC_CLIENT_AND_LOGOUT=true finish MINT_LIGHTDM_TWO_MANUAL_SESSIONS_RETIRED=true
 phase=cleanup
