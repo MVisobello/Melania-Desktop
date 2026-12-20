@@ -125,10 +125,33 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
     time.sleep(0.5)
     click(409, 224)
     time.sleep(0.4)
-    type_fixture("debianqa")
-    # Verify that QMP text landed in the intended field before entering
-    # the fixture secret. This temporary frame never contains a password.
+    # A public, deterministic key sequence validates the hex key path
+    # using the visible username field, before any credential is read.
+    # This never submits the probe as a login attempt.
+    probe = "a2b3c4d5e6f7"
     user_frame = out / ".qa-username-before-password.ppm"
+    def normalized_username():
+        execute("screendump", filename=str(user_frame))
+        return re.sub(r"[^a-z0-9]", "",
+                      ocr(user_frame, (0.466, 0.437, 0.610, 0.464), "7").strip())
+    try:
+        type_fixture(probe, hold_ms=180, pause=0.35)
+        for _ in range(3):
+            time.sleep(0.35)
+            if normalized_username() == probe:
+                print("MELANIA_TRIXIE_GUI_PUBLIC_HEX_PROBE_VERIFIED=true")
+                break
+        else:
+            raise SystemExit("TRIXIE_QA_GUI_PUBLIC_HEX_PROBE_NOT_VERIFIED")
+        for _ in probe:
+            send_key("backspace")
+        time.sleep(0.35)
+        if normalized_username():
+            raise SystemExit("TRIXIE_QA_GUI_PUBLIC_HEX_PROBE_NOT_CLEARED")
+    finally:
+        user_frame.unlink(missing_ok=True)
+    type_fixture("debianqa")
+    # Verify the actual username with a temporary pre-secret frame.
     try:
         for _ in range(3):
             time.sleep(0.35)
@@ -146,7 +169,9 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
     # challenge; on success remove it before reading the fixture secret.
     (out / "debian-username-field-before-secret.ppm").unlink(missing_ok=True)
     click(409, 249)
-    time.sleep(0.4)
+    # Allow the GTK greeter to process any authentication prompt transition
+    # before dispatching the first key. No post-secret framebuffer captures.
+    time.sleep(2.0)
     secret = fixture_password.read_text().strip()
     if not re.fullmatch(r"[a-f0-9]{32}", secret):
         raise SystemExit("TRIXIE_QA_GUI_LOGIN_INVALID_FIXTURE")
