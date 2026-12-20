@@ -175,29 +175,52 @@ seen() {
 }
 # Query only the desktop's documented bus name in the disposable account.
 # Status is reduced to fixed classifications; no UID, PID or bus data is exported.
+# Capture state while registration is live, not after the native witness
+# has shut down the process on timeout. Probe only observed PIDs and one
+# known bus name, never trace messages or modify bus ownership.
+observed_bus_class=''
 desktop_activation_diag() {
-  local render="$1" pid uid owner
-  pid="$(runuser -u "$user" -- sed -nE 's/^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_CHILD_PID=([1-9][0-9]{0,8})$/\1/p' "$render" 2>/dev/null | tail -n 1 || true)"
-  [[ "$pid" =~ ^[1-9][0-9]{0,8}$ && -d "/proc/$pid" ]] || return 0
+  local render="$1" pid uid owner exe match status
+  local target=/usr/lib/melania-desktop-preview/target/debug/melania-desktop-surface
   uid="$(id -u "$user")"
   [[ "$uid" =~ ^[1-9][0-9]{0,8}$ && -S "/run/user/$uid/bus" ]] || return 0
-  local exe
-  exe="$(readlink -- "/proc/$pid/exe" 2>/dev/null || true)"
-  [[ "${exe##*/}" = melania-desktop-surface ]] || return 0
-  receipt MINT_QA_DIAG_DESKTOP_EXECUTABLE_CONFIRMED=true
+  pid="$(runuser -u "$user" -- sed -nE 's/^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_CHILD_PID=([1-9][0-9]{0,8})$/\1/p' "$render" 2>/dev/null | tail -n 1 || true)"
+  if [[ ! "$pid" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    # In some failed runs the renderer's receipt became visible only at exit.
+    # Require exactly one process with this executable and disposable UID.
+    match=''
+    for exe in /proc/[0-9]*/exe; do
+      [[ "$(readlink -- "$exe" 2>/dev/null || true)" == "$target" ]] || continue
+      status="${exe%/exe}/status"
+      grep -Eq "^Uid:[[:space:]]+$uid[[:space:]]+$uid[[:space:]]+" "$status" 2>/dev/null || continue
+      [[ -z "$match" ]] || return 0
+      match="${exe%/exe}"
+    done
+    pid="${match##*/}"
+  fi
+  [[ "$pid" =~ ^[1-9][0-9]{0,8}$ &&
+     "$(readlink -- "/proc/$pid/exe" 2>/dev/null || true)" == "$target" ]] || return 0
+  grep -Eq "^Uid:[[:space:]]+$uid[[:space:]]+$uid[[:space:]]+" "/proc/$pid/status" 2>/dev/null || return 0
   local -a call=(runuser -u "$user" -- busctl --address="unix:path=/run/user/$uid/bus"
     --timeout=2s call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus)
   owner="$("${call[@]}" GetConnectionUnixProcessID s org.melaniadesktop.Desktop 2>/dev/null || true)"
+  local bus_class
   if [[ "$owner" = "u $pid" ]]; then
-    receipt MINT_QA_DIAG_GAPPLICATION_OWNER=desktop_child
+    bus_class=desktop_child
   elif [[ "$owner" =~ ^u[[:space:]][1-9][0-9]{0,8}$ ]]; then
-    receipt MINT_QA_DIAG_GAPPLICATION_OWNER=other_process
+    bus_class=other_process
   elif [[ "$("${call[@]}" NameHasOwner s org.melaniadesktop.Desktop 2>/dev/null || true)" = "b false" ]]; then
-    receipt MINT_QA_DIAG_GAPPLICATION_OWNER=no_owner
+    bus_class=no_owner
   else
-    receipt MINT_QA_DIAG_GAPPLICATION_OWNER=unavailable
+    bus_class=unavailable
+  fi
+  if [[ "$bus_class" != "$observed_bus_class" ]]; then
+    observed_bus_class="$bus_class"
+    receipt MINT_QA_DIAG_DESKTOP_EXECUTABLE_CONFIRMED=true
+    receipt "MINT_QA_DIAG_GAPPLICATION_OWNER=$bus_class"
   fi
 }
+
 diag() {
   # Only emit fixed phase labels and known enum values. Never copy the
   # greeter log, credentials, command lines or user content to the host.
@@ -240,7 +263,6 @@ diag() {
   for bit in MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME MELANIA_NATIVE_DESKTOP_BOOTSTRAP_CHILD_PID MELANIA_NATIVE_DESKTOP_BOOTSTRAP_KERNEL_PEER MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME MELANIA_PACKAGED_X11_READY MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET MELANIA_NATIVE_LIBSEAT_DRM_RELEASED; do
     if runuser -u "$user" -- grep -q "^$bit=" "$base/render.log" 2>/dev/null; then receipt "MINT_QA_DIAG_RUNTIME_STEP=$bit"; fi
   done
-  if [[ "$mode" = native ]]; then desktop_activation_diag "$base/render.log"; fi
   if [[ "$mode" = native ]] &&
       LC_ALL=C grep -aFq -- MELANIA_QA_DESKTOP_LAYER_REQUEST /usr/lib/melania-native-diagnostic/melania-native; then
     receipt MINT_QA_DIAG_RENDERER_TRACE_PRESENT=true
@@ -322,6 +344,9 @@ observe() {
     if seen "$mode" "$marker" && bash "$witness" "$action"; then
       receipt "$complete"
       return 0
+    fi
+    if [[ "$mode" = native ]]; then
+      desktop_activation_diag /run/melania-native-login/user/render.log
     fi
     if (( i % 7 == 0 )); then
       diag "$mode"
