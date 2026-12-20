@@ -115,20 +115,41 @@ def login(mode):
                 if locate(final, mode) or locate(final, "labwc" if mode == "native" else "native"):
                     raise RuntimeError("session menu did not close on selection")
                 _, field = anchors(final)
-                click(*field)
-                def secret_area(path):
+                def entry_pixels(path, x, y):
                     pixels = path.read_bytes().split(b"\n", 3)[3]
-                    return b"".join(pixels[(r*1280+100)*3:(r*1280+423)*3] for r in range(391,428))
-                pre_input = secret_area(final)
+                    return b"".join(pixels[(r*1280+x-31)*3:(r*1280+x+125)*3]
+                                    for r in range(y-11, y+12))
+
+                x, y = field
+                # Click the visible entry and capture its settled baseline.
+                # Exclude the blinking caret at the left of the placeholder.
+                click(x + 70, y)
+                time.sleep(.65)
+                initial = qmp_path.parent / f"{mode}-local-only-baseline.ppm"
+                try:
+                    dump("local-only-baseline", private=True)
+                    pre_input = entry_pixels(initial, x, y)
+                finally:
+                    initial.unlink(missing_ok=True)
                 for key in credential:
                     press(key)
-                filled = dump("local-only-input", private=True)
-                try:
-                    changed = sum(a != b for a, b in zip(pre_input, secret_area(filled)))
-                finally:
-                    filled.unlink(missing_ok=True)
-                if changed < 80:
-                    raise RuntimeError(f"{mode}: no visible response in the password field")
+                # A QEMU screendump can precede the greeter redraw. Wait for
+                # the password field, never the rest of the screen, to react.
+                feedback = False
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    time.sleep(.25)
+                    filled = qmp_path.parent / f"{mode}-local-only-input.ppm"
+                    try:
+                        dump("local-only-input", private=True)
+                        changed = sum(a != b for a, b in zip(pre_input, entry_pixels(filled, x, y)))
+                    finally:
+                        filled.unlink(missing_ok=True)
+                    if changed >= 80:
+                        feedback = True
+                        break
+                if not feedback:
+                    raise RuntimeError(f"{mode}: no visible response in the password field after redraw wait")
                 press("ret")
                 print(f"MINT_STOCK_HOST_SUBMITTED={mode}", flush=True)
                 time.sleep(8)
