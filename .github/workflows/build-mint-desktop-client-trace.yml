@@ -1,0 +1,59 @@
+name: Build the Mint GTK desktop startup trace
+on:
+  push:
+    branches: [probe/packaging/mint-desktop-client-trace]
+permissions:
+  contents: read
+jobs:
+  trace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Mint-compatible build tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get -o Acquire::http::No-Cache=true update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential binutils pkg-config git meson ninja-build libgtk-4-dev libwayland-dev wayland-protocols libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev libx11-dev libudev-dev libdbus-1-dev
+          pkg-config --atleast-version=4.8 gtk4
+          test "$(dpkg --print-architecture)" = amd64
+      - name: Build exact desktop with fixed phase receipts
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          base=a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
+          test "$(git rev-parse HEAD^)" = "$base"
+          expected="$(printf '%s\n' .github/workflows/build-mint-desktop-client-trace.yml scripts/mint-desktop-client-trace.patch)"
+          test "$(git diff --name-only "$base" HEAD)" = "$expected"
+          git apply --check scripts/mint-desktop-client-trace.patch
+          git apply scripts/mint-desktop-client-trace.patch
+          test "$(git diff --name-only)" = melania-desktop-surface/src/main.rs
+          private="$RUNNER_TEMP/mint-desktop-layer-shell"
+          bash scripts/build-mint-layer-shell.sh "$private"
+          export PKG_CONFIG_PATH="$private/lib/pkgconfig" LD_LIBRARY_PATH="$private/lib"
+          cargo generate-lockfile
+          cargo build --locked -p melania-desktop-surface --bin melania-desktop-surface
+          exe=target/debug/melania-desktop-surface
+          readelf --version-info --wide "$exe" > "$RUNNER_TEMP/melania-desktop-abi"
+          awk 'match($0,/GLIBC_[0-9]+\.[0-9]+/) { split(substr($0,RSTART+6,RLENGTH-6),a,"."); if (a[1]>2 || (a[1]==2 && a[2]>39)) bad=1; found=1 } END{exit !(found && !bad)}' "$RUNNER_TEMP/melania-desktop-abi"
+          for stage in RUN_BEGIN STARTUP ACTIVATE THEMES_READY LAYER_SUPPORTED LAYER_UNSUPPORTED WINDOW_BUILT LAYER_INITIALIZED WALLPAPER_CREATED DIRECTORY_READY MONITOR_BEGIN MONITOR_FINISHED PRESENT_BEGIN PRESENT_FINISHED; do
+            LC_ALL=C grep -aFq -- "MELANIA_QA_GTK_$stage" "$exe"
+          done
+          ldd "$exe" > "$RUNNER_TEMP/melania-desktop-links"
+          if grep -Fq 'not found' "$RUNNER_TEMP/melania-desktop-links"; then exit 1; fi
+          dest=reports/mint-desktop-client-trace
+          install -D -m 0755 "$exe" "$dest/melania-desktop-surface"
+          strip --strip-debug "$dest/melania-desktop-surface"
+          printf '%s\n' "$GITHUB_SHA" > "$dest/TRACE-SOURCE-COMMIT"
+          printf '%s\n' "$base" > "$dest/DESKTOP-BASE-COMMIT"
+          (cd "$dest"; sha256sum -- melania-desktop-surface TRACE-SOURCE-COMMIT DESKTOP-BASE-COMMIT > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mint-desktop-client-trace
+          path: reports/mint-desktop-client-trace/
+          if-no-files-found: error

@@ -1,0 +1,74 @@
+--- a/melania-desktop-surface/src/main.rs
++++ b/melania-desktop-surface/src/main.rs
+@@ -232,12 +232,16 @@
+     stack.add_named(&page,Some(name));
+ }
+ fn build(app: &Application) {
++    eprintln!("MELANIA_QA_GTK_ACTIVATE");
+     melania_config::gtk_font::apply_default("Desktop");
+     setup_melania_icon_theme();
++    eprintln!("MELANIA_QA_GTK_THEMES_READY");
+     if !gtk4_layer_shell::is_supported() {
++        eprintln!("MELANIA_QA_GTK_LAYER_UNSUPPORTED");
+         eprintln!("Melania Desktop requires zwlr_layer_shell_v1; use a Wayland compositor supporting it.");
+         return;
+     }
++    eprintln!("MELANIA_QA_GTK_LAYER_SUPPORTED");
+     let css = gtk::CssProvider::new();
+     css.load_from_data(include_str!("../assets/desktop.css"));
+     if let Some(display) = gdk::Display::default() {
+@@ -246,7 +250,9 @@
+     let window = ApplicationWindow::builder()
+         .application(app).title("Melania Desktop")
+         .decorated(false).default_width(1280).default_height(720).build();
++    eprintln!("MELANIA_QA_GTK_WINDOW_BUILT");
+     window.init_layer_shell();
++    eprintln!("MELANIA_QA_GTK_LAYER_INITIALIZED");
+     window.set_namespace(Some("melania-desktop"));
+     window.set_layer(Layer::Background);
+     for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+@@ -258,6 +264,7 @@
+     let initial_prefs=melania_config::load().unwrap_or_default();
+     let image_path=wallpaper_path(&initial_prefs);
+     let wallpaper=Picture::for_filename(&image_path);
++    eprintln!("MELANIA_QA_GTK_WALLPAPER_CREATED");
+     wallpaper.set_content_fit(wallpaper_fit(&initial_prefs.desktop_wallpaper_fit));
+     wallpaper.set_can_shrink(true);
+     // GtkPicture is presentation-only; the full desktop overlay must receive input.
+@@ -312,6 +319,7 @@
+         gtk::glib::ControlFlow::Continue
+     });
+     let directory = desktop_directory();
++    eprintln!("MELANIA_QA_GTK_DIRECTORY_READY");
+     let selected: DesktopSelection = Rc::new(RefCell::new(Selection::default()));
+     let icon_registry: IconRegistry = Rc::new(RefCell::new(Vec::new()));
+     // Paint the wallpaper before scanning the Desktop folder. This avoids
+@@ -615,6 +623,7 @@
+     overlay.add_controller(desktop_click);
+ 
+     // Live desktop: changes made by other applications appear without restart.
++    eprintln!("MELANIA_QA_GTK_MONITOR_BEGIN");
+     let file = gio::File::for_path(&directory);
+     if let Ok(monitor) = file.monitor_directory(gio::FileMonitorFlags::NONE, None::<&gio::Cancellable>) {
+         let updated = grid.clone();
+@@ -640,8 +649,11 @@
+         // Retain the monitor for the life of the desktop window.
+         window.connect_hide(move |_| { monitor.cancel(); });
+     }
++    eprintln!("MELANIA_QA_GTK_MONITOR_FINISHED");
+     window.set_child(Some(&overlay));
++    eprintln!("MELANIA_QA_GTK_PRESENT_BEGIN");
+     window.present();
++    eprintln!("MELANIA_QA_GTK_PRESENT_FINISHED");
+ }
+ 
+ 
+@@ -665,6 +677,8 @@
+ 
+ fn main() -> gtk::glib::ExitCode {
+     let app = Application::builder().application_id(APP_ID).build();
++    app.connect_startup(|_| eprintln!("MELANIA_QA_GTK_STARTUP"));
+     app.connect_activate(build);
++    eprintln!("MELANIA_QA_GTK_RUN_BEGIN");
+     app.run()
+ }
