@@ -244,6 +244,34 @@ seen() {
 # Capture state while registration is live, not after the native witness
 # has shut down the process on timeout. Probe only observed PIDs and one
 # known bus name, never trace messages or modify bus ownership.
+# Read-only comparison while the disposable desktop is still registering.
+# Values stay in the guest; only fixed outcomes reach the host.
+observed_display_context=''
+classify_display_context() {
+  local manager="$1" display="$2"
+  if [[ -z "$manager" ]]; then printf '%s' manager_missing
+  elif [[ "$manager" = "$display" ]]; then printf '%s' manager_matches
+  else printf '%s' manager_differs
+  fi
+}
+desktop_display_context() {
+  local pid="$1" uid="$2" runtime="/run/user/$2" display meta result owner
+  display="$(LC_ALL=C grep -azm1 '^WAYLAND_DISPLAY=' "/proc/$pid/environ" 2>/dev/null | tr -d '\000' || true)"
+  display="${display#WAYLAND_DISPLAY=}"
+  [[ "$display" =~ ^wayland-[0-9]{1,6}$ && -S "$runtime/$display" ]] || return 0
+  owner="$(stat -c '%u' -- "$runtime/$display" 2>/dev/null || true)"
+  [[ "$owner" = "$uid" ]] || return 0
+  if meta="$(timeout 2s runuser -u "$user" -- env LC_ALL=C XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" systemctl --user show-environment 2>/dev/null |
+      LC_ALL=C awk 'index($0,"WAYLAND_DISPLAY=")==1 {print substr($0,17)}')"; then
+    result="$(classify_display_context "$meta" "$display")"
+  else
+    result=manager_unavailable
+  fi
+  if [[ "$result" != "$observed_display_context" ]]; then
+    observed_display_context="$result"
+    receipt "MINT_QA_DIAG_GTK_DISPLAY_CONTEXT=$result"
+  fi
+}
 observed_bus_class=''
 desktop_activation_diag() {
   local render="$1" pid uid owner exe match status
@@ -267,6 +295,7 @@ desktop_activation_diag() {
   [[ "$pid" =~ ^[1-9][0-9]{0,8}$ &&
      "$(readlink -- "/proc/$pid/exe" 2>/dev/null || true)" == "$target" ]] || return 0
   grep -Eq "^Uid:[[:space:]]+$uid[[:space:]]+$uid[[:space:]]+" "/proc/$pid/status" 2>/dev/null || return 0
+  desktop_display_context "$pid" "$uid"
   local -a call=(runuser -u "$user" -- busctl --address="unix:path=/run/user/$uid/bus"
     --timeout=2s call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus)
   owner="$("${call[@]}" GetConnectionUnixProcessID s org.melaniadesktop.Desktop 2>/dev/null || true)"
