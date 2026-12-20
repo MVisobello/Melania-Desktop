@@ -38,6 +38,16 @@ receipt MINT_QA_SIGNED_PACKAGE_STAGE_STARTED
 timeout --kill-after=20s 900 bash "$m/witnesses/stage-mint-validation-inputs.sh" --install "$m"
 grep -Fxq 'MELANIA_MINT_PINNED_PACKAGES_INSTALLED_WITH_DEFAULT_UNCHANGED=true' "$log"
 receipt MELANIA_MINT_PINNED_PACKAGES_INSTALLED_WITH_DEFAULT_UNCHANGED=true
+# Record only version strings for these two known guest packages.
+for runtime_pkg in libgtk-4-1 libglib2.0-0t64; do
+  runtime_ver="$(dpkg-query -W -f='${Version}' -- "$runtime_pkg" 2>/dev/null || true)"
+  if [[ "$runtime_ver" =~ ^[0-9][A-Za-z0-9.:+~_-]{0,80}$ ]]; then
+    case "$runtime_pkg" in
+      libgtk-4-1) receipt "MINT_QA_GTK_RUNTIME_VERSION=$runtime_ver" ;;
+      libglib2.0-0t64) receipt "MINT_QA_GLIB_RUNTIME_VERSION=$runtime_ver" ;;
+    esac
+  fi
+done
 phase=register_test_entries
 # The official guest and mounted witness files remain unchanged. Bind the
 # verifier copy to the distinct package revisions in the pinned QA medium.
@@ -92,7 +102,7 @@ phase=prepare_gtk_trace_overlay
 trace=/usr/local/libexec/melania-mint-gtk-trace-input
 stock=/usr/lib/melania-desktop-preview/target/debug/melania-desktop-surface
 stock_sha=2ce358334b260455c98c4ade13b33fa22a86acbcf163ce6e15f0f90bc0f181b9
-trace_sha=f8d6c284043a0640a233ac8491174ac9f47f4bd25fb689a954300ba7727adb29
+trace_sha=8484461958f05d5599cf23fb1cc62834cca3a64d81b6fec09fb32442c6bb4b21
 [[ -f "$trace" && ! -L "$trace" && "$(stat -c '%u:%a' "$trace")" = 0:600 ]]
 [[ -f "$stock" && ! -L "$stock" && "$(stat -c '%u:%a' "$stock")" = 0:755 ]]
 [[ "$(dpkg-query -S -- "$stock")" = "melania-desktop-preview: $stock" ]]
@@ -268,7 +278,20 @@ diag() {
     receipt MINT_QA_DIAG_RENDERER_TRACE_PRESENT=true
   fi
   local stage
-  for stage in INIT_BEGIN INIT_FAILED INIT_FINISHED REGISTER_BEGIN REGISTER_FAILED REGISTER_FINISHED RUN_BEGIN STARTUP ACTIVATE THEMES_READY LAYER_SUPPORTED LAYER_UNSUPPORTED WINDOW_BUILT LAYER_INITIALIZED WALLPAPER_CREATED DIRECTORY_READY MONITOR_BEGIN MONITOR_FINISHED PRESENT_BEGIN PRESENT_FINISHED; do
+  if [[ "$mode" = native ]]; then
+    # Export bounded fixed tokens only; preserve order and repeated round trips.
+    local protocol_receipts
+    protocol_receipts="$(runuser -u "$user" -- grep -E '^MELANIA_QA_DBUS_(BEGIN|REPLY|ERROR)_(BROKER_REQUEST_NAME|BROKER_GET_ID|BROKER_GET_OWNER|BROKER_START_SERVICE|GNOME_SESSION|XFCE_SESSION|PORTAL_DESKTOP|PORTAL_GTK_BACKEND)$' "$base/render.log" 2>/dev/null | tail -n 48 || true)"
+    if [[ -n "$protocol_receipts" && "$protocol_receipts" != "${last_protocol_receipts:-}" ]]; then
+      last_protocol_receipts="$protocol_receipts"
+      receipt MINT_QA_DIAG_GTK_BUS_SNAPSHOT_BEGIN
+      while IFS= read -r stage; do
+        if [[ -n "$stage" ]]; then receipt "MINT_QA_DIAG_GTK_BUS=${stage#MELANIA_QA_DBUS_}"; fi
+      done <<< "$protocol_receipts"
+      receipt MINT_QA_DIAG_GTK_BUS_SNAPSHOT_END
+    fi
+  fi
+  for stage in BUS_OPEN_BEGIN BUS_OPEN_FAILED BUS_OPEN_FINISHED INIT_BEGIN INIT_FAILED INIT_FINISHED REGISTER_BEGIN REGISTER_FAILED REGISTER_FINISHED RUN_BEGIN STARTUP ACTIVATE THEMES_READY LAYER_SUPPORTED LAYER_UNSUPPORTED WINDOW_BUILT LAYER_INITIALIZED WALLPAPER_CREATED DIRECTORY_READY MONITOR_BEGIN MONITOR_FINISHED PRESENT_BEGIN PRESENT_FINISHED; do
     if runuser -u "$user" -- grep -Fxq -- "MELANIA_QA_GTK_$stage" "$base/render.log" 2>/dev/null; then
       receipt "MINT_QA_DIAG_GTK_STAGE=$stage"
     fi
