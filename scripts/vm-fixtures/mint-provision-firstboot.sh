@@ -165,10 +165,66 @@ PYQA
 else
   receipt MINT_QA_DIAG_CHILD_WAIT_INSTALLED=false
 fi
+# Only diagnostics for this disposable guest: preserve the phase baseline.
+# The gate still requires the regular session witness and active VT.
+lightdm_log=/var/log/lightdm/lightdm.log
+lightdm_epoch=''
+lightdm_offset=0
+declare -A lightdm_emitted=()
+lightdm_baseline() {
+  local snap
+  lightdm_epoch=''
+  lightdm_offset=0
+  lightdm_emitted=()
+  snap="$(stat -Lc '%d:%i %s' -- "$lightdm_log" 2>/dev/null)" || return 0
+  [[ "$snap" =~ ^([0-9]+:[0-9]+)\ ([0-9]+)$ ]] || return 0
+  lightdm_epoch="${BASH_REMATCH[1]}"
+  lightdm_offset="${BASH_REMATCH[2]}"
+}
+lightdm_phase_diag() {
+  local mode="$1" fd snap kind
+  if [[ -z "$lightdm_epoch" ]]; then
+    kind=baseline_unavailable
+  elif ! { exec {fd}<"$lightdm_log"; } 2>/dev/null; then
+    kind=log_unavailable
+  else
+    snap="$(stat -Lc '%d:%i %s' -- "/proc/$/fd/$fd" 2>/dev/null)" || snap=''
+    if [[ ! "$snap" =~ ^([0-9]+:[0-9]+)\ ([0-9]+)$ ]] ||
+       [[ "${BASH_REMATCH[1]}" != "$lightdm_epoch" ]] ||
+       (( BASH_REMATCH[2] < lightdm_offset )); then
+      kind=epoch_lost
+    else
+      while IFS= read -r kind; do
+        case "$kind" in
+          auth_success|auth_nonzero|launch_requested|launch_failed|session_exit)
+            if [[ -z "${lightdm_emitted[$kind]:-}" ]]; then
+              lightdm_emitted[$kind]=yes
+              receipt "MINT_QA_DIAG_LIGHTDM_PHASE=$mode:$kind"
+            fi
+            ;;
+        esac
+      done < <(tail -c "+$((lightdm_offset + 1))" <&"$fd" |
+        LC_ALL=C awk '
+          /Authentication complete with return value 0: Success/ {print "auth_success"}
+          /Authentication complete with return value [1-9]/ {print "auth_nonzero"}
+          /Starting session using/ {print "launch_requested"}
+          /Failed to start session/ {print "launch_failed"}
+          /Session exited with return value/ {print "session_exit"}
+        ' )
+      kind=''
+    fi
+    exec {fd}<&-
+  fi
+  if [[ -n "$kind" && -z "${lightdm_emitted[$kind]:-}" ]]; then
+    lightdm_emitted[$kind]=yes
+    receipt "MINT_QA_DIAG_LIGHTDM_PHASE=$mode:$kind"
+  fi
+}
 phase=refresh_unused_greeter
 systemctl restart lightdm.service
 for i in $(seq 1 75); do
   if pgrep -x slick-greeter >/dev/null && systemctl is-active --quiet lightdm.service; then
+    lightdm_baseline
     receipt MINT_QA_FIRSTBOOT_COMPLETE
     break
   fi
@@ -294,19 +350,7 @@ diag() {
     state="$service:$kind:$active"
   done < <(loginctl list-sessions --no-legend --no-pager)
   receipt "MINT_QA_DIAG_SESSION=$mode:$state"
-  if [[ -r /var/log/lightdm/lightdm.log ]]; then
-    for pattern in 'Authentication complete with return value 0: Success' 'Authentication complete with return value [1-9]' 'Starting session using' 'Failed to start session' 'Session exited with return value'; do
-      if grep -Eq "$pattern" /var/log/lightdm/lightdm.log; then
-        case "$pattern" in
-          'Authentication complete with return value 0: Success') receipt MINT_QA_DIAG_PAM_OK=true ;;
-          'Authentication complete with return value [1-9]') receipt MINT_QA_DIAG_PAM_NONZERO=true ;;
-          'Starting session using') receipt MINT_QA_DIAG_LIGHTDM_START_REQUEST=true ;;
-          'Failed to start session') receipt MINT_QA_DIAG_LIGHTDM_START_FAILED=true ;;
-          'Session exited with return value') receipt MINT_QA_DIAG_LIGHTDM_SESSION_EXITED=true ;;
-        esac
-      fi
-    done
-  fi
+  lightdm_phase_diag "$mode"
   local base=/run/melania-native-login/user
   failure="$(runuser -u "$user" -- grep -m1 -E '^MELANIA_QEMU_DM_SESSION_FAIL=[a-zA-Z0-9_]+$' "$base/$mode.log" 2>/dev/null || true)"
   if [[ "$failure" =~ ^MELANIA_QEMU_DM_SESSION_FAIL=[a-zA-Z0-9_]+$ ]]; then
@@ -440,6 +484,7 @@ observe native MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true retire-native MINT
 phase=restore_unmodified_desktop_before_fallback
 restore_stock_desktop
 phase=labwc_login_and_retirement
+lightdm_baseline
 observe labwc MELANIA_QEMU_LIGHTDM_FRESH_LABWC_CLIENT_AND_LOGOUT=true finish MINT_LIGHTDM_TWO_MANUAL_SESSIONS_RETIRED=true
 phase=cleanup
 bash "$witness" cleanup
