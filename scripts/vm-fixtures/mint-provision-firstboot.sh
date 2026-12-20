@@ -247,6 +247,13 @@ seen() {
 # Read-only comparison while the disposable desktop is still registering.
 # Values stay in the guest; only fixed outcomes reach the host.
 observed_display_context=''
+report_display_context() {
+  local result="$1"
+  if [[ "$result" != "$observed_display_context" ]]; then
+    observed_display_context="$result"
+    receipt "MINT_QA_DIAG_GTK_DISPLAY_CONTEXT=$result"
+  fi
+}
 classify_display_context() {
   local manager="$1" display="$2"
   if [[ -z "$manager" ]]; then printf '%s' manager_missing
@@ -256,45 +263,52 @@ classify_display_context() {
 }
 desktop_display_context() {
   local pid="$1" uid="$2" runtime="/run/user/$2" display meta result owner
-  display="$(LC_ALL=C grep -azm1 '^WAYLAND_DISPLAY=' "/proc/$pid/environ" 2>/dev/null | tr -d '\000' || true)"
+  if ! display="$(runuser -u "$user" -- env LC_ALL=C grep -azm1 '^WAYLAND_DISPLAY=' "/proc/$pid/environ" 2>/dev/null | tr -d '\000')"; then
+    report_display_context child_display_unavailable
+    return 0
+  fi
   display="${display#WAYLAND_DISPLAY=}"
-  [[ "$display" =~ ^wayland-[0-9]{1,6}$ && -S "$runtime/$display" ]] || return 0
+  if [[ ! "$display" =~ ^wayland-[0-9]{1,6}$ ]]; then report_display_context child_display_unrecognized; return 0; fi
+  if [[ ! -S "$runtime/$display" ]]; then report_display_context child_socket_missing; return 0; fi
   owner="$(stat -c '%u' -- "$runtime/$display" 2>/dev/null || true)"
-  [[ "$owner" = "$uid" ]] || return 0
+  if [[ "$owner" != "$uid" ]]; then report_display_context child_socket_owner_unverified; return 0; fi
   if meta="$(timeout 2s runuser -u "$user" -- env LC_ALL=C XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" systemctl --user show-environment 2>/dev/null |
       LC_ALL=C awk 'index($0,"WAYLAND_DISPLAY=")==1 {print substr($0,17)}')"; then
     result="$(classify_display_context "$meta" "$display")"
   else
     result=manager_unavailable
   fi
-  if [[ "$result" != "$observed_display_context" ]]; then
-    observed_display_context="$result"
-    receipt "MINT_QA_DIAG_GTK_DISPLAY_CONTEXT=$result"
-  fi
+  report_display_context "$result"
 }
 observed_bus_class=''
 desktop_activation_diag() {
-  local render="$1" pid uid owner exe match status
+  local render="$1" pid uid owner match
   local target=/usr/lib/melania-desktop-preview/target/debug/melania-desktop-surface
   uid="$(id -u "$user")"
   [[ "$uid" =~ ^[1-9][0-9]{0,8}$ && -S "/run/user/$uid/bus" ]] || return 0
   pid="$(runuser -u "$user" -- sed -nE 's/^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_CHILD_PID=([1-9][0-9]{0,8})$/\1/p' "$render" 2>/dev/null | tail -n 1 || true)"
-  if [[ ! "$pid" =~ ^[1-9][0-9]{0,8}$ ]]; then
-    # In some failed runs the renderer's receipt became visible only at exit.
-    # Require exactly one process with this executable and disposable UID.
-    match=''
-    for exe in /proc/[0-9]*/exe; do
-      [[ "$(readlink -- "$exe" 2>/dev/null || true)" == "$target" ]] || continue
-      status="${exe%/exe}/status"
-      grep -Eq "^Uid:[[:space:]]+$uid[[:space:]]+$uid[[:space:]]+" "$status" 2>/dev/null || continue
-      [[ -z "$match" ]] || return 0
-      match="${exe%/exe}"
-    done
-    pid="${match##*/}"
+  # Identify /proc entries as the same user as the diagnostic child.
+  # Keep the independent exact executable and credential guard below.
+  if [[ ! "$pid" =~ ^[1-9][0-9]{0,8}$ ||
+        "$(runuser -u "$user" -- readlink -- "/proc/$pid/exe" 2>/dev/null || true)" != "$target" ]]; then
+    match="$(runuser -u "$user" -- bash -c '
+      for exe in /proc/[0-9]*/exe; do
+        if [[ "$(readlink -- "$exe" 2>/dev/null)" = "$1" ]]; then
+          path=${exe%/exe}; printf "%s\n" "${path##*/}"
+        fi
+      done
+      exit 0
+    ' bash "$target" 2>/dev/null || true)"
+    pid="$match"
   fi
-  [[ "$pid" =~ ^[1-9][0-9]{0,8}$ &&
-     "$(readlink -- "/proc/$pid/exe" 2>/dev/null || true)" == "$target" ]] || return 0
-  grep -Eq "^Uid:[[:space:]]+$uid[[:space:]]+$uid[[:space:]]+" "/proc/$pid/status" 2>/dev/null || return 0
+  if [[ ! "$pid" =~ ^[1-9][0-9]{0,8}$ ||
+        "$(runuser -u "$user" -- readlink -- "/proc/$pid/exe" 2>/dev/null || true)" != "$target" ]] ||
+      ! grep -Eq "^Uid:[[:space:]]+$uid[[:space:]]+$uid[[:space:]]+" "/proc/$pid/status" 2>/dev/null; then
+    if runuser -u "$user" -- grep -Fxq MELANIA_QA_GTK_REGISTER_BEGIN "$render" 2>/dev/null; then
+      report_display_context child_identity_unverified
+    fi
+    return 0
+  fi
   desktop_display_context "$pid" "$uid"
   local -a call=(runuser -u "$user" -- busctl --address="unix:path=/run/user/$uid/bus"
     --timeout=2s call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus)
