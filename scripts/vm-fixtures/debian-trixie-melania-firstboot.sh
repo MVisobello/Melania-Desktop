@@ -183,7 +183,8 @@ for i in $(seq 1 90); do
   if [[ "${authenticated:-0}" = 1 && "${desktop:-0}" = 1 ]] &&
      seen render.log '^MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$'; then
     receipt MELANIA_TRIXIE_NATIVE_GRAPHICS_AND_XWAYLAND=true
-    exit 0
+    native_graphics=1
+    break
   fi
   if seen native.log '^MELANIA_QEMU_DM_SESSION_FAIL=[a-zA-Z0-9_]+$'; then
     for reason in installed_packaged_compositor_exited packaged_panel_first_scanout_timeout \
@@ -202,6 +203,55 @@ for i in $(seq 1 90); do
   fi
   sleep 2
 done
+read_witness_session() {
+  local mode="$1" line expected guest_uid
+  guest_uid="$(id -u debianqa)"
+  expected="^MELANIA_QEMU_LIGHTDM_MANUAL_SESSION=$mode uid=$guest_uid id=([A-Za-z0-9]+) vt=[1-9][0-9]*$"
+  local -a records
+  mapfile -t records < <(runuser -u debianqa -- grep -Ex -- "$expected" "$base/user/$mode.log" 2>/dev/null || true)
+  [[ "${#records[@]}" == 1 && "${records[0]}" =~ $expected ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[1]}"
+}
+if [[ "${native_graphics:-0}" = 1 ]]; then
+  phase=native_clean_retirement
+  prior="$(read_witness_session native)"
+  retired=0
+  for i in $(seq 1 80); do
+    if seen native.log '^MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true$' &&
+       ! loginctl show-session "$prior" -p Id --value >/dev/null 2>&1 &&
+       systemctl is-active --quiet lightdm.service; then
+      (
+        set -o noclobber
+        printf '%s\n' "$prior" > "$base/native-session-retired"
+      )
+      chmod 0444 "$base/native-session-retired"
+      receipt MELANIA_TRIXIE_NATIVE_CLEAN_RETIREMENT=true
+      retired=1
+      break
+    fi
+    sleep 2
+  done
+  [[ "$retired" = 1 ]]
+  phase=fresh_labwc_login_and_retirement
+  for i in $(seq 1 100); do
+    if seen labwc.log '^MELANIA_QEMU_LIGHTDM_FRESH_LABWC_CLIENT_AND_LOGOUT=true$'; then
+      fresh="$(read_witness_session labwc)"
+      [[ "$fresh" != "$prior" ]]
+      if ! loginctl show-session "$fresh" -p Id --value >/dev/null 2>&1 &&
+         systemctl is-active --quiet lightdm.service; then
+        receipt MELANIA_TRIXIE_LABWC_FRESH_CLIENT_AND_RETIREMENT=true
+        receipt MELANIA_TRIXIE_NATIVE_AND_FALLBACK_PASSED=true
+        exit 0
+      fi
+    fi
+    if seen labwc.log '^MELANIA_QEMU_DM_SESSION_FAIL=[a-zA-Z0-9_]+$'; then
+      receipt MELANIA_TRIXIE_LABWC_WITNESS_FAILED=true
+      false
+    fi
+    sleep 2
+  done
+  false
+fi
 if [[ "${authenticated:-0}" = 0 ]]; then
   # Emit fixed classifications only. Do not export the raw journal.
   if journalctl -b --no-pager -t lightdm -o cat | grep -E 'pam_unix\(lightdm:auth\): authentication failure' >/dev/null; then

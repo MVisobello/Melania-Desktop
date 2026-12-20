@@ -7,7 +7,10 @@ import sys
 import time
 from pathlib import Path
 
-qmp, out, fixture_password = map(Path, sys.argv[1:])
+qmp, out, fixture_password = map(Path, sys.argv[1:4])
+mode = sys.argv[4] if len(sys.argv) == 5 else "native"
+if mode not in {"native", "labwc"}:
+    raise SystemExit("TRIXIE_QA_PICKER_UNEXPECTED_SESSION_MODE")
 before = out / "provisioned-debian-greeter.ppm"
 after = out / "debian-session-picker.ppm"
 
@@ -121,10 +124,16 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
     if not (re.search(r"melania\s+labw[ce].*fallback", menu) and
             re.search(r"melania\s+native.*acceptance", menu)):
         raise SystemExit("TRIXIE_QA_GUI_LOGIN_LABELS_NOT_RECOGNIZED")
-    click(704, 53)
+    click(704, 53 if mode == "native" else 38)
     time.sleep(0.5)
     click(409, 224)
     time.sleep(0.4)
+    if mode == "labwc":
+        # GTK greeter can remember the previous username after logout.
+        execute("send-key", keys=[{"type": "qcode", "data": key}
+                                  for key in ("ctrl", "a")], **{"hold-time": 110})
+        time.sleep(0.25)
+        send_key("backspace")
     # A public, deterministic key sequence validates the hex key path
     # using the visible username field, before any credential is read.
     # This never submits the probe as a login attempt.
@@ -181,4 +190,5 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
     # The disposable password is never printed, passed via argv, or captured.
     time.sleep(0.5)
     click(471, 278)
-    print("MELANIA_TRIXIE_GUI_NATIVE_LOGIN_SUBMITTED=true")
+    print("MELANIA_TRIXIE_GUI_NATIVE_LOGIN_SUBMITTED=true" if mode == "native"
+          else "MELANIA_TRIXIE_GUI_LABWC_LOGIN_SUBMITTED=true")

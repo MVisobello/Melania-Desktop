@@ -156,7 +156,8 @@ for i in $(seq 1 400); do
   kill -0 "$vm" 2>/dev/null || exit 78
   sleep 3
 done
-python3 - "$qmp" "$out" <<'PY'
+capture_greeter() {
+python3 - "$qmp" "$1" <<'PY'
 import json
 import socket
 import sys
@@ -183,6 +184,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
     execute("qmp_capabilities")
     execute("screendump", filename=str(out / "provisioned-debian-greeter.ppm"))
 PY
+}
+capture_greeter "$out"
 
 grep -Fqx 'MELANIA_TRIXIE_DISK_GUEST_PACKAGES_INSTALLED=true' "$serial"
 grep -Fqx 'MELANIA_TRIXIE_DISK_GUEST_TEST_ENTRIES_REGISTERED=true' "$serial"
@@ -191,10 +194,20 @@ grep -Fqx 'MELANIA_TRIXIE_DISK_GUEST_ENTRIES_READY=true' "$serial"
 echo MELANIA_TRIXIE_INSTALLED_GUEST_PROVISIONED=true
 python3 "$OLDPWD/scripts/vm-fixtures/debian-trixie-gui-picker.py" "$qmp" "$out" "$temp/credential"
 
-for i in $(seq 1 155); do
-  if grep -Fqx 'MELANIA_TRIXIE_NATIVE_GRAPHICS_AND_XWAYLAND=true' "$serial"; then
-    echo MELANIA_TRIXIE_NATIVE_GRAPHICS_AND_XWAYLAND=true
+labwc_submitted=0
+for i in $(seq 1 300); do
+  if grep -Fqx 'MELANIA_TRIXIE_NATIVE_AND_FALLBACK_PASSED=true' "$serial"; then
+    ((labwc_submitted==1))
+    grep -Fx 'MELANIA_TRIXIE_NATIVE_GRAPHICS_AND_XWAYLAND=true' "$serial"
+    grep -Fx 'MELANIA_TRIXIE_NATIVE_CLEAN_RETIREMENT=true' "$serial"
+    grep -Fx 'MELANIA_TRIXIE_LABWC_FRESH_CLIENT_AND_RETIREMENT=true' "$serial"
     exit 0
+  fi
+  if ((labwc_submitted==0)) && grep -Fqx 'MELANIA_TRIXIE_NATIVE_CLEAN_RETIREMENT=true' "$serial"; then
+    mkdir -p "$out/labwc-gui"
+    capture_greeter "$out/labwc-gui"
+    python3 "$OLDPWD/scripts/vm-fixtures/debian-trixie-gui-picker.py" "$qmp" "$out/labwc-gui" "$temp/credential" labwc
+    labwc_submitted=1
   fi
   if grep -q '^TRIXIE_QA_STAGE_FAILED=' "$serial"; then
     grep '^TRIXIE_QA_STAGE_FAILED=' "$serial" | tail -1
