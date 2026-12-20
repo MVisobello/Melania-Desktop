@@ -27,7 +27,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           base=a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
-          test "$(git rev-parse HEAD^)" = "$base"
+          test "$(git rev-parse HEAD^^)" = "$base"
           expected="$(printf '%s\n' .github/workflows/build-mint-desktop-client-trace.yml scripts/mint-desktop-client-trace.patch)"
           test "$(git diff --name-only "$base" HEAD)" = "$expected"
           git apply --check scripts/mint-desktop-client-trace.patch
@@ -41,7 +41,7 @@ jobs:
           exe=target/debug/melania-desktop-surface
           readelf --version-info --wide "$exe" > "$RUNNER_TEMP/melania-desktop-abi"
           awk 'match($0,/GLIBC_[0-9]+\.[0-9]+/) { split(substr($0,RSTART+6,RLENGTH-6),a,"."); if (a[1]>2 || (a[1]==2 && a[2]>39)) bad=1; found=1 } END{exit !(found && !bad)}' "$RUNNER_TEMP/melania-desktop-abi"
-          for stage in RUN_BEGIN STARTUP ACTIVATE THEMES_READY LAYER_SUPPORTED LAYER_UNSUPPORTED WINDOW_BUILT LAYER_INITIALIZED WALLPAPER_CREATED DIRECTORY_READY MONITOR_BEGIN MONITOR_FINISHED PRESENT_BEGIN PRESENT_FINISHED; do
+          for stage in INIT_BEGIN INIT_FAILED INIT_FINISHED REGISTER_BEGIN REGISTER_FAILED REGISTER_FINISHED RUN_BEGIN STARTUP ACTIVATE THEMES_READY LAYER_SUPPORTED LAYER_UNSUPPORTED WINDOW_BUILT LAYER_INITIALIZED WALLPAPER_CREATED DIRECTORY_READY MONITOR_BEGIN MONITOR_FINISHED PRESENT_BEGIN PRESENT_FINISHED; do
             LC_ALL=C grep -aFq -- "MELANIA_QA_GTK_$stage" "$exe"
           done
           ldd "$exe" > "$RUNNER_TEMP/melania-desktop-links"

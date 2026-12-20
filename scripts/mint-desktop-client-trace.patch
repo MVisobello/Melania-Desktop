@@ -63,12 +63,26 @@
  }
  
  
-@@ -665,6 +677,8 @@
+@@ -665,6 +677,22 @@
  
  fn main() -> gtk::glib::ExitCode {
++    // Disposable Mint diagnostic: separate display setup from GApplication
++    // registration without changing the app id, bus, backend or auth policy.
++    eprintln!("MELANIA_QA_GTK_INIT_BEGIN");
++    if gtk::init().is_err() {
++        eprintln!("MELANIA_QA_GTK_INIT_FAILED");
++        return gtk::glib::ExitCode::FAILURE;
++    }
++    eprintln!("MELANIA_QA_GTK_INIT_FINISHED");
      let app = Application::builder().application_id(APP_ID).build();
 +    app.connect_startup(|_| eprintln!("MELANIA_QA_GTK_STARTUP"));
      app.connect_activate(build);
++    eprintln!("MELANIA_QA_GTK_REGISTER_BEGIN");
++    if app.register(None::<&gtk::gio::Cancellable>).is_err() {
++        eprintln!("MELANIA_QA_GTK_REGISTER_FAILED");
++        return gtk::glib::ExitCode::FAILURE;
++    }
++    eprintln!("MELANIA_QA_GTK_REGISTER_FINISHED");
 +    eprintln!("MELANIA_QA_GTK_RUN_BEGIN");
      app.run()
  }
