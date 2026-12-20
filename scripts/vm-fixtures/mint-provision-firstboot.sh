@@ -232,26 +232,50 @@ desktop_activation_diag() {
 }
 
 declare -A portal_last=()
+# Exact journal patterns are converted to fixed categories within the disposable
+# guest; no raw journal, process arguments, session IDs, or display variables.
+portal_reason() {
+  local data="$1"
+  LC_ALL=C grep -Eqi 'cannot open display|could not open display|unable to open display|failed to open display|failed to connect to (the )?(wayland|x11|x server|display)|gdk[^:]*:.*display' <<< "$data" && { printf '%s' display_unavailable; return 0; }
+  LC_ALL=C grep -Eqi 'ConditionEnvironment=|condition.*not met|condition.*failed' <<< "$data" && { printf '%s' condition_unmet; return 0; }
+  LC_ALL=C grep -Eqi 'not a directory|No such file or directory|Failed to execute' <<< "$data" && { printf '%s' missing_path_or_executable; return 0; }
+  LC_ALL=C grep -Eqi 'Could not connect.*session bus|Failed to connect.*session bus|GDBus.Error:org.freedesktop.DBus.Error.(NoReply|ServiceUnknown)|Failed to bind to (the )?(session|bus)' <<< "$data" && { printf '%s' session_bus_error; return 0; }
+  LC_ALL=C grep -Eqi 'Timed out|timed out|timeout' <<< "$data" && { printf '%s' timeout; return 0; }
+  LC_ALL=C grep -Eqi 'permission denied|access denied' <<< "$data" && { printf '%s' permission_denied; return 0; }
+  printf '%s' unclassified
+}
 portal_diag() {
-  local uid signature state unit
+  local uid signature state unit properties result status observed reason
+  local -a scope
   uid="$(id -u "$user")"
   [[ "$uid" =~ ^[1-9][0-9]{0,8}$ && -S "/run/user/$uid/bus" ]] || return 0
+  scope=(runuser -u "$user" -- env LC_ALL=C XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus")
   for signature in portal gtk xapp; do
     case "$signature" in
       portal) unit=xdg-desktop-portal.service ;;
       gtk) unit=xdg-desktop-portal-gtk.service ;;
       xapp) unit=xdg-desktop-portal-xapp.service ;;
     esac
-    # Guest user scope; a read-only query on these known services. No
-    # graphical environment variable, command line or journal is exported.
-    state="$(timeout 2s runuser -u "$user" -- env XDG_RUNTIME_DIR="/run/user/$uid"       DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"       systemctl --user show --property=ActiveState --value -- "$unit" 2>/dev/null || true)"
+    properties="$(timeout 2s "${scope[@]}" systemctl --user show --property=ActiveState --property=Result --property=ExecMainStatus -- "$unit" 2>/dev/null || true)"
+    state="$(sed -n 's/^ActiveState=//p' <<< "$properties")"
+    result="$(sed -n 's/^Result=//p' <<< "$properties")"
+    status="$(sed -n 's/^ExecMainStatus=//p' <<< "$properties")"
     case "$state" in active|activating|inactive|deactivating|failed|reloading|maintenance) ;; *) state=unavailable ;; esac
-    if [[ "${portal_last[$signature]:-}" != "$state" ]]; then
-      portal_last["$signature"]="$state"
-      receipt "MINT_QA_DIAG_PORTAL_UNIT=$signature:$state"
+    case "$result" in success|exit-code|signal|core-dump|timeout|watchdog|start-limit-hit|resources|protocol|oom-kill) ;; *) result=unavailable ;; esac
+    [[ "$status" =~ ^[0-9]{1,3}$ ]] || status=unavailable
+    observed="$state:$result:$status"
+    if [[ "${portal_last[$signature]:-}" != "$observed" ]]; then
+      portal_last["$signature"]="$observed"
+      receipt "MINT_QA_DIAG_PORTAL_RESULT=$signature:$observed"
+      if [[ "$state" = failed ]]; then
+        reason="$(timeout 3s "${scope[@]}" journalctl --user --no-pager -o cat -n 25 -u "$unit" 2>/dev/null | portal_reason "$(cat)" || true)"
+        case "$reason" in display_unavailable|condition_unmet|missing_path_or_executable|session_bus_error|timeout|permission_denied|unclassified) ;; *) reason=unclassified ;; esac
+        receipt "MINT_QA_DIAG_PORTAL_REASON=$signature:$reason"
+      fi
     fi
   done
 }
+
 diag() {
   # Only emit fixed phase labels and known enum values. Never copy the
   # greeter log, credentials, command lines or user content to the host.
