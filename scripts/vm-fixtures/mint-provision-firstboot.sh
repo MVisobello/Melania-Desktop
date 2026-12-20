@@ -268,7 +268,7 @@ portal_diag() {
       portal_last["$signature"]="$observed"
       receipt "MINT_QA_DIAG_PORTAL_RESULT=$signature:$observed"
       if [[ "$state" = failed ]]; then
-        reason="$(timeout 3s "${scope[@]}" journalctl --user --no-pager -o cat -n 25 -u "$unit" 2>/dev/null | portal_reason "$(cat)" || true)"
+        reason="$(timeout 3s "${scope[@]}" journalctl --user --no-pager -o cat -n 25 --user-unit="$unit" 2>/dev/null | portal_reason "$(cat)" || true)"
         case "$reason" in display_unavailable|condition_unmet|missing_path_or_executable|session_bus_error|timeout|permission_denied|unclassified) ;; *) reason=unclassified ;; esac
         receipt "MINT_QA_DIAG_PORTAL_REASON=$signature:$reason"
       fi
