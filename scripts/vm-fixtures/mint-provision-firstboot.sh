@@ -10,7 +10,17 @@ grep -Eq '^VERSION_ID="?22\.3"?$' /etc/os-release
 stty -F /dev/ttyS0 -opost
 receipt() { printf '%s\n' "$*" > /dev/ttyS0; }
 log=/var/log/melania-qa-provision.log
-trap 'rc=$?; receipt MINT_QA_FIRSTBOOT_FAILED; receipt "MINT_QA_PHASE=${phase:-initial} STATUS=$rc"' ERR
+on_error() {
+  local rc="$1"
+  # Host stops the disposable VM after either terminal failure marker.
+  # Restore and verify before sending those markers, including on failure.
+  if [[ "${trace_active:-0}" = 1 ]] && declare -F restore_stock_desktop >/dev/null; then
+    restore_stock_desktop || receipt MINT_QA_GTK_TRACE_OVERLAY_RESTORE_FAILED=true
+  fi
+  receipt "MINT_QA_PHASE=${phase:-initial} STATUS=$rc"
+  receipt MINT_QA_FIRSTBOOT_FAILED
+}
+trap 'on_error "$?"' ERR
 exec >"$log" 2>&1
 phase=wait_media
 disc=/dev/disk/by-label/MELANIA_MINT_QA
@@ -82,7 +92,7 @@ phase=prepare_gtk_trace_overlay
 trace=/usr/local/libexec/melania-mint-gtk-trace-input
 stock=/usr/lib/melania-desktop-preview/target/debug/melania-desktop-surface
 stock_sha=2ce358334b260455c98c4ade13b33fa22a86acbcf163ce6e15f0f90bc0f181b9
-trace_sha=7ae6496f34193bea954766edb82a54ddb94023d8b89ec819b2c6b480759b04dc
+trace_sha=f8d6c284043a0640a233ac8491174ac9f47f4bd25fb689a954300ba7727adb29
 [[ -f "$trace" && ! -L "$trace" && "$(stat -c '%u:%a' "$trace")" = 0:600 ]]
 [[ -f "$stock" && ! -L "$stock" && "$(stat -c '%u:%a' "$stock")" = 0:755 ]]
 [[ "$(dpkg-query -S -- "$stock")" = "melania-desktop-preview: $stock" ]]
@@ -236,7 +246,7 @@ diag() {
     receipt MINT_QA_DIAG_RENDERER_TRACE_PRESENT=true
   fi
   local stage
-  for stage in RUN_BEGIN STARTUP ACTIVATE THEMES_READY LAYER_SUPPORTED LAYER_UNSUPPORTED WINDOW_BUILT LAYER_INITIALIZED WALLPAPER_CREATED DIRECTORY_READY MONITOR_BEGIN MONITOR_FINISHED PRESENT_BEGIN PRESENT_FINISHED; do
+  for stage in INIT_BEGIN INIT_FAILED INIT_FINISHED REGISTER_BEGIN REGISTER_FAILED REGISTER_FINISHED RUN_BEGIN STARTUP ACTIVATE THEMES_READY LAYER_SUPPORTED LAYER_UNSUPPORTED WINDOW_BUILT LAYER_INITIALIZED WALLPAPER_CREATED DIRECTORY_READY MONITOR_BEGIN MONITOR_FINISHED PRESENT_BEGIN PRESENT_FINISHED; do
     if runuser -u "$user" -- grep -Fxq -- "MELANIA_QA_GTK_$stage" "$base/render.log" 2>/dev/null; then
       receipt "MINT_QA_DIAG_GTK_STAGE=$stage"
     fi

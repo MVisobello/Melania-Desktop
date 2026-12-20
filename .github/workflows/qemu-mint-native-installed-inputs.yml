@@ -27,12 +27,12 @@ jobs:
           echo "774ff30450e344cb9de0b37ddaf9693a76e0604134801f867aa4611bc52ccf96  $temp/media.zip" | sha256sum -c
           unzip -p "$temp/media.zip" melania-full-mint-qa.iso > melania-full-mint-qa.iso
           echo "54f38fd0f816cc295e2292cfcbb9970d2d3b89021df366006463cbe8e6e27f00  melania-full-mint-qa.iso" | sha256sum -c
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17342726321/zip" > "$temp/desktop-trace.zip"
-          echo "eb4c7a1985ef203c57ef397ee679d9a8ab791ef44900702fab16b19da64d25f9  $temp/desktop-trace.zip" | sha256sum --strict -c
-          test "$(unzip -p "$temp/desktop-trace.zip" TRACE-SOURCE-COMMIT)" = 0bb811932b03077032e8d186db6baade88a19f1b
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17346404040/zip" > "$temp/desktop-trace.zip"
+          echo "39a4df4b46c705c6dc3b8ec583781b261ff791fcd2c1b7ad7cdbf31f3c1a66f3  $temp/desktop-trace.zip" | sha256sum --strict -c
+          test "$(unzip -p "$temp/desktop-trace.zip" TRACE-SOURCE-COMMIT)" = 499179f94e59e2fe3956580c38ba581a607abc20
           test "$(unzip -p "$temp/desktop-trace.zip" DESKTOP-BASE-COMMIT)" = a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
           unzip -p "$temp/desktop-trace.zip" melania-desktop-surface > melania-gtk-desktop-trace
-          echo "7ae6496f34193bea954766edb82a54ddb94023d8b89ec819b2c6b480759b04dc  melania-gtk-desktop-trace" | sha256sum --strict -c
+          echo "f8d6c284043a0640a233ac8491174ac9f47f4bd25fb689a954300ba7727adb29  melania-gtk-desktop-trace" | sha256sum --strict -c
           bash -n scripts/vm-fixtures/mint-provision-firstboot.sh
           python3 -m py_compile scripts/vm-fixtures/mint-{stock-session-host,greeter-choice}.py
       - name: Install host emulator and OCR tools
@@ -667,6 +667,7 @@ jobs:
           grep -Fqx 'MINT_QA_FIRSTBOOT_COMPLETE' "$serial"
           echo MELANIA_MINT_PACKAGE_PROVISION_FROM_SIGNED_REPOSITORIES_VERIFIED=true
           python3 scripts/vm-fixtures/mint-stock-session-host.py "$qmp" "$serial" "$out" "$temp/mint-fixture-password"
+          grep -Fqx 'MINT_QA_GTK_TRACE_OVERLAY_RESTORED=true' "$serial"
           grep -Fqx 'MINT_LIGHTDM_TWO_MANUAL_SESSIONS_RETIRED=true' "$serial"
           grep -Fqx 'MINT_LIGHTDM_TEST_ENTRIES_REMOVED=true' "$serial"
           echo 'Stock Mint LightDM accepted two real logins: native XWayland and fresh Labwc; both retired' > "$out/result.txt"
