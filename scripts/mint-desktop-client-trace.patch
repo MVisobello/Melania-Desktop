@@ -63,7 +63,7 @@
  }
  
  
-@@ -663,8 +675,86 @@
+@@ -663,8 +675,102 @@
      }
  }
  
@@ -92,8 +92,24 @@
 +                    let tag = match (destination.as_deref(), member.as_deref()) {
 +                        (Some("org.freedesktop.DBus"), Some("RequestName")) => Some("BROKER_REQUEST_NAME"),
 +                        (Some("org.freedesktop.DBus"), Some("GetId")) => Some("BROKER_GET_ID"),
-+                        (Some("org.freedesktop.DBus"), Some("GetNameOwner")) => Some("BROKER_GET_OWNER"),
-+                        (Some("org.freedesktop.DBus"), Some("StartServiceByName")) => Some("BROKER_START_SERVICE"),
++                        (Some("org.freedesktop.DBus"), Some("GetNameOwner" | "StartServiceByName")) => {
++                            // Inspect only the first argument of these two
++                            // broker methods; drop all unrecognized data.
++                            let target = message.body().and_then(|body| body.try_child_get::<String>(0).ok().flatten());
++                            let start = member.as_deref() == Some("StartServiceByName");
++                            Some(match (start, target.as_deref()) {
++                                (true, Some("org.freedesktop.portal.Desktop")) => "BROKER_START_PORTAL",
++                                (true, Some("org.freedesktop.impl.portal.desktop.gtk")) => "BROKER_START_PORTAL_GTK",
++                                (true, Some("org.freedesktop.impl.portal.desktop.xapp")) => "BROKER_START_PORTAL_XAPP",
++                                (true, Some("org.gnome.SessionManager")) => "BROKER_START_GNOME",
++                                (true, Some("org.xfce.SessionManager")) => "BROKER_START_XFCE",
++                                (true, _) => "BROKER_START_OTHER",
++                                (false, Some("org.freedesktop.portal.Desktop")) => "BROKER_OWNER_PORTAL",
++                                (false, Some("org.gnome.SessionManager")) => "BROKER_OWNER_GNOME",
++                                (false, Some("org.xfce.SessionManager")) => "BROKER_OWNER_XFCE",
++                                (false, _) => "BROKER_OWNER_OTHER",
++                            })
++                        },
 +                        (Some("org.gnome.SessionManager"), _) => Some("GNOME_SESSION"),
 +                        (Some("org.xfce.SessionManager"), _) => Some("XFCE_SESSION"),
 +                        (Some("org.freedesktop.portal.Desktop"), _) => Some("PORTAL_DESKTOP"),
