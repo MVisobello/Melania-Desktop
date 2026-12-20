@@ -126,6 +126,31 @@ user=mintqa
 seen() {
   runuser -u "$user" -- grep -Fxq -- "$2" "/run/melania-native-login/user/$1.log" 2>/dev/null
 }
+# Query only the desktop's documented bus name in the disposable account.
+# Status is reduced to fixed classifications; no UID, PID or bus data is exported.
+desktop_activation_diag() {
+  local render="$1" pid uid owner
+  pid="$(runuser -u "$user" -- sed -nE 's/^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_CHILD_PID=([1-9][0-9]{0,8})$/\1/p' "$render" 2>/dev/null | tail -n 1 || true)"
+  [[ "$pid" =~ ^[1-9][0-9]{0,8}$ && -d "/proc/$pid" ]] || return 0
+  uid="$(id -u "$user")"
+  [[ "$uid" =~ ^[1-9][0-9]{0,8}$ && -S "/run/user/$uid/bus" ]] || return 0
+  local exe
+  exe="$(readlink -- "/proc/$pid/exe" 2>/dev/null || true)"
+  [[ "${exe##*/}" = melania-desktop-surface ]] || return 0
+  receipt MINT_QA_DIAG_DESKTOP_EXECUTABLE_CONFIRMED=true
+  local -a call=(runuser -u "$user" -- busctl --address="unix:path=/run/user/$uid/bus"
+    --timeout=2s call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus)
+  owner="$("${call[@]}" GetConnectionUnixProcessID s org.melaniadesktop.Desktop 2>/dev/null || true)"
+  if [[ "$owner" = "u $pid" ]]; then
+    receipt MINT_QA_DIAG_GAPPLICATION_OWNER=desktop_child
+  elif [[ "$owner" =~ ^u[[:space:]][1-9][0-9]{0,8}$ ]]; then
+    receipt MINT_QA_DIAG_GAPPLICATION_OWNER=other_process
+  elif [[ "$("${call[@]}" NameHasOwner s org.melaniadesktop.Desktop 2>/dev/null || true)" = "b false" ]]; then
+    receipt MINT_QA_DIAG_GAPPLICATION_OWNER=no_owner
+  else
+    receipt MINT_QA_DIAG_GAPPLICATION_OWNER=unavailable
+  fi
+}
 diag() {
   # Only emit fixed phase labels and known enum values. Never copy the
   # greeter log, credentials, command lines or user content to the host.
@@ -168,6 +193,11 @@ diag() {
   for bit in MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME MELANIA_NATIVE_DESKTOP_BOOTSTRAP_CHILD_PID MELANIA_NATIVE_DESKTOP_BOOTSTRAP_KERNEL_PEER MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME MELANIA_PACKAGED_X11_READY MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET MELANIA_NATIVE_LIBSEAT_DRM_RELEASED; do
     if runuser -u "$user" -- grep -q "^$bit=" "$base/render.log" 2>/dev/null; then receipt "MINT_QA_DIAG_RUNTIME_STEP=$bit"; fi
   done
+  if [[ "$mode" = native ]]; then desktop_activation_diag "$base/render.log"; fi
+  if [[ "$mode" = native ]] &&
+      LC_ALL=C grep -aFq -- MELANIA_QA_DESKTOP_LAYER_REQUEST /usr/lib/melania-native-diagnostic/melania-native; then
+    receipt MINT_QA_DIAG_RENDERER_TRACE_PRESENT=true
+  fi
   local stage
   for stage in LAYER_REQUEST LAYER_REJECT_NAMESPACE LAYER_REJECT_COHORT_OR_BAND LAYER_REJECT_OUTPUT LAYER_ADMITTED CONFIGURE_SENT CONFIGURE_ACK NEW_BUFFER; do
     if runuser -u "$user" -- grep -Fxq -- "MELANIA_QA_DESKTOP_$stage" "$base/render.log" 2>/dev/null; then
