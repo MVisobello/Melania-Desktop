@@ -102,7 +102,7 @@ phase=prepare_gtk_trace_overlay
 trace=/usr/local/libexec/melania-mint-gtk-trace-input
 stock=/usr/lib/melania-desktop-preview/target/debug/melania-desktop-surface
 stock_sha=2ce358334b260455c98c4ade13b33fa22a86acbcf163ce6e15f0f90bc0f181b9
-trace_sha=8484461958f05d5599cf23fb1cc62834cca3a64d81b6fec09fb32442c6bb4b21
+trace_sha=037fbe133bf407f2ee6d9b9ebd1d143bca68cc2a24e4798af4fca317076b74c3
 [[ -f "$trace" && ! -L "$trace" && "$(stat -c '%u:%a' "$trace")" = 0:600 ]]
 [[ -f "$stock" && ! -L "$stock" && "$(stat -c '%u:%a' "$stock")" = 0:755 ]]
 [[ "$(dpkg-query -S -- "$stock")" = "melania-desktop-preview: $stock" ]]
@@ -231,6 +231,27 @@ desktop_activation_diag() {
   fi
 }
 
+declare -A portal_last=()
+portal_diag() {
+  local uid signature state unit
+  uid="$(id -u "$user")"
+  [[ "$uid" =~ ^[1-9][0-9]{0,8}$ && -S "/run/user/$uid/bus" ]] || return 0
+  for signature in portal gtk xapp; do
+    case "$signature" in
+      portal) unit=xdg-desktop-portal.service ;;
+      gtk) unit=xdg-desktop-portal-gtk.service ;;
+      xapp) unit=xdg-desktop-portal-xapp.service ;;
+    esac
+    # Guest user scope; a read-only query on these known services. No
+    # graphical environment variable, command line or journal is exported.
+    state="$(timeout 2s runuser -u "$user" -- env XDG_RUNTIME_DIR="/run/user/$uid"       DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"       systemctl --user show --property=ActiveState --value -- "$unit" 2>/dev/null || true)"
+    case "$state" in active|activating|inactive|deactivating|failed|reloading|maintenance) ;; *) state=unavailable ;; esac
+    if [[ "${portal_last[$signature]:-}" != "$state" ]]; then
+      portal_last["$signature"]="$state"
+      receipt "MINT_QA_DIAG_PORTAL_UNIT=$signature:$state"
+    fi
+  done
+}
 diag() {
   # Only emit fixed phase labels and known enum values. Never copy the
   # greeter log, credentials, command lines or user content to the host.
@@ -279,9 +300,10 @@ diag() {
   fi
   local stage
   if [[ "$mode" = native ]]; then
+    portal_diag
     # Export bounded fixed tokens only; preserve order and repeated round trips.
     local protocol_receipts
-    protocol_receipts="$(runuser -u "$user" -- grep -E '^MELANIA_QA_DBUS_(BEGIN|REPLY|ERROR)_(BROKER_REQUEST_NAME|BROKER_GET_ID|BROKER_GET_OWNER|BROKER_START_SERVICE|GNOME_SESSION|XFCE_SESSION|PORTAL_DESKTOP|PORTAL_GTK_BACKEND)$' "$base/render.log" 2>/dev/null | tail -n 48 || true)"
+    protocol_receipts="$(runuser -u "$user" -- grep -E '^MELANIA_QA_DBUS_(BEGIN|REPLY|ERROR)_(BROKER_REQUEST_NAME|BROKER_GET_ID|BROKER_START_PORTAL_GTK|BROKER_START_PORTAL_XAPP|BROKER_START_PORTAL|BROKER_START_GNOME|BROKER_START_XFCE|BROKER_START_OTHER|BROKER_OWNER_PORTAL|BROKER_OWNER_GNOME|BROKER_OWNER_XFCE|BROKER_OWNER_OTHER|GNOME_SESSION|XFCE_SESSION|PORTAL_DESKTOP|PORTAL_GTK_BACKEND)$' "$base/render.log" 2>/dev/null | tail -n 48 || true)"
     if [[ -n "$protocol_receipts" && "$protocol_receipts" != "${last_protocol_receipts:-}" ]]; then
       last_protocol_receipts="$protocol_receipts"
       receipt MINT_QA_DIAG_GTK_BUS_SNAPSHOT_BEGIN
