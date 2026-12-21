@@ -600,6 +600,32 @@ capture_display_receipt() {
 # Discardable VM only. Retry the one failed user unit at most once, after
 # the manual native-login witness and the trace's exact owned handoff exist.
 portal_retry_attempted=0
+portal_retry_last=
+portal_retry_initial_id=
+portal_retry_outcome() {
+  [[ "$portal_retry_attempted" = 1 && "$user" = mintqa && "$portal_dropin_created" = 1 ]] || return 0
+  local uid="$portal_uid" rt="/run/user/$portal_uid" props state=unknown result=unknown id= relation=unknown token
+  local -a scope
+  if [[ "$uid" =~ ^[1-9][0-9]{0,8}$ && -S "$rt/bus" && ! -L "$rt/bus" ]]; then
+    scope=(runuser -u "$user" -- env LC_ALL=C XDG_RUNTIME_DIR="$rt" DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus")
+    props="$(timeout --kill-after=1s 2s "${scope[@]}" systemctl --user show --property=ActiveState --property=Result --property=InvocationID -- xdg-desktop-portal-gtk.service 2>/dev/null || true)"
+    while IFS= read -r token; do
+      case "$token" in
+        ActiveState=active|ActiveState=activating|ActiveState=failed|ActiveState=inactive|ActiveState=deactivating) state="${token#*=}" ;;
+        Result=success|Result=exit-code|Result=start-limit-hit|Result=timeout|Result=signal|Result=resources|Result=protocol) result="${token#*=}" ;;
+        InvocationID=*) id="${token#*=}" ;;
+      esac
+    done <<< "$props"
+    if [[ "$id" =~ ^[a-f0-9]{32}$ && "$id" != 00000000000000000000000000000000 && "$portal_retry_initial_id" =~ ^[a-f0-9]{32}$ && "$portal_retry_initial_id" != 00000000000000000000000000000000 ]]; then
+      if [[ "$id" = "$portal_retry_initial_id" ]]; then relation=same; else relation=new; fi
+    fi
+  fi
+  token="$state:$result:$relation"
+  if [[ "$token" != "$portal_retry_last" ]]; then
+    portal_retry_last="$token"
+    receipt "MINT_QA_PORTAL_RETRY_OUTCOME=$token"
+  fi
+}
 retry_qa_gtk_portal() {
   [[ "$portal_retry_attempted" = 0 && "$user" = mintqa && "$portal_dropin_created" = 1 ]] || return 0
   local uid="$portal_uid" rt="/run/user/$portal_uid"
@@ -622,6 +648,7 @@ retry_qa_gtk_portal() {
   local unit=xdg-desktop-portal-gtk.service status
   status="$(timeout --kill-after=1s 2s "${scope[@]}" systemctl --user show --property=ActiveState --value -- "$unit" 2>/dev/null || true)"
   [[ "$status" = failed ]] || return 0
+  portal_retry_initial_id="$(timeout --kill-after=1s 2s "${scope[@]}" systemctl --user show --property=InvocationID --value -- "$unit" 2>/dev/null || true)"
   portal_retry_attempted=1
   if timeout --kill-after=1s 2s "${scope[@]}" systemctl --user start --no-block -- "$unit" >/dev/null 2>&1; then
     receipt MINT_QA_PORTAL_RETRY=submitted_after_handoff
@@ -640,6 +667,7 @@ observe() {
     if [[ "$mode" = native ]]; then
       capture_display_receipt /run/melania-native-login/user/render.log
       retry_qa_gtk_portal
+      if (( i % 3 == 0 )); then portal_retry_outcome; fi
       desktop_activation_diag /run/melania-native-login/user/render.log
     fi
     if (( i % 7 == 0 )); then
@@ -651,6 +679,7 @@ observe() {
             receipt "MINT_QA_DIAG_KNOWN_NATIVE_FAILURE=$failure_case"
             capture_display_receipt /run/melania-native-login/user/render.log
             emit_render_error
+            portal_retry_outcome
             if [[ "$portal_retry_attempted" = 0 ]]; then receipt MINT_QA_PORTAL_RETRY=not_eligible; fi
             return 1
           fi
