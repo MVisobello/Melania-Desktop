@@ -63,7 +63,7 @@
  }
  
  
-@@ -663,8 +675,146 @@
+@@ -663,8 +675,161 @@
      }
  }
  
@@ -100,6 +100,21 @@
 +            .filter_map(|line| line.strip_prefix(b"WAYLAND_DISPLAY="));
 +        let first = entry.next();
 +        if entry.next().is_some() { return "DISPLAY_MANAGER_UNAVAILABLE"; }
++        // This is a separate VM-only build. Never change the user manager
++        // environment; hand one already verified value to the single test unit.
++        if first.is_none_or(|value| value.is_empty())
++            && std::fs::symlink_metadata("/run/melania-mint-qa-portal-handoff-enabled")
++                .is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o777 == 0o644)
++        {
++            use std::{io::Write, os::unix::fs::OpenOptionsExt};
++            let data = format!("WAYLAND_DISPLAY={display}\n");
++            let handoff = runtime.join("melania-mint-qa-portal-display.env");
++            match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
++                .open(&handoff).and_then(|mut file| file.write_all(data.as_bytes())) {
++                Ok(()) => eprintln!("MELANIA_QA_GTK_PORTAL_HANDOFF_WRITTEN"),
++                Err(_) => eprintln!("MELANIA_QA_GTK_PORTAL_HANDOFF_WRITE_FAILED"),
++            }
++        }
 +        match first {
 +            None => "DISPLAY_MANAGER_MISSING",
 +            Some(value) if value.is_empty() => "DISPLAY_MANAGER_MISSING",

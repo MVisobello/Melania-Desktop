@@ -27,7 +27,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           base=a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
-          test "$(git rev-parse HEAD^)" = d471ecc3120ac783b9390d0b3f8ff83dccf68cc3 || { echo "unexpected trace parent" >&2; exit 1; }
+          test "$(git rev-parse HEAD^)" = b23d78de94798f6edabe02fe8911c3a8f3546adf || { echo "unexpected trace parent" >&2; exit 1; }
           git merge-base --is-ancestor d2db0e44a1b16cadd21d1af63e546f5f52c95f9e HEAD
           git merge-base --is-ancestor "$base" HEAD
           expected="$(printf '%s\n' .github/workflows/build-mint-desktop-client-trace.yml scripts/mint-desktop-client-trace.patch)"
@@ -47,7 +47,7 @@ jobs:
             LC_ALL=C grep -aFq -- "MELANIA_QA_GTK_$stage" "$exe"
           done
           ldd "$exe" > "$RUNNER_TEMP/melania-desktop-links"
-          for label in DISPLAY_CHILD_MISSING DISPLAY_CHILD_UNRECOGNIZED DISPLAY_RUNTIME_UNVERIFIED DISPLAY_SOCKET_UNVERIFIED DISPLAY_MANAGER_UNAVAILABLE DISPLAY_MANAGER_MISSING DISPLAY_MANAGER_MATCHES DISPLAY_MANAGER_DIFFERS; do
+          for label in DISPLAY_CHILD_MISSING DISPLAY_CHILD_UNRECOGNIZED DISPLAY_RUNTIME_UNVERIFIED DISPLAY_SOCKET_UNVERIFIED DISPLAY_MANAGER_UNAVAILABLE DISPLAY_MANAGER_MISSING DISPLAY_MANAGER_MATCHES DISPLAY_MANAGER_DIFFERS PORTAL_HANDOFF_WRITTEN PORTAL_HANDOFF_WRITE_FAILED; do
             LC_ALL=C grep -aFq -- "$label" "$exe"
           done
           if grep -Fq 'not found' "$RUNNER_TEMP/melania-desktop-links"; then exit 1; fi
