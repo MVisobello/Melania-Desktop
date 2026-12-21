@@ -17,6 +17,9 @@ on_error() {
   if [[ "${trace_active:-0}" = 1 ]] && declare -F restore_stock_desktop >/dev/null; then
     restore_stock_desktop || receipt MINT_QA_GTK_TRACE_OVERLAY_RESTORE_FAILED=true
   fi
+  if declare -F restore_qa_portal >/dev/null; then
+    restore_qa_portal || receipt MINT_QA_PORTAL_HANDOFF_RESTORE_FAILED=true
+  fi
   receipt "MINT_QA_PHASE=${phase:-initial} STATUS=$rc"
   receipt MINT_QA_FIRSTBOOT_FAILED
 }
@@ -102,7 +105,7 @@ phase=prepare_gtk_trace_overlay
 trace=/usr/local/libexec/melania-mint-gtk-trace-input
 stock=/usr/lib/melania-desktop-preview/target/debug/melania-desktop-surface
 stock_sha=2ce358334b260455c98c4ade13b33fa22a86acbcf163ce6e15f0f90bc0f181b9
-trace_sha=b629bc87b305661d0cf4a880a58685ae241c2f3def0a0def5bf7d345d26d2e77
+trace_sha=0bab8fab44cea42e5089a6ea44a5e007bd819cfba0b9bd870a6d0259dea3bd4a
 [[ -f "$trace" && ! -L "$trace" && "$(stat -c '%u:%a' "$trace")" = 0:600 ]]
 [[ -f "$stock" && ! -L "$stock" && "$(stat -c '%u:%a' "$stock")" = 0:755 ]]
 [[ "$(dpkg-query -S -- "$stock")" = "melania-desktop-preview: $stock" ]]
@@ -220,6 +223,44 @@ lightdm_phase_diag() {
     receipt "MINT_QA_DIAG_LIGHTDM_PHASE=$mode:$kind"
   fi
 }
+# The previous stock run is the control. Only the dedicated Mint QA account
+# gets one GTK portal unit drop-in for the treatment. Keep default/PAM intact.
+portal_marker=/run/melania-mint-qa-portal-handoff-enabled
+portal_dropin= portal_uid= portal_marker_created=0 portal_dropin_created=0
+restore_qa_portal() {
+  local runtime="/run/user/$portal_uid"
+  if [[ "$portal_marker_created" = 1 ]]; then
+    rm -f -- "$portal_marker" || return 1
+    portal_marker_created=0
+  fi
+  if [[ "$portal_dropin_created" = 1 ]]; then
+    runuser -u mintqa -- rm -f -- "$portal_dropin" || return 1
+    if [[ -d "$runtime" && "$(stat -c %u -- "$runtime")" = "$portal_uid" ]]; then
+      runuser -u mintqa -- rm -f -- "$runtime/melania-mint-qa-portal-display.env" || return 1
+      if [[ -S "$runtime/bus" ]]; then
+        timeout --kill-after=1s 3s runuser -u mintqa -- env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" systemctl --user daemon-reload || {
+          [[ ! -S "$runtime/bus" ]] || return 1
+        }
+      fi
+    fi
+    portal_dropin_created=0
+    receipt MINT_QA_PORTAL_HANDOFF_RESTORED=true
+  fi
+}
+phase=prepare_qa_portal_handoff
+portal_uid="$(id -u mintqa)"
+[[ "$portal_uid" =~ ^[1-9][0-9]{0,8}$ ]]
+[[ "$(getent passwd mintqa | cut -d: -f6)" = /home/mintqa && "$(stat -c %u /home/mintqa)" = "$portal_uid" ]]
+[[ -f /usr/lib/systemd/user/xdg-desktop-portal-gtk.service || -f /lib/systemd/user/xdg-desktop-portal-gtk.service ]]
+test ! -e "/run/user/$portal_uid/bus"
+portal_dir=/home/mintqa/.config/systemd/user/xdg-desktop-portal-gtk.service.d
+portal_dropin="$portal_dir/91-melania-mint-qa-handoff.conf"
+runuser -u mintqa -- install -d -m 0700 -- "$portal_dir"
+runuser -u mintqa -- bash -c 'set -o noclobber; umask 077; printf "%s\n" "[Service]" "EnvironmentFile=-%t/melania-mint-qa-portal-display.env" > "$1"' bash "$portal_dropin"
+portal_dropin_created=1
+( set -o noclobber; umask 022; printf '%s\n' mint-qa-only > "$portal_marker" )
+portal_marker_created=1
+receipt MINT_QA_PORTAL_HANDOFF_ENABLED=true
 phase=refresh_unused_greeter
 systemctl restart lightdm.service
 for i in $(seq 1 75); do
@@ -499,7 +540,7 @@ emit_render_error() {
 display_receipts_seen=''
 capture_display_receipt() {
   local render="$1" token
-  local pattern='MELANIA_QA_GTK_(?:DISPLAY_CHILD_MISSING|DISPLAY_CHILD_UNRECOGNIZED|DISPLAY_RUNTIME_UNVERIFIED|DISPLAY_SOCKET_UNVERIFIED|DISPLAY_MANAGER_UNAVAILABLE|DISPLAY_MANAGER_MISSING|DISPLAY_MANAGER_MATCHES|DISPLAY_MANAGER_DIFFERS)(?![A-Z_])'
+  local pattern='MELANIA_QA_GTK_(?:DISPLAY_CHILD_MISSING|DISPLAY_CHILD_UNRECOGNIZED|DISPLAY_RUNTIME_UNVERIFIED|DISPLAY_SOCKET_UNVERIFIED|DISPLAY_MANAGER_UNAVAILABLE|DISPLAY_MANAGER_MISSING|DISPLAY_MANAGER_MATCHES|DISPLAY_MANAGER_DIFFERS|PORTAL_HANDOFF_WRITTEN|PORTAL_HANDOFF_WRITE_FAILED)(?![A-Z_])'
   while IFS= read -r token; do
     case " $display_receipts_seen " in *" $token "*) continue ;; esac
     display_receipts_seen="$display_receipts_seen $token"
@@ -510,6 +551,7 @@ observe() {
   local mode="$1" marker="$2" action="$3" complete="$4" i
   for ((i=0;i<190;i++)); do
     if seen "$mode" "$marker" && bash "$witness" "$action"; then
+      if [[ "$mode" = native ]]; then capture_display_receipt /run/melania-native-login/user/render.log; portal_diag; fi
       receipt "$complete"
       return 0
     fi
@@ -539,6 +581,7 @@ observe() {
 phase=native_login_and_retirement
 observe native MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true retire-native MINT_LIGHTDM_NATIVE_SESSION_RETIRED=true
 phase=restore_unmodified_desktop_before_fallback
+restore_qa_portal
 restore_stock_desktop
 phase=labwc_login_and_retirement
 lightdm_baseline

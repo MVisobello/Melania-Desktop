@@ -27,12 +27,12 @@ jobs:
           echo "774ff30450e344cb9de0b37ddaf9693a76e0604134801f867aa4611bc52ccf96  $temp/media.zip" | sha256sum -c
           unzip -p "$temp/media.zip" melania-full-mint-qa.iso > melania-full-mint-qa.iso
           echo "54f38fd0f816cc295e2292cfcbb9970d2d3b89021df366006463cbe8e6e27f00  melania-full-mint-qa.iso" | sha256sum -c
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17409428355/zip" > "$temp/desktop-trace.zip"
-          echo "05b8d9e627871aeaec90f7cfd804b88c5e9fdcfd6db7bc7ac91bd248b46ab2af  $temp/desktop-trace.zip" | sha256sum --strict -c
-          test "$(unzip -p "$temp/desktop-trace.zip" TRACE-SOURCE-COMMIT)" = b23d78de94798f6edabe02fe8911c3a8f3546adf
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17421276624/zip" > "$temp/desktop-trace.zip"
+          echo "4bb880bf8c9eeb26f1184688a3ea75d1dbac51d26b1654bbc122b66569038138  $temp/desktop-trace.zip" | sha256sum --strict -c
+          test "$(unzip -p "$temp/desktop-trace.zip" TRACE-SOURCE-COMMIT)" = 99b5ef6b7bd915a71d66adfab857d4f16c3827dd
           test "$(unzip -p "$temp/desktop-trace.zip" DESKTOP-BASE-COMMIT)" = a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
           unzip -p "$temp/desktop-trace.zip" melania-desktop-surface > melania-gtk-desktop-trace
-          echo "b629bc87b305661d0cf4a880a58685ae241c2f3def0a0def5bf7d345d26d2e77  melania-gtk-desktop-trace" | sha256sum --strict -c
+          echo "0bab8fab44cea42e5089a6ea44a5e007bd819cfba0b9bd870a6d0259dea3bd4a  melania-gtk-desktop-trace" | sha256sum --strict -c
           bash -n scripts/vm-fixtures/mint-provision-firstboot.sh
           python3 -m py_compile scripts/vm-fixtures/mint-{stock-session-host,greeter-choice}.py
       - name: Install host emulator and OCR tools
