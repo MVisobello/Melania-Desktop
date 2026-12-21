@@ -74,8 +74,8 @@
 +            Ok(value) => value,
 +            Err(_) => return "DISPLAY_CHILD_MISSING",
 +        };
-+        let Some(digits) = display.strip_prefix("wayland-") else { return "DISPLAY_CHILD_UNRECOGNIZED" };
-+        if !(1..=6).contains(&digits.len()) || !digits.bytes().all(|c| c.is_ascii_digit()) {
++        let Some(digits) = display.strip_prefix("melania-native-seat-") else { return "DISPLAY_CHILD_UNRECOGNIZED" };
++        if !matches!(digits.as_bytes(), [b'1'..=b'8']) {
 +            return "DISPLAY_CHILD_UNRECOGNIZED";
 +        }
 +        let Some(runtime) = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else { return "DISPLAY_RUNTIME_UNVERIFIED" };
