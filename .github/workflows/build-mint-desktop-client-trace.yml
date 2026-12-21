@@ -27,7 +27,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           base=a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
-          test "$(git rev-parse HEAD^)" = b23d78de94798f6edabe02fe8911c3a8f3546adf || { echo "unexpected trace parent" >&2; exit 1; }
+          test "$(git rev-parse HEAD^)" = 99b5ef6b7bd915a71d66adfab857d4f16c3827dd || { echo "unexpected trace parent" >&2; exit 1; }
           git merge-base --is-ancestor d2db0e44a1b16cadd21d1af63e546f5f52c95f9e HEAD
           git merge-base --is-ancestor "$base" HEAD
           expected="$(printf '%s\n' .github/workflows/build-mint-desktop-client-trace.yml scripts/mint-desktop-client-trace.patch)"
