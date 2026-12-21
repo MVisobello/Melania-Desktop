@@ -424,7 +424,7 @@ diag() {
       receipt MINT_QA_DIAG_GTK_BUS_SNAPSHOT_END
     fi
   fi
-  for stage in DISPLAY_CHILD_MISSING DISPLAY_CHILD_UNRECOGNIZED DISPLAY_RUNTIME_UNVERIFIED DISPLAY_SOCKET_UNVERIFIED DISPLAY_MANAGER_UNAVAILABLE DISPLAY_MANAGER_MISSING DISPLAY_MANAGER_MATCHES DISPLAY_MANAGER_DIFFERS BUS_OPEN_BEGIN BUS_OPEN_FAILED BUS_OPEN_FINISHED INIT_BEGIN INIT_FAILED INIT_FINISHED REGISTER_BEGIN REGISTER_FAILED REGISTER_FINISHED RUN_BEGIN STARTUP ACTIVATE THEMES_READY LAYER_SUPPORTED LAYER_UNSUPPORTED WINDOW_BUILT LAYER_INITIALIZED WALLPAPER_CREATED DIRECTORY_READY MONITOR_BEGIN MONITOR_FINISHED PRESENT_BEGIN PRESENT_FINISHED; do
+  for stage in BUS_OPEN_BEGIN BUS_OPEN_FAILED BUS_OPEN_FINISHED INIT_BEGIN INIT_FAILED INIT_FINISHED REGISTER_BEGIN REGISTER_FAILED REGISTER_FINISHED RUN_BEGIN STARTUP ACTIVATE THEMES_READY LAYER_SUPPORTED LAYER_UNSUPPORTED WINDOW_BUILT LAYER_INITIALIZED WALLPAPER_CREATED DIRECTORY_READY MONITOR_BEGIN MONITOR_FINISHED PRESENT_BEGIN PRESENT_FINISHED; do
     if runuser -u "$user" -- grep -Fxq -- "MELANIA_QA_GTK_$stage" "$base/render.log" 2>/dev/null; then
       receipt "MINT_QA_DIAG_GTK_STAGE=$stage"
     fi
@@ -494,6 +494,18 @@ emit_render_error() {
   receipt "MINT_QA_DIAG_RENDER_EXIT_REASON=$reading"
 }
 
+# The panel, renderer and desktop share an output stream. Snapshot only
+# fixed diagnostic tokens before slower service checks can outlive the child.
+display_receipts_seen=''
+capture_display_receipt() {
+  local render="$1" token
+  local pattern='MELANIA_QA_GTK_(?:DISPLAY_CHILD_MISSING|DISPLAY_CHILD_UNRECOGNIZED|DISPLAY_RUNTIME_UNVERIFIED|DISPLAY_SOCKET_UNVERIFIED|DISPLAY_MANAGER_UNAVAILABLE|DISPLAY_MANAGER_MISSING|DISPLAY_MANAGER_MATCHES|DISPLAY_MANAGER_DIFFERS)(?![A-Z_])'
+  while IFS= read -r token; do
+    case " $display_receipts_seen " in *" $token "*) continue ;; esac
+    display_receipts_seen="$display_receipts_seen $token"
+    receipt "MINT_QA_DIAG_GTK_STAGE=${token#MELANIA_QA_GTK_}"
+  done < <(runuser -u "$user" -- env LC_ALL=C grep -aPo -- "$pattern" "$render" 2>/dev/null || true)
+}
 observe() {
   local mode="$1" marker="$2" action="$3" complete="$4" i
   for ((i=0;i<190;i++)); do
@@ -502,6 +514,7 @@ observe() {
       return 0
     fi
     if [[ "$mode" = native ]]; then
+      capture_display_receipt /run/melania-native-login/user/render.log
       desktop_activation_diag /run/melania-native-login/user/render.log
     fi
     if (( i % 7 == 0 )); then
@@ -511,6 +524,7 @@ observe() {
         for failure_case in installed_packaged_compositor_exited packaged_panel_first_scanout_timeout packaged_desktop_first_scanout_timeout packaged_shell_not_owned_by_installed_compositor packaged_x11_ready_timeout packaged_x11_compositor_exited; do
           if seen "$mode" "MELANIA_QEMU_DM_SESSION_FAIL=$failure_case"; then
             receipt "MINT_QA_DIAG_KNOWN_NATIVE_FAILURE=$failure_case"
+            capture_display_receipt /run/melania-native-login/user/render.log
             emit_render_error
             return 1
           fi
