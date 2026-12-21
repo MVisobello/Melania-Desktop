@@ -601,6 +601,7 @@ capture_display_receipt() {
 # the manual native-login witness and the trace's exact owned handoff exist.
 portal_retry_attempted=0
 portal_retry_last=
+portal_bus_last=
 portal_retry_initial_id=
 portal_retry_gate_last=
 portal_retry_gate() {
@@ -614,12 +615,29 @@ portal_retry_gate() {
     receipt "MINT_QA_PORTAL_RETRY_GATE=$reason"
   fi
 }
+# Passive one-shot snapshot of ownership; listing does not activate a unit.
+portal_retry_bus_snapshot() {
+  local rt="$1" snapshot state
+  snapshot="$(timeout --kill-after=1s 1s runuser -u "$user" -- env LC_ALL=C busctl \
+    --address="unix:path=$rt/bus" --no-pager --no-legend --acquired list 2>/dev/null)" || return 0
+  state="$(LC_ALL=C awk '
+    $1 == "org.melaniadesktop.Desktop" { desktop=1 }
+    $1 == "org.freedesktop.portal.Desktop" { portal=1 }
+    $1 == "org.freedesktop.impl.portal.desktop.gtk" { gtk=1 }
+    END { printf "desktop:%d,portal:%d,gtk:%d", desktop, portal, gtk }
+  ' <<< "$snapshot")"
+  if [[ "$state" != "$portal_bus_last" ]]; then
+    portal_bus_last="$state"
+    receipt "MINT_QA_PORTAL_RETRY_BUS=$state"
+  fi
+}
 portal_retry_outcome() {
   [[ "$portal_retry_attempted" = 1 && "$user" = mintqa && "$portal_dropin_created" = 1 ]] || return 0
   local uid="$portal_uid" rt="/run/user/$portal_uid" props state=unknown result=unknown id= relation=unknown token
   local -a scope
   if [[ "$uid" =~ ^[1-9][0-9]{0,8}$ && -S "$rt/bus" && ! -L "$rt/bus" ]]; then
     scope=(runuser -u "$user" -- env LC_ALL=C XDG_RUNTIME_DIR="$rt" DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus")
+    portal_retry_bus_snapshot "$rt"
     props="$(timeout --kill-after=1s 2s "${scope[@]}" systemctl --user show --property=ActiveState --property=Result --property=InvocationID -- xdg-desktop-portal-gtk.service 2>/dev/null || true)"
     while IFS= read -r token; do
       case "$token" in
@@ -697,6 +715,7 @@ retry_qa_gtk_portal() {
   portal_retry_attempted=1
   if timeout --kill-after=1s 2s "${scope[@]}" systemctl --user start --no-block -- "$unit" >/dev/null 2>&1; then
     receipt MINT_QA_PORTAL_RETRY=submitted_after_handoff
+    portal_retry_bus_snapshot "$rt"
   else
     receipt MINT_QA_PORTAL_RETRY=submission_failed
   fi
