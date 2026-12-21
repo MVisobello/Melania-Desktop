@@ -597,6 +597,38 @@ capture_display_receipt() {
     receipt "MINT_QA_DIAG_GTK_STAGE=${token#MELANIA_QA_GTK_}"
   done < <(runuser -u "$user" -- env LC_ALL=C grep -aPo -- "$pattern" "$render" 2>/dev/null || true)
 }
+# Discardable VM only. Retry the one failed user unit at most once, after
+# the manual native-login witness and the trace's exact owned handoff exist.
+portal_retry_attempted=0
+retry_qa_gtk_portal() {
+  [[ "$portal_retry_attempted" = 0 && "$user" = mintqa && "$portal_dropin_created" = 1 ]] || return 0
+  local uid="$portal_uid" rt="/run/user/$portal_uid"
+  local -a scope
+  [[ "$uid" =~ ^[1-9][0-9]{0,8}$ && -S "$rt/bus" && ! -L "$rt/bus" ]] || return 0
+  runuser -u "$user" -- grep -Eq '^MELANIA_QEMU_LIGHTDM_MANUAL_SESSION=native uid=[0-9]+ id=[A-Za-z0-9]+ vt=[1-9][0-9]*$'     /run/melania-native-login/user/native.log 2>/dev/null || return 0
+  # Read the file as its owner, never as root. The temporary drop-in is the
+  # only consumer; do not import a display into the rest of the user manager.
+  timeout --kill-after=1s 2s runuser -u "$user" -- bash -c '
+    set -e
+    rt=$1; uid=$2; f="$rt/melania-mint-qa-portal-display.env"
+    [[ -d "$rt" && ! -L "$rt" && "$(stat -c "%u" -- "$rt")" = "$uid" ]]
+    [[ -f "$f" && ! -L "$f" && "$(stat -c "%u:%a:%s" -- "$f")" = "$uid:600:38" ]]
+    IFS= read -r line < "$f"
+    [[ "$line" =~ ^WAYLAND_DISPLAY=melania-native-seat-[1-8]$ ]]
+    socket="$rt/${line#WAYLAND_DISPLAY=}"
+    [[ -S "$socket" && ! -L "$socket" && "$(stat -c "%u" -- "$socket")" = "$uid" ]]
+  ' bash "$rt" "$uid" >/dev/null 2>&1 || return 0
+  scope=(runuser -u "$user" -- env LC_ALL=C XDG_RUNTIME_DIR="$rt" DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus")
+  local unit=xdg-desktop-portal-gtk.service status
+  status="$(timeout --kill-after=1s 2s "${scope[@]}" systemctl --user show --property=ActiveState --value -- "$unit" 2>/dev/null || true)"
+  [[ "$status" = failed ]] || return 0
+  portal_retry_attempted=1
+  if timeout --kill-after=1s 2s "${scope[@]}" systemctl --user start --no-block -- "$unit" >/dev/null 2>&1; then
+    receipt MINT_QA_PORTAL_RETRY=submitted_after_handoff
+  else
+    receipt MINT_QA_PORTAL_RETRY=submission_failed
+  fi
+}
 observe() {
   local mode="$1" marker="$2" action="$3" complete="$4" i
   for ((i=0;i<190;i++)); do
@@ -607,6 +639,7 @@ observe() {
     fi
     if [[ "$mode" = native ]]; then
       capture_display_receipt /run/melania-native-login/user/render.log
+      retry_qa_gtk_portal
       desktop_activation_diag /run/melania-native-login/user/render.log
     fi
     if (( i % 7 == 0 )); then
@@ -618,6 +651,7 @@ observe() {
             receipt "MINT_QA_DIAG_KNOWN_NATIVE_FAILURE=$failure_case"
             capture_display_receipt /run/melania-native-login/user/render.log
             emit_render_error
+            if [[ "$portal_retry_attempted" = 0 ]]; then receipt MINT_QA_PORTAL_RETRY=not_eligible; fi
             return 1
           fi
         done
