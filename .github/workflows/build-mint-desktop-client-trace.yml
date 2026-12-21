@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 6
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Mint-compatible build tools
         shell: bash
@@ -27,7 +27,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           base=a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
-          test "$(git rev-parse HEAD^)" = b4e82b7d054c813e9f0303ab2ba4c6f703dc0a78 || { echo "unexpected trace parent" >&2; exit 1; }
+          test "$(git rev-parse HEAD^)" = 5d4bf8099074c30a79d5fd0ca222ebcef480d7f0 || { echo "unexpected trace parent" >&2; exit 1; }
           git merge-base --is-ancestor d2db0e44a1b16cadd21d1af63e546f5f52c95f9e HEAD
           git merge-base --is-ancestor "$base" HEAD
           expected="$(printf '%s\n' .github/workflows/build-mint-desktop-client-trace.yml scripts/mint-desktop-client-trace.patch)"
