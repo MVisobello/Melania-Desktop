@@ -185,13 +185,13 @@ lightdm_baseline() {
   lightdm_offset="${BASH_REMATCH[2]}"
 }
 lightdm_phase_diag() {
-  local mode="$1" fd snap kind
+  local mode="$1" fd snap kind shell_pid="$BASHPID"
   if [[ -z "$lightdm_epoch" ]]; then
     kind=baseline_unavailable
   elif ! { exec {fd}<"$lightdm_log"; } 2>/dev/null; then
     kind=log_unavailable
   else
-    snap="$(stat -Lc '%d:%i %s' -- "/proc/$/fd/$fd" 2>/dev/null)" || snap=''
+    snap="$(stat -Lc '%d:%i %s' -- "/proc/$shell_pid/fd/$fd" 2>/dev/null)" || snap=''
     if [[ ! "$snap" =~ ^([0-9]+:[0-9]+)\ ([0-9]+)$ ]] ||
        [[ "${BASH_REMATCH[1]}" != "$lightdm_epoch" ]] ||
        (( BASH_REMATCH[2] < lightdm_offset )); then
@@ -602,6 +602,18 @@ capture_display_receipt() {
 portal_retry_attempted=0
 portal_retry_last=
 portal_retry_initial_id=
+portal_retry_gate_last=
+portal_retry_gate() {
+  local reason="$1"
+  case "$reason" in
+    bus_unavailable|native_witness_missing|runtime_unverified|handoff_unverified|handoff_unreadable|handoff_invalid|wayland_socket_unverified|probe_unavailable|unit_active|unit_activating|unit_inactive|unit_deactivating|unit_unknown|eligible) ;;
+    *) reason=probe_unavailable ;;
+  esac
+  if [[ "$reason" != "$portal_retry_gate_last" ]]; then
+    portal_retry_gate_last="$reason"
+    receipt "MINT_QA_PORTAL_RETRY_GATE=$reason"
+  fi
+}
 portal_retry_outcome() {
   [[ "$portal_retry_attempted" = 1 && "$user" = mintqa && "$portal_dropin_created" = 1 ]] || return 0
   local uid="$portal_uid" rt="/run/user/$portal_uid" props state=unknown result=unknown id= relation=unknown token
@@ -628,26 +640,46 @@ portal_retry_outcome() {
 }
 retry_qa_gtk_portal() {
   [[ "$portal_retry_attempted" = 0 && "$user" = mintqa && "$portal_dropin_created" = 1 ]] || return 0
-  local uid="$portal_uid" rt="/run/user/$portal_uid"
+  local uid="$portal_uid" rt="/run/user/$portal_uid" guard
   local -a scope
-  [[ "$uid" =~ ^[1-9][0-9]{0,8}$ && -S "$rt/bus" && ! -L "$rt/bus" ]] || return 0
-  runuser -u "$user" -- grep -Eq '^MELANIA_QEMU_LIGHTDM_MANUAL_SESSION=native uid=[0-9]+ id=[A-Za-z0-9]+ vt=[1-9][0-9]*$'     /run/melania-native-login/user/native.log 2>/dev/null || return 0
-  # Read the file as its owner, never as root. The temporary drop-in is the
-  # only consumer; do not import a display into the rest of the user manager.
+  if [[ ! "$uid" =~ ^[1-9][0-9]{0,8}$ || ! -S "$rt/bus" || -L "$rt/bus" ]]; then
+    portal_retry_gate bus_unavailable
+    return 0
+  fi
+  if ! runuser -u "$user" -- grep -Eq '^MELANIA_QEMU_LIGHTDM_MANUAL_SESSION=native uid=[0-9]+ id=[A-Za-z0-9]+ vt=[1-9][0-9]*$' /run/melania-native-login/user/native.log 2>/dev/null; then
+    portal_retry_gate native_witness_missing
+    return 0
+  fi
+  # Same strict one-shot gates. A user-owned probe reports only bounded exit
+  # codes; do not copy the path, contents, socket, UID, or D-Bus identifiers.
+  guard=0
   timeout --kill-after=1s 2s runuser -u "$user" -- bash -c '
     set -e
     rt=$1; uid=$2; f="$rt/melania-mint-qa-portal-display.env"
-    [[ -d "$rt" && ! -L "$rt" && "$(stat -c "%u" -- "$rt")" = "$uid" ]]
-    [[ -f "$f" && ! -L "$f" && "$(stat -c "%u:%a:%s" -- "$f")" = "$uid:600:38" ]]
-    IFS= read -r line < "$f"
-    [[ "$line" =~ ^WAYLAND_DISPLAY=melania-native-seat-[1-8]$ ]]
+    [[ -d "$rt" && ! -L "$rt" && "$(stat -c "%u" -- "$rt")" = "$uid" ]] || exit 81
+    [[ -f "$f" && ! -L "$f" && "$(stat -c "%u:%a:%s" -- "$f")" = "$uid:600:38" ]] || exit 82
+    IFS= read -r line < "$f" || exit 83
+    [[ "$line" =~ ^WAYLAND_DISPLAY=melania-native-seat-[1-8]$ ]] || exit 84
     socket="$rt/${line#WAYLAND_DISPLAY=}"
-    [[ -S "$socket" && ! -L "$socket" && "$(stat -c "%u" -- "$socket")" = "$uid" ]]
-  ' bash "$rt" "$uid" >/dev/null 2>&1 || return 0
+    [[ -S "$socket" && ! -L "$socket" && "$(stat -c "%u" -- "$socket")" = "$uid" ]] || exit 85
+  ' bash "$rt" "$uid" >/dev/null 2>&1 || guard=$?
+  case "$guard" in
+    0) ;;
+    81) portal_retry_gate runtime_unverified; return 0 ;;
+    82) portal_retry_gate handoff_unverified; return 0 ;;
+    83) portal_retry_gate handoff_unreadable; return 0 ;;
+    84) portal_retry_gate handoff_invalid; return 0 ;;
+    85) portal_retry_gate wayland_socket_unverified; return 0 ;;
+    *) portal_retry_gate probe_unavailable; return 0 ;;
+  esac
   scope=(runuser -u "$user" -- env LC_ALL=C XDG_RUNTIME_DIR="$rt" DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus")
   local unit=xdg-desktop-portal-gtk.service status
   status="$(timeout --kill-after=1s 2s "${scope[@]}" systemctl --user show --property=ActiveState --value -- "$unit" 2>/dev/null || true)"
-  [[ "$status" = failed ]] || return 0
+  case "$status" in
+    failed) portal_retry_gate eligible ;;
+    active|activating|inactive|deactivating) portal_retry_gate "unit_$status"; return 0 ;;
+    *) portal_retry_gate unit_unknown; return 0 ;;
+  esac
   portal_retry_initial_id="$(timeout --kill-after=1s 2s "${scope[@]}" systemctl --user show --property=InvocationID --value -- "$unit" 2>/dev/null || true)"
   portal_retry_attempted=1
   if timeout --kill-after=1s 2s "${scope[@]}" systemctl --user start --no-block -- "$unit" >/dev/null 2>&1; then
