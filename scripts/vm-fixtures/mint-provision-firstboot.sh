@@ -226,26 +226,43 @@ lightdm_phase_diag() {
 # The previous stock run is the control. Only the dedicated Mint QA account
 # gets one GTK portal unit drop-in for the treatment. Keep default/PAM intact.
 portal_marker=/run/melania-mint-qa-portal-handoff-enabled
-portal_dropin= portal_uid= portal_marker_created=0 portal_dropin_created=0
+portal_pre=/run/melania-mint-qa-portal-preflight.sh
+portal_dropin= portal_uid= portal_marker_created=0 portal_dropin_created=0 portal_pre_created=0
 restore_qa_portal() {
-  local runtime="/run/user/$portal_uid"
+  local runtime="/run/user/$portal_uid" ok=1
   if [[ "$portal_marker_created" = 1 ]]; then
-    rm -f -- "$portal_marker" || return 1
-    portal_marker_created=0
+    if rm -f -- "$portal_marker"; then portal_marker_created=0
+    else receipt MINT_QA_PORTAL_CLEANUP=marker_failed; ok=0; fi
   fi
   if [[ "$portal_dropin_created" = 1 ]]; then
-    runuser -u mintqa -- rm -f -- "$portal_dropin" || return 1
-    if [[ -d "$runtime" && "$(stat -c %u -- "$runtime")" = "$portal_uid" ]]; then
-      runuser -u mintqa -- rm -f -- "$runtime/melania-mint-qa-portal-display.env" || return 1
-      if [[ -S "$runtime/bus" ]]; then
-        timeout --kill-after=1s 3s runuser -u mintqa -- env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" systemctl --user daemon-reload || {
-          [[ ! -S "$runtime/bus" ]] || return 1
-        }
+    if runuser -u mintqa -- rm -f -- "$portal_dropin"; then
+      receipt MINT_QA_PORTAL_CLEANUP=dropin_removed
+    else receipt MINT_QA_PORTAL_CLEANUP=dropin_failed; ok=0; fi
+    if [[ -d "$runtime" && "$(stat -c %u -- "$runtime" 2>/dev/null)" = "$portal_uid" ]]; then
+      if runuser -u mintqa -- rm -f -- "$runtime/melania-mint-qa-portal-display.env"; then
+        receipt MINT_QA_PORTAL_CLEANUP=env_removed
+      elif [[ -e "$runtime/melania-mint-qa-portal-display.env" || -L "$runtime/melania-mint-qa-portal-display.env" ]]; then
+        receipt MINT_QA_PORTAL_CLEANUP=env_failed; ok=0
+      fi
+      if [[ -S "$runtime/bus" ]] && systemctl is-active --quiet "user@$portal_uid.service"; then
+        if timeout --kill-after=1s 3s runuser -u mintqa -- env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" systemctl --user daemon-reload; then
+          receipt MINT_QA_PORTAL_CLEANUP=reloaded
+        elif [[ -S "$runtime/bus" ]] && systemctl is-active --quiet "user@$portal_uid.service"; then
+          receipt MINT_QA_PORTAL_CLEANUP=reload_failed; ok=0
+        else
+          receipt MINT_QA_PORTAL_CLEANUP=manager_retired
+        fi
+      else
+        receipt MINT_QA_PORTAL_CLEANUP=manager_retired
       fi
     fi
-    portal_dropin_created=0
-    receipt MINT_QA_PORTAL_HANDOFF_RESTORED=true
+    if [[ "$ok" = 1 ]]; then portal_dropin_created=0; fi
   fi
+  if [[ "$portal_pre_created" = 1 ]]; then
+    if rm -f -- "$portal_pre"; then portal_pre_created=0
+    else receipt MINT_QA_PORTAL_CLEANUP=pre_helper_failed; ok=0; fi
+  fi
+  if [[ "$ok" = 1 ]]; then receipt MINT_QA_PORTAL_HANDOFF_RESTORED=true; else return 1; fi
 }
 phase=prepare_qa_portal_handoff
 portal_uid="$(id -u mintqa)"
@@ -256,7 +273,30 @@ test ! -e "/run/user/$portal_uid/bus"
 portal_dir=/home/mintqa/.config/systemd/user/xdg-desktop-portal-gtk.service.d
 portal_dropin="$portal_dir/91-melania-mint-qa-handoff.conf"
 runuser -u mintqa -- install -d -m 0700 -- "$portal_dir"
-runuser -u mintqa -- bash -c 'set -o noclobber; umask 077; printf "%s\n" "[Service]" "EnvironmentFile=-%t/melania-mint-qa-portal-display.env" > "$1"' bash "$portal_dropin"
+# Runs as the same QA user immediately before the untouched Gtk backend.
+# No environment data is printed. The helper is deliberately non-gating.
+( set -o noclobber; umask 022; cat > "$portal_pre" <<'QA_PORTAL_PRE'
+#!/usr/bin/env bash
+d="${WAYLAND_DISPLAY:-}"
+rt="${XDG_RUNTIME_DIR:-}"
+result=runtime_unverified
+if [[ "$rt" = "/run/user/$(id -u)" && -d "$rt" ]]; then
+  f="$rt/melania-mint-qa-portal-display.env"
+  if [[ ! -f "$f" || -L "$f" ]]; then result=before_handoff
+  elif [[ -z "$d" ]]; then result=handoff_not_received
+  elif [[ "$d" =~ ^melania-native-seat-[1-8]$ ]] &&
+       grep -Fxq -- "WAYLAND_DISPLAY=$d" "$f" &&
+       [[ -S "$rt/$d" && "$(stat -c '%u' -- "$rt/$d" 2>/dev/null)" = "$(id -u)" ]]; then
+    result=handoff_received
+  else result=handoff_mismatch
+  fi
+fi
+printf 'MINT_QA_PORTAL_PRE_DISPLAY=%s\n' "$result"
+exit 0
+QA_PORTAL_PRE
+)
+portal_pre_created=1
+runuser -u mintqa -- bash -c 'set -o noclobber; umask 077; printf "%s\n" "[Service]" "EnvironmentFile=-%t/melania-mint-qa-portal-display.env" "ExecStartPre=-/usr/bin/bash /run/melania-mint-qa-portal-preflight.sh" > "$1"' bash "$portal_dropin"
 portal_dropin_created=1
 ( set -o noclobber; umask 022; printf '%s\n' mint-qa-only > "$portal_marker" )
 portal_marker_created=1
@@ -404,6 +444,16 @@ portal_diag() {
     case "$result" in success|exit-code|signal|core-dump|timeout|watchdog|start-limit-hit|resources|protocol|oom-kill) ;; *) result=unavailable ;; esac
     [[ "$status" =~ ^[0-9]{1,3}$ ]] || status=unavailable
     observed="$state:$result:$status"
+    if [[ "$signature" = gtk ]]; then
+      local token
+      while IFS= read -r token; do
+        if [[ -z "${portal_last[$token]:-}" ]]; then
+          portal_last["$token"]=emitted
+          receipt "$token"
+        fi
+      done < <(timeout 3s "${scope[@]}" journalctl --user --no-pager -o cat -n 40 --user-unit="$unit" 2>/dev/null |
+        grep -Ex 'MINT_QA_PORTAL_PRE_DISPLAY=(runtime_unverified|before_handoff|handoff_not_received|handoff_received|handoff_mismatch)' || true)
+    fi
     if [[ "${portal_last[$signature]:-}" != "$observed" ]]; then
       portal_last["$signature"]="$observed"
       receipt "MINT_QA_DIAG_PORTAL_RESULT=$signature:$observed"
