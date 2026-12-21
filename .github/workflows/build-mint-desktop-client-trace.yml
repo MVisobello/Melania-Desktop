@@ -46,6 +46,9 @@ jobs:
             LC_ALL=C grep -aFq -- "MELANIA_QA_GTK_$stage" "$exe"
           done
           ldd "$exe" > "$RUNNER_TEMP/melania-desktop-links"
+          for label in DISPLAY_CHILD_MISSING DISPLAY_CHILD_UNRECOGNIZED DISPLAY_RUNTIME_UNVERIFIED DISPLAY_SOCKET_UNVERIFIED DISPLAY_MANAGER_UNAVAILABLE DISPLAY_MANAGER_MISSING DISPLAY_MANAGER_MATCHES DISPLAY_MANAGER_DIFFERS; do
+            LC_ALL=C grep -aFq -- "$label" "$exe"
+          done
           if grep -Fq 'not found' "$RUNNER_TEMP/melania-desktop-links"; then exit 1; fi
           dest=reports/mint-desktop-client-trace
           install -D -m 0755 "$exe" "$dest/melania-desktop-surface"

@@ -63,10 +63,53 @@
  }
  
  
-@@ -663,8 +675,102 @@
+@@ -663,8 +675,146 @@
      }
  }
  
++fn report_display_context() {
++    use std::{env, os::unix::{fs::{FileTypeExt, MetadataExt}}, path::PathBuf, process::Command};
++    let label = (|| {
++        let display = match env::var("WAYLAND_DISPLAY") {
++            Ok(value) => value,
++            Err(_) => return "DISPLAY_CHILD_MISSING",
++        };
++        let Some(digits) = display.strip_prefix("wayland-") else { return "DISPLAY_CHILD_UNRECOGNIZED" };
++        if !(1..=6).contains(&digits.len()) || !digits.bytes().all(|c| c.is_ascii_digit()) {
++            return "DISPLAY_CHILD_UNRECOGNIZED";
++        }
++        let Some(runtime) = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else { return "DISPLAY_RUNTIME_UNVERIFIED" };
++        let Some(uid) = runtime.file_name().and_then(|v| v.to_str()).and_then(|v| v.parse::<u32>().ok()) else {
++            return "DISPLAY_RUNTIME_UNVERIFIED";
++        };
++        if uid == 0 || runtime != PathBuf::from("/run/user").join(uid.to_string()) || !std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == uid) {
++            return "DISPLAY_RUNTIME_UNVERIFIED";
++        }
++        let Ok(socket) = std::fs::symlink_metadata(runtime.join(&display)) else { return "DISPLAY_SOCKET_UNVERIFIED" };
++        if !socket.file_type().is_socket() || socket.uid() != uid {
++            return "DISPLAY_SOCKET_UNVERIFIED";
++        }
++        let mut bus = std::ffi::OsString::from("unix:path=");
++        bus.push(runtime.join("bus"));
++        let Ok(output) = Command::new("/usr/bin/timeout")
++            .args(["--kill-after=1s", "1s", "/usr/bin/systemctl", "--user", "show-environment"])
++            .env_clear().env("LC_ALL", "C").env("XDG_RUNTIME_DIR", &runtime)
++            .env("DBUS_SESSION_BUS_ADDRESS", bus).output() else { return "DISPLAY_MANAGER_UNAVAILABLE" };
++        if !output.status.success() { return "DISPLAY_MANAGER_UNAVAILABLE"; }
++        let mut entry = output.stdout.split(|byte| *byte == b'\n')
++            .filter_map(|line| line.strip_prefix(b"WAYLAND_DISPLAY="));
++        let first = entry.next();
++        if entry.next().is_some() { return "DISPLAY_MANAGER_UNAVAILABLE"; }
++        match first {
++            None => "DISPLAY_MANAGER_MISSING",
++            Some(value) if value.is_empty() => "DISPLAY_MANAGER_MISSING",
++            Some(value) if value == display.as_bytes() => "DISPLAY_MANAGER_MATCHES",
++            Some(_) => "DISPLAY_MANAGER_DIFFERS",
++        }
++    })();
++    eprintln!("MELANIA_QA_GTK_{label}");
++}
++
 +fn registration_bus_probe() -> Option<(gio::DBusConnection, std::sync::Arc<std::sync::atomic::AtomicBool>)> {
 +    use gio::{BusType, DBusMessageType};
 +    use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
@@ -148,6 +191,7 @@
 +        return gtk::glib::ExitCode::FAILURE;
 +    }
 +    eprintln!("MELANIA_QA_GTK_INIT_FINISHED");
++    report_display_context();
      let app = Application::builder().application_id(APP_ID).build();
 +    app.connect_startup(|_| eprintln!("MELANIA_QA_GTK_STARTUP"));
      app.connect_activate(build);
