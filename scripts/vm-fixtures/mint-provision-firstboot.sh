@@ -606,7 +606,7 @@ portal_retry_gate_last=
 portal_retry_gate() {
   local reason="$1"
   case "$reason" in
-    bus_unavailable|native_witness_missing|runtime_unverified|handoff_unverified|handoff_unreadable|handoff_invalid|wayland_socket_unverified|probe_unavailable|unit_active|unit_activating|unit_inactive|unit_deactivating|unit_unknown|eligible) ;;
+    bus_unavailable|native_witness_missing|runtime_unverified|handoff_missing|handoff_type_invalid|handoff_metadata_unverified|handoff_owner_mismatch|handoff_mode_mismatch|handoff_size_mismatch|handoff_unreadable|handoff_invalid|wayland_socket_unverified|probe_unavailable|unit_active|unit_activating|unit_inactive|unit_deactivating|unit_unknown|eligible) ;;
     *) reason=probe_unavailable ;;
   esac
   if [[ "$reason" != "$portal_retry_gate_last" ]]; then
@@ -640,7 +640,7 @@ portal_retry_outcome() {
 }
 retry_qa_gtk_portal() {
   [[ "$portal_retry_attempted" = 0 && "$user" = mintqa && "$portal_dropin_created" = 1 ]] || return 0
-  local uid="$portal_uid" rt="/run/user/$portal_uid" guard
+  local uid="$portal_uid" rt="/run/user/$portal_uid" guard inspect_only="${1:-false}"
   local -a scope
   if [[ ! "$uid" =~ ^[1-9][0-9]{0,8}$ || ! -S "$rt/bus" || -L "$rt/bus" ]]; then
     portal_retry_gate bus_unavailable
@@ -657,7 +657,14 @@ retry_qa_gtk_portal() {
     set -e
     rt=$1; uid=$2; f="$rt/melania-mint-qa-portal-display.env"
     [[ -d "$rt" && ! -L "$rt" && "$(stat -c "%u" -- "$rt")" = "$uid" ]] || exit 81
-    [[ -f "$f" && ! -L "$f" && "$(stat -c "%u:%a:%s" -- "$f")" = "$uid:600:38" ]] || exit 82
+    [[ ! -L "$f" ]] || exit 86
+    [[ -e "$f" ]] || exit 82
+    [[ -f "$f" ]] || exit 86
+    meta=$(stat -c "%u:%a:%s" -- "$f") || exit 87
+    [[ "${meta%%:*}" = "$uid" ]] || exit 88
+    rest=${meta#*:}
+    [[ "${rest%%:*}" = 600 ]] || exit 89
+    [[ "${rest#*:}" = 38 ]] || exit 90
     IFS= read -r line < "$f" || exit 83
     [[ "$line" =~ ^WAYLAND_DISPLAY=melania-native-seat-[1-8]$ ]] || exit 84
     socket="$rt/${line#WAYLAND_DISPLAY=}"
@@ -666,7 +673,12 @@ retry_qa_gtk_portal() {
   case "$guard" in
     0) ;;
     81) portal_retry_gate runtime_unverified; return 0 ;;
-    82) portal_retry_gate handoff_unverified; return 0 ;;
+    82) portal_retry_gate handoff_missing; return 0 ;;
+    86) portal_retry_gate handoff_type_invalid; return 0 ;;
+    87) portal_retry_gate handoff_metadata_unverified; return 0 ;;
+    88) portal_retry_gate handoff_owner_mismatch; return 0 ;;
+    89) portal_retry_gate handoff_mode_mismatch; return 0 ;;
+    90) portal_retry_gate handoff_size_mismatch; return 0 ;;
     83) portal_retry_gate handoff_unreadable; return 0 ;;
     84) portal_retry_gate handoff_invalid; return 0 ;;
     85) portal_retry_gate wayland_socket_unverified; return 0 ;;
@@ -680,6 +692,7 @@ retry_qa_gtk_portal() {
     active|activating|inactive|deactivating) portal_retry_gate "unit_$status"; return 0 ;;
     *) portal_retry_gate unit_unknown; return 0 ;;
   esac
+  [[ "$inspect_only" = false ]] || return 0
   portal_retry_initial_id="$(timeout --kill-after=1s 2s "${scope[@]}" systemctl --user show --property=InvocationID --value -- "$unit" 2>/dev/null || true)"
   portal_retry_attempted=1
   if timeout --kill-after=1s 2s "${scope[@]}" systemctl --user start --no-block -- "$unit" >/dev/null 2>&1; then
@@ -710,6 +723,7 @@ observe() {
           if seen "$mode" "MELANIA_QEMU_DM_SESSION_FAIL=$failure_case"; then
             receipt "MINT_QA_DIAG_KNOWN_NATIVE_FAILURE=$failure_case"
             capture_display_receipt /run/melania-native-login/user/render.log
+            retry_qa_gtk_portal true
             emit_render_error
             portal_retry_outcome
             if [[ "$portal_retry_attempted" = 0 ]]; then receipt MINT_QA_PORTAL_RETRY=not_eligible; fi
