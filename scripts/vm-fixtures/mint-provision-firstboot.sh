@@ -279,6 +279,33 @@ runuser -u mintqa -- install -d -m 0700 -- "$portal_dir"
 #!/usr/bin/env bash
 d="${WAYLAND_DISPLAY:-}"
 rt="${XDG_RUNTIME_DIR:-}"
+# Bounded VM-only readiness control, under the same dedicated user.
+uid="$(id -u)"
+marker=/run/melania-mint-qa-portal-handoff-enabled
+handoff_ready() {
+  local f line socket
+  [[ "$(id -un)" = mintqa && "$rt" = "/run/user/$uid" &&
+     -d "$rt" && ! -L "$rt" && "$(stat -c %u -- "$rt" 2>/dev/null)" = "$uid" &&
+     -f "$marker" && ! -L "$marker" &&
+     "$(stat -c '%u:%a' -- "$marker" 2>/dev/null)" = 0:644 ]] || return 1
+  grep -Fxq -- mint-qa-only "$marker" || return 1
+  f="$rt/melania-mint-qa-portal-display.env"
+  [[ -f "$f" && ! -L "$f" &&
+     "$(stat -c '%u:%a:%s' -- "$f" 2>/dev/null)" = "$uid:600:38" ]] || return 1
+  IFS= read -r line < "$f" || return 1
+  [[ "$line" =~ ^WAYLAND_DISPLAY=melania-native-seat-[1-8]$ ]] || return 1
+  socket="$rt/${line#WAYLAND_DISPLAY=}"
+  [[ -S "$socket" && ! -L "$socket" &&
+     "$(stat -c %u -- "$socket" 2>/dev/null)" = "$uid" ]]
+}
+wait_result=timed_out
+for ((i=0;i<60;i++)); do
+  if handoff_ready; then wait_result=handoff_ready; break; fi
+  sleep 0.2
+done
+printf 'MINT_QA_PORTAL_PRE_WAIT=%s\n' "$wait_result"
+# Keep the original diagnostic for this ExecStartPre process. The vendor
+# ExecStart gets its own EnvironmentFile read by systemd.
 result=runtime_unverified
 if [[ "$rt" = "/run/user/$(id -u)" && -d "$rt" ]]; then
   f="$rt/melania-mint-qa-portal-display.env"
@@ -452,7 +479,7 @@ portal_diag() {
           receipt "$token"
         fi
       done < <(timeout 3s "${scope[@]}" journalctl --user --no-pager -o cat -n 40 --user-unit="$unit" 2>/dev/null |
-        grep -Ex 'MINT_QA_PORTAL_PRE_DISPLAY=(runtime_unverified|before_handoff|handoff_not_received|handoff_received|handoff_mismatch)' || true)
+        grep -Ex 'MINT_QA_PORTAL_PRE_DISPLAY=(runtime_unverified|before_handoff|handoff_not_received|handoff_received|handoff_mismatch)|MINT_QA_PORTAL_PRE_WAIT=(handoff_ready|timed_out)' || true)
     fi
     if [[ "${portal_last[$signature]:-}" != "$observed" ]]; then
       portal_last["$signature"]="$observed"
@@ -731,7 +758,14 @@ observe() {
     if [[ "$mode" = native ]]; then
       capture_display_receipt /run/melania-native-login/user/render.log
       retry_qa_gtk_portal
-      if (( i % 3 == 0 )); then portal_retry_outcome; fi
+      if (( i % 3 == 0 )); then
+        if [[ "$user" = mintqa && "$portal_dropin_created" = 1 &&
+             "$portal_uid" =~ ^[1-9][0-9]{0,8}$ &&
+             -S "/run/user/$portal_uid/bus" && ! -L "/run/user/$portal_uid/bus" ]]; then
+          portal_retry_bus_snapshot "/run/user/$portal_uid"
+        fi
+        portal_retry_outcome
+      fi
       desktop_activation_diag /run/melania-native-login/user/render.log
     fi
     if (( i % 7 == 0 )); then
