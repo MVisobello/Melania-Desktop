@@ -70,6 +70,23 @@ def locate(frame: Path, mode: str, region: tuple[int, int, int, int]) -> tuple[i
     options = candidates(subprocess.check_output(
         ["tesseract", str(frame), "stdout", "--psm", "11", "tsv"],
         text=True, stderr=subprocess.DEVNULL, timeout=20), mode, region)
+    # Mint highlights the selected row blue. Tesseract can miss its white
+    # lettering in the original screenshot; recover contrast using the red
+    # channel, without changing geometry or weakening the candidate checks.
+    # Never use the alternate OCR to resolve an already ambiguous result.
+    if not options:
+        contrast = subprocess.check_output(
+            ["convert", str(frame), "-channel", "R", "-separate", "+channel",
+             "-threshold", "50%", "-negate", "png:-"], timeout=20)
+        # Sparse-text OCR can still discard a highlighted row when a menu
+        # mixes dark and light backgrounds. Try automatic page segmentation
+        # only if the contrast pass has no candidate; never resolve ambiguity.
+        for psm in ("11", "3"):
+            options = candidates(subprocess.check_output(
+                ["tesseract", "stdin", "stdout", "--psm", psm, "tsv"],
+                input=contrast, stderr=subprocess.DEVNULL, timeout=20).decode("utf-8"), mode, region)
+            if options:
+                break
     if len(options) != 1:
         raise ValueError("session label absent or ambiguous")
     return options[0]
