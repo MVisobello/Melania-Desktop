@@ -61,6 +61,8 @@ fn packaged_command(
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={runtime}/bus"))
         .env("WAYLAND_DISPLAY", socket)
+        .env("XDG_CURRENT_DESKTOP", "Melania-Native")
+        .env("XDG_SESSION_TYPE", "wayland")
         .env("GDK_BACKEND", "wayland")
         // Bounded wl_shm for the shell; scanout still uses DRM/GBM.
         .env("GSK_RENDERER", "cairo")
@@ -73,8 +75,119 @@ fn packaged_command(
     Ok(command)
 }
 
+// Vendor portal execution is a different trust domain from Melania's
+// private packaged payload. Never forward its library path or settings.
+// This constructor does not start anything; a checked bus/seat lifecycle
+// and child-specific peer-admission gate must own the eventual spawn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum NativePortalRole { Gtk, Frontend }
+
+impl NativePortalRole {
+    fn executable(self) -> &'static Path {
+        Path::new(match self {
+            Self::Gtk => "/usr/libexec/xdg-desktop-portal-gtk",
+            Self::Frontend => "/usr/libexec/xdg-desktop-portal",
+        })
+    }
+
+    fn validate_executable(self) -> Result<(), Box<dyn Error>> {
+        let path = self.executable();
+        if path.canonicalize()? != path {
+            return Err("vendor portal executable is not its immutable installed path".into());
+        }
+        let m = fs::symlink_metadata(path)?;
+        if !m.is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 ||
+            m.mode() & 0o111 == 0 || m.mode() & 0o6000 != 0
+        {
+            return Err("invalid vendor portal executable ownership or mode".into());
+        }
+        let mut ancestor = path.parent();
+        while let Some(dir) = ancestor {
+            let m = fs::symlink_metadata(dir)?;
+            if !m.is_dir() || m.uid() != 0 || m.mode() & 0o022 != 0 {
+                return Err("invalid vendor portal path ancestor".into());
+            }
+            ancestor = dir.parent();
+        }
+        Ok(())
+    }
+}
+
+fn vendor_portal_command(
+    role: NativePortalRole, uid: u32, home: &Path, socket: &std::ffi::OsStr,
+) -> Result<Command, Box<dyn Error>> {
+    if uid == 0 || !home.is_absolute() || home == Path::new("/") ||
+        !socket.as_bytes().strip_prefix(b"melania-native-seat-")
+            .is_some_and(|s| s.len() == 1 && (b'1'..=b'8').contains(&s[0]))
+    {
+        return Err("invalid authenticated portal launch identity".into());
+    }
+    let runtime = format!("/run/user/{uid}");
+    let mut command = Command::new(role.executable());
+    command.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={runtime}/bus"))
+        .env("WAYLAND_DISPLAY", socket)
+        .env("XDG_CURRENT_DESKTOP", "Melania-Native")
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("GDK_BACKEND", "wayland")
+        .process_group(0)
+        .stdin(Stdio::null());
+    // No --replace: an existing owner must be treated as a collision.
+    // No LD_LIBRARY_PATH, DISPLAY, user-manager env rewrite or fixture state.
+    Ok(command)
+}
+
 type Login = melania_native::native_logind_session::NativeLoginSnapshot;
 type UserBus = melania_native::native_user_bus::NativeUserBus;
+pub(super) type PortalOwner = melania_native::native_user_bus::NativePortalOwner;
+type PortalName = melania_native::native_user_bus::NativePortalName;
+pub(super) type PortalObservation = melania_native::native_user_bus::NativePortalObservation;
+
+fn portal_name(role: NativePortalRole) -> PortalName {
+    match role { NativePortalRole::Gtk => PortalName::Gtk,
+                 NativePortalRole::Frontend => PortalName::Frontend }
+}
+
+/// One in-flight bus operation per controller. The adapter may not enqueue
+/// another query on timeout; instead it must retire the owned children and
+/// report failure. This avoids blocking the rendering/event-loop thread.
+pub(super) struct PortalBusQuery<T> {
+    rx: std::sync::mpsc::Receiver<Option<T>>,
+    generation: u64,
+    expires: std::time::Instant,
+}
+impl<T: Send + 'static> PortalBusQuery<T> {
+    fn start(generation: u64, query: impl FnOnce() -> Option<T> + Send + 'static)
+        -> Result<Self, Box<dyn Error>>
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let expires = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        std::thread::Builder::new().name("melania-portal-observation".into())
+            .spawn(move || { let _ = tx.try_send(query()); })?;
+        Ok(Self { rx, generation, expires })
+    }
+
+    /// The controller invalidates the generation on every session/ownership
+    /// change, and must drop a query immediately after a terminal result.
+    pub(super) fn poll(&self, generation: u64, now: std::time::Instant)
+        -> Result<Option<T>, Box<dyn Error>>
+    {
+        if generation != self.generation || now >= self.expires {
+            return Err("expired native portal observation".into());
+        }
+        match self.rx.try_recv() {
+            Ok(Some(value)) => Ok(Some(value)),
+            Ok(None) => Err("native portal ownership could not be verified".into()),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) =>
+                Err("native portal observation worker disconnected".into()),
+        }
+    }
+}
+
 
 pub(super) struct PackagedShell {
     login: std::sync::Arc<Login>,
@@ -107,6 +220,22 @@ fn login_home(uid: u32) -> Result<PathBuf, Box<dyn Error>> {
     Ok(home)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct PortalSocketStamp {
+    runtime: (u64,u64),
+    socket: (u64,u64),
+}
+fn portal_socket_stamp(uid: u32, socket: &std::ffi::OsStr) -> Result<PortalSocketStamp, Box<dyn Error>> {
+    let runtime=PathBuf::from("/run/user").join(uid.to_string());
+    let parent=fs::symlink_metadata(&runtime)?;
+    let socket=socket_stamp(uid,socket)?;
+    let after=fs::symlink_metadata(&runtime)?;
+    if !parent.file_type().is_dir() || parent.uid()!=uid || parent.mode() & 0o777!=0o700 ||
+        (parent.dev(),parent.ino())!=(after.dev(),after.ino()) {
+        return Err("native portal runtime changed".into());
+    }
+    Ok(PortalSocketStamp {runtime:(parent.dev(),parent.ino()),socket})
+}
 fn socket_stamp(uid: u32, socket: &std::ffi::OsStr) -> Result<(u64,u64), Box<dyn Error>> {
     let runtime = PathBuf::from("/run/user").join(uid.to_string());
     let parent = fs::symlink_metadata(&runtime)?;
@@ -133,6 +262,70 @@ impl PackagedShell {
         let home = login_home(login.identity().uid())?;
         let assets = crate::installed_shell_paths::resolve_installed_shell()?;
         Ok(Self { login, bus:std::sync::Arc::new(bus), home, assets })
+    }
+
+    // Returns a prepared command only. The caller must simultaneously
+    // verify absent well-known bus owner, own the newly spawned child, and
+    // reopen the compositor peer gate for that exact child PID+UID.
+    #[allow(dead_code)]
+    pub(super) fn query_portal_absent(&self, role: NativePortalRole, generation: u64)
+        -> Result<PortalBusQuery<bool>, Box<dyn Error>>
+    {
+        let (login, bus) = (self.login.clone(), self.bus.clone());
+        PortalBusQuery::start(generation, move || futures_lite::future::block_on(
+            bus.portal_name_absent(&login, portal_name(role))).ok())
+    }
+
+    pub(super) fn query_portal_owner(&self, role: NativePortalRole, live_pid: u32,
+        generation: u64) -> Result<PortalBusQuery<PortalObservation>, Box<dyn Error>>
+    {
+        let (login, bus) = (self.login.clone(), self.bus.clone());
+        PortalBusQuery::start(generation, move || futures_lite::future::block_on(
+            bus.observe_portal_owner(&login, portal_name(role), live_pid)).ok())
+    }
+
+    pub(super) fn query_unwitnessed_release(&self, role: NativePortalRole, generation: u64)
+        -> Result<PortalBusQuery<bool>, Box<dyn Error>>
+    {
+        let bus = self.bus.clone();
+        PortalBusQuery::start(generation, move || futures_lite::future::block_on(
+            bus.unwitnessed_portal_absent(portal_name(role))).ok())
+    }
+
+    pub(super) fn query_portal_release(&self, witness: std::sync::Arc<PortalOwner>,
+        reaped_pid: u32, generation: u64) -> Result<PortalBusQuery<bool>, Box<dyn Error>>
+    {
+        let bus = self.bus.clone();
+        PortalBusQuery::start(generation, move || futures_lite::future::block_on(
+            bus.portal_owner_released(&witness, reaped_pid)).ok())
+    }
+
+    pub(super) fn capture_portal_socket(&self, socket:&std::ffi::OsStr)
+        -> Result<PortalSocketStamp,Box<dyn Error>>
+    {
+        portal_socket_stamp(self.login.identity().uid(),socket)
+    }
+    pub(super) fn prepare_portal_after_absence(
+        &self, seat: &str, socket: &std::ffi::OsStr, role: NativePortalRole, expected:PortalSocketStamp,
+    ) -> Result<Command, Box<dyn Error>> {
+        // Only called just after a fresh absence result on the bounded
+        // worker (controller validates its generation and expiry).
+        let identity = self.login.identity();
+        let runtime=PathBuf::from("/run/user").join(identity.uid().to_string());
+        if std::env::var_os("XDG_RUNTIME_DIR").as_deref()!=Some(runtime.as_os_str()) ||
+            identity.seat()!=seat || unsafe {libc::getuid()}!=identity.uid() ||
+            unsafe {libc::geteuid()}!=identity.uid() {
+            return Err("native portal launch identity changed".into());
+        }
+        let uid = self.login.identity().uid();
+        let command = vendor_portal_command(role, uid, &self.home, socket)?;
+        let before = portal_socket_stamp(uid, socket)?;
+        if before!=expected {return Err("native portal socket differs from startup".into());}
+        role.validate_executable()?;
+        if portal_socket_stamp(uid, socket)? != before {
+            return Err("native portal socket changed before launch preparation".into());
+        }
+        Ok(command)
     }
 
     /// Recheck that this exact authenticated user session still owns the
@@ -307,6 +500,7 @@ mod tests {
             assert_eq!(env.get(OsStr::new("DBUS_SESSION_BUS_ADDRESS")),Some(&Some(OsStr::new("unix:path=/run/user/1001/bus"))));
             assert_eq!(env.get(OsStr::new("WAYLAND_DISPLAY")),Some(&Some(socket)));
             assert!(!env.keys().any(|key|key.as_bytes().windows(4).any(|window|window==b"QEMU")));
+            assert_eq!(env.get(OsStr::new("XDG_CURRENT_DESKTOP")),Some(&Some(OsStr::new("Melania-Native"))));
             assert_eq!(env.get(OsStr::new("GSK_RENDERER")),Some(&Some(OsStr::new("cairo"))));
             for absent in ["LD_LIBRARY_PATH", "XDG_CONFIG_HOME", "GSETTINGS_BACKEND", "DISPLAY"] {
                 assert!(!env.contains_key(OsStr::new(absent)));
@@ -315,6 +509,43 @@ mod tests {
         assert!(packaged_command(&paths,ShellProcessRole::Panel,0,home,socket).is_err());
         assert!(packaged_command(&paths,ShellProcessRole::Panel,1001,Path::new("foreign"),socket).is_err());
         assert!(packaged_command(&paths,ShellProcessRole::Panel,1001,home,OsStr::new("../../other")).is_err());
+    }
+
+    #[test]
+    fn portal_bus_observation_rejects_stale_or_expired_generation() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let now = std::time::Instant::now();
+        let q = PortalBusQuery { rx, generation: 7,
+            expires: now + std::time::Duration::from_secs(2) };
+        assert_eq!(q.poll(7, now).unwrap(), None);
+        tx.try_send(Some(true)).unwrap();
+        assert!(q.poll(8, now).is_err());
+        assert!(q.poll(7, q.expires).is_err());
+        assert_eq!(q.poll(7, now).unwrap(), Some(true));
+    }
+
+    #[test]
+    fn native_vendor_portals_are_not_launched_in_melania_private_environment() {
+        use std::{ffi::OsStr, path::Path};
+        let home = Path::new("/home/test-session");
+        let socket = OsStr::new("melania-native-seat-1");
+        for (role, expected) in [(NativePortalRole::Gtk, "/usr/libexec/xdg-desktop-portal-gtk"),
+            (NativePortalRole::Frontend, "/usr/libexec/xdg-desktop-portal")] {
+            let cmd = vendor_portal_command(role, 1001, home, socket).unwrap();
+            assert_eq!(cmd.get_program(), OsStr::new(expected));
+            assert_eq!(cmd.get_args().count(), 0);
+            let env = cmd.get_envs().collect::<std::collections::BTreeMap<_,_>>();
+            assert_eq!(env.get(OsStr::new("XDG_CURRENT_DESKTOP")),
+                Some(&Some(OsStr::new("Melania-Native"))));
+            assert_eq!(env.get(OsStr::new("WAYLAND_DISPLAY")), Some(&Some(socket)));
+            for absent in ["LD_LIBRARY_PATH", "MELANIA_BUNDLE_DATA_DIR", "DISPLAY",
+                "XDG_CONFIG_HOME", "GSETTINGS_BACKEND", "GTK_A11Y"] {
+                assert!(!env.contains_key(OsStr::new(absent)));
+            }
+        }
+        assert!(vendor_portal_command(NativePortalRole::Gtk, 0, home, socket).is_err());
+        assert!(vendor_portal_command(NativePortalRole::Gtk, 1001, home, OsStr::new("../foreign")).is_err());
+        assert!(vendor_portal_command(NativePortalRole::Frontend, 1001, Path::new("/"), socket).is_err());
     }
 
     #[test]

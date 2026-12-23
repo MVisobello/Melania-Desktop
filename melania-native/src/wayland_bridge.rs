@@ -10,6 +10,10 @@
 mod qemu_x11_sleep_identity;
 #[path="native_shell_child.rs"]
 mod native_shell_child;
+#[path="native_portal_child.rs"]
+mod native_portal_child;
+#[path="native_portal_controller.rs"]
+mod native_portal_controller;
 use native_shell_child::ShellProcessRole;
 
 use std::{
@@ -5543,6 +5547,12 @@ impl SeatHandler for BridgeState {
 impl XdgShellHandler for BridgeState {
     fn xdg_shell_state(&mut self)->&mut XdgShellState {&mut self.xdg_shell}
     fn new_toplevel(&mut self,top:ToplevelSurface) {
+        // The exact GTK service may register its ordinary Wayland client
+        // before any desktop frame, not publish a pre-desktop surface.
+        if self.installed_renderer_transport && !self.native_desktop_bootstrap_painted {
+            top.send_close();
+            return;
+        }
         self.xdg_toplevel_count=self.xdg_toplevel_count.saturating_add(1);
         // A window created after GTK4's taskbar has already mapped must
         // inherit the active work area before any Super+arrow operation.
@@ -6297,6 +6307,13 @@ impl WlrLayerShellHandler for BridgeState {
     fn new_layer_surface(&mut self,surface:WlrLayerSurface,
                          requested_output:Option<WlOutput>,layer:WlrLayer,namespace:String) {
         if self.retained_panel_probe_enabled {
+            // Installed portal bootstrap admits ordinary peers before Panel
+            // exists. Never apply the old disposable fallback layer policy
+            // to those peers, even if a future renderer emitted a frame.
+            if self.installed_renderer_transport && self.native_shell_child_pid.is_none() {
+                surface.send_close();
+                return;
+            }
             let peer=surface.wl_surface().client().and_then(|client|
                 client.get_data::<BridgeClientState>().and_then(|data|data.kernel_peer_pid));
             let (role,open)=if let Some(pid)=self.native_shell_child_pid {
@@ -10683,6 +10700,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     // while binding the Wayland socket, creating the DRM worker, or flushing
     // startup output must join the embedded presenter before libseat closes
     // the original DRM descriptor; not just errors in the dispatch loop.
+    // Keep ownership outside the renderer cleanup closure so exit/error
+    // both retire these exact children even when a Wayland/DRM step fails.
+    let mut native_portals:Option<native_portal_controller::PortalController>=None;
+    let mut native_portal_socket:Option<std::ffi::OsString>=None;
     let run_result=(||->Result<(),Box<dyn Error>> {
     let mut vt_baseline=None;
     let mut sleep_restore_rx:Option<(QemuSleepRoute,std::sync::mpsc::Receiver<QemuSleepRoute>)>=None;
@@ -11299,7 +11320,13 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         None if !installed_renderer=>native_shell_child::ShellSource::DisposableQemu,
         None=>return Err("installed shell has no verified scanout receipt".into()),
     };
-    let mut native_shell_child=if native_shell_start {
+    if let Some(package)=package {
+        installed_login.ok_or("missing authenticated native portal login check")?(&seat_name)?;
+        let stamp=package.capture_portal_socket(socket)?;
+        native_portal_socket=Some(socket.to_os_string());
+        native_portals=Some(native_portal_controller::PortalController::new(Instant::now(),stamp));
+    }
+    let mut native_shell_child=if native_shell_start && !installed_renderer {
         installed_login.ok_or("missing authenticated native shell login check")?(&seat_name)?;
         let child=shell_source.spawn_role(socket,ShellProcessRole::Panel)?;
         state.native_shell_child_pid=Some(child.pid());
@@ -12156,6 +12183,26 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         // Actual Unix socket acceptance is separate from the Wayland
         // registry roundtrip. Keep PID-gated IME diagnostics anchored to
         // kernel SO_PEERCRED, never an app-supplied name or declared PID.
+        if let (Some(portals),Some(package))=(native_portals.as_mut(),package) {
+            use native_portal_controller::Progress;
+            match portals.tick(package,&seat_name,socket,Instant::now()) {
+                Progress::ShellMayStart=>{
+                    if native_shell_child.is_some() {
+                        return Err("duplicate native shell startup authorization".into());
+                    }
+                    installed_login.ok_or("missing authenticated native shell login check")?(&seat_name)?;
+                    let child=shell_source.spawn_role(socket,ShellProcessRole::Panel)?;
+                    state.native_shell_child_pid=Some(child.pid());
+                    println!("MELANIA_NATIVE_PORTALS_READY=true");
+                    println!("MELANIA_NATIVE_SHELL_BOOTSTRAP_CHILD_PID={}",child.pid());
+                    native_shell_child=Some(child);
+                }
+                Progress::Retired|Progress::Failed=>{
+                    return Err("native portal startup or ownership failed".into());
+                }
+                Progress::Waiting=>{}
+            }
+        }
         if let Some(child)=native_shell_child.as_mut() { child.require_alive()?; }
         if let Some(child)=native_desktop_child.as_mut() { child.require_alive()?; }
         if desktop_bootstrap && state.native_shell_bootstrap_painted && native_desktop_child.is_none() {
@@ -12185,7 +12232,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         while let Some(stream)=listener.accept()? {
             let mut kernel_peer_pid=None;
             let mut trusted_ime_socket=false;
-            if trusted_ime_pid.is_some()||trusted_lock_pid.is_some()||state.native_shell_child_pid.is_some() {
+            if trusted_ime_pid.is_some()||trusted_lock_pid.is_some()||state.native_shell_child_pid.is_some()||native_portals.is_some() {
                 use std::os::fd::AsRawFd;
                 let mut credentials=libc::ucred{pid:0,uid:0,gid:0};
                 let mut length=std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -12199,12 +12246,17 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     return Err("Wayland IME guest socket peer credentials unavailable".into());
                 }
                 kernel_peer_pid=u32::try_from(credentials.pid).ok().filter(|pid|*pid>1);
-                if state.native_shell_child_pid.is_some() {
+                if state.native_shell_child_pid.is_some() || native_portals.is_some() {
                     if credentials.uid!=unsafe { libc::geteuid() } {continue;}
-                    if installed_renderer && !state.native_desktop_bootstrap_painted &&
-                        kernel_peer_pid!=state.native_shell_child_pid &&
-                        !(state.native_desktop_child_pid.is_some() && kernel_peer_pid==state.native_desktop_child_pid) {
-                        continue;
+                    if installed_renderer && !state.native_desktop_bootstrap_painted {
+                        let gtk_peer=native_portals.as_mut().and_then(|p|p.gtk_peer_pid());
+                        let exact_panel=state.native_shell_child_pid.is_some() &&
+                            kernel_peer_pid==state.native_shell_child_pid;
+                        let exact_desktop=state.native_desktop_child_pid.is_some() &&
+                            kernel_peer_pid==state.native_desktop_child_pid;
+                        let exact_gtk=gtk_peer.is_some() && kernel_peer_pid==gtk_peer;
+                        if !(exact_panel||exact_desktop||exact_gtk) {continue;}
+                        if exact_gtk {println!("MELANIA_NATIVE_PORTAL_ORDINARY_PEER=true");}
                     }
                     if state.native_start_settings_fixture &&
                         kernel_peer_pid!=state.native_shell_child_pid &&
@@ -12216,7 +12268,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         }
                         println!("MELANIA_NATIVE_START_SETTINGS_KERNEL_PEER={pid}");
                     }
-                    if kernel_peer_pid==state.native_shell_child_pid {
+                    if state.native_shell_child_pid.is_some() && kernel_peer_pid==state.native_shell_child_pid {
                         println!("MELANIA_NATIVE_SHELL_BOOTSTRAP_KERNEL_PEER=true");
                     }
                     if state.native_desktop_child_pid.is_some() && kernel_peer_pid==state.native_desktop_child_pid {
@@ -13071,6 +13123,31 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             }
         }
         println!("MELANIA_NATIVE_IN_PROCESS_KMS_ERROR_CLEANUP_ATTEMPTED=true");
+    }
+    // DRM release above is independent of vendor service teardown: a bad
+    // broker cannot prevent kernel cleanup. The render loop is no longer
+    // running, so this bounded retirement wait cannot stall live frames.
+    let portal_result=if let (Some(mut portals),Some(package),Some(socket))=
+        (native_portals.take(),package,native_portal_socket.take()) {
+        use native_portal_controller::Progress;
+        let deadline=Instant::now()+Duration::from_secs(17);
+        portals.request_stop(Instant::now());
+        loop {
+            let now=Instant::now();
+            match portals.tick(package,&seat_name,&socket,now) {
+                Progress::Retired=>{
+                    println!("MELANIA_NATIVE_PORTALS_RETIRED=true");
+                    break Ok(());
+                }
+                Progress::Failed=>break Err("native portal retirement could not be verified"),
+                _ if now>=deadline=>break Err("native portal retirement exceeded deadline"),
+                _=>std::thread::park_timeout(Duration::from_millis(10)),
+            }
+        }
+    } else {Ok(())};
+    if let Err(error)=portal_result {
+        eprintln!("MELANIA_NATIVE_PORTAL_RETIREMENT_FAILED={error}");
+        if run_result.is_ok() {return Err(error.into());}
     }
     run_result
 }

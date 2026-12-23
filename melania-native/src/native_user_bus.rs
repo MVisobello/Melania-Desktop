@@ -66,6 +66,46 @@ async fn broker_id(connection: &Connection) -> Result<String> {
     Ok(guid)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativePortalName { Gtk, Frontend }
+
+impl NativePortalName {
+    fn bus_name(self) -> &'static str {
+        match self {
+            Self::Gtk => "org.freedesktop.impl.portal.desktop.gtk",
+            Self::Frontend => "org.freedesktop.portal.Desktop",
+        }
+    }
+}
+
+/// Witness created only from the authenticated login and verified live child.
+pub struct NativePortalOwner {
+    name: NativePortalName,
+    unique: String,
+    pid: u32,
+    uid: u32,
+    broker_guid: String,
+}
+impl NativePortalOwner {
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.name == other.name && self.unique == other.unique &&
+            self.pid == other.pid && self.uid == other.uid &&
+            self.broker_guid == other.broker_guid
+    }
+}
+/// Fresh read from the pinned bus. Pending is distinct from a collision or
+/// a transport error; only Pending authorizes a bounded retry while starting.
+pub enum NativePortalObservation {
+    Pending,
+    Owned(NativePortalOwner),
+    Foreign,
+}
+fn valid_unique_name(value: &str) -> bool {
+    value.starts_with(':') && value.len() > 2 && value.len() <= 255 &&
+        value[1..].contains('.') &&
+        value[1..].bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'.')
+}
+
 /// The D-Bus connection uses the very socket whose peer UID was checked.
 /// PATH, XDG_RUNTIME_DIR, and DBUS_SESSION_BUS_ADDRESS are not trusted as
 /// evidence, and no global activation environment is modified here.
@@ -87,16 +127,110 @@ impl NativeUserBus {
         Ok(observed)
     }
 
-    pub async fn check_current(&self, login: &NativeLoginSnapshot) -> Result<()> {
-        login.check_current().await?;
-        if login.identity() != &self.login ||
-            path_stamp(&self.runtime, self.login.uid())? != self.stamp ||
+    async fn check_broker_current(&self) -> Result<()> {
+        if path_stamp(&self.runtime, self.login.uid())? != self.stamp ||
             broker_id(&self.connection).await? != self.guid ||
             path_stamp(&self.runtime, self.login.uid())? != self.stamp {
             return Err("native user bus changed during login scope".into());
         }
+        Ok(())
+    }
+
+    pub async fn check_current(&self, login: &NativeLoginSnapshot) -> Result<()> {
+        login.check_current().await?;
+        if login.identity() != &self.login {
+            return Err("native login identity changed".into());
+        }
+        self.check_broker_current().await?;
         login.check_current().await
     }
+
+    /// Read-only preflight for one fixed vendor name. This is not a
+    /// lock or reservation; recheck after spawn and never replace an owner.
+    pub async fn portal_name_absent(
+        &self, login: &NativeLoginSnapshot, name: NativePortalName,
+    ) -> Result<bool> {
+        self.check_current(login).await?;
+        let proxy = Proxy::new(&self.connection, "org.freedesktop.DBus",
+            "/org/freedesktop/DBus", "org.freedesktop.DBus").await?;
+        let first: bool = proxy.call("NameHasOwner", &(name.bus_name(),)).await?;
+        let second: bool = proxy.call("NameHasOwner", &(name.bus_name(),)).await?;
+        self.check_current(login).await?;
+        Ok(!first && !second)
+    }
+
+    /// The caller checks the exact owned live child before and after this
+    /// read. A name match or same-user PID alone is not launch authorization.
+    pub async fn observe_portal_owner(
+        &self, login: &NativeLoginSnapshot, name: NativePortalName, child_pid: u32,
+    ) -> Result<NativePortalObservation> {
+        self.check_current(login).await?;
+        let proxy = Proxy::new(&self.connection, "org.freedesktop.DBus",
+            "/org/freedesktop/DBus", "org.freedesktop.DBus").await?;
+        if child_pid <= 1 { return Err("invalid owned child PID".into()); }
+        let occupied: bool = proxy.call("NameHasOwner", &(name.bus_name(),)).await?;
+        if !occupied {
+            self.check_current(login).await?;
+            return Ok(NativePortalObservation::Pending);
+        }
+        let unique: String = proxy.call("GetNameOwner", &(name.bus_name(),)).await?;
+        if !valid_unique_name(&unique) {
+            return Err("native portal unique owner is invalid".into());
+        }
+        let pid: u32 = proxy.call("GetConnectionUnixProcessID", &(&unique,)).await?;
+        let uid: u32 = proxy.call("GetConnectionUnixUser", &(&unique,)).await?;
+        let repeat: String = proxy.call("GetNameOwner", &(name.bus_name(),)).await?;
+        if repeat != unique {
+            return Err("native portal owner changed during observation".into());
+        }
+        self.check_current(login).await?;
+        if pid != child_pid || uid != self.login.uid() {
+            return Ok(NativePortalObservation::Foreign);
+        }
+        Ok(NativePortalObservation::Owned(NativePortalOwner {
+            name, unique, pid, uid, broker_guid: self.guid.clone()
+        }))
+    }
+
+    /// Conservative retirement check for a reaped child with no observed name.
+    /// No well-known owner may remain on either fresh read. The controller
+    /// must never use this as a substitute for reaping the exact child.
+    pub async fn unwitnessed_portal_absent(&self, name: NativePortalName) -> Result<bool> {
+        self.check_broker_current().await?;
+        let proxy = Proxy::new(&self.connection, "org.freedesktop.DBus",
+            "/org/freedesktop/DBus", "org.freedesktop.DBus").await?;
+        let first: bool = proxy.call("NameHasOwner", &(name.bus_name(),)).await?;
+        let second: bool = proxy.call("NameHasOwner", &(name.bus_name(),)).await?;
+        self.check_broker_current().await?;
+        Ok(!first && !second)
+    }
+
+    /// Read-only retirement proof, scoped to the original broker and witnessed
+    /// unique connection. May run after logind has closed the original session.
+    /// The caller MUST first reap the exact child. A fresh foreign owner is
+    /// preserved; loss/replacement of the broker is not proof of release.
+    pub async fn portal_owner_released(
+        &self, witness: &NativePortalOwner, reaped_pid: u32,
+    ) -> Result<bool> {
+        if witness.uid != self.login.uid() || witness.broker_guid != self.guid ||
+            witness.pid != reaped_pid || !valid_unique_name(&witness.unique) {
+            return Err("native portal retirement witness is not this session's child".into());
+        }
+        self.check_broker_current().await?;
+        let proxy = Proxy::new(&self.connection, "org.freedesktop.DBus",
+            "/org/freedesktop/DBus", "org.freedesktop.DBus").await?;
+        let old_exists: bool = proxy.call("NameHasOwner", &(&witness.unique,)).await?;
+        if old_exists { return Ok(false); }
+        let occupied: bool = proxy.call("NameHasOwner", &(witness.name.bus_name(),)).await?;
+        if occupied {
+            let current: String = proxy.call("GetNameOwner", &(witness.name.bus_name(),)).await?;
+            if !valid_unique_name(&current) || current == witness.unique { return Ok(false); }
+        }
+        let repeat: bool = proxy.call("NameHasOwner", &(&witness.unique,)).await?;
+        self.check_broker_current().await?;
+        Ok(!repeat)
+    }
+
 }
 
 async fn open_owned_bus(runtime: &Path, uid: u32) -> Result<(Connection, BusPathStamp, String)> {
@@ -151,6 +285,16 @@ mod tests {
         fs::set_permissions(&temp.0, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(path_stamp(&temp.0, uid).is_err());
         drop(listener);
+    }
+
+    #[test]
+    fn only_valid_unique_names_are_accepted() {
+        assert!(valid_unique_name(":1.42"));
+        assert!(!valid_unique_name("org.freedesktop.portal.Desktop"));
+        assert!(!valid_unique_name(":"));
+        assert!(!valid_unique_name(":1/42"));
+        assert!(!valid_unique_name(":1"));
+        assert_ne!(NativePortalName::Gtk.bus_name(), NativePortalName::Frontend.bus_name());
     }
 
     #[test]
