@@ -11447,6 +11447,13 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 if Instant::now()>=preparation.deadline() {
                     return Err("installed graphics retirement exceeded its sleep budget".into());
                 }
+                // The protected wake path can spend arbitrarily long away
+                // from the ordinary portal timer. Before retiring DRM and
+                // releasing the inhibitor, drain only the already-owned
+                // portal health observation. No new query during sleep.
+                if let Some(portals)=native_portals.as_mut() {
+                    if !portals.quiesce_health_for_sleep(Instant::now())? {continue;}
+                }
                 if matches!(step,InstalledSleepStep::DrainAwake) {
                     // Input/ordinary submissions are already locked. Let
                     // only the last admitted frame return its real KMS ACK.
@@ -11641,6 +11648,9 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         installed_sleep_retired=false;
                         installed_sleep_scene=None;
                         installed_sleep_roles=None;
+                        if let Some(portals)=native_portals.as_mut() {
+                            portals.resume_health_after_sleep(Instant::now())?;
+                        }
                         println!("MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_SESSION_RESTORED=true");
                         std::io::stdout().flush()?;
                     }

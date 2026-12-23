@@ -351,6 +351,10 @@ jobs:
             reports/native-diagnostic-deb/melania-native-diagnostic_0.1~vm2_amd64.deb \
             target/debug/qemu-continuous-client "$RUNNER_TEMP/$image" "$hash" \
             "$GITHUB_SHA" 0.1~vm2 reports/installed-native-runtime
+          if [[ "$PROBE_S3_AWAKE" == YES_DISPOSABLE_QEMU ]]; then
+            grep -Fqx 'MELANIA_NATIVE_PORTAL_HEALTH_QUIESCED_FOR_SLEEP=true' reports/installed-native-runtime/serial.normalized.log
+            grep -Fqx 'MELANIA_NATIVE_PORTAL_HEALTH_RESUMED_AFTER_SLEEP=true' reports/installed-native-runtime/serial.normalized.log
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:

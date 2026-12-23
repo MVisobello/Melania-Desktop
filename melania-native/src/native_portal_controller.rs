@@ -45,6 +45,7 @@ pub(super) struct PortalController {
     proof_unavailable: bool,
     shutdown_requested: bool,
     health_role: Role,
+    health_quiesced: bool,
     socket_stamp: PortalSocketStamp,
 }
 impl PortalController {
@@ -53,7 +54,7 @@ impl PortalController {
             gtk: Slot::default(), frontend: Slot::default(),
             phase: Phase::Preflight(Role::Gtk), query: None, generation: 1,
             deadline: now + START, next_query: now, proof_unavailable: false,
-            shutdown_requested: false, health_role: Role::Gtk, socket_stamp,
+            shutdown_requested: false, health_role: Role::Gtk, health_quiesced:false, socket_stamp,
         }
     }
 
@@ -80,6 +81,45 @@ impl PortalController {
         if self.query.is_none() && !matches!(self.phase, Phase::Retiring(_) | Phase::Retired | Phase::Failed) {
             self.begin_retirement(Role::Frontend, now);
         }
+    }
+
+    // Suspend is a deliberate long interval without controller ticks. Drain the
+    // single in-flight health read before releasing the sleep inhibitor; do
+    // not leave an expired observation queued across protected PAM. This is
+    // retention only: no new child, socket, owner or presentation authority.
+    pub(super) fn quiesce_health_for_sleep(&mut self, now: Instant) -> Result<bool> {
+        if self.phase != Phase::Ready || self.shutdown_requested || self.proof_unavailable {
+            return Err("native portals not ready for deliberate sleep".into());
+        }
+        if self.health_quiesced { return Ok(true); }
+        if let Some(query)=self.query.take() {
+            match query {
+                Query::Health(role,pid,q)=>match q.poll(self.generation,now) {
+                    Ok(None)=>{self.query=Some(Query::Health(role,pid,q));return Ok(false);}
+                    Ok(Some(true)) if self.slot(role).child.as_mut().and_then(|c|c.live_pid().ok().flatten())==Some(pid)=>{},
+                    _=>{self.fail_at(now,"sleep_health_drain_failed");return Err("native portal health could not be drained before sleep".into());}
+                },
+                other=>{self.query=Some(other);return Err("unexpected native portal query before sleep".into());}
+            }
+        }
+        self.health_quiesced=true;
+        println!("MELANIA_NATIVE_PORTAL_HEALTH_QUIESCED_FOR_SLEEP=true");
+        Ok(true)
+    }
+
+    pub(super) fn resume_health_after_sleep(&mut self, now:Instant) -> Result<()> {
+        if self.phase!=Phase::Ready || !self.health_quiesced || self.shutdown_requested || self.query.is_some() {
+            return Err("invalid native portal retained sleep transition".into());
+        }
+        self.health_quiesced=false;
+        self.next_query=now;
+        println!("MELANIA_NATIVE_PORTAL_HEALTH_RESUMED_AFTER_SLEEP=true");
+        Ok(())
+    }
+
+    fn fail_at(&mut self, now:Instant, reason:&'static str)->Progress {
+        eprintln!("MELANIA_NATIVE_PORTAL_DIAGNOSTIC={reason}");
+        self.fail(now)
     }
 
     fn begin_retirement(&mut self, role: Role, now: Instant) {
@@ -141,6 +181,7 @@ impl PortalController {
             shell.capture_portal_socket(socket).ok()!=Some(self.socket_stamp) {
             // Invalidate launch permission, but retain an in-flight worker
             // until its normal bounded completion via request_stop.
+            eprintln!("MELANIA_NATIVE_PORTAL_DIAGNOSTIC=wayland_socket_changed");
             self.request_stop(now);
         }
         if let Some(query) = self.query.take() {
@@ -149,12 +190,15 @@ impl PortalController {
                     Ok(None) => { self.query = Some(Query::Absent(role,q)); return Progress::Waiting; }
                     Ok(Some(absent)) => {
                         if self.shutdown_requested || now>=self.deadline || !absent {
+                            if !absent {eprintln!("MELANIA_NATIVE_PORTAL_DIAGNOSTIC={}",if role==Role::Gtk {"gtk_preflight_occupied"} else {"frontend_preflight_occupied"});}
                             self.request_stop(now);
                             return Progress::Waiting;
                         }
-                        if self.spawn(shell,seat,socket,role,now).is_err() { return self.fail(now); }
+                        if self.spawn(shell,seat,socket,role,now).is_err() {
+                            return self.fail_at(now,if role==Role::Gtk {"gtk_spawn_failed"} else {"frontend_spawn_failed"});
+                        }
                     }
-                    Err(_) => return self.fail(now),
+                    Err(_) => return self.fail_at(now,if role==Role::Gtk {"gtk_absence_query_failed"} else {"frontend_absence_query_failed"}),
                 },
                 Query::Owner(role, pid, q) => match q.poll(self.generation,now) {
                     Ok(None) => { self.query=Some(Query::Owner(role,pid,q)); return Progress::Waiting; }
@@ -166,7 +210,7 @@ impl PortalController {
                         // Check exact direct child a second time after the
                         // asynchronous D-Bus response; reject PID reuse.
                         if self.slot(role).child.as_mut().and_then(|c|c.live_pid().ok().flatten()) != Some(pid) {
-                            return self.fail(now);
+                            return self.fail_at(now,if role==Role::Gtk {"gtk_child_not_live_after_owner"} else {"frontend_child_not_live_after_owner"});
                         }
                         match result {
                             PortalObservation::Pending if !self.shutdown_requested => {
@@ -192,10 +236,10 @@ impl PortalController {
                                     return Progress::ShellMayStart;
                                 } else {return self.fail(now);}
                             }
-                            _ => { self.request_stop(now); return Progress::Waiting; }
+                            _ => { eprintln!("MELANIA_NATIVE_PORTAL_DIAGNOSTIC={}",if role==Role::Gtk {"gtk_owner_not_exact"} else {"frontend_owner_not_exact"}); self.request_stop(now); return Progress::Waiting; }
                         }
                     }
-                    Err(_) => return self.fail(now),
+                    Err(_) => return self.fail_at(now,if role==Role::Gtk {"gtk_owner_query_failed"} else {"frontend_owner_query_failed"}),
                 },
                 Query::Health(role,pid,q)=>match q.poll(self.generation,now) {
                     Ok(None)=>{self.query=Some(Query::Health(role,pid,q));return Progress::Waiting;}
@@ -204,7 +248,7 @@ impl PortalController {
                         // no authorization to re-enable input or rendering.
                         if self.phase!=Phase::Ready ||
                             self.slot(role).child.as_mut().and_then(|c|c.live_pid().ok().flatten())!=Some(pid) {
-                            return self.fail(now);
+                            return self.fail_at(now,"retained_child_not_live");
                         }
                         if self.shutdown_requested {self.request_stop(now);}
                         else {
@@ -212,14 +256,15 @@ impl PortalController {
                             self.next_query=now+Duration::from_secs(1);
                         }
                     }
-                    Ok(Some(false))=>{self.request_stop(now);return Progress::Waiting;}
-                    Err(_)=>return self.fail(now),
+                    Ok(Some(false))=>{eprintln!("MELANIA_NATIVE_PORTAL_DIAGNOSTIC=retained_owner_changed");self.request_stop(now);return Progress::Waiting;}
+                    Err(_)=>return self.fail_at(now,"retained_health_query_failed"),
                 },
                 Query::Release(role,q) => match q.poll(self.generation,now) {
                     Ok(None) => { self.query=Some(Query::Release(role,q));return Progress::Waiting; }
                     Ok(Some(true)) => return self.advance_retirement(role,now),
                     Ok(Some(false)) => self.next_query=now+BACKOFF,
                     Err(_) => {
+                        eprintln!("MELANIA_NATIVE_PORTAL_DIAGNOSTIC=release_query_failed");
                         self.proof_unavailable=true;
                         return self.advance_retirement(role,now);
                     }
@@ -230,6 +275,7 @@ impl PortalController {
             self.begin_retirement(Role::Frontend,now);
         }
         if matches!(self.phase,Phase::Preflight(_) | Phase::Starting(_)) && now>=self.deadline {
+            eprintln!("MELANIA_NATIVE_PORTAL_DIAGNOSTIC=startup_deadline");
             self.request_stop(now);
         }
         match self.phase {
@@ -238,13 +284,13 @@ impl PortalController {
             },
             Phase::Starting(role) if now>=self.next_query => {
                 let Some(pid)=self.slot(role).child.as_mut().and_then(|c|c.live_pid().ok().flatten()) else {
-                    return self.fail(now);
+                    return self.fail_at(now,if role==Role::Gtk {"gtk_child_not_live_before_owner"} else {"frontend_child_not_live_before_owner"});
                 };
                 match shell.query_portal_owner(role,pid,self.generation) {
                     Ok(q)=>self.query=Some(Query::Owner(role,pid,q)),Err(_)=>return self.fail(now),
                 }
             }
-            Phase::Ready if now>=self.next_query => {
+            Phase::Ready if !self.health_quiesced && now>=self.next_query => {
                 let role=self.health_role;
                 let Some(pid)=self.slot(role).child.as_mut().and_then(|c|c.live_pid().ok().flatten()) else {
                     return self.fail(now);
