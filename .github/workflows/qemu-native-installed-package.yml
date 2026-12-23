@@ -117,7 +117,11 @@ jobs:
           sha256sum Cargo.lock > reports/installed-native-runtime/cargo-lock.sha256
           printf '%s\n' "$GITHUB_SHA" > reports/installed-native-runtime/checkout-sha.txt
           strip --strip-debug target/debug/melania-native
-          python3 scripts/package-native-diagnostic-deb.py --binary target/debug/melania-native --commit "$GITHUB_SHA" --version 0.1~vm2 --output reports/native-diagnostic-deb
+          portal_config=()
+          if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview* ]]; then
+            portal_config=(--native-portals-config integration/melania-native-portals.conf)
+          fi
+          python3 scripts/package-native-diagnostic-deb.py --binary target/debug/melania-native --commit "$GITHUB_SHA" --version 0.1~vm2 --output reports/native-diagnostic-deb "${portal_config[@]}"
       - name: Build the real GTK panel for the installed lock fixture
         if: startsWith(steps.variant.outputs.name, 'greetd-packaged-preview') || steps.variant.outputs.name == 'greetd-panel-lock' || steps.variant.outputs.name == 'greetd-shell-startup' || steps.variant.outputs.name == 'greetd-desktop-startup' || steps.variant.outputs.name == 'greetd-desktop-pointer' || steps.variant.outputs.name == 'greetd-start-pointer' || steps.variant.outputs.name == 'greetd-start-settings' || steps.variant.outputs.name == 'greetd-start-search' || steps.variant.outputs.name == 'greetd-start-lock' || steps.variant.outputs.name == 'greetd-desktop-lock' || steps.variant.outputs.name == 'greetd-empty-shell-lock'
         run: |

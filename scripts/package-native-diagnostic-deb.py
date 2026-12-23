@@ -36,7 +36,8 @@ def write_file(root: Path, relative: str, data: str, mode: int = 0o644) -> None:
     target.chmod(mode)
 
 
-def build(binary: Path, version: str, commit: str, output: Path) -> Path:
+def build(binary: Path, version: str, commit: str, output: Path,
+          native_portals_config: Path | None = None) -> Path:
     if re.fullmatch(r"[0-9][a-zA-Z0-9.+~:-]*", version) is None:
         raise ValueError("Invalid Debian version")
     subprocess.run(["dpkg", "--validate-version", version], check=True)
@@ -50,6 +51,19 @@ def build(binary: Path, version: str, commit: str, output: Path) -> Path:
             struct.unpack_from("<H", elf, 18)[0] != 62):
         raise ValueError("Expected an executable x86-64 Linux ELF")
 
+    portal_config = None
+    runtime_dependencies = DEPENDENCIES
+    if native_portals_config is not None:
+        portal_config = native_portals_config.read_text(encoding="utf-8")
+        expected = ("[preferred]\ndefault=gtk\n"
+                    "org.freedesktop.impl.portal.Screenshot=none\n"
+                    "org.freedesktop.impl.portal.ScreenCast=none\n"
+                    "org.freedesktop.impl.portal.RemoteDesktop=none\n"
+                    "org.freedesktop.impl.portal.InputCapture=none\n")
+        if portal_config != expected:
+            raise ValueError("Unexpected native-only portal configuration")
+        runtime_dependencies += ("xdg-desktop-portal", "xdg-desktop-portal-gtk")
+
     output.mkdir(parents=True, exist_ok=True)
     archive = output / f"{PACKAGE}_{version.replace(':', '%3a')}_amd64.deb"
     with tempfile.TemporaryDirectory(prefix=f".{PACKAGE}-", dir=output) as temp:
@@ -58,9 +72,13 @@ def build(binary: Path, version: str, commit: str, output: Path) -> Path:
         write_file(tree, "DEBIAN/control",
                    f"Package: {PACKAGE}\nVersion: {version}\nArchitecture: amd64\n"
                    f"Maintainer: Melania Desktop\nSection: utils\nPriority: optional\n"
-                   f"Depends: {', '.join(DEPENDENCIES)}\n"
+                   f"Depends: {', '.join(runtime_dependencies)}\n"
                    "Description: Opt-in Melania native compositor diagnostics\n"
                    " No display-manager registration or native login support.\n")
+        if portal_config is not None:
+            # Native desktop-specific config only; never modify the fallback,
+            # global user environment, or vendor systemd service files.
+            write_file(tree, "usr/share/xdg-desktop-portal/melania-native-portals.conf", portal_config)
         write_file(tree, "usr/bin/melania-native-diagnostic", LAUNCHER, 0o755)
         write_file(tree, "usr/lib/melania-native-diagnostic/COMMIT", commit + "\n")
         installed_binary = tree / NATIVE_PATH.removeprefix("/")
@@ -79,9 +97,11 @@ def main() -> None:
     parser.add_argument("--version", required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--native-portals-config", type=Path,
+                        help="Include the native-only portal configuration in an opt-in validation package")
     args = parser.parse_args()
     try:
-        print(build(args.binary, args.version, args.commit, args.output))
+        print(build(args.binary, args.version, args.commit, args.output, args.native_portals_config))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
 

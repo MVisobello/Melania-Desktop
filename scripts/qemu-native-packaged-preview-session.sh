@@ -24,6 +24,12 @@ shell_root=/usr/lib/melania-desktop-preview/target/debug
 [[ "$(stat -c '%u:%a' "$holder")" == 0:755 &&
    -x "$shell_root/melania-panel" && -x "$shell_root/melania-desktop-surface" ]] ||
   fail missing_real_packaged_preview_binaries
+# Independent proof of the packaged portal policy and exact vendor children.
+portal_config=/usr/share/xdg-desktop-portal/melania-native-portals.conf
+[[ -f "$portal_config" && ! -L "$portal_config" &&
+   "$(stat -c '%u:%a' "$portal_config")" == 0:644 &&
+   "$(dpkg-query -S -- "$portal_config")" == "melania-native-diagnostic: $portal_config" ]] ||
+  fail missing_packaged_native_portal_policy
 child=
 shutdown_packaged_child() {
   local code=$?
@@ -82,6 +88,45 @@ socket="$(read_pid MELANIA_NATIVE_WAYLAND_SOCKET_READY)"
    "$(awk '$1=="PPid:" {print $2}' "/proc/$panel/status")" == "$child" &&
    "$(awk '$1=="PPid:" {print $2}' "/proc/$desktop/status")" == "$child" ]] ||
   fail packaged_shell_not_owned_by_installed_compositor
+# Call only the pinned user's D-Bus broker; never activate a service.
+# Verify each fixed vendor service is an exact direct child of the
+# installed compositor and retain its unique name across the awake/S3
+# workload. The actual compositor's own pidfd and broker proofs still apply.
+broker_call() {
+  timeout 3s busctl --address="unix:path=$XDG_RUNTIME_DIR/bus" --timeout=2s     call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus "$@"
+}
+portal_broker_id() {
+  local value
+  value="$(broker_call GetId)" || return 1
+  [[ "$value" =~ ^s\ \"([0-9a-f]{32})\"$ ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[1]}"
+}
+portal_owner() {
+  local name="$1" exe="$2" value unique pid uid
+  value="$(broker_call GetNameOwner s "$name")" || return 1
+  [[ "$value" =~ ^s\ \"(:[0-9]+\.[0-9]+)\"$ ]] || return 1
+  unique="${BASH_REMATCH[1]}"
+  pid="$(broker_call GetConnectionUnixProcessID s "$unique")" || return 1
+  uid="$(broker_call GetConnectionUnixUser s "$unique")" || return 1
+  [[ "$pid" =~ ^u\ ([1-9][0-9]*)$ && "$uid" == "u $EUID" ]] || return 1
+  pid="${BASH_REMATCH[1]}"
+  [[ "$(readlink "/proc/$pid/exe")" == "$exe" &&
+     "$(awk '$1=="PPid:" {print $2}' "/proc/$pid/status")" == "$child" &&
+     "$(broker_call GetNameOwner s "$name")" == "s \"$unique\"" ]] || return 1
+  printf '%s\n' "$unique"
+}
+gtk_name=org.freedesktop.impl.portal.desktop.gtk
+frontend_name=org.freedesktop.portal.Desktop
+gtk_exe=/usr/libexec/xdg-desktop-portal-gtk
+frontend_exe=/usr/libexec/xdg-desktop-portal
+broker_before="$(portal_broker_id)" || fail packaged_portal_broker_unverified
+gtk_owner="$(portal_owner "$gtk_name" "$gtk_exe")" || fail packaged_gtk_portal_owner_unverified
+frontend_owner="$(portal_owner "$frontend_name" "$frontend_exe")" || fail packaged_frontend_portal_owner_unverified
+[[ "$gtk_owner" != "$frontend_owner" &&
+   "$(portal_broker_id)" == "$broker_before" ]] || fail packaged_portal_owner_collision
+grep -Fxq 'MELANIA_NATIVE_PORTALS_READY=true' "$work/render.log" ||
+  fail packaged_portal_ready_receipt_missing
+printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_PORTAL_EXACT_CHILDREN_VERIFIED=true' >> "$work/render.log"
 if [[ "$continuity" == YES_DISPOSABLE_QEMU ]]; then
   # The root observer checks /proc/exe. Publish only after exec and the
   # installed shell process checks above, never while env is still running.
@@ -132,8 +177,26 @@ if [[ "$expected_outputs" == 2 ]]; then
     fail packaged_runtime_retired_during_app
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_CALLBACKS=12' >> "$work/render.log"
 fi
+[[ "$(portal_owner "$gtk_name" "$gtk_exe")" == "$gtk_owner" &&
+   "$(portal_owner "$frontend_name" "$frontend_exe")" == "$frontend_owner" &&
+   "$(portal_broker_id)" == "$broker_before" ]] ||
+  fail packaged_portal_ownership_changed_during_workload
+printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_PORTAL_EXACT_CHILDREN_CONTINUED=true' >> "$work/render.log"
 kill -TERM "$child"
 wait "$child" || fail packaged_preview_did_not_restore_console
+# After reap prove the two original unique connections vanished, independent
+# of the compositor receipt. Do not query or replace any new well-known owner.
+[[ "$(portal_broker_id)" == "$broker_before" &&
+   "$(broker_call NameHasOwner s "$gtk_owner")" == 'b false' &&
+   "$(broker_call NameHasOwner s "$frontend_owner")" == 'b false' &&
+   "$(broker_call NameHasOwner s "$gtk_owner")" == 'b false' &&
+   "$(broker_call NameHasOwner s "$frontend_owner")" == 'b false' &&
+   "$(portal_broker_id)" == "$broker_before" ]] ||
+  fail packaged_portal_exact_children_not_retired
+grep -Fxq 'MELANIA_NATIVE_PORTALS_RETIRED=true' "$work/render.log" &&
+  ! grep -Eq '^MELANIA_NATIVE_PORTAL_RETIREMENT_FAILED=|^MELANIA_NATIVE_QA_PORTAL_EARLY_HANDOFF_WRITTEN=' "$work/render.log" ||
+  fail packaged_portal_retirement_receipt_missing
+printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_PORTAL_EXACT_CHILDREN_RETIRED=true' >> "$work/render.log"
 child=
 record_drm_inventory after >> "$work/render.log"
 [[ ! -e "$XDG_RUNTIME_DIR/$socket" && ! -e "/proc/$panel" && ! -e "/proc/$desktop" ]] ||
