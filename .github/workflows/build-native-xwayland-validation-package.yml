@@ -7,12 +7,12 @@ permissions:
 jobs:
   package:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 8
+          fetch-depth: 3
       - uses: dtolnay/rust-toolchain@stable
       - name: Install build dependencies
         run: |
@@ -25,17 +25,128 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           base=a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
           git merge-base --is-ancestor "$base" HEAD
-          expected_paths="$(printf '%s\n' .github/workflows/build-native-xwayland-validation-package.yml scripts/mint-desktop-startup-diagnostics.patch)"
-          test "$(git diff --name-only "$base" HEAD)" = "$expected_paths"
-          git apply --check scripts/mint-desktop-startup-diagnostics.patch
-          git apply scripts/mint-desktop-startup-diagnostics.patch
-          test "$(git diff --name-only)" = melania-native/src/wayland_bridge.rs
+          test "$(git diff --name-only "$base" HEAD)" = .github/workflows/build-native-xwayland-validation-package.yml
+          test "$(git rev-parse HEAD^)" = 78148c995a2f6aff943b1c8ac0d3132bcf6ba7c7
+          test "$(git hash-object melania-native/src/native_shell_child.rs)" = 9f88c61dae4495ac261cf1863b024756f126dcf8
+          cat > "$RUNNER_TEMP/early-native-handoff.patch" <<'MINT_QA_PATCH'
+          --- a/melania-native/src/native_shell_child.rs
+          +++ b/melania-native/src/native_shell_child.rs
+          @@ -121,6 +121,19 @@
+               Ok((meta.dev(), meta.ino()))
+           }
+           
+          +fn mint_qa_display_line(socket: &std::ffi::OsStr) -> Result<Vec<u8>, Box<dyn Error>> {
+          +    let name = socket.as_bytes();
+          +    if !name.strip_prefix(b"melania-native-seat-")
+          +        .is_some_and(|s| s.len() == 1 && (b'1'..=b'8').contains(&s[0]))
+          +    {
+          +        return Err("invalid Mint activation display name".into());
+          +    }
+          +    let mut value = b"WAYLAND_DISPLAY=".to_vec();
+          +    value.extend_from_slice(name);
+          +    value.push(b'\n');
+          +    Ok(value)
+          +}
+          +
+           impl PackagedShell {
+               // Until the ordinary persistent renderer is ready, no external entry
+               // constructs this authority. The disposable fixture cannot create it.
+          @@ -154,6 +167,50 @@
+                   Ok(())
+               }
+           
+          +    // Mint QA treatment only: publish the compositor-owned display before
+          +    // the first shell child can trigger GTK portal activation. Do not write
+          +    // the global activation environment or change physical sessions.
+          +    fn publish_mint_qa_display(&self, socket: &std::ffi::OsStr) -> Result<(), Box<dyn Error>> {
+          +        use std::io::Write;
+          +        const OPT_IN: &str = "/run/melania-mint-qa-portal-handoff-enabled";
+          +        let marker = match fs::symlink_metadata(OPT_IN) {
+          +            Ok(marker) => marker,
+          +            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+          +            Err(e) => return Err(e.into()),
+          +        };
+          +        if !marker.is_file() || marker.uid() != 0 || marker.mode() & 0o7777 != 0o644 ||
+          +            marker.len() != 13 || fs::read(OPT_IN)? != b"mint-qa-only\n" ||
+          +            self.home != Path::new("/home/mintqa") ||
+          +            fs::read_to_string("/etc/hostname")?.trim() != "minttest" {
+          +            return Err("invalid isolated Mint activation experiment".into());
+          +        }
+          +        let dmi = ["/sys/class/dmi/id/sys_vendor", "/sys/class/dmi/id/product_name"]
+          +            .iter().filter_map(|path| fs::read_to_string(path).ok())
+          +            .any(|value| ["QEMU", "KVM", "Bochs"].iter().any(|name| value.contains(name)));
+          +        if !dmi { return Err("Mint activation experiment requires a disposable VM".into()); }
+          +        let uid = self.login.identity().uid();
+          +        let before = socket_stamp(uid, socket)?;
+          +        let runtime = PathBuf::from("/run/user").join(uid.to_string());
+          +        let target = runtime.join("melania-mint-qa-portal-display.env");
+          +        let value = mint_qa_display_line(socket)?;
+          +        // create_new refuses collisions including symlinks. The existing
+          +        // fixture removes this exact file on retirement and on errors.
+          +        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600)
+          +            .open(&target)?;
+          +        let result = (|| -> Result<(), Box<dyn Error>> {
+          +            file.write_all(&value)?;
+          +            file.sync_all()?;
+          +            if socket_stamp(uid, socket)? != before {
+          +                return Err("Mint activation display changed before publication".into());
+          +            }
+          +            Ok(())
+          +        })();
+          +        if result.is_err() { let _ = fs::remove_file(&target); }
+          +        result?;
+          +        eprintln!("MELANIA_NATIVE_QA_PORTAL_EARLY_HANDOFF_WRITTEN=true");
+          +        Ok(())
+          +    }
+          +
+               fn spawn(&self, socket: &std::ffi::OsStr, role: ShellProcessRole)
+                   -> Result<NativeShellChild, Box<dyn Error>>
+               {
+          @@ -170,6 +227,12 @@
+                   if socket_stamp(uid, socket)? != before {
+                       return Err("packaged shell Wayland socket changed before child start".into());
+                   }
+          +        if role == ShellProcessRole::Panel {
+          +            self.publish_mint_qa_display(socket)?;
+          +        }
+          +        if socket_stamp(uid, socket)? != before {
+          +            return Err("packaged shell Wayland socket changed before child start".into());
+          +        }
+                   Ok(NativeShellChild(command.spawn()?))
+               }
+           }
+          @@ -288,6 +351,18 @@
+               use super::*;
+           
+               #[test]
+          +    fn mint_activation_line_is_exactly_one_validated_display() {
+          +        use std::ffi::OsStr;
+          +        let result = mint_qa_display_line(OsStr::new("melania-native-seat-1")).unwrap();
+          +        assert_eq!(result, b"WAYLAND_DISPLAY=melania-native-seat-1\n");
+          +        assert_eq!(result.len(), 38);
+          +        for invalid in ["melania-native-seat-0", "melania-native-seat-9", "wayland-1",
+          +                        "../melania-native-seat-1", "melania-native-seat-1\nMUTATION=1"] {
+          +            assert!(mint_qa_display_line(OsStr::new(invalid)).is_err());
+          +        }
+          +    }
+          +
+          +    #[test]
+               fn packaged_children_use_installed_roles_and_no_fixture_environment() {
+                   use std::{ffi::OsStr, path::PathBuf};
+                   let prefix=PathBuf::from("/usr/lib/melania-desktop-preview");
+          MINT_QA_PATCH
+          git apply --check "$RUNNER_TEMP/early-native-handoff.patch"
+          git apply "$RUNNER_TEMP/early-native-handoff.patch"
+          test "$(git diff --name-only)" = melania-native/src/native_shell_child.rs
+          test "$(git hash-object melania-native/src/native_shell_child.rs)" = e5e326e8347e0f8e4a4ef3586450b4a8a4c93836
           work="$(mktemp -d "$RUNNER_TEMP/smithay-stage.XXXXXXXX")"
           curl -fsSL --retry 3 https://static.crates.io/crates/smithay/smithay-0.7.0.crate -o "$work/smithay.crate"
           python3 scripts/stage-native-xwayland-smithay.py --archive "$work/smithay.crate" --output "$work/adapter"
           printf '[patch.crates-io]\nsmithay = { path = "%s" }\n' "$work/adapter" > "$work/cargo.toml"
           test -f Cargo.lock || cargo generate-lockfile
           cargo --config "$work/cargo.toml" update -p smithay --precise 0.7.0
+          cargo --config "$work/cargo.toml" test --locked -p melania-native --bin melania-native --features installed-session-preview mint_activation_line_is_exactly_one_validated_display | tee "$work/mint-activation-tests.log"
+          grep -Eq 'test .*mint_activation_line_is_exactly_one_validated_display \.\.\. ok' "$work/mint-activation-tests.log"
           cargo --config "$work/cargo.toml" rustc --locked -p melania-native --bin melania-native --features installed-session-preview -- --cfg melania_staged_xwayland
           mkdir -p reports/native-xwayland-package
           sha256sum Cargo.lock > reports/native-xwayland-package/staged-cargo-lock.sha256
@@ -45,8 +156,7 @@ jobs:
           exe="$work/extracted/usr/lib/melania-native-diagnostic/melania-native"
           cmp "$exe" target/debug/melania-native
           LC_ALL=C grep -aFq -- '--packaged-session-xwayland-preview' "$exe"
-          LC_ALL=C grep -aFq -- MELANIA_QA_DESKTOP_LAYER_REQUEST "$exe"
-          LC_ALL=C grep -aFq -- MELANIA_QA_DESKTOP_NEW_BUFFER "$exe"
+          LC_ALL=C grep -aFq -- 'MELANIA_NATIVE_QA_PORTAL_EARLY_HANDOFF_WRITTEN=true' "$exe"
           printf '%s\n' "$GITHUB_SHA" > reports/native-xwayland-package/SOURCE-COMMIT
           (cd reports/native-xwayland-package && sha256sum -- *.deb > SHA256SUMS)
       - uses: actions/upload-artifact@v4
