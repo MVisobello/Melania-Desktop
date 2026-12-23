@@ -27,7 +27,7 @@ jobs:
           git merge-base --is-ancestor "$base" HEAD
           expected_paths="$(printf '%s\n' .github/workflows/build-native-xwayland-validation-package.yml scripts/mint-desktop-startup-diagnostics.patch)"
           test "$(git diff --name-only "$base" HEAD)" = "$expected_paths"
-          test "$(git rev-parse HEAD^)" = ccb755a1483faceab0fe56d73e58ba20a68151cf
+          test "$(git rev-parse HEAD^)" = 68fad594c91b705dea288ff4a587e4745f38be13
           test "$(git hash-object scripts/mint-desktop-startup-diagnostics.patch)" = 83f590ea0edd418ab1b010ed4a1ca9c9fdc3e883
           test "$(git hash-object melania-native/src/native_shell_child.rs)" = 9f88c61dae4495ac261cf1863b024756f126dcf8
           cat > "$RUNNER_TEMP/early-native-handoff.patch" <<'MINT_QA_PATCH'
@@ -143,6 +143,133 @@ jobs:
           test "$(git hash-object melania-native/src/native_shell_child.rs)" = e5e326e8347e0f8e4a4ef3586450b4a8a4c93836
           git apply --check scripts/mint-desktop-startup-diagnostics.patch
           git apply scripts/mint-desktop-startup-diagnostics.patch
+          test "$(git hash-object melania-native/src/wayland_bridge.rs)" = 30d44275aac224a20e9751cb77a2f2310595f3b1
+          cat > "$RUNNER_TEMP/portal-peer-admission.patch" <<'MINT_PORTAL_PEER_PATCH'
+          --- a/melania-native/src/wayland_bridge.rs
+          +++ b/melania-native/src/wayland_bridge.rs
+          @@ -161,8 +161,55 @@
+               // attached at accept() and cannot be forged via a Wayland request.
+               // None for clients outside the isolated IME probe; fail closed.
+               kernel_peer_pid: Option<u32>,
+          +    // Verified ordinary GTK portal connection during the isolated bootstrap.
+          +    startup_portal_peer: bool,
+               // Only present in the explicitly disposable, three-process IME probe.
+               ime_guest_lifecycle: Option<(Arc<ImeGuestLifecycle>,bool)>,
+          +}
+          +
+          +// The installed bootstrap gates shell roles by kernel PID. The GTK portal,
+          +// however, needs a registry connection before GApplication registration
+          +// returns. Treat a verified vendor portal as an ordinary client, never a shell
+          +// role. This experiment is opt-in only on the dedicated Mint QA guest.
+          +const MINT_GTK_PORTAL_EXECUTABLE: &str = "/usr/libexec/xdg-desktop-portal-gtk";
+          +
+          +fn mint_portal_file_identity(uid:u32, mode:u32, regular:bool,
+          +    expected:(u64,u64), observed:(u64,u64)) -> bool {
+          +    uid==0 && regular && mode & 0o022 == 0 && mode & 0o111 != 0 &&
+          +        expected==observed
+          +}
+          +
+          +fn verified_mint_startup_portal_peer(pid:Option<u32>) -> bool {
+          +    use std::os::unix::fs::MetadataExt;
+          +    let Some(pid)=pid.filter(|pid|*pid>1) else {return false;};
+          +    let marker=Path::new("/run/melania-mint-qa-portal-handoff-enabled");
+          +    let Ok(meta)=fs::symlink_metadata(marker) else {return false;};
+          +    if !meta.is_file() || meta.uid()!=0 || meta.mode() & 0o7777 != 0o644 ||
+          +        fs::read(marker).ok().as_deref()!=Some(b"mint-qa-only\n") ||
+          +        fs::read_to_string("/etc/hostname").ok().as_deref().map(str::trim)!=Some("minttest") {
+          +        return false;
+          +    }
+          +    let expected=Path::new(MINT_GTK_PORTAL_EXECUTABLE);
+          +    let Ok(file)=fs::symlink_metadata(expected) else {return false;};
+          +    let peer=PathBuf::from(format!("/proc/{pid}/exe"));
+          +    if fs::read_link(&peer).ok().as_deref()!=Some(expected) {return false;}
+          +    let Ok(actual)=fs::metadata(&peer) else {return false;};
+          +    mint_portal_file_identity(file.uid(),file.mode(),file.is_file(),
+          +        (file.dev(),file.ino()),(actual.dev(),actual.ino()))
+          +        && actual.uid()==0 && actual.mode() & 0o022 == 0
+          +        && fs::read_link(&peer).ok().as_deref()==Some(expected)
+          +}
+          +
+          +#[test]
+          +fn mint_startup_portal_identity_is_exact_and_root_owned() {
+          +    assert!(mint_portal_file_identity(0,0o755,true,(1,2),(1,2)));
+          +    assert!(!mint_portal_file_identity(1000,0o755,true,(1,2),(1,2)));
+          +    assert!(!mint_portal_file_identity(0,0o775,true,(1,2),(1,2)));
+          +    assert!(!mint_portal_file_identity(0,0o644,true,(1,2),(1,2)));
+          +    assert!(!mint_portal_file_identity(0,0o755,false,(1,2),(1,2)));
+          +    assert!(!mint_portal_file_identity(0,0o755,true,(1,2),(1,3)));
+          +    assert!(!verified_mint_startup_portal_peer(None));
+          +    assert!(!verified_mint_startup_portal_peer(Some(0)));
+           }
+           
+           /// A Wayland registry global is filtered using immutable SO_PEERCRED
+          @@ -5543,6 +5590,11 @@
+           impl XdgShellHandler for BridgeState {
+               fn xdg_shell_state(&mut self)->&mut XdgShellState {&mut self.xdg_shell}
+               fn new_toplevel(&mut self,top:ToplevelSurface) {
+          +        if !self.native_desktop_bootstrap_painted && top.wl_surface().client().is_some_and(|client|
+          +            client.get_data::<BridgeClientState>().is_some_and(|data|data.startup_portal_peer)) {
+          +            top.send_close();
+          +            return;
+          +        }
+                   self.xdg_toplevel_count=self.xdg_toplevel_count.saturating_add(1);
+                   // A window created after GTK4's taskbar has already mapped must
+                   // inherit the active work area before any Super+arrow operation.
+          @@ -5582,6 +5634,11 @@
+                   println!("MELANIA_NATIVE_XDG_TOPLEVEL_CONFIGURE_SENT=true");
+               }
+               fn new_popup(&mut self,popup:PopupSurface,positioner:PositionerState) {
+          +        if !self.native_desktop_bootstrap_painted && popup.wl_surface().client().is_some_and(|client|
+          +            client.get_data::<BridgeClientState>().is_some_and(|data|data.startup_portal_peer)) {
+          +            popup.send_popup_done();
+          +            return;
+          +        }
+                   if self.fractional_qemu.is_some() {
+                       popup.send_popup_done();
+                       return;
+          @@ -6302,6 +6359,11 @@
+               fn shell_state(&mut self)->&mut WlrLayerShellState {&mut self.layer_shell}
+               fn new_layer_surface(&mut self,surface:WlrLayerSurface,
+                                    requested_output:Option<WlOutput>,layer:WlrLayer,namespace:String) {
+          +        if !self.native_desktop_bootstrap_painted && surface.wl_surface().client().is_some_and(|client|
+          +            client.get_data::<BridgeClientState>().is_some_and(|data|data.startup_portal_peer)) {
+          +            surface.send_close();
+          +            return;
+          +        }
+                   if self.retained_panel_probe_enabled {
+                       let peer=surface.wl_surface().client().and_then(|client|
+                           client.get_data::<BridgeClientState>().and_then(|data|data.kernel_peer_pid));
+          @@ -12201,6 +12263,7 @@
+                   while let Some(stream)=listener.accept()? {
+                       let mut kernel_peer_pid=None;
+                       let mut trusted_ime_socket=false;
+          +            let mut startup_portal_peer=false;
+                       if trusted_ime_pid.is_some()||trusted_lock_pid.is_some()||state.native_shell_child_pid.is_some() {
+                           use std::os::fd::AsRawFd;
+                           let mut credentials=libc::ucred{pid:0,uid:0,gid:0};
+          @@ -12220,7 +12283,9 @@
+                               if installed_renderer && !state.native_desktop_bootstrap_painted &&
+                                   kernel_peer_pid!=state.native_shell_child_pid &&
+                                   !(state.native_desktop_child_pid.is_some() && kernel_peer_pid==state.native_desktop_child_pid) {
+          -                        continue;
+          +                        if !verified_mint_startup_portal_peer(kernel_peer_pid) {continue;}
+          +                        startup_portal_peer=true;
+          +                        println!("MELANIA_NATIVE_QA_PORTAL_PEER_ACCEPTED=true");
+                               }
+                               if state.native_start_settings_fixture &&
+                                   kernel_peer_pid!=state.native_shell_child_pid &&
+          @@ -12257,6 +12322,7 @@
+                       }
+                       handle.insert_client(stream,Arc::new(BridgeClientState{
+                           kernel_peer_pid,
+          +                startup_portal_peer,
+                           ime_guest_lifecycle:ime_guest_lifecycle.as_ref()
+                               .map(|tracker|(Arc::clone(tracker),trusted_ime_socket)),
+                           ..BridgeClientState::default()
+          MINT_PORTAL_PEER_PATCH
+          git apply --check "$RUNNER_TEMP/portal-peer-admission.patch"
+          git apply "$RUNNER_TEMP/portal-peer-admission.patch"
+          test "$(git hash-object melania-native/src/wayland_bridge.rs)" = d1985801045dd43c8636559343b9e1d59c8875b6
           expected_source_paths="$(printf '%s\n' melania-native/src/native_shell_child.rs melania-native/src/wayland_bridge.rs)"
           test "$(git diff --name-only)" = "$expected_source_paths"
           work="$(mktemp -d "$RUNNER_TEMP/smithay-stage.XXXXXXXX")"
@@ -151,8 +278,9 @@ jobs:
           printf '[patch.crates-io]\nsmithay = { path = "%s" }\n' "$work/adapter" > "$work/cargo.toml"
           test -f Cargo.lock || cargo generate-lockfile
           cargo --config "$work/cargo.toml" update -p smithay --precise 0.7.0
-          cargo --config "$work/cargo.toml" test --locked -p melania-native --bin melania-native --features installed-session-preview mint_activation_line_is_exactly_one_validated_display | tee "$work/mint-activation-tests.log"
+          cargo --config "$work/cargo.toml" test --locked -p melania-native --bin melania-native --features installed-session-preview mint_ | tee "$work/mint-activation-tests.log"
           grep -Eq 'test .*mint_activation_line_is_exactly_one_validated_display \.\.\. ok' "$work/mint-activation-tests.log"
+          grep -Eq 'test .*mint_startup_portal_identity_is_exact_and_root_owned \.\.\. ok' "$work/mint-activation-tests.log"
           cargo --config "$work/cargo.toml" rustc --locked -p melania-native --bin melania-native --features installed-session-preview -- --cfg melania_staged_xwayland
           mkdir -p reports/native-xwayland-package
           cp "$work/mint-activation-tests.log" reports/native-xwayland-package/
@@ -164,6 +292,7 @@ jobs:
           cmp "$exe" target/debug/melania-native
           LC_ALL=C grep -aFq -- '--packaged-session-xwayland-preview' "$exe"
           LC_ALL=C grep -aFq -- 'MELANIA_NATIVE_QA_PORTAL_EARLY_HANDOFF_WRITTEN=true' "$exe"
+          LC_ALL=C grep -aFq -- MELANIA_NATIVE_QA_PORTAL_PEER_ACCEPTED=true "$exe"
           LC_ALL=C grep -aFq -- MELANIA_QA_DESKTOP_LAYER_REQUEST "$exe"
           LC_ALL=C grep -aFq -- MELANIA_QA_DESKTOP_NEW_BUFFER "$exe"
           printf '%s\n' "$GITHUB_SHA" > reports/native-xwayland-package/SOURCE-COMMIT
