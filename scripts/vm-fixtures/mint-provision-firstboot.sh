@@ -434,6 +434,13 @@ emit_render_error() {
   local exe=/usr/lib/melania-native-diagnostic/melania-native
   if runuser -u "$user" -- test -s "$render"; then
     receipt MINT_QA_DIAG_RENDER_LOG_PRESENT=true
+    # Native compositor emits fixed per-stage reasons, never actual DBus
+    # names, PID, user data or environment values. Preserve even after
+    # LightDM has retired the per-user bus.
+    local portal_token
+    while IFS= read -r portal_token; do
+      receipt "$portal_token"
+    done < <(runuser -u "$user" -- grep -Ex 'MELANIA_NATIVE_PORTAL_DIAGNOSTIC=(gtk_spawn_failed|frontend_spawn_failed|gtk_preflight_occupied|frontend_preflight_occupied|gtk_absence_query_failed|frontend_absence_query_failed|gtk_owner_query_failed|frontend_owner_query_failed|gtk_owner_not_exact|frontend_owner_not_exact|gtk_child_not_live_after_owner|frontend_child_not_live_after_owner|gtk_child_not_live_before_owner|frontend_child_not_live_before_owner|retained_child_not_live|retained_owner_changed|retained_health_query_failed|release_query_failed|sleep_health_drain_failed|wayland_socket_changed|startup_deadline)|MELANIA_NATIVE_PORTALS_(READY|RETIRED)=true' "$render" 2>/dev/null | LC_ALL=C sort -u || true)
     for category in loader libseat drm panic surface; do
       case "$category" in
         loader) pattern='(error while loading shared libraries|GLIBC_[0-9.]+.*not found|symbol lookup error)' ;;

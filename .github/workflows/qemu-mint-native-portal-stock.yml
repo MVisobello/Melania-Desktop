@@ -30,10 +30,10 @@ jobs:
           work="$(mktemp -d "$RUNNER_TEMP/portal-stock-media.XXXXXXXX")"
           trap 'rm -rf -- "$work"' EXIT
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17656632648/zip" > "$work/old.zip"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17705588038/zip" > "$work/new.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17713865195/zip" > "$work/new.zip"
           unset GH_TOKEN
           echo "e5bfa05d64bdc74bd9cbac9739dc448311d68254973136488a71fdfb8860ed06  $work/old.zip" | sha256sum --strict -c
-          echo "3cc97887b806ce7c2f80f465a0bf15ab36baded11a5e2cb69376605de387c4b0  $work/new.zip" | sha256sum --strict -c
+          echo "d36296e7901ab59ae76a33a960500e4b860be831b17d3d3b5b90bbac060d0123  $work/new.zip" | sha256sum --strict -c
           unzip -p "$work/old.zip" melania-full-mint-qa.iso > "$work/old.iso"
           echo "f807ac666fa5f06abeb73dd98594d771e57801f13d2c4e71eed60a7ec991e90e  $work/old.iso" | sha256sum --strict -c
           mkdir "$work/stage" "$work/new"
@@ -41,8 +41,8 @@ jobs:
           (cd "$work/new"; sha256sum --strict -c SHA256SUMS)
           xorriso -osirrox on -indev "$work/old.iso" -extract / "$work/stage"
           (cd "$work/stage"; sha256sum --strict -c MEDIA-MANIFEST)
-          native_commit=a4f8116a29ceed2910c12da7fdd809c7f047aad3
-          native_sha=c1cdb77f05a1c052a724822a99c8ddd72bf0e7a4dcf415e4688d75654fd49927
+          native_commit=eef138d1d2a18c3281841ef09caaa43382f6d3c8
+          native_sha=cb34535790c8784e496e36e860d2001976874c778bba9f461401e5a759038b75
           old_sha=ff0f00ecf589c326efc24fdddd02821847289d6f947f850319bb61bfb3cfb51c
           old_revision=ec49c17cab03f99e22cbf9f3d3a2d8ca15fcc9a4
           test "$(cat "$work/new/SOURCE-COMMIT")" = "$native_commit"
@@ -80,7 +80,7 @@ jobs:
           )
           xorriso -osirrox on -indev "$GITHUB_WORKSPACE/melania-full-mint-qa.iso" -extract / "$work/reopened"
           (cd "$work/reopened"; sha256sum --strict -c MEDIA-MANIFEST)
-          test "$(git hash-object scripts/vm-fixtures/mint-provision-firstboot.sh)" = 2e733fc490002a26f7c1be6f723cd1b34b83f4d6
+          test "$(git hash-object scripts/vm-fixtures/mint-provision-firstboot.sh)" = 862e858ec34986bdb5f8d79b3df6b41091d90c8e
           bash -n scripts/vm-fixtures/mint-provision-firstboot.sh
           python3 -m py_compile scripts/vm-fixtures/mint-{stock-session-host,greeter-choice}.py
           mkdir -p reports/mint-media
