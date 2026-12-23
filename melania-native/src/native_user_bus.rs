@@ -165,31 +165,10 @@ impl NativeUserBus {
         &self, login: &NativeLoginSnapshot, name: NativePortalName, child_pid: u32,
     ) -> Result<NativePortalObservation> {
         self.check_current(login).await?;
-        let proxy = Proxy::new(&self.connection, "org.freedesktop.DBus",
-            "/org/freedesktop/DBus", "org.freedesktop.DBus").await?;
-        if child_pid <= 1 { return Err("invalid owned child PID".into()); }
-        let occupied: bool = proxy.call("NameHasOwner", &(name.bus_name(),)).await?;
-        if !occupied {
-            self.check_current(login).await?;
-            return Ok(NativePortalObservation::Pending);
-        }
-        let unique: String = proxy.call("GetNameOwner", &(name.bus_name(),)).await?;
-        if !valid_unique_name(&unique) {
-            return Err("native portal unique owner is invalid".into());
-        }
-        let pid: u32 = proxy.call("GetConnectionUnixProcessID", &(&unique,)).await?;
-        let uid: u32 = proxy.call("GetConnectionUnixUser", &(&unique,)).await?;
-        let repeat: String = proxy.call("GetNameOwner", &(name.bus_name(),)).await?;
-        if repeat != unique {
-            return Err("native portal owner changed during observation".into());
-        }
+        let result=observe_portal_owner_on(&self.connection, name, child_pid,
+            self.login.uid(), &self.guid).await?;
         self.check_current(login).await?;
-        if pid != child_pid || uid != self.login.uid() {
-            return Ok(NativePortalObservation::Foreign);
-        }
-        Ok(NativePortalObservation::Owned(NativePortalOwner {
-            name, unique, pid, uid, broker_guid: self.guid.clone()
-        }))
+        Ok(result)
     }
 
     /// Conservative retirement check for a reaped child with no observed name.
@@ -217,7 +196,44 @@ impl NativeUserBus {
             return Err("native portal retirement witness is not this session's child".into());
         }
         self.check_broker_current().await?;
-        let proxy = Proxy::new(&self.connection, "org.freedesktop.DBus",
+        let result=portal_owner_released_on(&self.connection, witness).await?;
+        self.check_broker_current().await?;
+        Ok(result)
+    }
+
+}
+
+// Only private helpers. Production callers still require the authenticated
+// login, pinned broker and exact owned-child liveness.
+async fn observe_portal_owner_on(connection: &Connection, name: NativePortalName,
+    child_pid: u32, uid: u32, guid: &str) -> Result<NativePortalObservation> {
+        let proxy = Proxy::new(connection, "org.freedesktop.DBus",
+            "/org/freedesktop/DBus", "org.freedesktop.DBus").await?;
+        if child_pid <= 1 { return Err("invalid owned child PID".into()); }
+        let occupied: bool = proxy.call("NameHasOwner", &(name.bus_name(),)).await?;
+        if !occupied {
+            return Ok(NativePortalObservation::Pending);
+        }
+        let unique: String = proxy.call("GetNameOwner", &(name.bus_name(),)).await?;
+        if !valid_unique_name(&unique) {
+            return Err("native portal unique owner is invalid".into());
+        }
+        let pid: u32 = proxy.call("GetConnectionUnixProcessID", &(&unique,)).await?;
+        let observed_uid: u32 = proxy.call("GetConnectionUnixUser", &(&unique,)).await?;
+        let repeat: String = proxy.call("GetNameOwner", &(name.bus_name(),)).await?;
+        if repeat != unique {
+            return Err("native portal owner changed during observation".into());
+        }
+        if pid != child_pid || observed_uid != uid {
+            return Ok(NativePortalObservation::Foreign);
+        }
+        Ok(NativePortalObservation::Owned(NativePortalOwner {
+            name, unique, pid, uid, broker_guid: guid.to_owned()
+        }))
+}
+
+async fn portal_owner_released_on(connection: &Connection, witness: &NativePortalOwner) -> Result<bool> {
+        let proxy = Proxy::new(connection, "org.freedesktop.DBus",
             "/org/freedesktop/DBus", "org.freedesktop.DBus").await?;
         let old_exists: bool = proxy.call("NameHasOwner", &(&witness.unique,)).await?;
         if old_exists { return Ok(false); }
@@ -227,10 +243,7 @@ impl NativeUserBus {
             if !valid_unique_name(&current) || current == witness.unique { return Ok(false); }
         }
         let repeat: bool = proxy.call("NameHasOwner", &(&witness.unique,)).await?;
-        self.check_broker_current().await?;
         Ok(!repeat)
-    }
-
 }
 
 async fn open_owned_bus(runtime: &Path, uid: u32) -> Result<(Connection, BusPathStamp, String)> {
@@ -303,5 +316,70 @@ mod tests {
         let uid = unsafe { libc::geteuid() };
         assert!(verify_peer(&client, uid).is_ok());
         assert!(verify_peer(&client, uid ^ 1).is_err());
+    }
+
+    struct PrivateBroker(std::process::Child);
+    impl Drop for PrivateBroker {
+        fn drop(&mut self) { let _=self.0.kill(); let _=self.0.wait(); }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated dbus-daemon executable"]
+    fn actual_private_broker_refuses_foreign_and_proves_exact_release() {
+        let temp=TemporaryRuntime::new("broker");
+        let sock=temp.0.join("bus");
+        let address=format!("unix:path={}",sock.display());
+        let mut broker=PrivateBroker(std::process::Command::new("dbus-daemon")
+            .args(["--session","--nofork","--nopidfile","--address",&address])
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .stdout(std::process::Stdio::null())
+            .spawn().expect("dbus-daemon must be installed for this test"));
+        let end=std::time::Instant::now()+std::time::Duration::from_secs(5);
+        while !sock.exists() {
+            assert!(broker.0.try_wait().unwrap().is_none(),"private broker exited");
+            assert!(std::time::Instant::now()<end,"private broker did not start");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let uid=unsafe{libc::geteuid()};
+        let pid=std::process::id();
+        futures_lite::future::block_on(async {
+            let (observer,stamp,guid)=open_owned_bus(&temp.0,uid).await.unwrap();
+            let name=NativePortalName::Gtk;
+            let name_str=name.bus_name();
+            assert!(matches!(observe_portal_owner_on(&observer,name,pid,uid,&guid).await.unwrap(),
+                NativePortalObservation::Pending));
+            let (old,_,_)=open_owned_bus(&temp.0,uid).await.unwrap();
+            old.request_name(name_str).await.unwrap();
+            assert!(matches!(observe_portal_owner_on(&observer,name,pid+1,uid,&guid).await.unwrap(),
+                NativePortalObservation::Foreign));
+            assert!(matches!(observe_portal_owner_on(&observer,name,pid,uid^1,&guid).await.unwrap(),
+                NativePortalObservation::Foreign));
+            let NativePortalObservation::Owned(w)=observe_portal_owner_on(&observer,name,pid,uid,&guid).await.unwrap()
+                else {panic!("could not witness real owned connection")};
+            assert!(!portal_owner_released_on(&observer,&w).await.unwrap());
+            assert!(old.release_name(name_str).await.unwrap());
+            // Even after the well-known name disappears, the old unique
+            // connection must still prevent a clean retirement receipt.
+            assert!(!portal_owner_released_on(&observer,&w).await.unwrap());
+            let (replacement,_,_)=open_owned_bus(&temp.0,uid).await.unwrap();
+            replacement.request_name(name_str).await.unwrap();
+            let NativePortalObservation::Owned(new)=observe_portal_owner_on(&observer,name,pid,uid,&guid).await.unwrap()
+                else {panic!("replacement connection missing")};
+            assert!(!w.same_connection(&new));
+            assert!(!portal_owner_released_on(&observer,&w).await.unwrap());
+            old.close().await.unwrap();
+            let deadline=std::time::Instant::now()+std::time::Duration::from_secs(3);
+            loop {
+                if portal_owner_released_on(&observer,&w).await.unwrap() { break; }
+                assert!(std::time::Instant::now()<deadline,"old private connection did not retire");
+                async_io::Timer::after(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(matches!(observe_portal_owner_on(&observer,name,pid,uid,&guid).await.unwrap(),
+                NativePortalObservation::Owned(ref found) if found.same_connection(&new)));
+            assert_eq!(path_stamp(&temp.0,uid).unwrap(),stamp);
+            assert_eq!(broker_id(&observer).await.unwrap(),guid);
+            replacement.close().await.unwrap();
+            observer.close().await.unwrap();
+        });
     }
 }

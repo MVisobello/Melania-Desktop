@@ -1,0 +1,31 @@
+name: Exercise native portal ownership on a private broker
+on:
+  push:
+    branches:
+      - probe/native-portal-broker-regression
+permissions:
+  contents: read
+jobs:
+  broker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native build dependencies and private broker
+        run: |
+          sudo apt-get -o Acquire::http::No-Cache=true update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev libpam0g-dev dbus-daemon
+      - name: Compile real native bus tests
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -f Cargo.lock || cargo generate-lockfile
+          cargo test --locked -p melania-native --lib native_user_bus::tests --no-run
+      - name: Run existing and isolated broker regressions
+        run: |
+          set -euo pipefail
+          cargo test --locked -p melania-native --lib native_user_bus::tests
+          timeout 60s cargo test --locked -p melania-native --lib actual_private_broker_refuses_foreign_and_proves_exact_release -- --ignored --nocapture
