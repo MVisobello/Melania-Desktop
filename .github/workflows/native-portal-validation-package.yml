@@ -1,0 +1,86 @@
+name: Package native portal lifecycle candidate
+on:
+  push:
+    branches:
+      - probe/packaging/native-portal-final-validation
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get -o Acquire::http::No-Cache=true update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config dpkg-dev libwayland-dev libxkbcommon-dev libegl-dev libgles-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev libpam0g-dev dbus-daemon
+      - name: Verify the exact tested candidate and run focused tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = a8b520a88b53566a30a3494af916746b95113b1d
+          test "$(git hash-object melania-native/src/wayland_bridge.rs)" = a5f492c7bcbab7ceed1e805067ae60bc8865fb6a
+          test "$(git hash-object melania-native/src/native_shell_child.rs)" = c09b4716d9f2ad6d5cf22e69efff462f130c1773
+          test "$(git hash-object melania-native/src/native_user_bus.rs)" = 5c611e897350fd569cbdb9f594f7019a00afa9d2
+          test "$(git hash-object melania-native/src/native_portal_child.rs)" = cb16d2ac7a9e918985590ccf255800239380a5c7
+          test "$(git hash-object melania-native/src/native_portal_controller.rs)" = dc8489d8fcf39c50e3c46edb72a156e5d777102f
+          test "$(git hash-object integration/melania-native-portals.conf)" = 3826de6869e28227cd9c79c15ba24728ed34d97e
+          test "$(git hash-object melania-native/src/native_logind_session.rs)" = 453c9c85a7cc36458374c18cb0fe528939142702
+          test -f Cargo.lock || cargo generate-lockfile
+          cargo build --locked -p melania-native --bin melania-native --all-features
+          cargo test --locked -p melania-native --all-features --lib native_user_bus::tests
+          cargo test --locked -p melania-native --all-features --lib actual_private_broker_refuses_foreign_and_proves_exact_release -- --ignored
+          cargo test --locked -p melania-native --all-features --lib native_logind_session::tests
+          cargo test --locked -p melania-native --all-features --bin melania-native portal
+      - name: Compile staged XWayland native binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          staging="$(mktemp -d "$RUNNER_TEMP/smithay-stage.XXXXXXXX")"
+          crate="$staging/smithay.crate"
+          curl -fsSL --retry 3 https://static.crates.io/crates/smithay/smithay-0.7.0.crate -o "$crate"
+          python3 scripts/stage-native-xwayland-smithay.py --archive "$crate" --output "$staging/adapter"
+          printf '\n[patch.crates-io]\nsmithay = { path = "%s" }\n' "$staging/adapter" > "$staging/cargo.toml"
+          cargo --config "$staging/cargo.toml" update -p smithay --precise 0.7.0
+          cargo --config "$staging/cargo.toml" rustc --locked -p melania-native --bin melania-native --features installed-session-preview -- --cfg melania_staged_xwayland
+          LC_ALL=C grep -aFq -- '--packaged-session-xwayland-preview' target/debug/melania-native
+      - name: Assemble and verify isolated installed-session validation package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          out=reports/native-portal-validation-package
+          mkdir -p "$out"
+          strip --strip-debug target/debug/melania-native
+          python3 scripts/package-native-diagnostic-deb.py --binary target/debug/melania-native --commit "$GITHUB_SHA" --version 0.1~vm3 --output "$out" --native-portals-config integration/melania-native-portals.conf
+          deb="$out/melania-native-diagnostic_0.1~vm3_amd64.deb"
+          work="$(mktemp -d "$RUNNER_TEMP/validate-package.XXXXXXXX")"
+          dpkg-deb -x "$deb" "$work"
+          exe="$work/usr/lib/melania-native-diagnostic/melania-native"
+          cmp "$exe" target/debug/melania-native
+          cmp "$work/usr/share/xdg-desktop-portal/melania-native-portals.conf" integration/melania-native-portals.conf
+          test "$(cat "$work/usr/lib/melania-native-diagnostic/COMMIT")" = "$GITHUB_SHA"
+          test "$(find "$work/usr/share/xdg-desktop-portal" -type f | wc -l)" = 1
+          test ! -d "$work/usr/share/wayland-sessions"
+          test ! -d "$work/etc"
+          dpkg-deb -f "$deb" Depends | grep -F 'xdg-desktop-portal-gtk'
+          LC_ALL=C grep -aFq -- MELANIA_NATIVE_PORTALS_READY=true "$exe"
+          LC_ALL=C grep -aFq -- MELANIA_NATIVE_PORTALS_RETIRED=true "$exe"
+          LC_ALL=C grep -aFq -- MELANIA_NATIVE_PORTAL_HEALTH_QUIESCED_FOR_SLEEP=true "$exe"
+          LC_ALL=C grep -aFq -- MELANIA_NATIVE_PORTAL_DIAGNOSTIC= "$exe"
+          LC_ALL=C grep -aFq -- MELANIA_NATIVE_PORTAL_STAGE= "$exe"
+          ! LC_ALL=C grep -aFq -- MELANIA_NATIVE_QA_PORTAL_EARLY_HANDOFF_WRITTEN "$exe"
+          ! LC_ALL=C grep -aFq -- melania-mint-qa-portal-handoff-enabled "$exe"
+          printf '%s\n' "$GITHUB_SHA" > "$out/SOURCE-COMMIT"
+          sha256sum "$exe" | awk '{print $1}' > "$out/EXECUTABLE-SHA256"
+          (cd "$out" && sha256sum -- *.deb > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-portal-validation-package
+          path: reports/native-portal-validation-package/
+          if-no-files-found: error
