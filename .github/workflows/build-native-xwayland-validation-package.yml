@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - name: Install build dependencies
         run: |
@@ -25,8 +25,10 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           base=a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
           git merge-base --is-ancestor "$base" HEAD
-          test "$(git diff --name-only "$base" HEAD)" = .github/workflows/build-native-xwayland-validation-package.yml
-          test "$(git rev-parse HEAD^)" = 78148c995a2f6aff943b1c8ac0d3132bcf6ba7c7
+          expected_paths="$(printf '%s\n' .github/workflows/build-native-xwayland-validation-package.yml scripts/mint-desktop-startup-diagnostics.patch)"
+          test "$(git diff --name-only "$base" HEAD)" = "$expected_paths"
+          test "$(git rev-parse HEAD^)" = ccb755a1483faceab0fe56d73e58ba20a68151cf
+          test "$(git hash-object scripts/mint-desktop-startup-diagnostics.patch)" = 83f590ea0edd418ab1b010ed4a1ca9c9fdc3e883
           test "$(git hash-object melania-native/src/native_shell_child.rs)" = 9f88c61dae4495ac261cf1863b024756f126dcf8
           cat > "$RUNNER_TEMP/early-native-handoff.patch" <<'MINT_QA_PATCH'
           --- a/melania-native/src/native_shell_child.rs
@@ -139,6 +141,10 @@ jobs:
           git apply "$RUNNER_TEMP/early-native-handoff.patch"
           test "$(git diff --name-only)" = melania-native/src/native_shell_child.rs
           test "$(git hash-object melania-native/src/native_shell_child.rs)" = e5e326e8347e0f8e4a4ef3586450b4a8a4c93836
+          git apply --check scripts/mint-desktop-startup-diagnostics.patch
+          git apply scripts/mint-desktop-startup-diagnostics.patch
+          expected_source_paths="$(printf '%s\n' melania-native/src/native_shell_child.rs melania-native/src/wayland_bridge.rs)"
+          test "$(git diff --name-only)" = "$expected_source_paths"
           work="$(mktemp -d "$RUNNER_TEMP/smithay-stage.XXXXXXXX")"
           curl -fsSL --retry 3 https://static.crates.io/crates/smithay/smithay-0.7.0.crate -o "$work/smithay.crate"
           python3 scripts/stage-native-xwayland-smithay.py --archive "$work/smithay.crate" --output "$work/adapter"
@@ -149,6 +155,7 @@ jobs:
           grep -Eq 'test .*mint_activation_line_is_exactly_one_validated_display \.\.\. ok' "$work/mint-activation-tests.log"
           cargo --config "$work/cargo.toml" rustc --locked -p melania-native --bin melania-native --features installed-session-preview -- --cfg melania_staged_xwayland
           mkdir -p reports/native-xwayland-package
+          cp "$work/mint-activation-tests.log" reports/native-xwayland-package/
           sha256sum Cargo.lock > reports/native-xwayland-package/staged-cargo-lock.sha256
           strip --strip-debug target/debug/melania-native
           python3 scripts/package-native-diagnostic-deb.py --binary target/debug/melania-native --commit "$GITHUB_SHA" --version 0.1~vm3 --output reports/native-xwayland-package
@@ -157,6 +164,8 @@ jobs:
           cmp "$exe" target/debug/melania-native
           LC_ALL=C grep -aFq -- '--packaged-session-xwayland-preview' "$exe"
           LC_ALL=C grep -aFq -- 'MELANIA_NATIVE_QA_PORTAL_EARLY_HANDOFF_WRITTEN=true' "$exe"
+          LC_ALL=C grep -aFq -- MELANIA_QA_DESKTOP_LAYER_REQUEST "$exe"
+          LC_ALL=C grep -aFq -- MELANIA_QA_DESKTOP_NEW_BUFFER "$exe"
           printf '%s\n' "$GITHUB_SHA" > reports/native-xwayland-package/SOURCE-COMMIT
           (cd reports/native-xwayland-package && sha256sum -- *.deb > SHA256SUMS)
       - uses: actions/upload-artifact@v4
