@@ -15,6 +15,7 @@ const BACKOFF: Duration = Duration::from_millis(100);
 enum Query {
     Absent(Role, PortalBusQuery<bool>),
     Owner(Role, u32, PortalBusQuery<PortalObservation>),
+    Health(Role,u32,PortalBusQuery<bool>),
     Release(Role, PortalBusQuery<bool>),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -158,7 +159,7 @@ impl PortalController {
                 Query::Owner(role, pid, q) => match q.poll(self.generation,now) {
                     Ok(None) => { self.query=Some(Query::Owner(role,pid,q)); return Progress::Waiting; }
                     Ok(Some(result)) => {
-                        if self.phase != Phase::Ready && now>=self.deadline {
+                        if self.phase!=Phase::Starting(role) || now>=self.deadline {
                             self.request_stop(now);
                             return Progress::Waiting;
                         }
@@ -168,7 +169,7 @@ impl PortalController {
                             return self.fail(now);
                         }
                         match result {
-                            PortalObservation::Pending if self.phase != Phase::Ready && !self.shutdown_requested => {
+                            PortalObservation::Pending if !self.shutdown_requested => {
                                 self.next_query=now+BACKOFF;
                             }
                             PortalObservation::Owned(w) => {
@@ -189,15 +190,30 @@ impl PortalController {
                                     self.phase=Phase::Ready;
                                     self.next_query=now+Duration::from_secs(1);
                                     return Progress::ShellMayStart;
-                                } else {
-                                    self.health_role=if role==Role::Gtk { Role::Frontend } else { Role::Gtk };
-                                    self.next_query=now+Duration::from_secs(1);
-                                }
+                                } else {return self.fail(now);}
                             }
                             _ => { self.request_stop(now); return Progress::Waiting; }
                         }
                     }
                     Err(_) => return self.fail(now),
+                },
+                Query::Health(role,pid,q)=>match q.poll(self.generation,now) {
+                    Ok(None)=>{self.query=Some(Query::Health(role,pid,q));return Progress::Waiting;}
+                    Ok(Some(true))=>{
+                        // Read-only retained scope: no spawn, no new witness,
+                        // no authorization to re-enable input or rendering.
+                        if self.phase!=Phase::Ready ||
+                            self.slot(role).child.as_mut().and_then(|c|c.live_pid().ok().flatten())!=Some(pid) {
+                            return self.fail(now);
+                        }
+                        if self.shutdown_requested {self.request_stop(now);}
+                        else {
+                            self.health_role=if role==Role::Gtk {Role::Frontend} else {Role::Gtk};
+                            self.next_query=now+Duration::from_secs(1);
+                        }
+                    }
+                    Ok(Some(false))=>{self.request_stop(now);return Progress::Waiting;}
+                    Err(_)=>return self.fail(now),
                 },
                 Query::Release(role,q) => match q.poll(self.generation,now) {
                     Ok(None) => { self.query=Some(Query::Release(role,q));return Progress::Waiting; }
@@ -233,8 +249,9 @@ impl PortalController {
                 let Some(pid)=self.slot(role).child.as_mut().and_then(|c|c.live_pid().ok().flatten()) else {
                     return self.fail(now);
                 };
-                match shell.query_portal_owner(role,pid,self.generation) {
-                    Ok(q)=>self.query=Some(Query::Owner(role,pid,q)),Err(_)=>return self.fail(now),
+                let Some(witness)=self.slot(role).witness.clone() else {return self.fail(now);};
+                match shell.query_retained_portal_health(witness,pid,self.generation) {
+                    Ok(q)=>self.query=Some(Query::Health(role,pid,q)),Err(_)=>return self.fail(now),
                 }
             }
             Phase::Retiring(role) => {

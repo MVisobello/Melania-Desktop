@@ -45,7 +45,7 @@ impl NativeLoginSnapshot {
         let uid = current_uid()?;
         let bus = zbus::connection::Builder::address(SYSTEM_BUS)?.build().await?;
         let provider = logind_owner(&bus).await?;
-        let (path, identity) = observe(&bus, &provider, uid).await?;
+        let (path, identity) = observe(&bus, &provider, uid, LoginCheck::Active).await?;
         let snapshot = Self { bus, provider, path, identity };
         snapshot.check_current().await?;
         Ok(snapshot)
@@ -56,10 +56,21 @@ impl NativeLoginSnapshot {
     /// Re-read instead of reusing a readiness bit. This check is not a
     /// replacement for continuous libseat lifecycle and input revocation.
     pub async fn check_current(&self) -> Result<()> {
+        self.check_mode(LoginCheck::Active).await
+    }
+
+    /// Retention of already-owned portal children only. A local login may
+    /// be online but not foreground during a VT transition or protected
+    /// resume. This must NEVER authorize a launch, unlock, input or DRM.
+    pub async fn check_existing_portal_scope(&self) -> Result<()> {
+        self.check_mode(LoginCheck::ExistingPortal).await
+    }
+
+    async fn check_mode(&self, mode: LoginCheck) -> Result<()> {
         if logind_owner(&self.bus).await? != self.provider {
             return Err("system logind owner changed during session observation".into());
         }
-        let (path, identity) = observe(&self.bus, &self.provider, current_uid()?).await?;
+        let (path, identity) = observe(&self.bus, &self.provider, current_uid()?, mode).await?;
         if path != self.path || identity != self.identity || logind_owner(&self.bus).await? != self.provider {
             return Err("local login identity changed during session observation".into());
         }
@@ -78,28 +89,43 @@ async fn logind_owner(bus: &Connection) -> Result<OwnedUniqueName> {
     Ok(DBusProxy::new(bus).await?.get_name_owner(BusName::try_from(LOGIN)?).await?)
 }
 
-async fn observe(bus: &Connection, provider: &OwnedUniqueName, uid: u32)
+#[derive(Clone, Copy)]
+enum LoginCheck { Active, ExistingPortal }
+
+async fn observe(bus: &Connection, provider: &OwnedUniqueName, uid: u32, mode: LoginCheck)
     -> Result<(OwnedObjectPath, NativeLoginIdentity)> {
     let manager = Proxy::new(bus, provider.as_str(), PATH, MANAGER).await?;
     let path: OwnedObjectPath = manager.call("GetSessionByPID", &std::process::id()).await?;
     let properties = Proxy::new(bus, provider.as_str(), path.as_str(), PROPERTIES).await?;
     let values: HashMap<String, OwnedValue> = properties.call("GetAll", &(SESSION,)).await?;
-    Ok((path.clone(), decode(values, uid)?))
+    Ok((path.clone(), decode_mode(values, uid, mode)?))
 }
 
-fn decode(mut values: HashMap<String, OwnedValue>, uid: u32) -> Result<NativeLoginIdentity> {
+#[cfg(test)]
+fn decode(values: HashMap<String, OwnedValue>, uid: u32) -> Result<NativeLoginIdentity> {
+    decode_mode(values, uid, LoginCheck::Active)
+}
+
+fn decode_mode(mut values: HashMap<String, OwnedValue>, uid: u32, mode: LoginCheck)
+    -> Result<NativeLoginIdentity> {
     let mut take = |name| values.remove(name).ok_or("missing logind session property");
     let id = String::try_from(take("Id")?)?;
     let (owner, _path): (u32, OwnedObjectPath) = take("User")?.try_into()?;
     let (seat, _path): (String, OwnedObjectPath) = take("Seat")?.try_into()?;
     let vt = u32::try_from(take("VTNr")?)?;
+    let active = bool::try_from(take("Active")?)?;
+    let state = String::try_from(take("State")?)?;
+    let valid_state = match mode {
+        LoginCheck::Active => active && state == "active",
+        LoginCheck::ExistingPortal => (active && state == "active") ||
+            (!active && state == "online"),
+    };
     if uid == 0 || uid != owner || id.is_empty() || id.len() > 64 ||
         !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') ||
         !seat.strip_prefix("seat").is_some_and(|s| !s.is_empty() && s.len() <= 60 &&
             s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')) ||
-        !(1..=63).contains(&vt) || !bool::try_from(take("Active")?)? || bool::try_from(take("Remote")?)? ||
-        String::try_from(take("Type")?)? != "wayland" || String::try_from(take("Class")?)? != "user" ||
-        String::try_from(take("State")?)? != "active" {
+        !(1..=63).contains(&vt) || !valid_state || bool::try_from(take("Remote")?)? ||
+        String::try_from(take("Type")?)? != "wayland" || String::try_from(take("Class")?)? != "user" {
         return Err("not an active local Wayland user login".into());
     }
     Ok(NativeLoginIdentity { id, uid, seat, vt })
@@ -136,6 +162,31 @@ mod tests {
             ("c4", 1001, "seat0", 1));
         assert!(decode(session(), 0).is_err());
         assert!(decode(session(), 1000).is_err());
+    }
+
+    #[test]
+    fn existing_portal_scope_is_not_active_login_authorization() {
+        let active = decode(session(), 1001).unwrap();
+        let online_session=|| {
+            let mut props=session();
+            props.insert("Active".into(),owned(false));
+            props.insert("State".into(),owned("online"));
+            props
+        };
+        assert!(decode(online_session(),1001).is_err());
+        assert_eq!(decode_mode(online_session(),1001,LoginCheck::ExistingPortal).unwrap(),active);
+        // Closing, inconsistent state, remote, wrong UID/seat and greeter
+        // must not be interpreted as a retained local session.
+        for (field, replacement) in [
+            ("State",owned("closing")),("State",owned("active")),
+            ("Remote",owned(true)),("Class",owned("greeter")),("Type",owned("tty")),
+            ("VTNr",owned(0u32)),("Active",owned(true)),
+        ] {
+            let mut props=online_session();
+            props.insert(field.into(),replacement);
+            assert!(decode_mode(props,1001,LoginCheck::ExistingPortal).is_err(), "{field}");
+        }
+        assert!(decode_mode(online_session(),1000,LoginCheck::ExistingPortal).is_err());
     }
 
     #[test]

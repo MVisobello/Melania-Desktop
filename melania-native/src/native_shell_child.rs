@@ -284,6 +284,14 @@ impl PackagedShell {
             bus.observe_portal_owner(&login, portal_name(role), live_pid)).ok())
     }
 
+    pub(super) fn query_retained_portal_health(&self,witness:std::sync::Arc<PortalOwner>,
+        live_pid:u32,generation:u64) -> Result<PortalBusQuery<bool>,Box<dyn Error>>
+    {
+        let (login,bus)=(self.login.clone(),self.bus.clone());
+        PortalBusQuery::start(generation,move|| futures_lite::future::block_on(
+            bus.retained_portal_healthy(&login,&witness,live_pid)).ok())
+    }
+
     pub(super) fn query_unwitnessed_release(&self, role: NativePortalRole, generation: u64)
         -> Result<PortalBusQuery<bool>, Box<dyn Error>>
     {

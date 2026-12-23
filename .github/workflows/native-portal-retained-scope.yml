@@ -1,0 +1,46 @@
+name: Exercise retained portal scope during session pause
+on:
+  push:
+    branches:
+      - probe/native-portal-retained-scope
+permissions:
+  contents: read
+jobs:
+  broker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native build dependencies and private broker
+        run: |
+          sudo apt-get -o Acquire::http::No-Cache=true update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev libpam0g-dev dbus-daemon
+      - name: Compile real native bus tests
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -f Cargo.lock || cargo generate-lockfile
+          cargo test --locked -p melania-native --lib native_user_bus::tests --no-run
+          cargo build --locked -p melania-native --bin melania-native --all-features
+          cargo test --locked -p melania-native --all-features --bin melania-native portal
+      - name: Run existing and isolated broker regressions
+        run: |
+          set -euo pipefail
+          cargo test --locked -p melania-native --lib native_user_bus::tests
+          cargo test --locked -p melania-native --lib native_logind_session::tests
+          timeout 60s cargo test --locked -p melania-native --lib actual_private_broker_refuses_foreign_and_proves_exact_release -- --ignored --nocapture
+      - name: Compile staged XWayland native binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          staging="$(mktemp -d "$RUNNER_TEMP/smithay-stage.XXXXXXXX")"
+          crate="$staging/smithay.crate"
+          curl -fsSL --retry 3 https://static.crates.io/crates/smithay/smithay-0.7.0.crate -o "$crate"
+          python3 scripts/stage-native-xwayland-smithay.py --archive "$crate" --output "$staging/adapter"
+          printf '\n[patch.crates-io]\nsmithay = { path = "%s" }\n' "$staging/adapter" > "$staging/cargo.toml"
+          cargo --config "$staging/cargo.toml" update -p smithay --precise 0.7.0
+          cargo --config "$staging/cargo.toml" rustc --locked -p melania-native --bin melania-native --features installed-session-preview -- --cfg melania_staged_xwayland
+          LC_ALL=C grep -aFq -- '--packaged-session-xwayland-preview' target/debug/melania-native

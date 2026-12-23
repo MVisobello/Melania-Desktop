@@ -171,6 +171,25 @@ impl NativeUserBus {
         Ok(result)
     }
 
+    /// Check only a previously witnessed live child on the pinned original
+    /// broker. No new witness, no name acquisition, no startup permission.
+    /// The caller still verifies exact pidfd-backed child before and after.
+    pub async fn retained_portal_healthy(
+        &self, login: &NativeLoginSnapshot, witness: &NativePortalOwner, live_pid:u32,
+    ) -> Result<bool> {
+        if login.identity()!=&self.login || witness.uid!=self.login.uid() ||
+            witness.broker_guid!=self.guid || witness.pid!=live_pid ||
+            !valid_unique_name(&witness.unique) {
+            return Err("retained portal witness is not this login's exact child".into());
+        }
+        login.check_existing_portal_scope().await?;
+        self.check_broker_current().await?;
+        let healthy=retained_portal_healthy_on(&self.connection,witness).await?;
+        self.check_broker_current().await?;
+        login.check_existing_portal_scope().await?;
+        Ok(healthy)
+    }
+
     /// Conservative retirement check for a reaped child with no observed name.
     /// No well-known owner may remain on either fresh read. The controller
     /// must never use this as a substitute for reaping the exact child.
@@ -230,6 +249,12 @@ async fn observe_portal_owner_on(connection: &Connection, name: NativePortalName
         Ok(NativePortalObservation::Owned(NativePortalOwner {
             name, unique, pid, uid, broker_guid: guid.to_owned()
         }))
+}
+
+async fn retained_portal_healthy_on(connection:&Connection,witness:&NativePortalOwner) -> Result<bool> {
+    Ok(matches!(observe_portal_owner_on(connection,witness.name,witness.pid,witness.uid,
+        &witness.broker_guid).await?, NativePortalObservation::Owned(current)
+        if witness.same_connection(&current)))
 }
 
 async fn portal_owner_released_on(connection: &Connection, witness: &NativePortalOwner) -> Result<bool> {
@@ -356,13 +381,16 @@ mod tests {
                 NativePortalObservation::Foreign));
             let NativePortalObservation::Owned(w)=observe_portal_owner_on(&observer,name,pid,uid,&guid).await.unwrap()
                 else {panic!("could not witness real owned connection")};
+            assert!(retained_portal_healthy_on(&observer,&w).await.unwrap());
             assert!(!portal_owner_released_on(&observer,&w).await.unwrap());
             assert!(old.release_name(name_str).await.unwrap());
+            assert!(!retained_portal_healthy_on(&observer,&w).await.unwrap());
             // Even after the well-known name disappears, the old unique
             // connection must still prevent a clean retirement receipt.
             assert!(!portal_owner_released_on(&observer,&w).await.unwrap());
             let (replacement,_,_)=open_owned_bus(&temp.0,uid).await.unwrap();
             replacement.request_name(name_str).await.unwrap();
+            assert!(!retained_portal_healthy_on(&observer,&w).await.unwrap());
             let NativePortalObservation::Owned(new)=observe_portal_owner_on(&observer,name,pid,uid,&guid).await.unwrap()
                 else {panic!("replacement connection missing")};
             assert!(!w.same_connection(&new));
