@@ -24,12 +24,12 @@ jobs:
           work="$RUNNER_TEMP/reseal"
           install -d -m 0700 "$work" "$work/stage" "$work/new"
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17272056854/zip" > "$work/old.zip"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17332291548/zip" > "$work/new.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17640411637/zip" > "$work/new.zip"
           unset GH_TOKEN
           cd "$work"
           sha256sum -c <<'DIGESTS'
           3db45bdb1bffd535288b4d431cff11b50f7293ffc4379437aedc90559d10b3ad  old.zip
-          bd6a6ed6dd04999ea9fc021cae627c192d5d337bd6eb0102a30eeae104e729ec  new.zip
+          69ae47158180b35d5cd44aad3206813589da7da58309948619ae5026d2eef74b  new.zip
           DIGESTS
           unzip -p old.zip melania-full-mint-qa.iso > exact.iso
           echo '48916c41d51cf50eeca872694a8256287e0d093fd2f758d451451e7d9cd2ae61  exact.iso' | sha256sum -c
@@ -42,8 +42,8 @@ jobs:
         run: |
           set -Eeuo pipefail
           cd "$RUNNER_TEMP/reseal"
-          native_commit=78148c995a2f6aff943b1c8ac0d3132bcf6ba7c7
-          native_sha=fdecff90e92071446f5458f5b200ecdf0a4a0cd6964b05de555c66af599d29db
+          native_commit=68fad594c91b705dea288ff4a587e4745f38be13
+          native_sha=bdacbb1536e12a7b8e45eed5dac36e8fa7d6a3cd844cb45c277dd16506c3a55b
           old_sha=36677642a01c1f22ad026317c66080a045bb3241e886c976ce593ef631873e2f
           fallback_commit=a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
           test "$(cat new/SOURCE-COMMIT)" = "$native_commit"
