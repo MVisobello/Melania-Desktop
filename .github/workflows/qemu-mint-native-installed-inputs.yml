@@ -23,16 +23,55 @@ jobs:
           set -euo pipefail
           temp="$(mktemp -d "$RUNNER_TEMP/melania-mint-qa.XXXXXX")"
           trap 'rm -rf -- "$temp"' EXIT
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17333515726/zip" > "$temp/media.zip"
-          echo "774ff30450e344cb9de0b37ddaf9693a76e0604134801f867aa4611bc52ccf96  $temp/media.zip" | sha256sum -c
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17640779440/zip" > "$temp/media.zip"
+          echo "5967a5a12501ec6ace25318152f2fd15c805fa5861322b1e5bcce62a4cc3653e  $temp/media.zip" | sha256sum -c
           unzip -p "$temp/media.zip" melania-full-mint-qa.iso > melania-full-mint-qa.iso
-          echo "54f38fd0f816cc295e2292cfcbb9970d2d3b89021df366006463cbe8e6e27f00  melania-full-mint-qa.iso" | sha256sum -c
+          echo "5293ba0c1fc0855bbbdd3835160266235f11ff26804cd9ee754236013873b225  melania-full-mint-qa.iso" | sha256sum -c
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17489578297/zip" > "$temp/desktop-trace.zip"
           echo "12be12d8d1d8490b985dc7424aa4133b4bba17a88dc2cb5f4e42ee2e643fd1ad  $temp/desktop-trace.zip" | sha256sum --strict -c
           test "$(unzip -p "$temp/desktop-trace.zip" TRACE-SOURCE-COMMIT)" = aa81327e7073d256dbf0e0c9318b8aa7dee0c76f
           test "$(unzip -p "$temp/desktop-trace.zip" DESKTOP-BASE-COMMIT)" = a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
           unzip -p "$temp/desktop-trace.zip" melania-desktop-surface > melania-gtk-desktop-trace
           echo "ce3ebc77815b735ba1be4cdb16c2591b54ead1ea474726ba6ea7cdd152837418  melania-gtk-desktop-trace" | sha256sum --strict -c
+          test "$(git hash-object scripts/vm-fixtures/mint-provision-firstboot.sh)" = b4b7a0df067f344e72b1d9f00f6d18416c1b32db
+          cat > "$temp/early-native-fixture.patch" <<'MINT_EARLY_FIXTURE_PATCH'
+          --- a/scripts/vm-fixtures/mint-provision-firstboot.sh
+          +++ b/scripts/vm-fixtures/mint-provision-firstboot.sh
+          @@ -57,7 +57,7 @@
+           sealed="$m/witnesses/stock-mint-lightdm-sessions.sh"
+           printf '%s  %s\n' 7068eac608a329227542c137d56b2a21d7c4fe54ff96facc8f5cc6996bfc6d07 "$sealed" | sha256sum --strict -c
+           test "$(cat "$m/SOURCE-COMMIT")" = a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
+          -test "$(cat "$m/NATIVE-SOURCE-COMMIT")" = 78148c995a2f6aff943b1c8ac0d3132bcf6ba7c7
+          +test "$(cat "$m/NATIVE-SOURCE-COMMIT")" = 68fad594c91b705dea288ff4a587e4745f38be13
+           verify_work="$(mktemp -d /run/mint-qa-verifier.XXXXXX)"
+           test "$(stat -c '%u:%a' "$verify_work")" = 0:700
+           witness="$verify_work/stock-mint-lightdm-sessions.sh"
+          @@ -76,7 +76,7 @@
+           new = old.replace(
+               '  [[ "$(dpkg-query',
+               '  expected_rev="$source_rev"\n'
+          -    '  if [[ "$package" = melania-native-diagnostic ]]; then expected_rev=78148c995a2f6aff943b1c8ac0d3132bcf6ba7c7; fi\n'
+          +    '  if [[ "$package" = melania-native-diagnostic ]]; then expected_rev=68fad594c91b705dea288ff4a587e4745f38be13; fi\n'
+               '  [[ "$(dpkg-query',
+           ).replace('= "$source_rev" ]]', '= "$expected_rev" ]]')
+           b.write_text(s.replace(old, new))
+          @@ -617,6 +617,11 @@
+           display_receipts_seen=''
+           capture_display_receipt() {
+             local render="$1" token
+          +  if [[ " $display_receipts_seen " != *" MELANIA_NATIVE_QA_PORTAL_EARLY_HANDOFF_WRITTEN=true "* ]] &&
+          +      runuser -u "$user" -- env LC_ALL=C grep -aFxq -- 'MELANIA_NATIVE_QA_PORTAL_EARLY_HANDOFF_WRITTEN=true' "$render" 2>/dev/null; then
+          +    display_receipts_seen="$display_receipts_seen MELANIA_NATIVE_QA_PORTAL_EARLY_HANDOFF_WRITTEN=true"
+          +    receipt MINT_QA_DIAG_NATIVE_EARLY_HANDOFF_WRITTEN=true
+          +  fi
+             local pattern='MELANIA_QA_GTK_(?:DISPLAY_CHILD_MISSING|DISPLAY_CHILD_UNRECOGNIZED|DISPLAY_RUNTIME_UNVERIFIED|DISPLAY_SOCKET_UNVERIFIED|DISPLAY_MANAGER_UNAVAILABLE|DISPLAY_MANAGER_MISSING|DISPLAY_MANAGER_MATCHES|DISPLAY_MANAGER_DIFFERS|PORTAL_HANDOFF_WRITTEN|PORTAL_HANDOFF_WRITE_FAILED)(?![A-Z_])'
+             while IFS= read -r token; do
+               case " $display_receipts_seen " in *" $token "*) continue ;; esac
+          MINT_EARLY_FIXTURE_PATCH
+          git apply --check "$temp/early-native-fixture.patch"
+          git apply "$temp/early-native-fixture.patch"
+          test "$(git diff --name-only)" = scripts/vm-fixtures/mint-provision-firstboot.sh
+          test "$(git hash-object scripts/vm-fixtures/mint-provision-firstboot.sh)" = 2a7c7581dc04dbebebdb340f82e1386077766bd1
           bash -n scripts/vm-fixtures/mint-provision-firstboot.sh
           python3 -m py_compile scripts/vm-fixtures/mint-{stock-session-host,greeter-choice}.py
       - name: Install host emulator and OCR tools
