@@ -1,0 +1,734 @@
+name: Validate native portal lifecycle and Labwc on unmodified Mint
+on:
+  push:
+    branches:
+      - probe/packaging/mint-native-portal-stock
+permissions:
+  contents: read
+  actions: read
+jobs:
+  media:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      OMP_THREAD_LIMIT: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install ISO tooling
+        run: |
+          sudo apt-get -o Acquire::http::No-Cache=true update
+          sudo apt-get install -y --no-install-recommends xorriso
+      - name: Verify and reseal only the installed native package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$GITHUB_REPOSITORY" = MVisobello/Melania-Desktop
+          work="$(mktemp -d "$RUNNER_TEMP/portal-stock-media.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17656632648/zip" > "$work/old.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17705588038/zip" > "$work/new.zip"
+          unset GH_TOKEN
+          echo "e5bfa05d64bdc74bd9cbac9739dc448311d68254973136488a71fdfb8860ed06  $work/old.zip" | sha256sum --strict -c
+          echo "3cc97887b806ce7c2f80f465a0bf15ab36baded11a5e2cb69376605de387c4b0  $work/new.zip" | sha256sum --strict -c
+          unzip -p "$work/old.zip" melania-full-mint-qa.iso > "$work/old.iso"
+          echo "f807ac666fa5f06abeb73dd98594d771e57801f13d2c4e71eed60a7ec991e90e  $work/old.iso" | sha256sum --strict -c
+          mkdir "$work/stage" "$work/new"
+          unzip -q "$work/new.zip" -d "$work/new"
+          (cd "$work/new"; sha256sum --strict -c SHA256SUMS)
+          xorriso -osirrox on -indev "$work/old.iso" -extract / "$work/stage"
+          (cd "$work/stage"; sha256sum --strict -c MEDIA-MANIFEST)
+          native_commit=a4f8116a29ceed2910c12da7fdd809c7f047aad3
+          native_sha=c1cdb77f05a1c052a724822a99c8ddd72bf0e7a4dcf415e4688d75654fd49927
+          old_sha=ff0f00ecf589c326efc24fdddd02821847289d6f947f850319bb61bfb3cfb51c
+          old_revision=ec49c17cab03f99e22cbf9f3d3a2d8ca15fcc9a4
+          test "$(cat "$work/new/SOURCE-COMMIT")" = "$native_commit"
+          test "$(cat "$work/stage/NATIVE-SOURCE-COMMIT")" = "$old_revision"
+          test "$(cat "$work/stage/SOURCE-COMMIT")" = a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
+          test "$(cat "$work/stage/witnesses/SOURCE-COMMIT")" = 81eb1e6d49977774546f21e04d7f3c300486c098
+          install -m 0644 "$work/new/melania-native-diagnostic_0.1~vm3_amd64.deb" "$work/stage/native.deb"
+          printf '%s  %s\n' "$native_sha" "$work/stage/native.deb" | sha256sum --strict -c
+          dpkg-deb -x "$work/stage/native.deb" "$work/extracted"
+          exe="$work/extracted/usr/lib/melania-native-diagnostic/melania-native"
+          test "$(cat "$work/extracted/usr/lib/melania-native-diagnostic/COMMIT")" = "$native_commit"
+          test "$(sha256sum "$exe" | awk '{print $1}')" = "$(cat "$work/new/EXECUTABLE-SHA256")"
+          test -f "$work/extracted/usr/share/xdg-desktop-portal/melania-native-portals.conf"
+          LC_ALL=C grep -aFq -- MELANIA_NATIVE_PORTALS_READY=true "$exe"
+          LC_ALL=C grep -aFq -- MELANIA_NATIVE_PORTALS_RETIRED=true "$exe"
+          if LC_ALL=C grep -aFq -- MELANIA_NATIVE_QA_PORTAL_EARLY_HANDOFF_WRITTEN "$exe" || LC_ALL=C grep -aFq -- melania-mint-qa-portal-handoff-enabled "$exe"; then echo "Unwanted experimental marker in native binary" >&2; exit 1; fi
+          printf '%s\n' "$native_commit" > "$work/stage/NATIVE-SOURCE-COMMIT"
+          witness="$work/stage/witnesses/stage-mint-validation-inputs.sh"
+          grep -Fxq "native_sha=$old_sha" "$witness"
+          grep -Fxq "native_revision=$old_revision" "$witness"
+          sed -i -e "s/^native_sha=$old_sha$/native_sha=$native_sha/" -e "s/^native_revision=$old_revision$/native_revision=$native_commit/" "$witness"
+          bash -n "$witness"
+          (
+            cd "$work/stage/witnesses"
+            sed -i '/  stage-mint-validation-inputs\.sh$/d' SHA256SUMS
+            sha256sum stage-mint-validation-inputs.sh >> SHA256SUMS
+            sha256sum --strict -c SHA256SUMS
+          )
+          (
+            cd "$work/stage"
+            sha256sum native.deb fallback.deb SOURCE-COMMIT NATIVE-SOURCE-COMMIT > SHA256SUMS
+            find . -type f ! -path './MEDIA-MANIFEST' -print0 | sort -z | xargs -0 sha256sum > MEDIA-MANIFEST
+            sha256sum --strict -c MEDIA-MANIFEST
+            xorriso -as mkisofs -quiet -J -R -V MELANIA_MINT_QA -o "$GITHUB_WORKSPACE/melania-full-mint-qa.iso" .
+          )
+          xorriso -osirrox on -indev "$GITHUB_WORKSPACE/melania-full-mint-qa.iso" -extract / "$work/reopened"
+          (cd "$work/reopened"; sha256sum --strict -c MEDIA-MANIFEST)
+          test "$(git hash-object scripts/vm-fixtures/mint-provision-firstboot.sh)" = 2e733fc490002a26f7c1be6f723cd1b34b83f4d6
+          bash -n scripts/vm-fixtures/mint-provision-firstboot.sh
+          python3 -m py_compile scripts/vm-fixtures/mint-{stock-session-host,greeter-choice}.py
+          mkdir -p reports/mint-media
+          printf '%s\n' "$native_commit" > reports/mint-media/native-source-commit.txt
+          sha256sum melania-full-mint-qa.iso > reports/mint-media/sealed-native-media.sha256
+      - name: Install host emulator and OCR tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils seabios imagemagick libguestfs-tools tesseract-ocr tesseract-ocr-eng
+      - name: Preflight the read-only disk inspection appliance
+        run: |
+          set -euo pipefail
+          temp="$(mktemp -d "$RUNNER_TEMP/guestfish-smoke.XXXXXX")"
+          trap 'rm -rf -- "$temp"' EXIT
+          qemu-img create -f qcow2 "$temp/disposable.qcow2" 64M
+          receipt="$(sudo -E env LIBGUESTFS_BACKEND=direct LIBGUESTFS_BACKEND_SETTINGS=force_tcg timeout 360 guestfish --ro -a "$temp/disposable.qcow2" run : list-devices)"
+          test "$receipt" = /dev/sda
+      - name: Fetch and verify official Mint Xfce ISO
+        shell: bash
+        run: |
+          set -euo pipefail
+          iso=linuxmint-22.3-xfce-64bit.iso
+          # Fingerprint-pinned OpenPGP verification was completed independently for the release manifest.
+          expected=45a835b5dddaf40e84d776549e0b19b3fbd49673b6cc6434ebddbfcd217df776
+          mkdir -p reports/mint-media
+          # Slow mirrors can take more than one attempt for this 3 GB image.
+          # Resume only on the same origin; the alternate mirror starts fresh.
+          part="$iso.part"
+          rm -f -- "$part"
+          downloaded=false
+          for attempt in 1 2 3 4; do
+            if curl --fail --location --silent --show-error --connect-timeout 20 \
+              --max-time 720 --continue-at - "https://pub.linuxmint.io/stable/22.3/$iso" -o "$part"; then
+              downloaded=true
+              break
+            else
+              status=$?
+              if [[ "$status" == 33 ]]; then
+                rm -f -- "$part"
+              fi
+            fi
+          done
+          if [[ "$downloaded" != true ]]; then
+            rm -f -- "$part"
+            curl --fail --location --silent --show-error --connect-timeout 20 \
+              --max-time 1200 "https://mirrors.kernel.org/linuxmint/stable/22.3/$iso" -o "$part"
+          fi
+          printf '%s  %s\n' "$expected" "$part" | sha256sum --strict -c >/dev/null
+          mv -- "$part" "$iso"
+          printf '%s  %s\n' "$expected" "$iso" | sha256sum --strict -c | tee reports/mint-media/checksum.txt
+          sha256sum "$iso" >> reports/mint-media/checksum.txt
+          printf '%s\n' "$GITHUB_SHA" > reports/mint-media/source-commit.txt
+      - name: Run stock installer on one disposable guest disk
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$PWD/reports/mint-media"
+          temp=$(mktemp -d)
+          qmp="$temp/qmp"
+          accel=tcg
+          if [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then accel=kvm; fi
+          echo "acceleration=$accel" > "$out/boot.txt"
+          qemu-system-x86_64 --version >> "$out/boot.txt"
+          qemu-img create -f qcow2 "$temp/empty.qcow2" 32G
+          qemu-system-x86_64 -machine "q35,accel=$accel" -m 4096 -smp 4 \
+            -device virtio-vga -device qemu-xhci -device usb-tablet -device usb-kbd \
+            -drive "file=$temp/empty.qcow2,if=virtio,format=qcow2" \
+            -drive if=none,id=mint_iso,media=cdrom,format=raw,readonly=on,file=linuxmint-22.3-xfce-64bit.iso \
+            -device ide-cd,drive=mint_iso,id=mint_cd -boot order=d -no-reboot \
+            -nic none -display none -qmp "unix:$qmp,server=on,wait=off" \
+            > "$out/qemu.log" 2>&1 &
+          vm=$!
+          trap 'kill "$vm" 2>/dev/null || true; wait "$vm" 2>/dev/null || true; rm -rf "$temp"' EXIT
+          python3 - "$qmp" "$out" "$vm" <<'PY'
+          import csv, io, json, os, pathlib, secrets, string, re, socket, subprocess, sys, time
+          qmp, out, guest_pid = sys.argv[1], pathlib.Path(sys.argv[2]), int(sys.argv[3])
+          for _ in range(60):
+              try:
+                  s = socket.socket(socket.AF_UNIX)
+                  s.settimeout(12)
+                  s.connect(qmp)
+                  break
+              except OSError:
+                  s.close()
+                  time.sleep(1)
+          else:
+              raise SystemExit("QMP socket not ready")
+          f = s.makefile("rwb")
+          assert "QMP" in json.loads(f.readline())
+          def call(command, arguments=None):
+              req = {"execute": command}
+              if arguments is not None:
+                  req["arguments"] = arguments
+              f.write(json.dumps(req).encode() + b"\n")
+              f.flush()
+              while True:
+                  line = f.readline()
+                  if not line:
+                      raise EOFError("QMP closed")
+                  reply = json.loads(line)
+                  if "error" in reply:
+                      raise RuntimeError(reply["error"])
+                  if "return" in reply:
+                      return reply["return"]
+          call("qmp_capabilities")
+          assert call("query-status")["running"]
+          for n in range(36):
+              frame = out / "current.ppm"
+              call("screendump", {"filename": str(frame)})
+              ocr = subprocess.run(["tesseract", str(frame), "stdout", "--psm", "11"],
+                                   capture_output=True, text=True, timeout=20)
+              with (out / "ocr.txt").open("a") as log:
+                  log.write(f"\n[{n}] {ocr.stdout.strip()}\n")
+              # Require the installation launcher, never the boot menu ("Start ...").
+              if re.search(r"install\s+linux\s+mint", ocr.stdout, re.I):
+                  frame.rename(out / "live-desktop.ppm")
+                  print("MELANIA_MINT_ZENA_LIVE_INSTALLER_ENTRY=true")
+                  (out / "result.txt").write_text("live installer entry visible; no installation attempted\n")
+                  break
+              time.sleep(15)
+          else:
+              raise SystemExit("Live desktop installer entry not confirmed by OCR")
+          def frame_size(frame):
+              with frame.open("rb") as picture:
+                  assert picture.readline().strip() == b"P6"
+                  return tuple(map(int, picture.readline().split()))
+          def move(x, y, width, height):
+              call("input-send-event", {"events": [
+                  {"type": "abs", "data": {"axis": "x", "value": round(32767 * x / (width - 1))}},
+                  {"type": "abs", "data": {"axis": "y", "value": round(32767 * y / (height - 1))}}]})
+          def click():
+              for down in (True, False):
+                  call("input-send-event", {"events": [{"type": "btn", "data": {"button": "left", "down": down}}]})
+                  time.sleep(.2)
+          desktop = out / "live-desktop.ppm"
+          if frame_size(desktop) != (1280, 800):
+              raise SystemExit("unexpected geometry for verified desktop icon")
+          def send(*keys):
+              call("send-key", {"keys": [{"type": "qcode", "data": key} for key in keys], "hold-time": 160})
+              time.sleep(.35)
+          def read_prompt(frame):
+              call("screendump", {"filename": str(frame)})
+              return subprocess.check_output(["tesseract", str(frame), "stdout", "--psm", "11"],
+                                             stderr=subprocess.DEVNULL, text=True, timeout=20)
+          def crop_ppm(frame, crop, box, scale):
+              with frame.open("rb") as f:
+                  assert f.readline().strip() == b"P6"
+                  width, height = map(int, f.readline().split())
+                  assert (width, height) == (1280, 800) and f.readline().strip() == b"255"
+                  pixels = f.read()
+              assert len(pixels) == width * height * 3
+              x, y, cw, ch = box
+              with crop.open("wb") as f:
+                  f.write(f"P6\n{cw * scale} {ch * scale}\n255\n".encode())
+                  for yy in range(y, y + ch):
+                      start = (yy * width + x) * 3
+                      row = b"".join(pixels[i:i+3] * scale for i in range(start, start + cw * 3, 3))
+                      f.write(row * scale)
+          # Launch the single desktop entry from its witnessed icon. Do not mix
+          # two launch mechanisms; delayed duplicate windows obscure the target.
+          raw = subprocess.check_output(["tesseract", str(desktop), "stdout", "--psm", "11", "tsv"],
+                                        stderr=subprocess.DEVNULL, text=True, timeout=20)
+          rows = list(csv.DictReader(io.StringIO(raw), delimiter="\t"))
+          icon = [row for row in rows if row.get("level") == "5" and row.get("text")
+                  and 20 <= int(row["left"]) < 115 and 60 <= int(row["top"]) < 110]
+          if " ".join(row["text"] for row in icon).casefold() != "install linux mint":
+              raise SystemExit("stock desktop installer icon not uniquely confirmed")
+          left = min(int(row["left"]) for row in icon[:2])
+          right = max(int(row["left"]) + int(row["width"]) for row in icon[:2])
+          top = min(int(row["top"]) for row in icon[:2])
+          bottom = max(int(row["top"]) + int(row["height"]) for row in icon[:2])
+          move((left + right) // 2, (top + bottom) // 2, *frame_size(desktop))
+          time.sleep(.25)
+          for down in (True, False, True, False):
+              call("input-send-event", {"events": [{"type": "btn", "data": {"button": "left", "down": down}}]})
+              time.sleep(.06)
+          print("MINT_INSTALLER_SINGLE_VERIFIED_DESKTOP_LAUNCH=true", flush=True)
+          def welcome_enabled(frame, center):
+              # In the stock light theme, enabled label pixels are dark and
+              # disabled ones gray. Sample the glyphs, not the button border.
+              probe = out / "welcome-label-check.ppm"
+              x, y = center
+              crop_ppm(frame, probe, (x-29, y-7, 58, 14), 3)
+              pixels = probe.read_bytes().split(b"\n", 3)[3]
+              label_frame = out / "welcome-label-ocr.ppm"
+              crop_ppm(frame, label_frame, (x-44, y-15, 87, 30), 4)
+              label = subprocess.check_output(["tesseract", str(label_frame), "stdout", "--psm", "7"],
+                                             stderr=subprocess.DEVNULL, text=True, timeout=20)
+              return label.strip().casefold() == "continue" and sum(
+                  max(pixels[n:n+3]) < 105 for n in range(0, len(pixels), 3)) >= 40
+          def wait_page(name, heading, button=None, attempts=40):
+              frame = out / f"{name}.ppm"
+              retried_welcome = False
+              for attempt in range(attempts):
+                  call("screendump", {"filename": str(frame)})
+                  raw = subprocess.check_output(["tesseract", str(frame), "stdout", "--psm", "11", "tsv"], stderr=subprocess.DEVNULL, text=True, timeout=20)
+                  rows = list(csv.DictReader(io.StringIO(raw), delimiter="\t"))
+                  line = " ".join(row["text"] for row in rows if row.get("text"))
+                  header = out / f"{name}-title.ppm"
+                  if frame_size(frame) == (1280, 800):
+                      crop_ppm(frame, header, (241, 117, 500, 48), 3)
+                      title = subprocess.check_output(["tesseract", str(header), "stdout", "--psm", "7"], stderr=subprocess.DEVNULL, text=True, timeout=20)
+                  else:
+                      title = ""
+                  if (name == "02-keyboard" and attempt >= 7 and not retried_welcome
+                          and re.fullmatch(r"\s*welcome\s*", title, re.I)
+                          and welcome_enabled(frame, (989, 597))):
+                      retried_welcome = True
+                      print("MINT_INSTALLER_RETRY_WITNESSED_STILL_ENABLED_WELCOME=true", flush=True)
+                      move(989, 597, *frame_size(frame))
+                      time.sleep(.45)
+                      click()
+                      time.sleep(3)
+                      continue
+                  if re.search(heading, line + " " + title, re.I):
+                      candidates = [row for row in rows if (row.get("text") or "").strip().casefold() == (button or "").casefold() and row.get("level") == "5"]
+                      button_pos = None
+                      if button is not None and frame_size(frame) == (1280, 800):
+                          button_frame = out / f"{name}-button.ppm"
+                          if name == "05-commit-partitions":
+                              button_box, center = (913, 522, 75, 28), (950, 536)
+                          else:
+                              button_box, center = (945, 582, 87, 30), (989, 597)
+                          crop_ppm(frame, button_frame, button_box, 4)
+                          label = subprocess.check_output(["tesseract", str(button_frame), "stdout", "--psm", "7"], stderr=subprocess.DEVNULL, text=True, timeout=20)
+                          if label.strip().casefold() == button.casefold():
+                              button_pos = center
+                      if button_pos is None and len(candidates) == 1 and button is not None:
+                          token = candidates[0]
+                          button_pos = tuple(int(token[pos]) + int(token[size]) // 2 for pos, size in (("left", "width"), ("top", "height")))
+                      if name == "01-welcome" and (button_pos is None or not welcome_enabled(frame, button_pos)):
+                          time.sleep(3)
+                          continue
+                      if button is None or button_pos is not None:
+                          (out / f"{name}.tsv").write_text(raw)
+                          print(f"MINT_INSTALLER_SCREEN={name}", flush=True)
+                          if button_pos is not None:
+                              move(*button_pos, *frame_size(frame))
+                              time.sleep(.25)
+                              click()
+                          return
+                  time.sleep(3)
+              (out / f"{name}.tsv").write_text(raw)
+              raise SystemExit(f"Installer screen not verified: {name}")
+          wait_page("01-welcome", r"\bwelcome\b", "Continue", attempts=110)
+          wait_page("02-keyboard", r"keyboard\s+layout", "Continue")
+          wait_page("03-codecs", r"multimedia\s+codecs", "Continue")
+          # The verified ISO is read-only. Prove the only writable backend is
+          # this run's dedicated empty qcow2 before accepting partitioning.
+          inventory = call("query-block")
+          writable = [d["inserted"] for d in inventory if d.get("inserted") and not d["inserted"].get("ro", False)]
+          expected_disk = pathlib.Path(qmp).parent / "empty.qcow2"
+          if len(writable) != 1 or pathlib.Path(writable[0]["file"]).resolve() != expected_disk.resolve() or writable[0]["drv"] != "qcow2":
+              raise SystemExit("not a single disposable writable qcow2")
+          (out / "disposable-backend.txt").write_text("one writable qcow2 inside temporary VM directory\n")
+          wait_page("04-storage", r"installation\s+type.*erase\s+disk|erase\s+disk\s+and\s+install", "Install Now")
+          wait_page("05-commit-partitions", r"write\s+the\s+changes.*(?:vda|virtio)", "Continue")
+          wait_page("06-timezone", r"where\s+are\s+you", "Continue")
+          wait_page("07-account-empty", r"who\s+are\s+you")
+          account = out / "07-account-empty.ppm"
+          # Exact boxes are from the captured official installer, not guesses.
+          def field_text(frame, name, box):
+              part = pathlib.Path(qmp).parent / (name + ".ppm")
+              crop_ppm(frame, part, box, 4)
+              return subprocess.check_output(["tesseract", str(part), "stdout", "--psm", "7"], stderr=subprocess.DEVNULL, text=True, timeout=20).strip()
+          # Known label pixels match two independently captured stock Zena installer runs.
+          # Fail closed on layout drift before entering any value.
+          import hashlib
+          known_labels = [
+              ((385,198,85,23), "e391b6238a7c3ed6b35507f49cfc589efa9fb843b6f53a66186336058ffc6779"),
+              ((330,317,140,24), "1c7c1a581ed4a25913370be52a49085b2b16bbda31723929833d70f227d6c4e7"),
+              ((317,350,152,26), "1844050f1225165c68a35925898ec2ac790ff6e7e01bdbb408357fecb804d986"),
+          ]
+          for index, (box, expected) in enumerate(known_labels):
+              part = pathlib.Path(qmp).parent / ("verified-label-" + str(index) + ".ppm")
+              crop_ppm(account, part, box, 1)
+              colors = part.read_bytes().split(b"\n", 3)[3]
+              if hashlib.sha256(colors).hexdigest() != expected:
+                  raise SystemExit(f"stock account label {index} did not match the observed layout")
+          print("MELANIA_MINT_ZENA_ACCOUNT_LAYOUT_CONFIRMED=true", flush=True)
+          def fill(x, y, value):
+              move(x, y, *frame_size(account))
+              time.sleep(.25)
+              click()
+              send("ctrl", "a")
+              for c in value:
+                  send(c)
+          fill(520, 208, "mintqa")
+          fill(520, 244, "minttest")
+          fill(520, 295, "mintqa")
+          named = out / "08-account-named.ppm"
+          # Exact observed text and Mint validation checks; keep the blinking
+          # username caret out of the acceptance gate.
+          named_checks = [
+              ((477,236,64,16), "f9fa99733a0f4ecd5be8496f57f9cf93c918f27874ea4be5ba8c57cbfdadf160"),
+              ((646,234,19,21), "2b852e5c9fc0f6e39430465a3e62c8daab7954a96e3a58caf4b071d984fcb1a3"),
+              ((616,285,20,20), "d17562c4c6296229428345531a206ea0624da61d5f532b1300b86acab8ea5ab5"),
+              ((815,200,22,22), "fbcfa1c605bba18093d0d984a9f86e62ebfccf29b10f4452b40f62664d854b64"),
+          ]
+          def check_pixels(frame, checks):
+              part = pathlib.Path(qmp).parent / "check-pixels.ppm"
+              for box, expected in checks:
+                  crop_ppm(frame, part, box, 1)
+                  if hashlib.sha256(part.read_bytes().split(b"\n", 3)[3]).hexdigest() != expected:
+                      return False
+              return True
+          for _ in range(12):
+              call("screendump", {"filename": str(named)})
+              if check_pixels(named, named_checks):
+                  break
+              time.sleep(2)
+          else:
+              raise SystemExit("installer did not validate the disposable account names")
+          print("MELANIA_MINT_ZENA_ACCOUNT_NAMES_ACCEPTED=true", flush=True)
+          alphabet = "abcdefghijkmnopqrstuvwxyz23456789"
+          password = "".join(secrets.choice(alphabet) for _ in range(20))
+          password_file = pathlib.Path(qmp).parent / "mint-fixture-password"
+          with password_file.open("x") as secret:
+              password_file.chmod(0o600)
+              secret.write(password)
+          fill(520, 328, password)
+          fill(520, 362, password)
+          time.sleep(3)
+          frame = pathlib.Path(qmp).parent / "account-private.ppm"
+          call("screendump", {"filename": str(frame)})
+          crop_ppm(frame, pathlib.Path(qmp).parent / "account-radio.ppm", (473, 406, 205, 24), 4)
+          with frame.open("rb") as picture:
+              assert picture.readline().strip() == b"P6" and picture.readline().split() == [b"1280", b"800"]
+              assert picture.readline().strip() == b"255"
+              pixels = picture.read()
+          def selected(cy):
+              colors = [pixels[(y * 1280 + x) * 3:(y * 1280 + x) * 3 + 3]
+                        for y in range(cy - 6, cy + 7) for x in range(478, 491)]
+              return sum(b > 135 and b - r > 55 and g > r + 30 for r, g, b in colors) > 25
+          if not selected(417) or selected(392):
+              raise SystemExit("password login radio not selected or autologin selected")
+          # Never publish a frame after typing passwords. Verify the unchanged
+          # title and the enabled button before clicking on the account screen.
+          for _ in range(12):
+              call("screendump", {"filename": str(frame)})
+              title = field_text(frame, "private-title", (241,117,500,48))
+              button = field_text(frame, "private-button", (945,582,87,30))
+              if re.search(r"who\s+are\s+you", title, re.I) and button.casefold() == "continue":
+                  move(989, 597, *frame_size(frame))
+                  time.sleep(.25)
+                  click()
+                  break
+              time.sleep(2)
+          else:
+              raise SystemExit("confirmed account page did not expose Continue")
+          print("MELANIA_MINT_ZENA_ACCOUNT_CONTINUE_CLICKED=true", flush=True)
+          (out / "result.txt").write_text("Clicked Continue; waiting for install completion. No installed boot claimed.\n")
+          # Capture diagnostics from private frames but export only state
+          # flags, numeric I/O counters, and the header/footer outside any
+          # account/password fields. Never upload an unredacted full screen.
+          disk_path = pathlib.Path(qmp).parent / "empty.qcow2"
+          def written():
+              inventory = call("query-block")
+              disks = [item for item in inventory if not item.get("inserted", {}).get("ro", True)
+                       and pathlib.Path(item["inserted"].get("file", "")) == disk_path]
+              if len(disks) != 1:
+                  raise SystemExit("installer disk write telemetry lost the disposable backend")
+              # Frontend devices, not query-nodes, expose the matching device.
+              device = disks[0].get("device")
+              match = [item for item in call("query-blockstats") if device and item.get("device") == device]
+              byte_count = match[0].get("stats", {}).get("wr_bytes") if len(match) == 1 else None
+              return byte_count, disk_path.stat().st_blocks * 512
+          last = None
+          started = time.monotonic()
+          while time.monotonic() - started < 6600:
+              # XFCE live blanked at minute 10 on the preceding exact run.
+              # Real absolute pointer motion to the far margin keeps video
+              # awake without clicking a control or typing into the guest.
+              move(23 + int(time.monotonic()) % 11, 700, 1280, 800)
+              time.sleep(.6)
+              frame = pathlib.Path(qmp).parent / "install-status-private.ppm"
+              try:
+                  raw = read_prompt(frame)
+                  header = field_text(frame, "install-header", (241,117,500,48)) if re.search(r"who|you", raw, re.I) else ""
+              except subprocess.TimeoutExpired:
+                  # A slow host OCR sample does not stop or complete the guest install.
+                  print("MINT_INSTALLER_OCR_SAMPLE_TIMEOUT=true", flush=True)
+                  raw = header = ""
+              stage = ("account" if re.search(r"who\s+are\s+you", header, re.I) else
+                       "installer" if re.search(r"install|copying|configur|system|file", raw, re.I) else
+                       "unclassified")
+              if re.search(r"installation\s+(?:is\s+)?complete", raw, re.I) or (re.search(r"restart\s+now", raw, re.I) and re.search(r"continue\s+testing", raw, re.I)):
+                  stage = "complete"
+              elif re.search(r"installation\s+failed|installer\s+crashed", raw, re.I):
+                  stage = "error"
+              if stage != last or int(time.monotonic() - started) // 60 != minute:
+                  minute = int(time.monotonic() - started) // 60
+                  last = stage
+                  wr, alloc = written()
+                  print(f"MINT_INSTALLER_AFTER_SUBMIT={stage} WRITTEN_BYTES={wr} ALLOCATED_BYTES={alloc} MINUTES={minute}", flush=True)
+                  crop_ppm(frame, out / f"install-observed-{minute:02d}-{stage}-header.ppm", (241,117,500,48), 1)
+                  crop_ppm(frame, out / f"install-observed-{minute:02d}-{stage}-footer.ppm", (235,530,805,106), 1)
+              if stage == "complete":
+                  print("MELANIA_MINT_ZENA_INSTALL_COMPLETE=true", flush=True)
+                  (out / "result.txt").write_text("installer reported completed; installed disk boot not yet verified\n")
+                  break
+              if stage == "error":
+                  raise SystemExit("stock installer visibly reported an error")
+              if stage == "account" and time.monotonic() - started > 45:
+                  raise SystemExit("Continue did not advance beyond the verified account screen")
+              time.sleep(12)
+          else:
+              raise SystemExit("installer did not show completion within 110 minutes")
+          # Complete the installer through its witnessed Restart Now button.
+          # QEMU exits on guest reset (-no-reboot); the next process uses the same disk alone.
+          restart_frame = pathlib.Path(qmp).parent / "restart-private.ppm"
+          def candidate_restart(frame, psm, dx=0, dy=0, scale=1):
+              tsv = subprocess.check_output(["tesseract", str(frame), "stdout", "--psm", str(psm), "tsv"],
+                                            text=True, stderr=subprocess.DEVNULL, timeout=20)
+              rows = [(row["text"].strip().casefold(), int(row["left"]), int(row["top"]),
+                       int(row["width"]), int(row["height"]))
+                      for row in csv.DictReader(io.StringIO(tsv), delimiter="\t")
+                      if row["level"] == "5" and float(row["conf"]) >= 35 and row["text"].strip()]
+              for word,x,y,w,h in rows:
+                  if word != "restart":
+                      continue
+                  for word2,u,v,j,k in rows:
+                      if word2 != "now" or not 0 <= u-(x+w) <= 24*scale or abs(y-v) > 5*scale:
+                          continue
+                      x0,y0 = dx+x//scale,dy+min(y,v)//scale
+                      x1,y1 = dx+(u+j+scale-1)//scale,dy+(max(y+h,v+k)+scale-1)//scale
+                      if 260 <= x0 < x1 <= 1110 and 210 <= y0 < y1 <= 735 and x1-x0 <= 145:
+                          yield (x0,y0,x1,y1)
+          completion_witnessed = False
+          for _ in range(5):
+              try:
+                  raw = read_prompt(restart_frame)
+                  if frame_size(restart_frame) != (1280,800):
+                      raise SystemExit("unexpected geometry for restart")
+                  if not re.search(r"installation\s+(?:is\s+)?complete", raw, re.I) and not (
+                      re.search(r"continue\s+testing", raw, re.I) and re.search(r"restart\s+now", raw, re.I)
+                  ):
+                      time.sleep(2); continue
+                  completion_witnessed = True
+                  area = (228,117,820,616)
+                  crop = pathlib.Path(qmp).parent / "restart-modal-private.ppm"
+                  crop_ppm(restart_frame, out / "install-complete-modal.ppm", area, 1)
+                  crop_ppm(restart_frame, crop, area, 2)
+                  boxes = list(candidate_restart(restart_frame, 11))
+                  if not boxes:
+                      boxes = list(candidate_restart(crop, 11, area[0], area[1], 2))
+                  if not boxes:
+                      boxes = list(candidate_restart(crop, 6, area[0], area[1], 2))
+              except subprocess.TimeoutExpired:
+                  time.sleep(2); continue
+              if len(set(boxes)) == 1:
+                  x0,y0,x1,y1 = boxes[0]
+                  crop_ppm(restart_frame, out / "restart-button.ppm", (x0-12,y0-8,x1-x0+24,y1-y0+16), 2)
+                  move((x0+x1)//2, (y0+y1)//2, 1280, 800)
+                  click()
+                  print("MELANIA_MINT_ZENA_GUI_RESTART_CLICKED=true", flush=True)
+                  break
+              time.sleep(2)
+          else:
+              if not completion_witnessed:
+                  raise SystemExit("completion dialog could not be witnessed again; refusing reboot")
+              # If OCR cannot point to exactly one button, use XFCE's verified Run
+              # dialog to ask the live guest itself to reboot, not a hard reset.
+              send("alt", "f2")
+              for _ in range(12):
+                  raw = read_prompt(restart_frame)
+                  if re.search(r"app(?:lication)?\s*finder|run\s+program|enter\s+a\s+command", raw, re.I):
+                      break
+                  time.sleep(2)
+              else:
+                  raise SystemExit("XFCE Run dialog unavailable after installer completion")
+              send("ctrl","a")
+              for char in "systemctl reboot":
+                  send("spc" if char == " " else char)
+              reboot_field = pathlib.Path(qmp).parent / "reboot-field-private.ppm"
+              for _ in range(12):
+                  call("screendump", {"filename": str(restart_frame)})
+                  crop_ppm(restart_frame, reboot_field, (420,392,217,25), 4)
+                  lines = subprocess.check_output(["tesseract", str(reboot_field), "stdout", "--psm", "7"],
+                                                  stderr=subprocess.DEVNULL, text=True, timeout=20)
+                  if re.sub(r"\s+", "", lines).rstrip("|") == "systemctlreboot":
+                      (out / "reboot-command.txt").write_text(lines)
+                      try:
+                          send("ret")
+                      except (ConnectionError, EOFError):
+                          pass
+                      print("MELANIA_MINT_ZENA_LIVE_SYSTEMCTL_REBOOT_SUBMITTED=true", flush=True)
+                      break
+                  time.sleep(2)
+              else:
+                  raise SystemExit("verified XFCE command field did not show exact reboot command")
+          for _ in range(90):
+              try:
+                  os.kill(guest_pid, 0)
+              except ProcessLookupError:
+                  break
+              try:
+                  raw = read_prompt(restart_frame)
+              except (subprocess.TimeoutExpired, TimeoutError):
+                  time.sleep(2); continue
+              except (ConnectionError, EOFError):
+                  # Only the parent process's clean wait and the next disk-only boot prove success.
+                  break
+              if (re.search(r"remove\s+(?:the\s+)?installation\s+medium", raw, re.I) and
+                      re.search(r"press\s+enter", raw, re.I)):
+                  blocks = call("query-block")
+                  inserted = [b for b in blocks if b.get("inserted")]
+                  iso = [b for b in inserted if b.get("removable") and b["inserted"]["file"].endswith("linuxmint-22.3-xfce-64bit.iso")]
+                  disks = [b for b in inserted if not b.get("removable") and b["inserted"]["file"].endswith("/empty.qcow2")]
+                  if len(inserted) != 2 or len(iso) != 1 or len(disks) != 1 or not iso[0]["inserted"].get("ro"):
+                      raise SystemExit("refusing eject: readonly Mint ISO + disposable disk inventory did not match")
+                  call("eject", {"id":"mint_cd", "force":True})
+                  remaining = [b for b in call("query-block") if b.get("inserted")]
+                  assert len(remaining) == 1 and remaining[0]["inserted"]["file"] == disks[0]["inserted"]["file"]
+                  print("MELANIA_MINT_ZENA_CASPER_OPTICAL_EJECT=true", flush=True)
+                  try:
+                      send("ret")
+                      # A restart keystroke can be swallowed while Casper
+                      # reopens its console. Retry once only after the same
+                      # prompt is still visible and the verified ISO is gone.
+                      time.sleep(8)
+                      retry = out / "casper-after-first-enter.ppm"
+                      prompt = read_prompt(retry)
+                      remaining = [b for b in call("query-block") if b.get("inserted")]
+                      if (len(remaining) == 1 and remaining[0]["inserted"]["file"] == disks[0]["inserted"]["file"]
+                              and re.search(r"remove\s+(?:the\s+)?installation\s+medium", prompt, re.I)
+                              and re.search(r"press\s+enter", prompt, re.I)):
+                          for down in (True, False):
+                              call("input-send-event", {"events":[{"type":"key","data":{
+                                  "down":down,"key":{"type":"qcode","data":"ret"}}}]})
+                              time.sleep(.25)
+                          print("MELANIA_MINT_ZENA_CASPER_STILL_VISIBLE_ENTER_RETRIED=true", flush=True)
+                          before = written()
+                          time.sleep(20)
+                          retry_last = out / "casper-stalled-before-controlled-qemu-exit.ppm"
+                          last_prompt = read_prompt(retry_last)
+                          inserted = [b for b in call("query-block") if b.get("inserted")]
+                          after = written()
+                          if (len(inserted) == 1 and inserted[0]["inserted"]["file"] == str(disk_path)
+                                  and before == after and isinstance(after[0], int) and after[0] > 8_000_000_000
+                                  and re.search(r"remove\s+(?:the\s+)?installation\s+medium", last_prompt, re.I)
+                                  and re.search(r"press\s+enter", last_prompt, re.I)):
+                              bridge = out / "casper-controlled-exit.txt"
+                              bridge.write_text("completed installer; ISO removed; prompt unchanged and disk write counters stable for 20 seconds\n")
+                              print("MINT_CASPER_STALLED_USING_CONTROLLED_QEMU_EXIT=true", flush=True)
+                              # Controlled QEMU exit, not a clean guest restart.
+                              # Inspect the disk read-only before the new boot.
+                              call("quit")
+                          else:
+                              retry_last.unlink(missing_ok=True)
+
+                      else:
+                          retry.unlink(missing_ok=True)
+                  except (ConnectionError, EOFError, subprocess.TimeoutExpired, TimeoutError):
+                      pass
+                  break
+              time.sleep(2)
+          PY
+          for _ in $(seq 1 90); do
+            kill -0 "$vm" 2>/dev/null || break
+            sleep 2
+          done
+          if kill -0 "$vm" 2>/dev/null; then echo "Guest did not exit after verified installer restart" >&2; exit 74; fi
+          wait "$vm"
+          grep -q "installer reported completed" "$out/result.txt"
+          if [[ -f "$out/casper-controlled-exit.txt" ]]; then
+            qemu-img check -f qcow2 "$temp/empty.qcow2"
+            sudo -E env LIBGUESTFS_BACKEND=direct LIBGUESTFS_BACKEND_SETTINGS=force_tcg \
+              timeout 360 guestfish --ro -a "$temp/empty.qcow2" -i \
+              cat /etc/os-release : is-file /boot/grub/grub.cfg > "$temp/installed-root.txt"
+            grep -qx 'ID=linuxmint' "$temp/installed-root.txt"
+            grep -Eq '^VERSION_ID="?22\.3"?$' "$temp/installed-root.txt"
+            test "$(tail -n1 "$temp/installed-root.txt")" = true
+            printf '%s\n' 'qcow2 consistent; Linux Mint 22.3 root and installed GRUB read without modification' >> "$out/casper-controlled-exit.txt"
+            echo MINT_CASPER_CONTROLLED_EXIT_DISK_CHECKS_PASS=true
+          fi
+          # Preserve the untouched installer disk and mutate only a VM overlay.
+          overlay="$temp/mint-qa-overlay.qcow2"
+          qemu-img create -f qcow2 -F qcow2 -b "$temp/empty.qcow2" "$overlay"
+          # libguestfs opens only the disposable overlay. Install one
+          # test-specific systemd unit; do not modify distro identity, PAM,
+          # default target, stock session configuration or the base image.
+          cat > "$temp/melania-mint-qa-provision.service" <<'UNIT'
+          [Unit]
+          Description=Provision disposable Mint VM for Melania QA
+          Wants=network-online.target
+          After=network-online.target display-manager.service
+          ConditionHost=minttest
+
+          [Service]
+          Type=oneshot
+          ExecStart=/bin/bash /usr/local/libexec/melania-mint-qa-provision.sh
+          TimeoutStartSec=1250
+          RemainAfterExit=yes
+
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          sudo -E env LIBGUESTFS_BACKEND=direct LIBGUESTFS_BACKEND_SETTINGS=force_tcg \
+            timeout 360 guestfish --rw -a "$overlay" -i <<EOF
+          mkdir-p /usr/local/libexec
+          mkdir-p /etc/systemd/system/multi-user.target.wants
+          upload $PWD/scripts/vm-fixtures/mint-provision-firstboot.sh /usr/local/libexec/melania-mint-qa-provision.sh
+          chmod 0755 /usr/local/libexec/melania-mint-qa-provision.sh
+          upload $temp/melania-mint-qa-provision.service /etc/systemd/system/melania-mint-qa-provision.service
+          chmod 0644 /etc/systemd/system/melania-mint-qa-provision.service
+          ln-s ../melania-mint-qa-provision.service /etc/systemd/system/multi-user.target.wants/melania-mint-qa-provision.service
+          sync
+          EOF
+          sudo chown "$(id -u):$(id -g)" "$overlay"
+          qmp="$temp/validation-qmp"
+          serial="$out/installed-validation-serial.log"
+          qemu-system-x86_64 -machine "q35,accel=$accel" -m 4096 -smp 4 \
+            -device virtio-vga -device qemu-xhci -device usb-tablet -device usb-kbd \
+            -drive "file=$overlay,if=virtio,format=qcow2" \
+            -drive if=none,id=qa_iso,format=raw,media=cdrom,readonly=on,file=melania-full-mint-qa.iso \
+            -device ide-cd,drive=qa_iso,id=qa_cd -boot order=c \
+            -nic user,model=virtio-net-pci -display none -serial "file:$serial" \
+            -qmp "unix:$qmp,server=on,wait=off" > "$out/installed-validation-qemu.log" 2>&1 &
+          vm=$!
+          for _ in $(seq 1 800); do
+            if grep -Fqx 'MINT_QA_FIRSTBOOT_FAILED' "$serial" 2>/dev/null; then
+              echo 'Guest provisioning did not pass; no compositor runtime attempted' >&2
+              exit 76
+            fi
+            if grep -Fqx 'MINT_QA_FIRSTBOOT_COMPLETE' "$serial" 2>/dev/null; then break; fi
+            kill -0 "$vm" 2>/dev/null || exit 77
+            sleep 2
+          done
+          grep -Fqx 'MELANIA_MINT_PINNED_PACKAGES_INSTALLED_WITH_DEFAULT_UNCHANGED=true' "$serial"
+          grep -Fqx 'MINT_LIGHTDM_TEST_ENTRIES_READY_NO_DEFAULT_CHANGE=true' "$serial"
+          grep -Fqx 'MINT_QA_UNMODIFIED_DESKTOP_AND_NATIVE_PORTAL_CONFIG=true' "$serial"
+          grep -Fqx 'MINT_QA_FIRSTBOOT_COMPLETE' "$serial"
+          echo MELANIA_MINT_PACKAGE_PROVISION_FROM_SIGNED_REPOSITORIES_VERIFIED=true
+          python3 scripts/vm-fixtures/mint-stock-session-host.py "$qmp" "$serial" "$out" "$temp/mint-fixture-password"
+          grep -Fqx 'MINT_QA_NATIVE_PORTALS_READY_AND_RETIRED=true' "$serial"
+          grep -Fqx 'MINT_QA_UNMODIFIED_DESKTOP_BEFORE_FALLBACK=true' "$serial"
+          grep -Fqx 'MINT_LIGHTDM_TWO_MANUAL_SESSIONS_RETIRED=true' "$serial"
+          grep -Fqx 'MINT_LIGHTDM_TEST_ENTRIES_REMOVED=true' "$serial"
+          echo 'Stock Mint LightDM accepted native XWayland and fresh Labwc logins; owned native portals retired; stock desktop unchanged' > "$out/result.txt"
+      - name: Preserve boot evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mint-zena-provisioned-validation-case
+          path: |
+            reports/mint-media/
+            !reports/mint-media/09-*
+            !reports/mint-media/10-*
+            !reports/mint-media/11-*
+          if-no-files-found: warn

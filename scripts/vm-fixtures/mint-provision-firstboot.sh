@@ -14,12 +14,6 @@ on_error() {
   local rc="$1"
   # Host stops the disposable VM after either terminal failure marker.
   # Restore and verify before sending those markers, including on failure.
-  if [[ "${trace_active:-0}" = 1 ]] && declare -F restore_stock_desktop >/dev/null; then
-    restore_stock_desktop || receipt MINT_QA_GTK_TRACE_OVERLAY_RESTORE_FAILED=true
-  fi
-  if declare -F restore_qa_portal >/dev/null; then
-    restore_qa_portal || receipt MINT_QA_PORTAL_HANDOFF_RESTORE_FAILED=true
-  fi
   receipt "MINT_QA_PHASE=${phase:-initial} STATUS=$rc"
   receipt MINT_QA_FIRSTBOOT_FAILED
 }
@@ -57,7 +51,7 @@ phase=register_test_entries
 sealed="$m/witnesses/stock-mint-lightdm-sessions.sh"
 printf '%s  %s\n' 7068eac608a329227542c137d56b2a21d7c4fe54ff96facc8f5cc6996bfc6d07 "$sealed" | sha256sum --strict -c
 test "$(cat "$m/SOURCE-COMMIT")" = a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
-test "$(cat "$m/NATIVE-SOURCE-COMMIT")" = 78148c995a2f6aff943b1c8ac0d3132bcf6ba7c7
+test "$(cat "$m/NATIVE-SOURCE-COMMIT")" = a4f8116a29ceed2910c12da7fdd809c7f047aad3
 verify_work="$(mktemp -d /run/mint-qa-verifier.XXXXXX)"
 test "$(stat -c '%u:%a' "$verify_work")" = 0:700
 witness="$verify_work/stock-mint-lightdm-sessions.sh"
@@ -76,7 +70,7 @@ assert s.count(old) == 1
 new = old.replace(
     '  [[ "$(dpkg-query',
     '  expected_rev="$source_rev"\n'
-    '  if [[ "$package" = melania-native-diagnostic ]]; then expected_rev=78148c995a2f6aff943b1c8ac0d3132bcf6ba7c7; fi\n'
+    '  if [[ "$package" = melania-native-diagnostic ]]; then expected_rev=a4f8116a29ceed2910c12da7fdd809c7f047aad3; fi\n'
     '  [[ "$(dpkg-query',
 ).replace('= "$source_rev" ]]', '= "$expected_rev" ]]')
 b.write_text(s.replace(old, new))
@@ -96,45 +90,26 @@ receipt MINT_LIGHTDM_TEST_ENTRIES_READY_NO_DEFAULT_CHANGE=true
 for sid in $(loginctl list-sessions --no-legend --no-pager | awk '{print $1}'); do
   test "$(loginctl show-session "$sid" -p Class --value)" != user
 done
-# Add one wait-status receipt to the sealed QA witness copy only. Neither
-# the installed compositor nor the real PAM/LightDM entry is modified.
-# This is a throwaway overlay only, never the stock disk or a distributed .deb.
-# Verify the unmodified package and both byte hashes, then swap only its
-# desktop executable for the build with fixed phase receipts.
-phase=prepare_gtk_trace_overlay
-trace=/usr/local/libexec/melania-mint-gtk-trace-input
+# Verify pristine stock Melania desktop executable and the native package's
+# desktop-specific portal policy; no experimental executable or service overlay.
+phase=verify_unmodified_desktop_and_portals
 stock=/usr/lib/melania-desktop-preview/target/debug/melania-desktop-surface
 stock_sha=2ce358334b260455c98c4ade13b33fa22a86acbcf163ce6e15f0f90bc0f181b9
-trace_sha=ce3ebc77815b735ba1be4cdb16c2591b54ead1ea474726ba6ea7cdd152837418
-[[ -f "$trace" && ! -L "$trace" && "$(stat -c '%u:%a' "$trace")" = 0:600 ]]
-[[ -f "$stock" && ! -L "$stock" && "$(stat -c '%u:%a' "$stock")" = 0:755 ]]
-[[ "$(dpkg-query -S -- "$stock")" = "melania-desktop-preview: $stock" ]]
-printf '%s  %s\n' "$trace_sha" "$trace" "$stock_sha" "$stock" | sha256sum --strict -c
-trace_work="$(mktemp -d /run/mint-qa-gtk-trace.XXXXXX)"
-test "$(stat -c '%u:%a' "$trace_work")" = 0:700
-install -m 0600 -- "$stock" "$trace_work/original"
-replace_trace_binary() {
-  local source="$1" digest="$2" tmp
-  tmp="$(mktemp "${stock%/*}/.qa-desktop.XXXXXX")" || return 1
-  if ! install -m 0755 -- "$source" "$tmp" ||
-     ! printf '%s  %s\n' "$digest" "$tmp" | sha256sum --strict -c >/dev/null ||
-     ! mv -Tf -- "$tmp" "$stock"; then
-    rm -f -- "$tmp"
-    return 1
-  fi
+portal_config=/usr/share/xdg-desktop-portal/melania-native-portals.conf
+check_stock() {
+  [[ -f "$stock" && ! -L "$stock" && "$(stat -c '%u:%a' "$stock")" = 0:755 ]]
+  [[ "$(dpkg-query -S -- "$stock")" = "melania-desktop-preview: $stock" ]]
+  printf '%s  %s\n' "$stock_sha" "$stock" | sha256sum --strict -c
+  [[ -f "$portal_config" && ! -L "$portal_config" && "$(stat -c '%u:%a' "$portal_config")" = 0:644 ]]
+  [[ "$(dpkg-query -S -- "$portal_config")" = "melania-native-diagnostic: $portal_config" ]]
+  [[ ! -e /run/melania-mint-qa-portal-handoff-enabled && ! -L /run/melania-mint-qa-portal-handoff-enabled ]]
+  [[ ! -e /run/melania-mint-qa-portal-preflight.sh && ! -L /run/melania-mint-qa-portal-preflight.sh ]]
+  [[ ! -e /home/mintqa/.config/systemd/user/xdg-desktop-portal-gtk.service.d/91-melania-mint-qa-handoff.conf &&
+     ! -L /home/mintqa/.config/systemd/user/xdg-desktop-portal-gtk.service.d/91-melania-mint-qa-handoff.conf ]]
+  [[ ! -e /usr/local/libexec/melania-mint-gtk-trace-input && ! -L /usr/local/libexec/melania-mint-gtk-trace-input ]]
 }
-trace_active=1
-restore_stock_desktop() {
-  [[ "$trace_active" = 1 ]] || return 0
-  replace_trace_binary "$trace_work/original" "$stock_sha" || return 1
-  trace_active=0
-  rm -f -- "$trace_work/original" "$trace"
-  rmdir -- "$trace_work"
-  receipt MINT_QA_GTK_TRACE_OVERLAY_RESTORED=true
-}
-trap 'restore_stock_desktop || receipt MINT_QA_GTK_TRACE_OVERLAY_RESTORE_FAILED=true' EXIT
-replace_trace_binary "$trace" "$trace_sha"
-receipt MINT_QA_GTK_TRACE_OVERLAY_INSTALLED=true
+check_stock
+receipt MINT_QA_UNMODIFIED_DESKTOP_AND_NATIVE_PORTAL_CONFIG=true
 phase=instrument_disposable_witness
 qa_payload=/mnt/melania-native-package
 qa_child="$qa_payload/login-packaged-preview-session.sh"
@@ -223,111 +198,6 @@ lightdm_phase_diag() {
     receipt "MINT_QA_DIAG_LIGHTDM_PHASE=$mode:$kind"
   fi
 }
-# The previous stock run is the control. Only the dedicated Mint QA account
-# gets one GTK portal unit drop-in for the treatment. Keep default/PAM intact.
-portal_marker=/run/melania-mint-qa-portal-handoff-enabled
-portal_pre=/run/melania-mint-qa-portal-preflight.sh
-portal_dropin= portal_uid= portal_marker_created=0 portal_dropin_created=0 portal_pre_created=0
-restore_qa_portal() {
-  local runtime="/run/user/$portal_uid" ok=1
-  if [[ "$portal_marker_created" = 1 ]]; then
-    if rm -f -- "$portal_marker"; then portal_marker_created=0
-    else receipt MINT_QA_PORTAL_CLEANUP=marker_failed; ok=0; fi
-  fi
-  if [[ "$portal_dropin_created" = 1 ]]; then
-    if runuser -u mintqa -- rm -f -- "$portal_dropin"; then
-      receipt MINT_QA_PORTAL_CLEANUP=dropin_removed
-    else receipt MINT_QA_PORTAL_CLEANUP=dropin_failed; ok=0; fi
-    if [[ -d "$runtime" && "$(stat -c %u -- "$runtime" 2>/dev/null)" = "$portal_uid" ]]; then
-      if runuser -u mintqa -- rm -f -- "$runtime/melania-mint-qa-portal-display.env"; then
-        receipt MINT_QA_PORTAL_CLEANUP=env_removed
-      elif [[ -e "$runtime/melania-mint-qa-portal-display.env" || -L "$runtime/melania-mint-qa-portal-display.env" ]]; then
-        receipt MINT_QA_PORTAL_CLEANUP=env_failed; ok=0
-      fi
-      if [[ -S "$runtime/bus" ]] && systemctl is-active --quiet "user@$portal_uid.service"; then
-        if timeout --kill-after=1s 3s runuser -u mintqa -- env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" systemctl --user daemon-reload; then
-          receipt MINT_QA_PORTAL_CLEANUP=reloaded
-        elif [[ -S "$runtime/bus" ]] && systemctl is-active --quiet "user@$portal_uid.service"; then
-          receipt MINT_QA_PORTAL_CLEANUP=reload_failed; ok=0
-        else
-          receipt MINT_QA_PORTAL_CLEANUP=manager_retired
-        fi
-      else
-        receipt MINT_QA_PORTAL_CLEANUP=manager_retired
-      fi
-    fi
-    if [[ "$ok" = 1 ]]; then portal_dropin_created=0; fi
-  fi
-  if [[ "$portal_pre_created" = 1 ]]; then
-    if rm -f -- "$portal_pre"; then portal_pre_created=0
-    else receipt MINT_QA_PORTAL_CLEANUP=pre_helper_failed; ok=0; fi
-  fi
-  if [[ "$ok" = 1 ]]; then receipt MINT_QA_PORTAL_HANDOFF_RESTORED=true; else return 1; fi
-}
-phase=prepare_qa_portal_handoff
-portal_uid="$(id -u mintqa)"
-[[ "$portal_uid" =~ ^[1-9][0-9]{0,8}$ ]]
-[[ "$(getent passwd mintqa | cut -d: -f6)" = /home/mintqa && "$(stat -c %u /home/mintqa)" = "$portal_uid" ]]
-[[ -f /usr/lib/systemd/user/xdg-desktop-portal-gtk.service || -f /lib/systemd/user/xdg-desktop-portal-gtk.service ]]
-test ! -e "/run/user/$portal_uid/bus"
-portal_dir=/home/mintqa/.config/systemd/user/xdg-desktop-portal-gtk.service.d
-portal_dropin="$portal_dir/91-melania-mint-qa-handoff.conf"
-runuser -u mintqa -- install -d -m 0700 -- "$portal_dir"
-# Runs as the same QA user immediately before the untouched Gtk backend.
-# No environment data is printed. The helper is deliberately non-gating.
-( set -o noclobber; umask 022; cat > "$portal_pre" <<'QA_PORTAL_PRE'
-#!/usr/bin/env bash
-d="${WAYLAND_DISPLAY:-}"
-rt="${XDG_RUNTIME_DIR:-}"
-# Bounded VM-only readiness control, under the same dedicated user.
-uid="$(id -u)"
-marker=/run/melania-mint-qa-portal-handoff-enabled
-handoff_ready() {
-  local f line socket
-  [[ "$(id -un)" = mintqa && "$rt" = "/run/user/$uid" &&
-     -d "$rt" && ! -L "$rt" && "$(stat -c %u -- "$rt" 2>/dev/null)" = "$uid" &&
-     -f "$marker" && ! -L "$marker" &&
-     "$(stat -c '%u:%a' -- "$marker" 2>/dev/null)" = 0:644 ]] || return 1
-  grep -Fxq -- mint-qa-only "$marker" || return 1
-  f="$rt/melania-mint-qa-portal-display.env"
-  [[ -f "$f" && ! -L "$f" &&
-     "$(stat -c '%u:%a:%s' -- "$f" 2>/dev/null)" = "$uid:600:38" ]] || return 1
-  IFS= read -r line < "$f" || return 1
-  [[ "$line" =~ ^WAYLAND_DISPLAY=melania-native-seat-[1-8]$ ]] || return 1
-  socket="$rt/${line#WAYLAND_DISPLAY=}"
-  [[ -S "$socket" && ! -L "$socket" &&
-     "$(stat -c %u -- "$socket" 2>/dev/null)" = "$uid" ]]
-}
-wait_result=timed_out
-for ((i=0;i<60;i++)); do
-  if handoff_ready; then wait_result=handoff_ready; break; fi
-  sleep 0.2
-done
-printf 'MINT_QA_PORTAL_PRE_WAIT=%s\n' "$wait_result"
-# Keep the original diagnostic for this ExecStartPre process. The vendor
-# ExecStart gets its own EnvironmentFile read by systemd.
-result=runtime_unverified
-if [[ "$rt" = "/run/user/$(id -u)" && -d "$rt" ]]; then
-  f="$rt/melania-mint-qa-portal-display.env"
-  if [[ ! -f "$f" || -L "$f" ]]; then result=before_handoff
-  elif [[ -z "$d" ]]; then result=handoff_not_received
-  elif [[ "$d" =~ ^melania-native-seat-[1-8]$ ]] &&
-       grep -Fxq -- "WAYLAND_DISPLAY=$d" "$f" &&
-       [[ -S "$rt/$d" && "$(stat -c '%u' -- "$rt/$d" 2>/dev/null)" = "$(id -u)" ]]; then
-    result=handoff_received
-  else result=handoff_mismatch
-  fi
-fi
-printf 'MINT_QA_PORTAL_PRE_DISPLAY=%s\n' "$result"
-exit 0
-QA_PORTAL_PRE
-)
-portal_pre_created=1
-runuser -u mintqa -- bash -c 'set -o noclobber; umask 077; printf "%s\n" "[Service]" "EnvironmentFile=-%t/melania-mint-qa-portal-display.env" "ExecStartPre=-/usr/bin/bash /run/melania-mint-qa-portal-preflight.sh" > "$1"' bash "$portal_dropin"
-portal_dropin_created=1
-( set -o noclobber; umask 022; printf '%s\n' mint-qa-only > "$portal_marker" )
-portal_marker_created=1
-receipt MINT_QA_PORTAL_HANDOFF_ENABLED=true
 phase=refresh_unused_greeter
 systemctl restart lightdm.service
 for i in $(seq 1 75); do
@@ -376,7 +246,7 @@ desktop_display_context() {
     return 0
   fi
   display="${display#WAYLAND_DISPLAY=}"
-  if [[ ! "$display" =~ ^wayland-[0-9]{1,6}$ ]]; then report_display_context child_display_unrecognized; return 0; fi
+  if [[ ! "$display" =~ ^(wayland-[0-9]{1,6}|melania-native-seat-[1-8])$ ]]; then report_display_context child_display_unrecognized; return 0; fi
   if [[ ! -S "$runtime/$display" ]]; then report_display_context child_socket_missing; return 0; fi
   owner="$(stat -c '%u' -- "$runtime/$display" 2>/dev/null || true)"
   if [[ "$owner" != "$uid" ]]; then report_display_context child_socket_owner_unverified; return 0; fi
@@ -612,160 +482,26 @@ emit_render_error() {
   receipt "MINT_QA_DIAG_RENDER_EXIT_REASON=$reading"
 }
 
-# The panel, renderer and desktop share an output stream. Snapshot only
-# fixed diagnostic tokens before slower service checks can outlive the child.
-display_receipts_seen=''
-capture_display_receipt() {
-  local render="$1" token
-  local pattern='MELANIA_QA_GTK_(?:DISPLAY_CHILD_MISSING|DISPLAY_CHILD_UNRECOGNIZED|DISPLAY_RUNTIME_UNVERIFIED|DISPLAY_SOCKET_UNVERIFIED|DISPLAY_MANAGER_UNAVAILABLE|DISPLAY_MANAGER_MISSING|DISPLAY_MANAGER_MATCHES|DISPLAY_MANAGER_DIFFERS|PORTAL_HANDOFF_WRITTEN|PORTAL_HANDOFF_WRITE_FAILED)(?![A-Z_])'
-  while IFS= read -r token; do
-    case " $display_receipts_seen " in *" $token "*) continue ;; esac
-    display_receipts_seen="$display_receipts_seen $token"
-    receipt "MINT_QA_DIAG_GTK_STAGE=${token#MELANIA_QA_GTK_}"
-  done < <(runuser -u "$user" -- env LC_ALL=C grep -aPo -- "$pattern" "$render" 2>/dev/null || true)
-}
-# Discardable VM only. Retry the one failed user unit at most once, after
-# the manual native-login witness and the trace's exact owned handoff exist.
-portal_retry_attempted=0
-portal_retry_last=
-portal_bus_last=
-portal_retry_initial_id=
-portal_retry_gate_last=
-portal_retry_gate() {
-  local reason="$1"
-  case "$reason" in
-    bus_unavailable|native_witness_missing|runtime_unverified|handoff_missing|handoff_type_invalid|handoff_metadata_unverified|handoff_owner_mismatch|handoff_mode_mismatch|handoff_size_mismatch|handoff_unreadable|handoff_invalid|wayland_socket_unverified|probe_unavailable|unit_active|unit_activating|unit_inactive|unit_deactivating|unit_unknown|eligible) ;;
-    *) reason=probe_unavailable ;;
-  esac
-  if [[ "$reason" != "$portal_retry_gate_last" ]]; then
-    portal_retry_gate_last="$reason"
-    receipt "MINT_QA_PORTAL_RETRY_GATE=$reason"
-  fi
-}
-# Passive one-shot snapshot of ownership; listing does not activate a unit.
-portal_retry_bus_snapshot() {
-  local rt="$1" snapshot state
-  snapshot="$(timeout --kill-after=1s 1s runuser -u "$user" -- env LC_ALL=C busctl \
-    --address="unix:path=$rt/bus" --no-pager --no-legend --acquired list 2>/dev/null)" || return 0
-  state="$(LC_ALL=C awk '
-    $1 == "org.melaniadesktop.Desktop" { desktop=1 }
-    $1 == "org.freedesktop.portal.Desktop" { portal=1 }
-    $1 == "org.freedesktop.impl.portal.desktop.gtk" { gtk=1 }
-    END { printf "desktop:%d,portal:%d,gtk:%d", desktop, portal, gtk }
-  ' <<< "$snapshot")"
-  if [[ "$state" != "$portal_bus_last" ]]; then
-    portal_bus_last="$state"
-    receipt "MINT_QA_PORTAL_RETRY_BUS=$state"
-  fi
-}
-portal_retry_outcome() {
-  [[ "$portal_retry_attempted" = 1 && "$user" = mintqa && "$portal_dropin_created" = 1 ]] || return 0
-  local uid="$portal_uid" rt="/run/user/$portal_uid" props state=unknown result=unknown id= relation=unknown token
-  local -a scope
-  if [[ "$uid" =~ ^[1-9][0-9]{0,8}$ && -S "$rt/bus" && ! -L "$rt/bus" ]]; then
-    scope=(runuser -u "$user" -- env LC_ALL=C XDG_RUNTIME_DIR="$rt" DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus")
-    portal_retry_bus_snapshot "$rt"
-    props="$(timeout --kill-after=1s 2s "${scope[@]}" systemctl --user show --property=ActiveState --property=Result --property=InvocationID -- xdg-desktop-portal-gtk.service 2>/dev/null || true)"
-    while IFS= read -r token; do
-      case "$token" in
-        ActiveState=active|ActiveState=activating|ActiveState=failed|ActiveState=inactive|ActiveState=deactivating) state="${token#*=}" ;;
-        Result=success|Result=exit-code|Result=start-limit-hit|Result=timeout|Result=signal|Result=resources|Result=protocol) result="${token#*=}" ;;
-        InvocationID=*) id="${token#*=}" ;;
-      esac
-    done <<< "$props"
-    if [[ "$id" =~ ^[a-f0-9]{32}$ && "$id" != 00000000000000000000000000000000 && "$portal_retry_initial_id" =~ ^[a-f0-9]{32}$ && "$portal_retry_initial_id" != 00000000000000000000000000000000 ]]; then
-      if [[ "$id" = "$portal_retry_initial_id" ]]; then relation=same; else relation=new; fi
-    fi
-  fi
-  token="$state:$result:$relation"
-  if [[ "$token" != "$portal_retry_last" ]]; then
-    portal_retry_last="$token"
-    receipt "MINT_QA_PORTAL_RETRY_OUTCOME=$token"
-  fi
-}
-retry_qa_gtk_portal() {
-  [[ "$portal_retry_attempted" = 0 && "$user" = mintqa && "$portal_dropin_created" = 1 ]] || return 0
-  local uid="$portal_uid" rt="/run/user/$portal_uid" guard inspect_only="${1:-false}"
-  local -a scope
-  if [[ ! "$uid" =~ ^[1-9][0-9]{0,8}$ || ! -S "$rt/bus" || -L "$rt/bus" ]]; then
-    portal_retry_gate bus_unavailable
-    return 0
-  fi
-  if ! runuser -u "$user" -- grep -Eq '^MELANIA_QEMU_LIGHTDM_MANUAL_SESSION=native uid=[0-9]+ id=[A-Za-z0-9]+ vt=[1-9][0-9]*$' /run/melania-native-login/user/native.log 2>/dev/null; then
-    portal_retry_gate native_witness_missing
-    return 0
-  fi
-  # Same strict one-shot gates. A user-owned probe reports only bounded exit
-  # codes; do not copy the path, contents, socket, UID, or D-Bus identifiers.
-  guard=0
-  timeout --kill-after=1s 2s runuser -u "$user" -- bash -c '
-    set -e
-    rt=$1; uid=$2; f="$rt/melania-mint-qa-portal-display.env"
-    [[ -d "$rt" && ! -L "$rt" && "$(stat -c "%u" -- "$rt")" = "$uid" ]] || exit 81
-    [[ ! -L "$f" ]] || exit 86
-    [[ -e "$f" ]] || exit 82
-    [[ -f "$f" ]] || exit 86
-    meta=$(stat -c "%u:%a:%s" -- "$f") || exit 87
-    [[ "${meta%%:*}" = "$uid" ]] || exit 88
-    rest=${meta#*:}
-    [[ "${rest%%:*}" = 600 ]] || exit 89
-    [[ "${rest#*:}" = 38 ]] || exit 90
-    IFS= read -r line < "$f" || exit 83
-    [[ "$line" =~ ^WAYLAND_DISPLAY=melania-native-seat-[1-8]$ ]] || exit 84
-    socket="$rt/${line#WAYLAND_DISPLAY=}"
-    [[ -S "$socket" && ! -L "$socket" && "$(stat -c "%u" -- "$socket")" = "$uid" ]] || exit 85
-  ' bash "$rt" "$uid" >/dev/null 2>&1 || guard=$?
-  case "$guard" in
-    0) ;;
-    81) portal_retry_gate runtime_unverified; return 0 ;;
-    82) portal_retry_gate handoff_missing; return 0 ;;
-    86) portal_retry_gate handoff_type_invalid; return 0 ;;
-    87) portal_retry_gate handoff_metadata_unverified; return 0 ;;
-    88) portal_retry_gate handoff_owner_mismatch; return 0 ;;
-    89) portal_retry_gate handoff_mode_mismatch; return 0 ;;
-    90) portal_retry_gate handoff_size_mismatch; return 0 ;;
-    83) portal_retry_gate handoff_unreadable; return 0 ;;
-    84) portal_retry_gate handoff_invalid; return 0 ;;
-    85) portal_retry_gate wayland_socket_unverified; return 0 ;;
-    *) portal_retry_gate probe_unavailable; return 0 ;;
-  esac
-  scope=(runuser -u "$user" -- env LC_ALL=C XDG_RUNTIME_DIR="$rt" DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus")
-  local unit=xdg-desktop-portal-gtk.service status
-  status="$(timeout --kill-after=1s 2s "${scope[@]}" systemctl --user show --property=ActiveState --value -- "$unit" 2>/dev/null || true)"
-  case "$status" in
-    failed) portal_retry_gate eligible ;;
-    active|activating|inactive|deactivating) portal_retry_gate "unit_$status"; return 0 ;;
-    *) portal_retry_gate unit_unknown; return 0 ;;
-  esac
-  [[ "$inspect_only" = false ]] || return 0
-  portal_retry_initial_id="$(timeout --kill-after=1s 2s "${scope[@]}" systemctl --user show --property=InvocationID --value -- "$unit" 2>/dev/null || true)"
-  portal_retry_attempted=1
-  if timeout --kill-after=1s 2s "${scope[@]}" systemctl --user start --no-block -- "$unit" >/dev/null 2>&1; then
-    receipt MINT_QA_PORTAL_RETRY=submitted_after_handoff
-    portal_retry_bus_snapshot "$rt"
-  else
-    receipt MINT_QA_PORTAL_RETRY=submission_failed
-  fi
+# Require the actual compositor's readiness and retirement receipts, not an
+# environment handoff, vendor unit state or a patched GTK binary.
+native_portals_verified() {
+  local render=/run/melania-native-login/user/render.log
+  runuser -u "$user" -- grep -Fxq 'MELANIA_NATIVE_PORTALS_READY=true' "$render" &&
+    runuser -u "$user" -- grep -Fxq 'MELANIA_NATIVE_PORTALS_RETIRED=true' "$render" &&
+    ! runuser -u "$user" -- grep -Eq '^MELANIA_NATIVE_PORTAL_RETIREMENT_FAILED=|^MELANIA_NATIVE_QA_PORTAL_EARLY_HANDOFF_WRITTEN=' "$render"
 }
 observe() {
   local mode="$1" marker="$2" action="$3" complete="$4" i
   for ((i=0;i<190;i++)); do
     if seen "$mode" "$marker" && bash "$witness" "$action"; then
-      if [[ "$mode" = native ]]; then capture_display_receipt /run/melania-native-login/user/render.log; portal_diag; fi
+      if [[ "$mode" = native ]]; then
+        native_portals_verified || { receipt MINT_QA_NATIVE_PORTAL_PROOF_MISSING=true; return 1; }
+        receipt MINT_QA_NATIVE_PORTALS_READY_AND_RETIRED=true
+      fi
       receipt "$complete"
       return 0
     fi
     if [[ "$mode" = native ]]; then
-      capture_display_receipt /run/melania-native-login/user/render.log
-      retry_qa_gtk_portal
-      if (( i % 3 == 0 )); then
-        if [[ "$user" = mintqa && "$portal_dropin_created" = 1 &&
-             "$portal_uid" =~ ^[1-9][0-9]{0,8}$ &&
-             -S "/run/user/$portal_uid/bus" && ! -L "/run/user/$portal_uid/bus" ]]; then
-          portal_retry_bus_snapshot "/run/user/$portal_uid"
-        fi
-        portal_retry_outcome
-      fi
       desktop_activation_diag /run/melania-native-login/user/render.log
     fi
     if (( i % 7 == 0 )); then
@@ -775,11 +511,7 @@ observe() {
         for failure_case in installed_packaged_compositor_exited packaged_panel_first_scanout_timeout packaged_desktop_first_scanout_timeout packaged_shell_not_owned_by_installed_compositor packaged_x11_ready_timeout packaged_x11_compositor_exited; do
           if seen "$mode" "MELANIA_QEMU_DM_SESSION_FAIL=$failure_case"; then
             receipt "MINT_QA_DIAG_KNOWN_NATIVE_FAILURE=$failure_case"
-            capture_display_receipt /run/melania-native-login/user/render.log
-            retry_qa_gtk_portal true
             emit_render_error
-            portal_retry_outcome
-            if [[ "$portal_retry_attempted" = 0 ]]; then receipt MINT_QA_PORTAL_RETRY=not_eligible; fi
             return 1
           fi
         done
@@ -792,9 +524,9 @@ observe() {
 }
 phase=native_login_and_retirement
 observe native MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true retire-native MINT_LIGHTDM_NATIVE_SESSION_RETIRED=true
-phase=restore_unmodified_desktop_before_fallback
-restore_qa_portal
-restore_stock_desktop
+phase=verify_unmodified_desktop_before_fallback
+check_stock
+receipt MINT_QA_UNMODIFIED_DESKTOP_BEFORE_FALLBACK=true
 phase=labwc_login_and_retirement
 lightdm_baseline
 observe labwc MELANIA_QEMU_LIGHTDM_FRESH_LABWC_CLIENT_AND_LOGOUT=true finish MINT_LIGHTDM_TWO_MANUAL_SESSIONS_RETIRED=true
