@@ -9,7 +9,18 @@ use super::native_portal_child::{OwnedNativePortal, Retirement};
 use std::{error::Error, ffi::OsStr, sync::Arc, time::{Duration, Instant}};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const START: Duration = Duration::from_secs(8);
+// The preflight is a short broker read, not a service launch. GTK may
+// spend longer initializing the display on a slow multi-head guest.
+// Bound the complete admission by a single monotonic deadline; a new
+// phase may not replenish it. Exact owner/PID/UID/seat proofs and the
+// per-query two-second expiration are unchanged.
+const PREFLIGHT: Duration = Duration::from_secs(8);
+const OWNER_SOFT: Duration = Duration::from_secs(8);
+const OWNER_HARD: Duration = Duration::from_secs(15);
+const STARTUP_TOTAL: Duration = Duration::from_secs(30);
+fn admission_deadline(now: Instant, overall: Instant, allowance: Duration) -> Instant {
+    (now + allowance).min(overall)
+}
 const STOP: Duration = Duration::from_secs(7);
 const BACKOFF: Duration = Duration::from_millis(100);
 enum Query {
@@ -38,6 +49,8 @@ pub(super) struct PortalController {
     query: Option<Query>,
     generation: u64,
     deadline: Instant,
+    startup_limit: Instant,
+    owner_soft: Option<Instant>,
     next_query: Instant,
     // If worker timeout or error is observed, do not spawn another query.
     // Cleanup may still signal/reap our exact children, but cannot certify
@@ -53,7 +66,8 @@ impl PortalController {
         Self {
             gtk: Slot::default(), frontend: Slot::default(),
             phase: Phase::Preflight(Role::Gtk), query: None, generation: 1,
-            deadline: now + START, next_query: now, proof_unavailable: false,
+            deadline: now + PREFLIGHT, startup_limit: now + STARTUP_TOTAL,
+            owner_soft:None, next_query: now, proof_unavailable: false,
             shutdown_requested: false, health_role: Role::Gtk, health_quiesced:false, socket_stamp,
         }
     }
@@ -126,6 +140,7 @@ impl PortalController {
         self.phase = Phase::Retiring(role);
         self.generation = self.generation.saturating_add(1);
         self.deadline = now + STOP;
+        self.owner_soft=None;
         self.next_query = now;
         if let Some(child) = self.slot(role).child.as_mut() {
             if child.begin_retirement(now).is_err() { self.proof_unavailable = true; }
@@ -169,7 +184,8 @@ impl PortalController {
         self.phase = Phase::Starting(role);
         println!("MELANIA_NATIVE_PORTAL_STAGE={}",if role==Role::Gtk {"gtk_spawned"} else {"frontend_spawned"});
         self.generation = self.generation.saturating_add(1);
-        self.deadline = now + START;
+        self.deadline = admission_deadline(now,self.startup_limit,OWNER_HARD);
+        self.owner_soft=Some(admission_deadline(now,self.deadline,OWNER_SOFT));
         self.next_query = now;
         Ok(())
     }
@@ -184,6 +200,15 @@ impl PortalController {
             // until its normal bounded completion via request_stop.
             println!("MELANIA_NATIVE_PORTAL_DIAGNOSTIC=wayland_socket_changed");
             self.request_stop(now);
+        }
+        if let Phase::Starting(role)=self.phase {
+            if !self.shutdown_requested && self.owner_soft.is_some_and(|soft|now>=soft) &&
+                now<self.deadline {
+                // Receipt only: never a new timeout, admission or ownership
+                // witness. Continue polling the same live owned child.
+                self.owner_soft=None;
+                println!("MELANIA_NATIVE_PORTAL_STARTUP_WAIT={}",if role==Role::Gtk {"gtk_slow"} else {"frontend_slow"});
+            }
         }
         if let Some(query) = self.query.take() {
             match query {
@@ -233,10 +258,12 @@ impl PortalController {
                                 if self.shutdown_requested { self.request_stop(now); }
                                 else if self.phase == Phase::Starting(Role::Gtk) {
                                     self.phase=Phase::Preflight(Role::Frontend);
-                                    self.deadline=now+START;
+                                    self.deadline=admission_deadline(now,self.startup_limit,PREFLIGHT);
+                                    self.owner_soft=None;
                                     self.next_query=now;
                                 } else if self.phase == Phase::Starting(Role::Frontend) {
                                     self.phase=Phase::Ready;
+                                    self.owner_soft=None;
                                     self.next_query=now+Duration::from_secs(1);
                                     return Progress::ShellMayStart;
                                 } else {return self.fail_at(now,"unexpected_owner_phase");}
@@ -350,5 +377,25 @@ impl PortalController {
             _=>{}
         }
         Progress::Waiting
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn portal_startup_budget_allows_slow_owner_but_never_replenishes_total() {
+        let start=Instant::now();
+        let limit=start+STARTUP_TOTAL;
+        assert_eq!(admission_deadline(start,limit,PREFLIGHT),start+PREFLIGHT);
+        let spawn=start+Duration::from_secs(4);
+        let hard=admission_deadline(spawn,limit,OWNER_HARD);
+        let soft=admission_deadline(spawn,hard,OWNER_SOFT);
+        assert!(soft<hard);
+        assert!(spawn+Duration::from_secs(9)<hard);
+        let late=start+Duration::from_secs(26);
+        assert_eq!(admission_deadline(late,limit,OWNER_HARD),limit);
+        assert_eq!(admission_deadline(late,limit,PREFLIGHT),limit);
+        assert!(admission_deadline(limit,limit,OWNER_HARD)<=limit);
     }
 }
