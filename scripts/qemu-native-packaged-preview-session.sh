@@ -143,7 +143,10 @@ if [[ "$expected_outputs" == 2 ]]; then
   if [[ "$continuity" != YES_DISPOSABLE_QEMU ]]; then
     client_fixture=(MELANIA_QEMU_PACKAGED_APP_INTEGER_SCALE=2)
   fi
-  client_budget=30s
+  # Scaled fixture: 12 independently deadline-bounded frames (10s each)
+  # plus five seconds for startup. The old 30s whole-process cap fired
+  # while a GPU frame was still in flight. No per-frame relaxation.
+  client_budget=125s
   if [[ "$continuity" == YES_DISPOSABLE_QEMU ]]; then
     client_fixture=(MELANIA_QEMU_PACKAGED_APP_CONTINUITY=YES_DISPOSABLE_QEMU)
     client_budget=125s
@@ -186,6 +189,15 @@ if [[ "$expected_outputs" == 2 ]]; then
     grep -Fxq 'MELANIA_QEMU_PACKAGED_APP_INTEGER_SCALE=2' "$work/client.log" &&
     [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_SHM_INTEGER_LOGICAL=360x224 raster=720x448' "$work/render.log")" == 12 ]] ||
       fail packaged_native_app_integer_scale_not_verified
+    # Actual monotonic wall-time receipt, not the compositor's synthetic
+    # callback timestamp. All twelve must be below the 10s client bound.
+    awk '
+      /^MELANIA_QEMU_PACKAGED_APP_INTEGER_WALL_MS=[0-9]+ elapsed_ms=[0-9]+$/ {
+        split($1,index_parts,"="); split($2,time_parts,"=");
+        if (index_parts[2]!=++seen || time_parts[2]>=10000) bad=1
+      }
+      END {exit !(seen==12 && !bad)}
+    ' "$work/client.log" || fail packaged_native_app_integer_per_frame_deadline_not_verified
     # Exactly two allocation slots for the same-size app; every later
     # receipt must recycle one of its own retired renderer textures.
     awk '

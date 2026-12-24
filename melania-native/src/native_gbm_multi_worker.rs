@@ -2312,9 +2312,15 @@ fn run_active_multi_shm(
                 if let Some((seq,_))=installed_scaled_trace.get() {
                     println!("MELANIA_NATIVE_INSTALLED_SHM_INTEGER_DRAW_DONE={seq}");
                 }
-                frame.finish()?.wait()?;
+                let finish_start=Instant::now();
+                let sync=frame.finish()?;
                 if let Some((seq,_))=installed_scaled_trace.get() {
-                    println!("MELANIA_NATIVE_INSTALLED_SHM_INTEGER_GPU_WAIT_DONE={seq}");
+                    println!("MELANIA_NATIVE_INSTALLED_SHM_INTEGER_FINISH_DONE={seq} elapsed_ms={}",finish_start.elapsed().as_millis());
+                }
+                let wait_start=Instant::now();
+                sync.wait()?;
+                if let Some((seq,_))=installed_scaled_trace.get() {
+                    println!("MELANIA_NATIVE_INSTALLED_SHM_INTEGER_GPU_WAIT_DONE={seq} elapsed_ms={}",wait_start.elapsed().as_millis());
                 }
                 if retained_samples {
                     sample_preview_survivor_roles(renderer,candidate,projection)?;

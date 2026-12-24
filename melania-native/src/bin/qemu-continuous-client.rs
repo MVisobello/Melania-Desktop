@@ -1096,19 +1096,48 @@ fn main()->Result<(),Box<dyn Error>> {
         let _callback=surface.frame(&qh,());
         surface.attach(Some(&buffer),0,0);
         surface.damage_buffer(0,0,raster_w as i32,raster_h as i32);
+        let frame_start=Instant::now();
         surface.commit();
         if installed_integer_scale==2 {
             println!("MELANIA_QEMU_PACKAGED_APP_INTEGER_COMMITTED={index}");
             std::io::stdout().flush()?;
         }
-        let deadline=Instant::now()+Duration::from_secs(if vt_pause_after==Some(2) && index==2 {45} else {10});
+        let deadline=frame_start+Duration::from_secs(if vt_pause_after==Some(2) && index==2 {45} else {10});
         while !state.buffer_released || state.frame_done_count<index {
-            if let Err(error)=queue.roundtrip(&mut state) {
-                if installed_integer_scale==2 {
+            if installed_integer_scale==2 {
+                // A synchronous roundtrip can block behind a GPU fence
+                // and never return to check the individual frame deadline.
+                // Drive this disposable proof from actual Wayland events.
+                use rustix::event::{poll,PollFd,PollFlags};
+                let step=(||->Result<(),Box<dyn Error>>{
+                    queue.flush()?;
+                    queue.dispatch_pending(&mut state)?;
+                    if state.buffer_released && state.frame_done_count>=index {return Ok(());}
+                    if let Some(guard)=queue.prepare_read() {
+                        let socket=guard.connection_fd();
+                        let mut fds=[PollFd::new(&socket,PollFlags::IN)];
+                        let remaining=deadline.saturating_duration_since(Instant::now()).as_millis().min(50);
+                        match poll(&mut fds,i32::try_from(remaining)?) {
+                            Ok(_)=>{},
+                            Err(rustix::io::Errno::INTR)=>return Ok(()),
+                            Err(err)=>return Err(err.into()),
+                        }
+                        let flags=fds[0].revents();
+                        if flags.intersects(PollFlags::ERR|PollFlags::HUP|PollFlags::NVAL) {
+                            return Err("scaled Wayland event source lost".into());
+                        }
+                        if flags.contains(PollFlags::IN) {guard.read()?;}
+                    }
+                    queue.dispatch_pending(&mut state)?;
+                    Ok(())
+                })();
+                if let Err(error)=step {
                     println!("MELANIA_QEMU_PACKAGED_APP_INTEGER_ROUNDTRIP_FAILED={index} callbacks={} released={}",state.frame_done_count,state.buffer_released);
                     std::io::stdout().flush()?;
+                    return Err(error);
                 }
-                return Err(error.into());
+            } else {
+                queue.roundtrip(&mut state)?;
             }
             if Instant::now()>=deadline {
                 if installed_integer_scale==2 {
@@ -1117,7 +1146,10 @@ fn main()->Result<(),Box<dyn Error>> {
                 }
                 return Err(format!("continuous client frame {index} missing KMS callback").into());
             }
-            thread::sleep(Duration::from_millis(12));
+            if installed_integer_scale!=2 {thread::sleep(Duration::from_millis(12));}
+        }
+        if installed_integer_scale==2 {
+            println!("MELANIA_QEMU_PACKAGED_APP_INTEGER_WALL_MS={index} elapsed_ms={}",frame_start.elapsed().as_millis());
         }
         if state.frame_done_count!=index {
             return Err("continuous client received duplicate frame callback".into());
