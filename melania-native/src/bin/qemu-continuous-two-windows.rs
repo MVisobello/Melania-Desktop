@@ -1112,6 +1112,13 @@ fn main()->Result<(),Box<dyn Error>> {
             std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
         _=>return Err("repeat scale fixture requires isolated protocol Revert".into()),
     };
+    let repeat_keep=match std::env::var("MELANIA_QEMU_PACKAGED_REPEAT_KEEP").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("no") if installed_mixed=>false,
+        Ok("yes") if repeat_scale &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_some()=>true,
+        _=>return Err("repeat Keep fixture requires the isolated protocol decisions".into()),
+    };
     let mut previous_scale_choice:Option<melania_control::display_catalog::ScaleChoice>=None;
     let gui_decision=std::env::var("MELANIA_QEMU_PACKAGED_GUI_DECISION").ok();
     let installed_gui=installed_mixed && std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_some() &&
@@ -1865,7 +1872,7 @@ fn main()->Result<(),Box<dyn Error>> {
         std::io::stdout().flush()?;
         buffer.destroy();
         pool.destroy();
-        if installed_mixed && (index==4 || repeat_scale && index==8) {
+        if installed_mixed && (index==4 && !repeat_keep || repeat_scale && index==8) {
             if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET") {
                 use melania_control::display_mode::{request,ModeCommand,ModeReply};
                 let path=std::path::PathBuf::from(path);
@@ -1975,8 +1982,11 @@ fn main()->Result<(),Box<dyn Error>> {
                 return Err("installed scale endpoint lacks the multiple-choice catalog".into());
             };
             let options=melania_control::display_catalog::scale_options(mask).collect::<Vec<_>>();
+            let expected_current=if repeat_keep && index==6 {150}else{180};
             if (catalog_revision,catalog_connector,catalog_current)!=(revision,connector,current120) ||
-                !options.contains(&120) || !options.contains(&150) || options.contains(&current120) {
+                current120!=expected_current || !options.contains(&120) ||
+                (expected_current!=150 && !options.contains(&150)) ||
+                (expected_current==150 && !options.contains(&180)) || options.contains(&current120) {
                 return Err("installed scale catalog did not offer compatible distinct choices".into());
             }
             println!("MELANIA_QEMU_PACKAGED_SCALE_OPTIONS_VERIFIED={:?}",options);
@@ -1985,12 +1995,14 @@ fn main()->Result<(),Box<dyn Error>> {
             if repeat_scale && index==6 {
                 let prior=previous_scale_choice.ok_or("repeated scale lost previous catalog")?;
                 if revision<=prior.revision || connector!=prior.connector ||
-                    request_scale(&path,ScaleCommand::Try(prior))?!=ScaleReply::Rejected {
+                    request_scale(&path,ScaleCommand::Try(prior))?!=ScaleReply::Rejected ||
+                    request_scale(&path,ScaleCommand::Try(ScaleChoice{revision:prior.revision,..choice}))?!=ScaleReply::Rejected {
                     return Err("repeated scale accepted a prior catalog revision".into());
                 }
                 println!("MELANIA_QEMU_PACKAGED_SCALE_STALE_PREVIOUS_TRANSACTION_REJECTED=true");
             }
-            if (current120,offered120)!=(180,150) || !options.contains(&selected_scale) ||
+            let expected_offer=if repeat_keep && index==6 {120}else{150};
+            if offered120!=expected_offer || !options.contains(&selected_scale) ||
                 request_scale(&path,ScaleCommand::Try(ScaleChoice{revision:revision+1,..choice}))?!=ScaleReply::Rejected ||
                 request_scale(&path,ScaleCommand::Try(ScaleChoice{connector:connector+1,..choice}))?!=ScaleReply::Rejected ||
                 request_scale(&path,ScaleCommand::Try(choice))?!=ScaleReply::Queued ||
@@ -2006,10 +2018,11 @@ fn main()->Result<(),Box<dyn Error>> {
             use rustix::event::{poll,PollFd,PollFlags};
             let trial=matches!(index,2|6);
             let requested=if repeat_scale && index>=6 {210}else{trial_scale};
+            let baseline=if repeat_keep && index>=6 {150}else{180};
             let deadline=Instant::now()+Duration::from_secs(if trial {if installed_gui {35}else{12}}else{70});
             let observed=|state:&Client| {
-                if trial {state.right_scale_history.windows(2).any(|w|w==[180,requested])}
-                else {state.right_scale_history.windows(3).any(|w|w==[180,requested,180])}
+                if trial {state.right_scale_history.windows(2).any(|w|w==[baseline,requested])}
+                else {state.right_scale_history.windows(3).any(|w|w==[baseline,requested,baseline])}
             };
             while !observed(&state) {
                 let write_pending=match queue.flush() {
@@ -2044,11 +2057,11 @@ fn main()->Result<(),Box<dyn Error>> {
                     }
                 }
             }
-            if state.fractions!=[120,if trial {requested}else{180}] || state.frame_done_count!=index ||
+            if state.fractions!=[120,if trial {requested}else{baseline}] || state.frame_done_count!=index ||
                 state.output_enters!=[1,1] || state.output_enter_error {
                 return Err("scale publication altered original client roles or ordinary callbacks".into());
             }
-            if trial {println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=180,{requested}");}
+            if trial {println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE={baseline},{requested}");}
             else {
                 if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET")
                     .or_else(||std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET")) {
@@ -2060,7 +2073,7 @@ fn main()->Result<(),Box<dyn Error>> {
                         println!("MELANIA_QEMU_PACKAGED_GUI_EXPIRE_SETTLED=true");
                     } else {println!("MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_SETTLED=true");}
                 }
-                println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,{requested},180");
+                println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP={baseline},{requested},{baseline}");
             }
             std::io::stdout().flush()?;
         }
