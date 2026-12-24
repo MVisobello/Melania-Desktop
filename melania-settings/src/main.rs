@@ -654,7 +654,8 @@ fn build_ui(
 // an ordinary session, including nested compositor or user host tests.
 fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
     use std::{fs,os::unix::fs::MetadataExt,path::PathBuf};
-    if std::env::var("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_REVERT").as_deref()!=Ok("YES_DISPOSABLE_QEMU") {return;}
+    let Ok(decision)=std::env::var("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_DECISION") else {return;};
+    if !matches!(decision.as_str(),"revert"|"keep"|"expire") {return;}
     let vendor=fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
     let model=fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default();
     if !["QEMU","Bochs","KVM"].iter().any(|name|vendor.contains(name)||model.contains(name)) {return;}
@@ -662,7 +663,7 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
     let Some(log)=std::env::var_os("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_LOG").map(PathBuf::from) else {return;};
     if !witness.is_absolute() || !log.is_absolute() ||
        !fs::symlink_metadata(&witness).is_ok_and(|m|m.is_file()&&m.uid()==0&&m.mode()&0o777==0o444) ||
-       fs::read_to_string(&witness).ok().as_deref()!=Some("mixed-scale-gui-revert\n") {return;}
+       fs::read_to_string(&witness).ok().as_deref()!=Some(format!("mixed-scale-gui-{decision}\n").as_str()) {return;}
     fn find(root:&gtk::Widget,pred:&dyn Fn(&gtk::Widget)->bool)->Option<gtk::Widget> {
         if pred(root) {return Some(root.clone());}
         let mut next=root.first_child();
@@ -677,8 +678,11 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
     eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_ADMITTED=true");
     let started=Instant::now();
     let mut phase=0;
+    let mut first_countdown=None;
+    let mut banner_seen=false;
+    let mut ticked=false;
     gtk::glib::timeout_add_local(Duration::from_millis(100),move ||{
-        if started.elapsed()>Duration::from_secs(60) {
+        if started.elapsed()>Duration::from_secs(90) {
             eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_TIMEOUT phase={phase}");
             return gtk::glib::ControlFlow::Break;
         }
@@ -707,23 +711,51 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
                 }
             },
             2=>{
-                let callback4=fs::read_to_string(&log).is_ok_and(|s|s.lines().any(|l|l=="MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=4 window=B"));
+                let client=fs::read_to_string(&log).unwrap_or_default();
+                let callback4=client.lines().any(|l|l=="MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=4 window=B");
                 if callback4 {
                     if let Some(banner)=banner.filter(|w|w.is_mapped()) {
-                        let revert=find(&banner,&|w|w.downcast_ref::<Button>().and_then(|b|b.label()).as_deref()==Some("Ripristina"))
-                            .and_then(|w|w.downcast::<Button>().ok());
-                        if let Some(revert)=revert.filter(|b|b.is_mapped()&&b.is_sensitive()) {
-                            revert.emit_clicked();
-                            eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_REVERT_CLICKED=true");
-                            phase=3;
+                        let countdown=find(&banner,&|w|w.downcast_ref::<gtk::Label>().is_some_and(|label|
+                            label.text().starts_with("Ripristino automatico tra ")))
+                            .and_then(|w|w.downcast::<gtk::Label>().ok());
+                        let seconds=countdown.as_ref().and_then(|label|{
+                            label.text().strip_prefix("Ripristino automatico tra ")?
+                                .strip_suffix(" s")?.parse::<u64>().ok()
+                        }).filter(|v|(1..=50).contains(v));
+                        if let Some(seconds)=seconds {
+                            if !banner_seen {
+                                eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_BANNER_VISIBLE=true");
+                                banner_seen=true;
+                                first_countdown=Some(seconds);
+                            }
+                            if decision=="expire" {
+                                if !ticked && first_countdown.is_some_and(|first|seconds<first) {
+                                    eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_COUNTDOWN_TICKED=true");
+                                    ticked=true;
+                                    phase=3;
+                                }
+                            } else if decision=="revert" || client.lines().any(|l|
+                                l.starts_with("MELANIA_QEMU_PACKAGED_GUI_KEEP_READY generation=")) {
+                                let label=if decision=="keep" {"Mantieni"}else{"Ripristina"};
+                                let action=find(&banner,&|w|w.downcast_ref::<Button>().and_then(|b|b.label()).as_deref()==Some(label))
+                                    .and_then(|w|w.downcast::<Button>().ok());
+                                if let Some(action)=action.filter(|b|b.is_mapped()&&b.is_sensitive()) {
+                                    action.emit_clicked();
+                                    eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_{}_CLICKED=true",
+                                        if decision=="keep" {"KEEP"}else{"REVERT"});
+                                    phase=3;
+                                }
+                            }
                         }
                     }
                 }
             },
             3=>{
-                // Independent wire + KMS checks in the client and guest
-                // script establish restoration; the banner alone cannot.
-                if banner.is_some_and(|w|!w.is_mapped()) {
+                // A visible timer tick must precede unattended expiry,
+                // and the independent original client must see real restore.
+                let expiry_settled=decision!="expire" || fs::read_to_string(&log).is_ok_and(|s|
+                    s.lines().any(|l|l=="MELANIA_QEMU_PACKAGED_GUI_EXPIRE_SETTLED=true"));
+                if expiry_settled && banner.is_some_and(|w|!w.is_mapped()) {
                     eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_BANNER_CLOSED=true");
                     return gtk::glib::ControlFlow::Break;
                 }

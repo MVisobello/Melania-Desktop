@@ -66,22 +66,24 @@ preview_shell_deb="${MELANIA_QEMU_PACKAGED_PREVIEW_SHELL_DEB:-}"
 preview_outputs="${MELANIA_QEMU_PACKAGED_PREVIEW_OUTPUTS:-}"
 preview_mixed_scale="${MELANIA_QEMU_PACKAGED_PREVIEW_MIXED_SCALE:-no}"
 # Run all three decision gates from one source checkout. The installed
-# probe workflow accepts only hex branch suffixes: dec1, dec2 and dec3
-# designate expiry, early Revert and Keep, respectively. Local runners
-# can set the same explicit typed selector without GitHub branch names.
+# probe workflow accepts only hex branch suffixes. dec1/2/3 are
+# protocol expiry/Revert/Keep; dec4/5/6 use the real GTK widgets for
+# Revert/Keep/expiry. Local runners may use the same typed selector.
 preview_scale_decision="${MELANIA_QEMU_PACKAGED_SCALE_DECISION:-}"
 if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
-      "${GITHUB_REF_NAME:-}" =~ ^probe/packaging/native-greetd-packaged-preview-mixed-scale/dec([1234])[0-9a-f]{7,36}$ ]]; then
+      "${GITHUB_REF_NAME:-}" =~ ^probe/packaging/native-greetd-packaged-preview-mixed-scale/dec([123456])[0-9a-f]{7,36}$ ]]; then
   case "${BASH_REMATCH[1]}" in
     1) preview_scale_decision=expire ;;
     2) preview_scale_decision=revert ;;
     3) preview_scale_decision=keep ;;
     4) preview_scale_decision=gui-revert ;;
+    5) preview_scale_decision=gui-keep ;;
+    6) preview_scale_decision=gui-expire ;;
   esac
 fi
 preview_scale_decision="${preview_scale_decision:-expire}"
 case "$preview_scale_decision:$preview_mixed_scale" in
-  expire:no|expire:YES_DISPOSABLE_QEMU|revert:YES_DISPOSABLE_QEMU|keep:YES_DISPOSABLE_QEMU|gui-revert:YES_DISPOSABLE_QEMU) ;;
+  expire:no|expire:YES_DISPOSABLE_QEMU|revert:YES_DISPOSABLE_QEMU|keep:YES_DISPOSABLE_QEMU|gui-revert:YES_DISPOSABLE_QEMU|gui-keep:YES_DISPOSABLE_QEMU|gui-expire:YES_DISPOSABLE_QEMU) ;;
   *) die 'Invalid packaged scale decision or non-mixed decision scope' ;;
 esac
 case "$preview_mixed_scale" in

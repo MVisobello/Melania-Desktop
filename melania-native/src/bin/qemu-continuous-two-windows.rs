@@ -1098,8 +1098,11 @@ fn main()->Result<(),Box<dyn Error>> {
                     ["QEMU","Bochs","KVM"].iter().any(|name|value.contains(name))))=>true,
         _=>return Err("installed mixed-scale client requires the isolated packaged guest".into()),
     };
-    let installed_keep=installed_mixed && std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_some();
-    let installed_gui=installed_mixed && std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_REVERT_SOCKET").is_some();
+    let gui_decision=std::env::var("MELANIA_QEMU_PACKAGED_GUI_DECISION").ok();
+    let installed_gui=installed_mixed && std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_some() &&
+        matches!(gui_decision.as_deref(),Some("revert"|"keep"|"expire"));
+    let gui_keep=installed_gui && gui_decision.as_deref()==Some("keep");
+    let installed_keep=installed_mixed && (gui_keep || std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_some());
     let installed_runtime=if installed_mixed {
         use std::os::unix::fs::MetadataExt;
         let dir=std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR")?);
@@ -1865,21 +1868,30 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         if installed_keep && index==4 {
             use melania_control::display_mode::{request,ModeCommand,ModeReply};
-            let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").unwrap());
+            let path=std::path::PathBuf::from(std::env::var_os(if gui_keep {
+                "MELANIA_QEMU_PACKAGED_GUI_SOCKET"
+            }else{"MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET"}).ok_or("missing Keep witness endpoint")?);
             let ModeReply::Preview{generation,remaining_ms}=request(&path,ModeCommand::Status)? else {
                 return Err("Settings Keep did not find the live preview".into());
             };
-            if request(&path,ModeCommand::Keep(generation-1))?!=ModeReply::Rejected ||
+            if !(1..=50000).contains(&remaining_ms) {return Err("invalid Keep deadline".into());}
+            if gui_keep {
+                // Read-only witness; the actual GTK button alone decides.
+                println!("MELANIA_QEMU_PACKAGED_GUI_KEEP_READY generation={generation} remaining_ms={remaining_ms}");
+                std::io::stdout().flush()?;
+            } else if request(&path,ModeCommand::Keep(generation-1))?!=ModeReply::Rejected ||
                 request(&path,ModeCommand::Keep(generation))?!=ModeReply::Accepted ||
                 request(&path,ModeCommand::Keep(generation))?!=ModeReply::Rejected {
                 return Err("Keep admitted stale or duplicated generation".into());
             }
             let start=Instant::now();
-            let pending_deadline=start+Duration::from_secs(8);
+            let pending_deadline=start+Duration::from_secs(if gui_keep {20}else{8});
             loop {
                 match request(&path,ModeCommand::Status)? {
                     ModeReply::Idle=>break,
                     ModeReply::Pending if Instant::now()<pending_deadline=>thread::sleep(Duration::from_millis(50)),
+                    ModeReply::Preview{generation:live,..} if gui_keep && live==generation &&
+                        Instant::now()<pending_deadline=>thread::sleep(Duration::from_millis(50)),
                     _=>return Err("Keep did not settle on verified current fronts".into()),
                 }
             }
@@ -1922,7 +1934,7 @@ fn main()->Result<(),Box<dyn Error>> {
             if state.fractions!=[120,150] || state.frame_done_count!=4 ||
                 state.output_enters!=[1,1] || state.output_enter_error ||
                 request(&path,ModeCommand::Status)?!=ModeReply::Idle ||
-                request(&path,ModeCommand::Revert(generation))?!=ModeReply::Rejected {
+                (!gui_keep && request(&path,ModeCommand::Revert(generation))?!=ModeReply::Rejected) {
                 return Err("kept scale expired or changed an original client role".into());
             }
             println!("MELANIA_QEMU_PACKAGED_SCALE_KEEP_PAST_DEADLINE elapsed_ms={}",start.elapsed().as_millis());
@@ -1999,12 +2011,14 @@ fn main()->Result<(),Box<dyn Error>> {
             if trial {println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=180,150");}
             else {
                 if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET")
-                    .or_else(||std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_REVERT_SOCKET")) {
+                    .or_else(||std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET")) {
                     use melania_control::display_mode::{request,ModeCommand,ModeReply};
                     if request(std::path::Path::new(&path),ModeCommand::Status)?!=ModeReply::Idle {
                         return Err("Settings reported an active preview after real revert publication".into());
                     }
-                    println!("MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_SETTLED=true");
+                    if installed_gui && gui_decision.as_deref()==Some("expire") {
+                        println!("MELANIA_QEMU_PACKAGED_GUI_EXPIRE_SETTLED=true");
+                    } else {println!("MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_SETTLED=true");}
                 }
                 println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,150,180");
             }
