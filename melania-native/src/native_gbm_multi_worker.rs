@@ -304,6 +304,147 @@ fn repaint_installed_same_mode_layout(
     Ok(proof)
 }
 
+/// A raw-extent leg consumes a separately allocated destination swapchain.
+/// The old pair must remain owned until the bridge has verified publication
+/// and the preview settles. Neither the modeset event nor a prepaint is a
+/// Wayland frame ACK: the adopted dispatcher must complete a fresh dirty
+/// repaint on both genuine CRTCs before returning the scene proof.
+#[allow(dead_code)]
+fn repaint_installed_resolution_layout(
+    card:&DrmDeviceFd,flips:&mut NativeMultiOutputFlips<'_,DrmDeviceFd>,
+    old_pairs:&[(connector::Handle,[framebuffer::Handle;2])],
+    next_pairs:&[(connector::Handle,[framebuffer::Handle;2])],
+    prepared:&crate::PreparedInstalledResolution,
+    original:&crate::output_scale::ScaledDesktopLayout,
+    staged:&crate::output_scale::ScaledDesktopLayout,
+    lease:crate::native_presentation_guard::PresentationToken,
+    generation:u64,restored:bool,uncertain:&std::sync::atomic::AtomicBool,
+    mut draw:impl FnMut(ScanoutProjection,framebuffer::Handle)->Result<(),String>,
+    mut adopt_owned_pair:impl FnMut()->Result<(),String>,
+    guard:&mut dyn FnMut()->Result<(),String>,
+)->Result<InstalledScaleScanoutProof,Box<dyn Error>> {
+    use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,
+        verify_unchanged_scanout_epoch};
+    use crate::native_atomic_output_test::{ActiveTarget,apply_installed_resolution_leg};
+    guard()?;
+    let (epoch,fronts)=flips.checked_current_fronts()?;
+    let scope=crate::native_mode_preview::ModePreviewEpoch{presentation:lease,
+        routing_revision:epoch.generation().get()};
+    let trial=prepared.layout.candidate_if_current(original)
+        .map_err(|_|"resolution lost its original layout revision")?;
+    let expected=if restored {original.projections()} else {trial};
+    if generation==0 || staged.projections()!=expected || old_pairs.len()!=2 ||
+        next_pairs.len()!=2 || fronts.len()!=2 || !flips.dirty_outputs().is_empty() {
+        return Err("resolution requires exact staged two-head scene and settled swapchains".into());
+    }
+    let (mut routes,mut timings)=inspect_stable_active_outputs_with_timings(card)?;
+    routes.active.sort_unstable_by_key(|r|u32::from(r.connector));
+    timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+    let mut targets=Vec::new();
+    let mut inventory=std::collections::BTreeSet::new();
+    for route in &routes.active {
+        let id=u32::from(route.connector);
+        let pair=|pairs:&[(connector::Handle,[framebuffer::Handle;2])]| {
+            let mut matching=pairs.iter().filter(|(connector,_)|*connector==route.connector);
+            let (_,pair)=matching.next().ok_or("resolution lost a connector swapchain")?;
+            if matching.next().is_some() || pair[0]==pair[1] {
+                return Err("resolution found a duplicate swapchain");
+            }
+            Ok(*pair)
+        };
+        let old=pair(old_pairs)?;
+        let next=pair(next_pairs)?;
+        if !old.contains(&route.original_fb) ||
+            !fronts.contains(&(id,u32::from(route.crtc),u32::from(route.original_fb))) ||
+            next.iter().any(|fb|!inventory.insert(*fb)) ||
+            (if id==prepared.connector {
+                next.iter().any(|fb|old.contains(fb) || old_pairs.iter().any(|(_,pair)|pair.contains(fb)))
+            } else {next!=old}) {
+            return Err("resolution candidate does not own exactly one distinct raw-size pair".into());
+        }
+        let back=next.into_iter().find(|fb|*fb!=route.original_fb)
+            .ok_or("resolution has no inactive destination framebuffer")?;
+        let mapping=*expected.iter().find(|p|p.native_head().id==id)
+            .ok_or("resolution candidate lost an acquired projection")?;
+        guard()?;
+        draw(mapping,back)?;
+        targets.push(ActiveTarget{route:*route,owned_framebuffer:back});
+    }
+    if targets.len()!=2 || inventory.len()!=4 {
+        return Err("resolution candidate does not cover the original CRTC cohort".into());
+    }
+    let receipt=apply_installed_resolution_leg(card,prepared,original,flips.scaled_layout(),
+        &targets,scope,generation,restored,uncertain,&mut *guard)?;
+    for (crtc,sequence) in &receipt.events {
+        println!("MELANIA_NATIVE_INSTALLED_RESOLUTION_KMS generation={generation} restored={restored} crtc={} sequence={sequence}",
+            u32::from(*crtc));
+    }
+    flips.adopt_installed_resolution(&receipt,next_pairs,staged,&mut *guard)?;
+    // Ownership changes only after the actual retained modeset receipt
+    // and dispatcher have checked the new live CRTC pair. On error the
+    // caller's uncertainty must remain armed and all BOs stay retained.
+    adopt_owned_pair()?;
+    let after=receipt.after.active.iter().map(|route|{
+        let pair=next_pairs.iter().find(|(connector,_)|*connector==route.connector)
+            .ok_or("resolution repaint lost an adopted swapchain")?.1;
+        let fb=pair.into_iter().find(|fb|*fb!=route.original_fb)
+            .ok_or("resolution repaint lost an inactive adopted framebuffer")?;
+        Ok::<_,Box<dyn Error>>(ActiveTarget{route:*route,owned_framebuffer:fb})
+    }).collect::<Result<Vec<_>,_>>()?;
+    if flips.render_projected_dirty_outputs(generation,Duration::from_secs(3),|out,fb,_|{
+        guard()?;
+        if !after.iter().any(|target|u32::from(target.route.connector)==out.native_head().id &&
+            target.owned_framebuffer==fb) {
+            return Err("resolution repaint selected a framebuffer outside the new pair".into());
+        }
+        draw(out,fb)?;
+        guard()
+    })?!=after.len() {
+        return Err("resolution repaint missed an acquired output".into());
+    }
+    let mut seen=std::collections::BTreeSet::new();
+    let mut receipts=Vec::new();
+    while seen.len()!=after.len() {
+        guard()?;
+        flips.check_deadlines(Instant::now())?;
+        if !drm_readable(card)? {continue;}
+        for frame in flips.receive_ready()? {
+            if frame.generation!=generation ||
+                !after.iter().any(|target|target.route.connector==frame.connector &&
+                    target.route.crtc==frame.crtc && target.owned_framebuffer==frame.framebuffer) ||
+                !seen.insert(u32::from(frame.connector)) {
+                return Err("resolution repaint received an unrelated frame completion".into());
+            }
+            println!("MELANIA_NATIVE_INSTALLED_RESOLUTION_REPAINT_KMS generation={} connector={} crtc={} fb={}",
+                frame.generation,u32::from(frame.connector),u32::from(frame.crtc),u32::from(frame.framebuffer));
+            receipts.push(frame);
+        }
+    }
+    let (live_epoch,live_fronts)=flips.checked_current_fronts()?;
+    if live_epoch!=epoch || !flips.dirty_outputs().is_empty() ||
+        flips.scaled_layout().projections()!=expected || live_fronts.len()!=after.len() ||
+        after.iter().any(|target|!live_fronts.contains(&(u32::from(target.route.connector),
+            u32::from(target.route.crtc),u32::from(target.owned_framebuffer)))) {
+        return Err("resolution full repaint failed to settle within the original lease".into());
+    }
+    routes=receipt.after;
+    timings=receipt.after_timings;
+    for route in &mut routes.active {
+        route.original_fb=after.iter().find(|target|target.route.connector==route.connector)
+            .ok_or("resolution lost its final repaint target")?.owned_framebuffer;
+    }
+    let (mut live,mut live_timings)=inspect_stable_active_outputs_with_timings(card)?;
+    routes.active.sort_unstable_by_key(|r|u32::from(r.connector));
+    timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+    live.active.sort_unstable_by_key(|r|u32::from(r.connector));
+    live_timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+    verify_unchanged_scanout_epoch(&routes,&timings,&live,&live_timings)?;
+    guard()?;
+    let proof=InstalledScaleScanoutProof{lease,epoch,generation,projections:expected.to_vec(),routes,timings,receipts};
+    proof.readback_modes()?;
+    Ok(proof)
+}
+
 /// One verified change to the same two Wayland globals. The worker does
 /// not release the matching stream frame before the bridge consumes it.
 pub struct QemuLiveModeNotice {
@@ -2647,6 +2788,12 @@ fn run_active_multi_shm(
     // still restored on native logout, including a sequence of Keeps.
     let mut installed_adopted_refresh=std::collections::BTreeMap::<u32,crtc::Info>::new();
     let work=(||->Result<(),Box<dyn Error>>{
+        // Scope mutable access to the actual render pass. A raw-size
+        // transaction can stage additional BOs between draws without
+        // extending a mutable borrow across the whole presentation loop.
+        // The owning vectors still outlive work and console cleanup.
+        let buffers=std::cell::RefCell::new(&mut buffers);
+        let rollback=std::cell::RefCell::new(&mut rollback);
         let mut scene=RecoverableLogicalScene::default();
         let mut textures=PreviewTextureCache::empty();
         // Correlate bounded render stages with the exact installed SHM job.
@@ -2666,7 +2813,8 @@ fn run_active_multi_shm(
                 protected @ (RenderPass::ProtectedOpaque|RenderPass::ProtectedPrompt(_))=>return (||->Result<(),Box<dyn Error>>{
                     // No scene or client buffer is provided to a protected pass.
                     let renderer=renderer.as_mut().ok_or("no installed EGL renderer")?;
-                    let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb)
+                    let mut owned_buffers=buffers.borrow_mut();
+                    let (_,buffer,_)=owned_buffers.iter_mut().find(|(id,_,_)|*id==fb)
                         .ok_or("unknown multihead blackout buffer")?;
                     if let RenderPass::ProtectedPrompt(plan)=protected {
                         draw_verified_private_prompt(renderer,buffer,size,plan)?;
@@ -2676,7 +2824,7 @@ fn run_active_multi_shm(
                     // Once the callback succeeds, the dispatcher can queue
                     // this buffer. Keep protected and desktop frames on the
                     // same ownership-checked console restoration path.
-                    rollback.iter_mut().find(|item|item.owned_fbs.contains(&fb))
+                    rollback.borrow_mut().iter_mut().find(|item|item.owned_fbs.contains(&fb))
                         .ok_or("missing multihead blackout rollback owner")?.submitted=true;
                     Ok(())
                 })().map_err(|error|error.to_string()),
@@ -2737,7 +2885,8 @@ fn run_active_multi_shm(
                     Ok::<_,&str>(LogicalGpuWindow{texture,x:rect.x,y:rect.y,
                         width:rect.width as u32,height:rect.height as u32})
                 }).collect::<Result<Vec<_>,_>>()?;
-                let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb).ok_or("unknown multihead buffer")?;
+                let mut owned_buffers=buffers.borrow_mut();
+                let (_,buffer,_)=owned_buffers.iter_mut().find(|(id,_,_)|*id==fb).ok_or("unknown multihead buffer")?;
                 let mut target=renderer.bind(buffer)?;
                 let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
                 frame.clear(live_multihead_background(),&[Rectangle::from_size(size.into())])?;
@@ -2828,7 +2977,7 @@ fn run_active_multi_shm(
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PIXELS sequence={sequence} connector={} fb={}",
                         output.id,u32::from(fb));
                 }
-                rollback.iter_mut().find(|item|item.owned_fbs.contains(&fb))
+                rollback.borrow_mut().iter_mut().find(|item|item.owned_fbs.contains(&fb))
                     .ok_or("missing multihead rollback owner")?.submitted=true;
                 Ok(())
             })();
