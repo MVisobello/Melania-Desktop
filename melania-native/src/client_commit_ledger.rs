@@ -131,6 +131,13 @@ impl<K:PartialEq,V:PartialEq> GpuClientQueue<K,V> {
     }
     pub fn has_active(&self)->bool {self.active.is_some()}
     pub fn is_idle(&self)->bool {self.active.is_none() && self.waiting.is_empty()}
+    pub fn waiting_len(&self)->usize {self.waiting.len()}
+    /// During an external presentation fence the waiting sources remain
+    /// owned but unsampled. Read-only validation does not activate, drop,
+    /// release or acknowledge any source.
+    pub fn fenced_waiting_matches(&self,mut valid:impl FnMut(&K,&V)->bool)->bool {
+        self.active.is_none() && self.waiting.iter().all(|(key,value)|valid(key,value))
+    }
     /// Epoch revocation is not a successful presentation or release.
     pub fn revoke(&mut self){self.waiting.clear(); self.active=None;}
 }
@@ -138,6 +145,23 @@ impl<K:PartialEq,V:PartialEq> GpuClientQueue<K,V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_scale_plan_fenced_redraw_is_not_an_active_frame() {
+        let mut q=GpuClientQueue::default();
+        assert!(q.fenced_waiting_matches(|_:&&str,_:&u32|false));
+        assert_eq!(q.stage("settings",10),GpuQueueAdmission::Queued(None));
+        assert!(!q.is_idle());
+        assert_eq!(q.waiting_len(),1);
+        assert!(q.fenced_waiting_matches(|k,v|*k=="settings"&&*v==10));
+        assert!(!q.fenced_waiting_matches(|k,_|*k=="other"));
+        assert_eq!(q.waiting_len(),1);
+        assert_eq!(q.activate_next(),Some(("settings",10)));
+        assert!(!q.fenced_waiting_matches(|_,_|true));
+        assert!(!q.finish(&"other",&10));
+        assert!(q.finish(&"settings",&10));
+        assert!(q.is_idle());
+    }
 
     #[test]
     fn gpu_queue_never_releases_active_or_other_surface_receipt() {

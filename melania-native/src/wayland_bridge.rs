@@ -885,6 +885,34 @@ impl BridgeState {
         Ok(())
     }
 
+    /// A scale transaction fences *sampling*, not client commits. A
+    /// live toolkit may enqueue a same-sized repaint while the worker is
+    /// awaiting the bridge's independently verified KMS receipt. Waiting
+    /// for the whole queue to drain would deadlock against this fence.
+    fn installed_scale_deferred_shm_is_safe(&self)->bool {
+        self.installed_scale_frame_fence &&
+            self.continuous_inflight.is_none() && self.continuous_pending.is_none() &&
+            self.continuous_client_ledger.waiting_len()==0 &&
+            self.direct_gpu_pending.is_none() && self.direct_gpu_shm_inflight.is_none() &&
+            self.direct_gpu_removal_queue.is_empty() && self.direct_gpu_removal_inflight.is_none() &&
+            self.direct_gpu_move_inflight.is_none() && self.direct_gpu_raise_inflight.is_none() &&
+            self.direct_gpu_visibility_inflight.is_none() &&
+            self.direct_gpu_clients.waiting_len()==self.direct_gpu_shm_waiting.len() &&
+            self.direct_gpu_clients.fenced_waiting_matches(|surface,buffer|{
+                if !surface.is_alive() || !buffer.is_alive() ||
+                    self.presented_output_membership.assignment(surface).is_none() {
+                    return false;
+                }
+                let Some(slot)=self.known_window_surfaces.id_of(surface) else {return false;};
+                if slot<=2 || !self.direct_gpu_slots.contains(&slot) {return false;}
+                let Some(rect)=self.direct_gpu_layout.geometry(slot) else {return false;};
+                let mut sources=self.direct_gpu_shm_waiting.iter().filter(|(known,_,_)|known==buffer);
+                let Some((_,source,logical))=sources.next() else {return false;};
+                sources.next().is_none() &&
+                    logical.unwrap_or_else(||source.dimensions())==(rect.width,rect.height)
+            })
+    }
+
     fn try_submit_continuous_frame(&mut self)->Result<(),Box<dyn Error>> {
         if !self.continuous_kms_mode || self.continuous_inflight.is_some()
             || self.installed_scale_frame_fence || self.persistent_stop_pending() {
@@ -9115,8 +9143,7 @@ fn verify_installed_scale_scene(
         state.known_window_surfaces.live_count()!=notice.rects.len() ||
         notice.rects.windows(2).any(|pair|pair[0].0>=pair[1].0) ||
         notice.rects[0].0!=1 || notice.rects[1].0!=2 ||
-        state.continuous_inflight.is_some() || state.direct_gpu_pending.is_some() ||
-        !state.direct_gpu_clients.is_idle() || state.known_window_surfaces.retiring_count()!=0 ||
+        !state.installed_scale_deferred_shm_is_safe() || state.known_window_surfaces.retiring_count()!=0 ||
         state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty() {
         return Err("stale installed scale scene notice or changed role inventory".into());
     }
@@ -9295,7 +9322,7 @@ fn confirm_installed_scale_scene(
     use std::os::fd::AsFd;
     if !notice.kept || notice.restored || notice.generation()!=generation ||
         !notice.proof.verified_receipts().is_empty() || !state.installed_scale_frame_fence ||
-        state.continuous_inflight.is_some() || state.direct_gpu_pending.is_some() || !state.direct_gpu_clients.is_idle() ||
+        !state.installed_scale_deferred_shm_is_safe() ||
         state.known_window_surfaces.live_count()!=saved.roles.len() ||
         state.known_window_surfaces.retiring_count()!=0 ||
         state.direct_gpu_layout!=saved.candidate_scene ||
@@ -13013,11 +13040,17 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 println!("MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_REQUESTED={} generation={}",last.sequence,last.generation);
             }
         }
-        // The client holds the next ordinary commit until both actual
-        // wire events have arrived. Pending shell repaint stays queued.
+        // The fence prohibits any new ordinary sampling. Deferred live
+        // redraws of the same original roles need not be drained before
+        // publication; they will get their own ordinary KMS receipt.
         if state.continuous_inflight.is_none() && state.direct_gpu_pending.is_none() &&
-            state.direct_gpu_clients.is_idle() {
+            !state.direct_gpu_clients.has_active() {
             if let Some(notice)=installed_scale_pending_notice.take() {
+                if !state.installed_scale_deferred_shm_is_safe() {
+                    return Err("installed scale receipt encountered a foreign or changed deferred SHM role".into());
+                }
+                println!("MELANIA_NATIVE_INSTALLED_SCALE_FENCE_DEFERRED_SHM={} generation={}",
+                    state.direct_gpu_clients.waiting_len(),notice.generation());
                 let owner=integrated_drm.as_ref().ok_or("scale scene lacks original DRM card")?;
                 if notice.kept {
                     let generation=installed_scale_keep.take().ok_or("unsolicited installed scale Keep receipt")?;
