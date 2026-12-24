@@ -22,6 +22,7 @@ fi
 mixed_scale_preview=no
 scale_decision=expire
 gui_decision=no
+trial_scale=150
 scene_roles=4
 packaged_entry=--packaged-session
 if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
@@ -38,6 +39,8 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-gui-revert) scale_decision=revert; gui_decision=revert; scene_roles=5 ;;
     mixed-scale-gui-keep) scale_decision=keep; gui_decision=keep; scene_roles=5 ;;
     mixed-scale-gui-expire) scale_decision=expire; gui_decision=expire; scene_roles=5 ;;
+    mixed-scale-gui-revert-175) scale_decision=revert; gui_decision=revert; scene_roles=5; trial_scale=210 ;;
+    mixed-scale-revert-175) scale_decision=revert; trial_scale=210 ;;
     *) fail untrusted_packaged_scale_decision ;;
   esac
   [[ "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]] ||
@@ -45,6 +48,9 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
   [[ "$(sha256sum < "$payload/packaged-preview-mixed-scale" | cut -d' ' -f1)" == \
      "$(grep -E '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS" | cut -d' ' -f1)" ]] ||
     fail untrusted_packaged_mixed_scale_witness_digest
+  # The root-verified witness alone chooses the expected test geometry.
+  trial_width=$((1280+(1024*120+trial_scale-1)/trial_scale))
+  trial_raster="$((360*trial_scale/120))x$((224*trial_scale/120))"
   mixed_scale_preview=YES_DISPOSABLE_QEMU
   packaged_entry=--packaged-session-mixed-scale-preview
 fi
@@ -178,7 +184,8 @@ if [[ "$expected_outputs" == 2 ]]; then
       MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM
       MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU
       MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU
-      MELANIA_QEMU_PACKAGED_APP_MIXED_SCALE=YES_DISPOSABLE_QEMU)
+      MELANIA_QEMU_PACKAGED_APP_MIXED_SCALE=YES_DISPOSABLE_QEMU
+      "MELANIA_QEMU_PACKAGED_TRIAL_SCALE=$trial_scale")
     # Only the root-owned, digest-checked witness chooses the test.
     scale_socket="$(sed -n 's/^MELANIA_NATIVE_QEMU_MODE_PREVIEW_SOCKET=//p' "$work/render.log")"
     [[ "$scale_socket" == "$XDG_RUNTIME_DIR/melania-$child-display-preview.sock" &&
@@ -237,6 +244,7 @@ if [[ "$expected_outputs" == 2 ]]; then
       WAYLAND_DISPLAY="$socket" GDK_BACKEND=wayland GSK_RENDERER=cairo \
       MELANIA_DISPLAY_PREVIEW_SOCKET="$scale_socket" \
       MELANIA_QEMU_PACKAGED_SETTINGS_GUI_DECISION="$gui_decision" \
+      MELANIA_QEMU_PACKAGED_SETTINGS_GUI_SCALE="$trial_scale" \
       MELANIA_QEMU_PACKAGED_SETTINGS_GUI_WITNESS="$payload/packaged-preview-mixed-scale" \
       MELANIA_QEMU_PACKAGED_SETTINGS_GUI_LOG="$work/client.log" \
       "$shell_root/melania-settings" display > "$work/settings.log" 2>&1 &
@@ -333,7 +341,7 @@ if [[ "$expected_outputs" == 2 ]]; then
       END {exit !(trial==2 && restored==(decision=="keep"?0:2) && !bad)}
     ' "$work/render.log" || fail packaged_mixed_scale_missing_scene_repaint_receipts
     selected="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_SCALE_SELECTED //p' "$work/render.log")"
-    [[ "$selected" =~ ^revision=[1-9][0-9]*\ connector=[1-9][0-9]*\ scale120=150$ ]] &&
+    [[ "$selected" =~ ^revision=[1-9][0-9]*\ connector=[1-9][0-9]*\ scale120=${trial_scale}$ ]] &&
     { if [[ "$gui_decision" != no ]]; then
         grep -Fxq 'MELANIA_QEMU_DM_PACKAGED_GUI_WIDGETS_VERIFIED=true' "$work/render.log";
       else
@@ -345,10 +353,10 @@ if [[ "$expected_outputs" == 2 ]]; then
       /^MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_ACCEPTED=/ {sub(/^.*ACCEPTED=/,""); accepted[++seen]=$0}
       END {exit !(requested==2 && seen==2 && request[1]==accepted[1] && request[2]==accepted[2] && request[1]!=request[2])}
     ' "$work/render.log" &&
-    grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=candidate viewport=2100x800' "$work/render.log" &&
-    grep -Fxq 'MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=180,150' "$work/client.log" &&
+    grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=candidate viewport=${trial_width}x800" "$work/render.log" &&
+    grep -Fxq "MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=180,$trial_scale" "$work/client.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_CONFIRMATION_STARTED seconds=50' "$work/render.log" &&
-    grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=$scene_roles" "$work/render.log" &&
+    grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,$trial_scale roles=$scene_roles" "$work/render.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_CANDIDATE=120,150 crtcs=2' "$work/render.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_RESTORED=120,180 crtcs=2' "$work/render.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_BRIDGE_VERIFIED=true' "$work/render.log" &&
@@ -364,18 +372,18 @@ if [[ "$expected_outputs" == 2 ]]; then
       grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_IPC_KEEP_SETTLED generation=9223372036854775810 remaining_ms=[1-9][0-9]*$' "$work/client.log" &&
       awk '/^MELANIA_QEMU_PACKAGED_SCALE_KEEP_PAST_DEADLINE elapsed_ms=[0-9]+$/ {sub(/^.*=/,""); if ($0+0>=52000) good++} END {exit !(good==1)}' "$work/client.log" &&
       ! grep -Eq 'MELANIA_NATIVE_INSTALLED_SCALE_(EXPIRED_RESTORED|REVERTED) elapsed_ms=' "$work/render.log" &&
-      grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_KEPT=120,150 roles=$scene_roles" "$work/render.log" &&
-      grep -Fxq 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,150' "$work/client.log" &&
-      [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=450x280' "$work/render.log")" == 5 ]] &&
+      grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_KEPT=120,$trial_scale roles=$scene_roles" "$work/render.log" &&
+      grep -Fxq "MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,$trial_scale" "$work/client.log" &&
+      [[ "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=$trial_raster" "$work/render.log")" == 5 ]] &&
       ! grep -Fq 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=540x336' "$work/render.log" ||
         fail packaged_mixed_scale_keep_not_verified
     else
       grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED=restored roles=$scene_roles" "$work/render.log" &&
       grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=restored viewport=1963x800' "$work/render.log" &&
-      grep -Fxq 'MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,150,180' "$work/client.log" &&
+      grep -Fxq "MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,$trial_scale,180" "$work/client.log" &&
       grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles=$scene_roles" "$work/render.log" &&
       grep -Fxq 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180' "$work/client.log" &&
-      [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=450x280' "$work/render.log")" == 1 ]] &&
+      [[ "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=$trial_raster" "$work/render.log")" == 1 ]] &&
       [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=540x336' "$work/render.log")" == 4 ]] ||
         fail packaged_mixed_scale_restoration_not_verified
       if [[ "$scale_decision" == revert ]]; then

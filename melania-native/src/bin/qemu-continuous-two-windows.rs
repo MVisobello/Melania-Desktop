@@ -1098,6 +1098,12 @@ fn main()->Result<(),Box<dyn Error>> {
                     ["QEMU","Bochs","KVM"].iter().any(|name|value.contains(name))))=>true,
         _=>return Err("installed mixed-scale client requires the isolated packaged guest".into()),
     };
+    let trial_scale=match std::env::var("MELANIA_QEMU_PACKAGED_TRIAL_SCALE").as_deref() {
+        Err(std::env::VarError::NotPresent)=>150u32,
+        Ok("150") if installed_mixed=>150,
+        Ok("210") if installed_mixed=>210,
+        _=>return Err("trial scale selector requires the isolated packaged guest".into()),
+    };
     let gui_decision=std::env::var("MELANIA_QEMU_PACKAGED_GUI_DECISION").ok();
     let installed_gui=installed_mixed && std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_some() &&
         matches!(gui_decision.as_deref(),Some("revert"|"keep"|"expire"));
@@ -1613,8 +1619,8 @@ fn main()->Result<(),Box<dyn Error>> {
         let (client_w,client_h)=if dense_frame {
             let slot=if index%2==1 {0}else{1};
             if installed_mixed && (index==4 || installed_keep) {
-                if state.fractions[slot]!=150 {return Err("trial window did not receive 125% preference".into());}
-                (W*5/4,H*5/4)
+                if state.fractions[slot]!=trial_scale {return Err("trial window did not receive selected fractional preference".into());}
+                (W*trial_scale as usize/120,H*trial_scale as usize/120)
             } else {
                 if state.fractions[slot]!=180 {return Err("XDG role did not receive the verified 150% preference".into());}
                 (W*3/2,H*3/2)
@@ -1905,7 +1911,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     Err(err)=>return Err(err.into()),
                 };
                 queue.dispatch_pending(&mut state)?;
-                if state.fractions!=[120,150] || state.frame_done_count!=4 || state.output_enter_error {
+                if state.fractions!=[120,trial_scale] || state.frame_done_count!=4 || state.output_enter_error {
                     return Err("unconfirmed scale change while retained Keep was idle".into());
                 }
                 if let Some(guard)=queue.prepare_read() {
@@ -1931,7 +1937,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 }
             }
             queue.dispatch_pending(&mut state)?;
-            if state.fractions!=[120,150] || state.frame_done_count!=4 ||
+            if state.fractions!=[120,trial_scale] || state.frame_done_count!=4 ||
                 state.output_enters!=[1,1] || state.output_enter_error ||
                 request(&path,ModeCommand::Status)?!=ModeReply::Idle ||
                 (!gui_keep && request(&path,ModeCommand::Revert(generation))?!=ModeReply::Rejected) {
@@ -1961,15 +1967,15 @@ fn main()->Result<(),Box<dyn Error>> {
                 return Err("installed scale catalog did not offer compatible distinct choices".into());
             }
             println!("MELANIA_QEMU_PACKAGED_SCALE_OPTIONS_VERIFIED={:?}",options);
-            let choice=ScaleChoice{revision,connector,scale120:offered120};
-            if (current120,offered120)!=(180,150) ||
+            let choice=ScaleChoice{revision,connector,scale120:trial_scale};
+            if (current120,offered120)!=(180,150) || !options.contains(&trial_scale) ||
                 request_scale(&path,ScaleCommand::Try(ScaleChoice{revision:revision+1,..choice}))?!=ScaleReply::Rejected ||
                 request_scale(&path,ScaleCommand::Try(ScaleChoice{connector:connector+1,..choice}))?!=ScaleReply::Rejected ||
                 request_scale(&path,ScaleCommand::Try(choice))?!=ScaleReply::Queued ||
                 request_scale(&path,ScaleCommand::Try(choice))?!=ScaleReply::Rejected {
                 return Err("installed scale catalog accepted a stale, foreign or duplicate selection".into());
             }
-            println!("MELANIA_QEMU_PACKAGED_SCALE_SELECTION_ACCEPTED revision={revision} connector={connector} scale120={offered120}");
+            println!("MELANIA_QEMU_PACKAGED_SCALE_SELECTION_ACCEPTED revision={revision} connector={connector} scale120={trial_scale}");
         }
         if installed_mixed && (index==2 || (index==4 && !installed_keep)) {
             // Draw fresh original-role frames 3 and 4 during the actual
@@ -1978,8 +1984,8 @@ fn main()->Result<(),Box<dyn Error>> {
             let trial=index==2;
             let deadline=Instant::now()+Duration::from_secs(if trial {if installed_gui {35}else{12}}else{70});
             let observed=|state:&Client| {
-                if trial {state.right_scale_history.windows(2).any(|w|w==[180,150])}
-                else {state.right_scale_history.windows(3).any(|w|w==[180,150,180])}
+                if trial {state.right_scale_history.windows(2).any(|w|w==[180,trial_scale])}
+                else {state.right_scale_history.windows(3).any(|w|w==[180,trial_scale,180])}
             };
             while !observed(&state) {
                 let write_pending=match queue.flush() {
@@ -2014,11 +2020,11 @@ fn main()->Result<(),Box<dyn Error>> {
                     }
                 }
             }
-            if state.fractions!=[120,if trial {150}else{180}] || state.frame_done_count!=index ||
+            if state.fractions!=[120,if trial {trial_scale}else{180}] || state.frame_done_count!=index ||
                 state.output_enters!=[1,1] || state.output_enter_error {
                 return Err("scale publication altered original client roles or ordinary callbacks".into());
             }
-            if trial {println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=180,150");}
+            if trial {println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=180,{trial_scale}");}
             else {
                 if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET")
                     .or_else(||std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET")) {
@@ -2030,7 +2036,7 @@ fn main()->Result<(),Box<dyn Error>> {
                         println!("MELANIA_QEMU_PACKAGED_GUI_EXPIRE_SETTLED=true");
                     } else {println!("MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_SETTLED=true");}
                 }
-                println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,150,180");
+                println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,{trial_scale},180");
             }
             std::io::stdout().flush()?;
         }
@@ -2488,7 +2494,7 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_TWO_XDG_ROLES=true");
         }
         if state.multihead_mixed_scale {
-            let expected_right=if installed_keep {150}else{180};
+            let expected_right=if installed_keep {trial_scale}else{180};
             if state.fractions!=[120,expected_right] {return Err("native multihead fractional preferences were not distinct".into());}
             println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,{expected_right}");
         }

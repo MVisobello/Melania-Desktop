@@ -656,6 +656,12 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
     use std::{fs,os::unix::fs::MetadataExt,path::PathBuf};
     let Ok(decision)=std::env::var("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_DECISION") else {return;};
     if !matches!(decision.as_str(),"revert"|"keep"|"expire") {return;}
+    let trial_scale=std::env::var("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_SCALE").unwrap_or_else(|_|"150".into());
+    let (trial_label,witness_suffix)=match (trial_scale.as_str(),decision.as_str()) {
+        ("150",_)=>("125%",""),
+        ("210","revert")=>("175%","-175"),
+        _=>return,
+    };
     let vendor=fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
     let model=fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default();
     if !["QEMU","Bochs","KVM"].iter().any(|name|vendor.contains(name)||model.contains(name)) {return;}
@@ -663,7 +669,7 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
     let Some(log)=std::env::var_os("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_LOG").map(PathBuf::from) else {return;};
     if !witness.is_absolute() || !log.is_absolute() ||
        !fs::symlink_metadata(&witness).is_ok_and(|m|m.is_file()&&m.uid()==0&&m.mode()&0o777==0o444) ||
-       fs::read_to_string(&witness).ok().as_deref()!=Some(format!("mixed-scale-gui-{decision}\n").as_str()) {return;}
+       fs::read_to_string(&witness).ok().as_deref()!=Some(format!("mixed-scale-gui-{decision}{witness_suffix}\n").as_str()) {return;}
     fn find(root:&gtk::Widget,pred:&dyn Fn(&gtk::Widget)->bool)->Option<gtk::Widget> {
         if pred(root) {return Some(root.clone());}
         let mut next=root.first_child();
@@ -698,7 +704,7 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
                         let offered=select.model().and_then(|m|m.downcast::<gtk::StringList>().ok());
                         if let Some(selected)=offered.as_ref().filter(|m|m.string(0).as_deref()==Some("150% (attuale)") &&
                             (1..m.n_items()).any(|index|m.string(index).as_deref()==Some("100%")))
-                            .and_then(|m|(1..m.n_items()).find(|&index|m.string(index).as_deref()==Some("125%"))) {
+                            .and_then(|m|(1..m.n_items()).find(|&index|m.string(index).as_deref()==Some(trial_label))) {
                             if phase==0 && select.is_sensitive() {
                                 select.set_selected(selected);
                                 eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_CHOICE_SELECTED=true");
