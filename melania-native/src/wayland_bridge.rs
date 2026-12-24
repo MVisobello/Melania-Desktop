@@ -397,10 +397,6 @@ struct RetainedPanelProbe {
     destroyed:bool,
     pointer_area:Option<ConfirmedShellPointerArea>,
     reflow_pending:Option<(u64,Serial,(i32,i32))>,
-    // A fenced same-role redraw may be superseded by a new configure.
-    // These frame notifications remain attached to this exact surface
-    // and can be dispatched only on its fresh reflow KMS receipt.
-    reflow_superseded_callbacks:Vec<WlCallback>,
     // Same-output taskbar geometry from the frame confirmed before admission.
     // None is ordinary placement; only Start uses a separately pinned area.
     above_panel:Option<(u32,GpuRect)>,
@@ -996,6 +992,35 @@ impl BridgeState {
                     self.multi_scene.note_external_gpu_frame();
                     self.note_scene_change();
                 }
+            }
+        }
+        // Once a reconfigured shell layer has supplied its fresh
+        // acknowledged pixels, admit that bounded reflow job ahead of
+        // ordinary application redraws. Do not block applications while
+        // waiting for an absent client buffer, and never bypass removal
+        // or the active presentation/lock/fence checks above.
+        if self.direct_gpu_pending.is_none() {
+            for offset in 0..self.retained_panel_probe.len() {
+                let index=(self.retained_next_role+offset)%self.retained_panel_probe.len();
+                let Some(layer)=self.retained_panel_probe[index].as_mut() else {continue;};
+                let Some((_,serial,extent))=layer.reflow_pending else {continue;};
+                if layer.inflight.is_some() || layer.pending.is_none(){continue;}
+                if layer.destroyed || !layer.mapped ||
+                    layer.configure!=Some((serial,extent)) || layer.acknowledged!=Some(extent) ||
+                    self.known_window_surfaces.get(layer.slot)!=Some(layer.surface.wl_surface()) ||
+                    !layer.pending.as_ref().is_some_and(|(_,flight)|matches!(flight,
+                        RetainedPanelFlight::Pixels(source,_,area) if source.is_alive() &&
+                            (area.rect.width,area.rect.height)==extent)) {
+                    return Err("prioritized reflow lacks the exact fresh acknowledged layer buffer".into());
+                }
+                let (update,flight)=layer.pending.take().expect("checked fresh reflow buffer");
+                self.direct_gpu_pending=Some((layer.slot,update));
+                layer.inflight=Some(flight);
+                self.retained_next_role=(index+1)%self.retained_panel_probe.len();
+                println!("MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_PRIORITY slot={}",layer.slot);
+                self.multi_scene.note_external_gpu_frame();
+                self.note_scene_change();
+                break;
             }
         }
         if self.persistent_kms_mode && self.direct_gpu_sender.is_some() &&
@@ -6056,7 +6081,6 @@ impl RetainedPanelProbe {
     }
 
     fn queue_removal(&mut self) {
-        self.reflow_superseded_callbacks.clear();
         self.discard_deferred(None);
         if let Some((_,RetainedPanelFlight::Pixels(buffer,_,_)))=self.pending.take() {
             if !self.owns_inflight_buffer(&buffer) {buffer.release();}
@@ -6327,12 +6351,8 @@ impl BridgeState {
                     panel.pointer_area.is_none_or(|area|(area.rect.width,area.rect.height)!=extent) {
                     return Err("layer reflow receipt does not match acknowledged configure".into());
                 }
-            } else if !panel.reflow_superseded_callbacks.is_empty() {
-                return Err("superseded shell callbacks lack a fresh reflow receipt".into());
             }
-            // Callbacks are those of this exact buffer, not later commits.
-            // The separately scoped superseded frame notifications below
-            // do not represent presentation of the discarded old source.
+            // Ordinary callbacks are those of this exact buffer, not later commits.
             if !panel.destroyed && role.is_alive() {
                 for callback in callbacks {
                     if callback.is_alive(){callback.done((self.continuous_frame_count as u32).saturating_mul(16));}
@@ -6345,12 +6365,6 @@ impl BridgeState {
             println!("MELANIA_NATIVE_RETAINED_{}_KMS_ACK={} connector={} slot={}",
                 panel.role.label(),frame.ticket.sequence,panel.binding.connector(),panel.slot);
             if let Some((generation,serial,extent))=reflow {
-                let superseded=std::mem::take(&mut panel.reflow_superseded_callbacks);
-                if !panel.destroyed && role.is_alive() {
-                    for callback in superseded {
-                        if callback.is_alive(){callback.done((self.continuous_frame_count as u32).saturating_mul(16));}
-                    }
-                }
                 panel.reflow_pending=None;
                 println!("MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_KMS_ACK generation={generation} slot={} serial={} width={} height={} sequence={}",
                     panel.slot,u32::from(serial),extent.0,extent.1,frame.ticket.sequence);
@@ -6461,7 +6475,7 @@ impl WlrLayerShellHandler for BridgeState {
             };
             self.retained_panel_probe[index]=Some(RetainedPanelProbe{role,surface,binding,slot,
                 configure:None,acknowledged:None,deferred:None,pending:None,inflight:None,mapped:false,
-                destroyed:false,pointer_area:None,reflow_pending:None,reflow_superseded_callbacks:Vec::new(),above_panel});
+                destroyed:false,pointer_area:None,reflow_pending:None,above_panel});
             return;
         }
         if self.layer_pixels_mode || self.gtk_layer_mode {
@@ -9177,7 +9191,6 @@ fn installed_scale_layer_roles(state:&BridgeState,connector:u32,check:ScaleLayer
         if role.slot>2 || !role.mapped || role.destroyed || role.binding.connector()!=connector ||
             role.above_panel.is_some() || !role.binding.still_current(&state.presented_output_membership,live) ||
             role.deferred.is_some() || role.reflow_pending.is_some() ||
-            !role.reflow_superseded_callbacks.is_empty() ||
             state.known_window_surfaces.get(role.slot)!=Some(role.surface.wl_surface()) {
             return Err("scale reflow requires the unchanged settled shell cohort".into());
         }
@@ -9445,22 +9458,25 @@ fn verify_installed_scale_scene(
         .ok_or("scale publication has no drawable pointer position")?.into();
     let before=state.verified_shm_outputs.replace(next).expect("validated old scale layout");
     let mut configures=Vec::new();
+    let mut superseded_redraws=Vec::new();
     for (index,binding,target) in layer_bindings {
         let layer=state.retained_panel_probe[index].as_mut().expect("verified original layer");
         layer.binding=binding;
         if let Some(target)=target {
             // The independently verified publication check above permits
             // exactly one unsampled, old-extent redraw of this same role.
-            // Neither its pixels nor its callback are acknowledged as
-            // presented. Retire its copied-source ownership, and permit
-            // the surface's frame notifications only on the fresh
-            // new-size KMS receipt. There is no active shell ticket.
+            // Its old-sized source was never sampled and is not credited
+            // with a presentation receipt. A wl_surface.frame callback
+            // is a redraw/throttling hint, not presentation feedback.
+            // Hold it locally until the real reflow image and the new
+            // configure are independently verified, so a toolkit waiting
+            // on that pacing hint can now submit the fresh-size pixels.
             if let Some((_,flight))=layer.pending.take() {
                 let RetainedPanelFlight::Pixels(source,callbacks,_)=flight else {
                     return Err("scale reflow attempted to supersede shell removal".into());
                 };
                 if source.is_alive(){source.release();}
-                layer.reflow_superseded_callbacks=callbacks;
+                superseded_redraws.push((index,layer.slot,layer.surface.wl_surface().clone(),callbacks));
                 println!("MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_SUPERSEDED_PENDING slot={}",layer.slot);
             }
             layer.pointer_area=Some(ConfirmedShellPointerArea{rect:target,clipped:target});
@@ -9504,6 +9520,29 @@ fn verify_installed_scale_scene(
             candidate_scene:staged,roles,policy:new_policy.take().expect("verified scale policy"),
             epoch:preview_epoch,published_at,explicit_revert:false});
         println!("MELANIA_NATIVE_INSTALLED_SCALE_CONFIRMATION_STARTED seconds=50");
+    }
+    // The full retained scene has now actually reached both acquired
+    // CRTCs, the original visible layer has its new configure, and the
+    // publication policy accepted the exact generation. Send only the
+    // superseded commit's pacing notification, not any old frame ACK.
+    // Fresh ordinary shell pixels still require exact configure ACK and
+    // their own KMS receipt; the timer and recovery gates stay unchanged.
+    let callback_time=(state.continuous_frame_count as u32).saturating_mul(16);
+    for (index,slot,surface,callbacks) in superseded_redraws {
+        let layer=state.retained_panel_probe[index].as_ref().ok_or("reflow redraw lost original layer")?;
+        if layer.slot!=slot || !layer.mapped || layer.destroyed ||
+            layer.surface.wl_surface()!=&surface || !surface.is_alive() ||
+            state.known_window_surfaces.get(slot)!=Some(&surface) ||
+            !layer.reflow_pending.is_some_and(|(generation,serial,extent)|
+                generation==notice.generation() && layer.configure==Some((serial,extent))) ||
+            layer.pending.is_some() || layer.inflight.is_some() {
+            return Err("reflow redraw hint lost verified original visible layer".into());
+        }
+        let mut count=0usize;
+        for callback in callbacks {
+            if callback.is_alive(){callback.done(callback_time);count+=1;}
+        }
+        println!("MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_REDRAW_HINT slot={slot} callbacks={count}");
     }
     println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED={} roles={}",
         if notice.restored {"restored"} else {"candidate"},notice.rects.len());
