@@ -147,6 +147,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           staging="$(mktemp -d "$RUNNER_TEMP/smithay-stage.XXXXXXXX")"
+          cp Cargo.lock "$staging/original.Cargo.lock"
           crate="$staging/smithay.crate"
           curl -fsSL --retry 3 https://static.crates.io/crates/smithay/smithay-0.7.0.crate -o "$crate"
           python3 scripts/stage-native-xwayland-smithay.py --archive "$crate" --output "$staging/adapter"
@@ -162,7 +163,8 @@ jobs:
           fi
           # The staged build uses a temporary patch; retain the exact
           # repository lockfile for the separately built stock GTK shell.
-          git show HEAD:Cargo.lock > Cargo.lock
+          cp "$staging/original.Cargo.lock" Cargo.lock
+          sha256sum -c reports/installed-native-runtime/cargo-lock.sha256
       - name: Build the real GTK panel for the installed lock fixture
         if: startsWith(steps.variant.outputs.name, 'greetd-packaged-preview') || steps.variant.outputs.name == 'greetd-panel-lock' || steps.variant.outputs.name == 'greetd-shell-startup' || steps.variant.outputs.name == 'greetd-desktop-startup' || steps.variant.outputs.name == 'greetd-desktop-pointer' || steps.variant.outputs.name == 'greetd-start-pointer' || steps.variant.outputs.name == 'greetd-start-settings' || steps.variant.outputs.name == 'greetd-start-search' || steps.variant.outputs.name == 'greetd-start-lock' || steps.variant.outputs.name == 'greetd-desktop-lock' || steps.variant.outputs.name == 'greetd-empty-shell-lock'
         run: |
