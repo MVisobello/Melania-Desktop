@@ -71,7 +71,7 @@ preview_mixed_scale="${MELANIA_QEMU_PACKAGED_PREVIEW_MIXED_SCALE:-no}"
 # Revert/Keep/expiry. Local runners may use the same typed selector.
 preview_scale_decision="${MELANIA_QEMU_PACKAGED_SCALE_DECISION:-}"
 if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
-      "${GITHUB_REF_NAME:-}" =~ ^probe/packaging/native-greetd-packaged-preview-mixed-scale/dec([123456789ab])[0-9a-f]{7,36}$ ]]; then
+      "${GITHUB_REF_NAME:-}" =~ ^probe/packaging/native-greetd-packaged-preview-mixed-scale/dec([123456789abc])[0-9a-f]{7,36}$ ]]; then
   case "${BASH_REMATCH[1]}" in
     1) preview_scale_decision=expire ;;
     2) preview_scale_decision=revert ;;
@@ -84,11 +84,12 @@ if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
     9) preview_scale_decision=repeat-revert ;;
     a) preview_scale_decision=repeat-keep-revert ;;
     b) preview_scale_decision=primary-revert ;;
+    c) preview_scale_decision=gui-revert-primary ;;
   esac
 fi
 preview_scale_decision="${preview_scale_decision:-expire}"
 case "$preview_scale_decision:$preview_mixed_scale" in
-  expire:no|expire:YES_DISPOSABLE_QEMU|revert:YES_DISPOSABLE_QEMU|keep:YES_DISPOSABLE_QEMU|gui-revert:YES_DISPOSABLE_QEMU|gui-keep:YES_DISPOSABLE_QEMU|gui-expire:YES_DISPOSABLE_QEMU|gui-revert-175:YES_DISPOSABLE_QEMU|revert-175:YES_DISPOSABLE_QEMU|repeat-revert:YES_DISPOSABLE_QEMU|repeat-keep-revert:YES_DISPOSABLE_QEMU|primary-revert:YES_DISPOSABLE_QEMU) ;;
+  expire:no|expire:YES_DISPOSABLE_QEMU|revert:YES_DISPOSABLE_QEMU|keep:YES_DISPOSABLE_QEMU|gui-revert:YES_DISPOSABLE_QEMU|gui-keep:YES_DISPOSABLE_QEMU|gui-expire:YES_DISPOSABLE_QEMU|gui-revert-175:YES_DISPOSABLE_QEMU|revert-175:YES_DISPOSABLE_QEMU|repeat-revert:YES_DISPOSABLE_QEMU|repeat-keep-revert:YES_DISPOSABLE_QEMU|primary-revert:YES_DISPOSABLE_QEMU|gui-revert-primary:YES_DISPOSABLE_QEMU) ;;
   *) die 'Invalid packaged scale decision or non-mixed decision scope' ;;
 esac
 case "$preview_mixed_scale" in

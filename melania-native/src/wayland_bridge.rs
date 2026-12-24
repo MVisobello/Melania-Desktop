@@ -11411,6 +11411,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     } else {None};
     let mut installed_scale_pending_notice:Option<melania_native::native_gbm_scanout::InstalledScaleSceneNotice>=None;
     let mut installed_scale_generations=melania_native::output_scale::InstalledScaleGenerations::default();
+    let mut installed_scale_recovery=melania_native::output_scale::InstalledScaleRecoveryBudget::default();
     let mut direct_shm_connector=None;
     if installed_login.is_some() && (!integrated_kms || !persistent_kms || !multihead_shm) {
         return Err("installed compositor admission requires the persistent integrated two-output worker".into());
@@ -13173,6 +13174,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 _=>false,
             }
         } else {false};
+        let recovery_now=Instant::now();
+        installed_scale_recovery.check_restore_boundary(recovery_now,restore_due && !installed_scale_restore_requested,
+            installed_layer_reflow_pending(&state))?;
+        installed_scale_recovery.check_restored_reflow(recovery_now,installed_layer_reflow_pending(&state))?;
         if restore_due && !installed_scale_keep_sent {installed_scale_keep=None;}
         let keep_due=installed_scale_keep.is_some() && !installed_scale_keep_sent && !restore_due;
         if let Some(requests)=installed_scale_requests.as_ref().filter(|_|
@@ -13248,6 +13253,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 }
                 display.flush_clients()?;
                 let settled=notice.kept || notice.restored;
+                if notice.restored {installed_scale_recovery.restored(Instant::now(),installed_layer_reflow_pending(&state));}
                 notice.observed.try_send(notice.proof).map_err(|_|"scale scene bridge receipt expired")?;
                 if settled {
                     installed_scale_generations.advance().ok_or("installed scale generation exhausted")?;

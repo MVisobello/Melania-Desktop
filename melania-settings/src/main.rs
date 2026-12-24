@@ -200,8 +200,14 @@ fn build_ui(
         gtk::style_context_add_provider_for_display(&display, &rows_css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
         gtk::style_context_add_provider_for_display(&display, &chrome_css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
     }
+    // The native display controls must remain reachable during a trial
+    // that shrinks the primary logical work area. The existing scrolled
+    // content and navigation preserve access at this compact starting size.
+    let native_display=std::env::var_os("MELANIA_DISPLAY_PREVIEW_SOCKET")
+        .is_some_and(|path|std::path::Path::new(&path).is_absolute());
+    let (width,height)=if native_display {(900,570)}else{(1020,690)};
     let window = ApplicationWindow::builder().application(app).title("Melania — Impostazioni")
-        .default_width(1020).default_height(690).build();
+        .default_width(width).default_height(height).build();
     window.add_css_class("melania-settings-window");
     // Shared component: same Win7 buttons, glyphs and actions as Files.
     let titlebar = HeaderBar::new();
@@ -657,9 +663,11 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
     let Ok(decision)=std::env::var("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_DECISION") else {return;};
     if !matches!(decision.as_str(),"revert"|"keep"|"expire") {return;}
     let trial_scale=std::env::var("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_SCALE").unwrap_or_else(|_|"150".into());
-    let (trial_label,witness_suffix)=match (trial_scale.as_str(),decision.as_str()) {
-        ("150",_)=>("125%",""),
-        ("210","revert")=>("175%","-175"),
+    let primary=std::env::var("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_PRIMARY").as_deref()==Ok("yes");
+    let (trial_label,witness_suffix)=match (trial_scale.as_str(),decision.as_str(),primary) {
+        ("150","revert",true)=>("125%","-primary"),
+        ("150",_,false)=>("125%",""),
+        ("210","revert",false)=>("175%","-175"),
         _=>return,
     };
     let vendor=fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
@@ -692,7 +700,7 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
             eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_TIMEOUT phase={phase}");
             return gtk::glib::ControlFlow::Break;
         }
-        let card=find(&root,&|w|w.widget_name()=="melania-native-scale-selector");
+        let card=find(&root,&|w|w.widget_name()==if primary {"melania-native-primary-scale-selector"}else{"melania-native-scale-selector"});
         let banner=find(&root,&|w|w.widget_name()=="melania-display-preview");
         match phase {
             0|1=>{
@@ -702,8 +710,8 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
                         .and_then(|w|w.downcast::<Button>().ok());
                     if let (Some(select),Some(apply))=(select,apply) {
                         let offered=select.model().and_then(|m|m.downcast::<gtk::StringList>().ok());
-                        if let Some(selected)=offered.as_ref().filter(|m|m.string(0).as_deref()==Some("150% (attuale)") &&
-                            (1..m.n_items()).any(|index|m.string(index).as_deref()==Some("100%")))
+                        if let Some(selected)=offered.as_ref().filter(|m|m.string(0).as_deref()==Some(if primary {"100% (attuale)"}else{"150% (attuale)"}) &&
+                            (primary || (1..m.n_items()).any(|index|m.string(index).as_deref()==Some("100%"))))
                             .and_then(|m|(1..m.n_items()).find(|&index|m.string(index).as_deref()==Some(trial_label))) {
                             if phase==0 && select.is_sensitive() {
                                 select.set_selected(selected);

@@ -175,6 +175,60 @@ impl InstalledScaleGenerations {
     }
 }
 
+/// A blocked confirmation must not keep an expired layout alive. A
+/// previously authenticated transaction can drain an already submitted
+/// ordinary frame, but an unacknowledged changed shell extent requires
+/// fail-closed teardown instead of inventing a buffer receipt.
+#[derive(Clone,Copy,Debug,Default)]
+pub struct InstalledScaleRecoveryBudget {
+    restore_due_since:Option<std::time::Instant>,
+    restored_reflow_until:Option<std::time::Instant>,
+}
+impl InstalledScaleRecoveryBudget {
+    pub fn check_restore_boundary(&mut self,now:std::time::Instant,due:bool,
+        reflow_pending:bool)->Result<(),&'static str> {
+        if !due {self.restore_due_since=None;return Ok(());}
+        if reflow_pending {return Err("expired scale trial has an unacknowledged shell extent");}
+        let since=*self.restore_due_since.get_or_insert(now);
+        if now.saturating_duration_since(since)>=std::time::Duration::from_secs(8) {
+            return Err("expired scale trial did not reach a verified restoration boundary");
+        }
+        Ok(())
+    }
+    pub fn restored(&mut self,now:std::time::Instant, reflow_pending:bool) {
+        self.restored_reflow_until=reflow_pending.then(||now+std::time::Duration::from_secs(16));
+    }
+    pub fn check_restored_reflow(&mut self,now:std::time::Instant,reflow_pending:bool)
+        ->Result<(),&'static str> {
+        if !reflow_pending {self.restored_reflow_until=None;}
+        if self.restored_reflow_until.is_some_and(|deadline|now>=deadline) {
+            return Err("restored scale shell never supplied the new verified frame");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn installed_scale_plan_recovery_never_extends_confirmation_or_accepts_missing_shell_receipts() {
+    use std::time::{Instant,Duration};
+    let now=Instant::now();
+    let mut budget=InstalledScaleRecoveryBudget::default();
+    assert!(budget.check_restore_boundary(now,false,true).is_ok());
+    assert!(budget.check_restore_boundary(now,true,true).is_err());
+    assert!(budget.check_restore_boundary(now,true,false).is_ok());
+    assert!(budget.check_restore_boundary(now+Duration::from_secs(7),true,false).is_ok());
+    assert!(budget.check_restore_boundary(now+Duration::from_secs(8),true,false).is_err());
+    assert!(budget.check_restore_boundary(now+Duration::from_secs(8),false,false).is_ok());
+    assert!(budget.check_restore_boundary(now+Duration::from_secs(9),true,false).is_ok());
+    budget.restored(now,true);
+    assert!(budget.check_restored_reflow(now+Duration::from_secs(15),true).is_ok());
+    assert!(budget.check_restored_reflow(now+Duration::from_secs(16),true).is_err());
+    assert!(budget.check_restored_reflow(now+Duration::from_secs(16),false).is_ok());
+    budget.restored(now,false);
+    assert!(budget.check_restored_reflow(now+Duration::from_secs(60),false).is_ok());
+}
+
 /// Complete scale-only layout request for an already acquired output.
 /// Connector identity, raw mode and orientation come from the captured
 /// layout, not from Settings or inherited environment.

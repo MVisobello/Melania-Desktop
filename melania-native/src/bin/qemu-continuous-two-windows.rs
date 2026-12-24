@@ -1127,9 +1127,12 @@ fn main()->Result<(),Box<dyn Error>> {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("no") if installed_mixed=>false,
         Ok("yes") if installed_mixed && !repeat_scale && trial_scale==150 &&
-            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_some() &&
-            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
-        _=>return Err("primary scale test requires isolated protocol Revert".into()),
+            (std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_some() &&
+             std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none() ||
+             std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_some() &&
+             std::env::var("MELANIA_QEMU_PACKAGED_GUI_DECISION").as_deref()==Ok("revert") &&
+             std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_none())=>true,
+        _=>return Err("primary scale test requires isolated Revert".into()),
     };
     let mut previous_scale_choice:Option<melania_control::display_catalog::ScaleChoice>=None;
     let gui_decision=std::env::var("MELANIA_QEMU_PACKAGED_GUI_DECISION").ok();

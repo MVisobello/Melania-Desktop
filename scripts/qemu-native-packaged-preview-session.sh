@@ -47,6 +47,7 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-repeat-revert) scale_decision=revert; repeat_scale=yes ;;
     mixed-scale-repeat-keep-revert) scale_decision=keep; repeat_scale=yes; repeat_keep=yes ;;
     mixed-scale-primary-revert) scale_decision=revert; primary_scale=yes ;;
+    mixed-scale-gui-revert-primary) scale_decision=revert; primary_scale=yes; gui_decision=revert; scene_roles=5 ;;
     *) fail untrusted_packaged_scale_decision ;;
   esac
   [[ "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]] ||
@@ -262,6 +263,7 @@ if [[ "$expected_outputs" == 2 ]]; then
       MELANIA_DISPLAY_PREVIEW_SOCKET="$scale_socket" \
       MELANIA_QEMU_PACKAGED_SETTINGS_GUI_DECISION="$gui_decision" \
       MELANIA_QEMU_PACKAGED_SETTINGS_GUI_SCALE="$trial_scale" \
+      MELANIA_QEMU_PACKAGED_SETTINGS_GUI_PRIMARY="$primary_scale" \
       MELANIA_QEMU_PACKAGED_SETTINGS_GUI_WITNESS="$payload/packaged-preview-mixed-scale" \
       MELANIA_QEMU_PACKAGED_SETTINGS_GUI_LOG="$work/client.log" \
       "$shell_root/melania-settings" display > "$work/settings.log" 2>&1 &

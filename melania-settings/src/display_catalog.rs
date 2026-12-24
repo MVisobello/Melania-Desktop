@@ -275,14 +275,25 @@ fn scale_label(units:u32)->String {
 }
 
 pub fn append_native_scale(page:&GtkBox) {
+    use melania_control::display_catalog::ScaleCommand;
+    // Keep the existing secondary selector identity. Each row consumes only
+    // the catalog of its own output, and sends an exact revision/connector.
+    append_native_scale_row(page,ScaleCommand::Options,
+        "Scala del monitor secondario","melania-native-scale-selector");
+    append_native_scale_row(page,ScaleCommand::PrimaryOptions,
+        "Scala del monitor principale","melania-native-primary-scale-selector");
+}
+
+fn append_native_scale_row(page:&GtkBox,query:melania_control::display_catalog::ScaleCommand,
+    heading:&str,widget_name:&str) {
     use melania_control::display_catalog::{ScaleChoice,ScaleCommand,ScaleReply};
     let Some(path)=std::env::var_os(MODE_SOCKET_ENV).map(PathBuf::from) else {return;};
     if !path.is_absolute() {return;}
     let card=GtkBox::new(GtkOrientation::Vertical,8);
-    card.set_widget_name("melania-native-scale-selector");
+    card.set_widget_name(widget_name);
     card.add_css_class("settings-card");
     card.set_visible(false);
-    let title=Label::new(Some("Scala del monitor"));
+    let title=Label::new(Some(heading));
     title.set_xalign(0.0);
     title.add_css_class("settings-section-heading");
     let status=Label::new(None);
@@ -350,7 +361,7 @@ pub fn append_native_scale(page:&GtkBox) {
             state.busy=false;
             state.next=Some(now+Duration::from_secs(1));
             match (command,answer) {
-                (ScaleCommand::Options,Some(ScaleReply::Options{revision,connector,current120,mask}))=>{
+                (command,Some(ScaleReply::Options{revision,connector,current120,mask})) if command==query=>{
                     let catalog=(revision,connector,current120,mask);
                     if state.offered!=Some(catalog) {
                         status.set_text(&format!("Connettore {connector} · scala attuale {}",scale_label(current120)));
@@ -379,7 +390,7 @@ pub fn append_native_scale(page:&GtkBox) {
                 },
             }
         }
-        if !state.busy && state.next.is_none_or(|next|now>=next) && tx.try_send(ScaleCommand::Options).is_ok() {
+        if !state.busy && state.next.is_none_or(|next|now>=next) && tx.try_send(query).is_ok() {
             state.busy=true;
         }
         let usable=state.offered.is_some() && !state.applied;
