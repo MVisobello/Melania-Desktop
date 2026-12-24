@@ -37,6 +37,21 @@ fn timing_delta<M:Eq>(current:Candidate<M>,chosen:Candidate<M>)->Option<TimingDe
     (current.key.refresh_millihz!=chosen.key.refresh_millihz).then_some(TimingDelta::RefreshOnly)
 }
 
+/// Work from the already deduplicated full kernel inventory: never
+/// turn a second raw timing with the same public key into a choice.
+fn keep_same_raw_refresh_choices<M:Copy+Eq>(
+    candidates:Vec<Candidate<M>>,current:M,
+)->Result<(Vec<Candidate<M>>,u8),&'static str>{
+    let baseline=*candidates.iter().find(|mode|mode.timing==current)
+        .ok_or("current raw refresh mode is absent or ambiguous")?;
+    let choices=candidates.into_iter()
+        .filter(|candidate|candidate.timing==current ||
+            timing_delta(baseline,*candidate)==Some(TimingDelta::RefreshOnly))
+        .collect::<Vec<_>>();
+    let index=choices.iter().position(|candidate|candidate.timing==current)
+        .ok_or("current raw refresh mode disappeared")?;
+    Ok((choices,u8::try_from(index).map_err(|_|"current refresh index is too large")?))
+}
 fn unambiguous_modes<M:Copy+Eq>(
     advertised:impl IntoIterator<Item=Candidate<M>>,
 )->Result<Vec<Candidate<M>>,&'static str> {
@@ -183,12 +198,13 @@ impl NativeDisplayCatalog {
         guard:impl FnMut()->Result<(),String>,
     )->Result<Self,Box<dyn Error>> {
         let rotations=rotation.into_iter().collect::<Vec<_>>();
-        Self::inspect_with_rendered_orientations(card,epoch,&rotations,supported,guard)
+        Self::inspect_with_rendered_orientations(card,epoch,&rotations,supported,false,guard)
     }
 
     fn inspect_with_rendered_orientations(
         card:&impl ControlDevice,epoch:ModePreviewEpoch,rotations:&[(connector::Handle,RenderedOrientation)],
         supported:Option<&[(connector::Handle,Mode)]>,
+        same_raw_refresh:bool,
         mut guard:impl FnMut()->Result<(),String>,
     )->Result<Self,Box<dyn Error>> {
         guard()?;
@@ -218,8 +234,13 @@ impl NativeDisplayCatalog {
                 Some(Candidate{key,timing:*timing})
             }))?;
             let mode=timings.iter().find(|mode|mode.crtc==route.crtc).ok_or("missing current CRTC timing")?;
-            let (modes,current)=keep_admitted_choices(candidates,mode.mode,|timing|
-                supported.is_none_or(|supported|supported.contains(&(route.connector,timing))))?;
+            let (modes,current)=if same_raw_refresh {
+                // No geometry/mode-size changes enter this installed lane.
+                keep_same_raw_refresh_choices(candidates,mode.mode)?
+            } else {
+                keep_admitted_choices(candidates,mode.mode,|timing|
+                    supported.is_none_or(|supported|supported.contains(&(route.connector,timing))))?
+            };
             let rendered=rotations.iter().find(|(id,_)|*id==route.connector)
                 .map_or(RenderedOrientation::UnrotatedOnly,|(_,rendered)|*rendered);
             heads.push(Head{id:route.connector,current,modes,rendered});
@@ -395,6 +416,13 @@ pub struct InstalledOrientationCatalog {
 
 pub type InstalledRawMode=(Mode,(u32,u32));
 
+pub struct PreparedInstalledRefresh {
+    pub preview:crate::output_scale::InstalledScalePreview<InstalledRawMode>,
+    pub connector:u32,
+    pub original:ExactModeKey,
+    pub candidate:ExactModeKey,
+}
+
 pub struct PreparedInstalledOrientation {
     pub layout:crate::output_scale::PreparedInstalledScaleLayout,
     pub preview:crate::output_scale::InstalledScalePreview<InstalledRawMode>,
@@ -431,9 +459,31 @@ impl InstalledOrientationCatalog {
         layout:&crate::output_scale::ScaledDesktopLayout,allowed:&[(u32,u8)],
         guard:impl FnMut()->Result<(),String>,
     )->Result<Self,Box<dyn Error>> {
+        Self::inspect_selected_modes(fd,epoch,layout,allowed,false,guard)
+    }
+
+    /// The installed refresh path still pins the original geometry and
+    /// exact per-head software orientation. Admit only unique advertised
+    /// raw timings of the same dimensions, never a resolution or combined
+    /// orientation/timing change. Callers must still prove actual KMS
+    /// TEST_ONLY, modeset completion, Wayland publication and rollback.
+    pub fn inspect_with_refresh(
+        fd:std::os::fd::BorrowedFd<'_>,epoch:ModePreviewEpoch,
+        layout:&crate::output_scale::ScaledDesktopLayout,allowed:&[(u32,u8)],
+        guard:impl FnMut()->Result<(),String>,
+    )->Result<Self,Box<dyn Error>> {
+        Self::inspect_selected_modes(fd,epoch,layout,allowed,true,guard)
+    }
+
+    fn inspect_selected_modes(
+        fd:std::os::fd::BorrowedFd<'_>,epoch:ModePreviewEpoch,
+        layout:&crate::output_scale::ScaledDesktopLayout,allowed:&[(u32,u8)],
+        same_raw_refresh:bool,guard:impl FnMut()->Result<(),String>,
+    )->Result<Self,Box<dyn Error>> {
         let rotations=installed_orientation_inventory(layout,allowed)?;
         let card=InstalledCatalogCard(fd);
-        let catalog=NativeDisplayCatalog::inspect_with_rendered_orientations(&card,epoch,&rotations,Some(&[]),guard)?;
+        let catalog=NativeDisplayCatalog::inspect_with_rendered_orientations(&card,epoch,&rotations,
+            if same_raw_refresh {None}else{Some(&[])},same_raw_refresh,guard)?;
         // A caller-supplied logical layout cannot invent a raw mode or an
         // unseen connector. Verify exact current raw extent on both heads.
         if catalog.heads.len()!=layout.projections().len() ||
@@ -441,7 +491,9 @@ impl InstalledOrientationCatalog {
                 let Some(projection)=layout.projections().iter().find(|p|p.native_head().id==u32::from(head.id)) else {return true;};
                 let raw=projection.native_head();
                 let Some(mode)=head.modes.get(usize::from(head.current)) else {return true;};
-                head.modes.len()!=1 || (raw.physical_width,raw.physical_height)!=(u32::from(mode.key.width),u32::from(mode.key.height)) ||
+                (!same_raw_refresh && head.modes.len()!=1) ||
+                    head.modes.iter().any(|entry|(entry.key.width,entry.key.height)!=(mode.key.width,mode.key.height)) ||
+                    (raw.physical_width,raw.physical_height)!=(u32::from(mode.key.width),u32::from(mode.key.height)) ||
                     protocol_orientation(projection.orientation())!=head.rendered.current()
             }) {
             return Err("installed orientation catalog differs from original layout or raw timing".into());
@@ -463,6 +515,117 @@ impl InstalledOrientationCatalog {
     pub fn admits(&self,active:Option<ModePreviewEpoch>,layout:&crate::output_scale::ScaledDesktopLayout,choice:DisplayChoice)->bool {
         self.still_current(active,layout) && self.catalog.select_rendered(active,choice)
             .is_some_and(|selected|matches!(selected.delta,DisplayDelta::SoftwareOrientation{..}))
+    }
+
+    pub fn admits_refresh(&self,active:Option<ModePreviewEpoch>,
+        layout:&crate::output_scale::ScaledDesktopLayout,choice:DisplayChoice)->bool {
+        self.still_current(active,layout) && self.catalog.select_rendered(active,choice)
+            .is_some_and(|selected|selected.delta==DisplayDelta::RefreshOnly)
+    }
+
+    /// Renderer-side gate deliberately ignores the bridge's numeric
+    /// layout revision; both own independent monotonic serials. The
+    /// projections, lease, catalog serial, raw connector and choice must
+    /// nevertheless match in full. Existing selected-refresh dispatcher
+    /// independently revalidates the live kernel timing before TEST_ONLY.
+    pub(crate) fn renderer_refresh_catalog(&self,active:Option<ModePreviewEpoch>,
+        layout:&crate::output_scale::ScaledDesktopLayout,choice:DisplayChoice)->Option<&NativeDisplayCatalog> {
+        (layout.projections()==self.projections.as_slice() &&
+            self.catalog.select_rendered(active,choice).is_some_and(|selected|
+                selected.delta==DisplayDelta::RefreshOnly)).then_some(&self.catalog)
+    }
+
+    /// Capture the bridge's original complete current timing cohort and
+    /// the exact same-size selected timing at a quiescent frame boundary.
+    /// No mode, geometry, event serial or connector is inferred from UI
+    /// width/height/Hz. This policy cannot authorize a modeset.
+    pub fn prepare_refresh(
+        &self,fd:std::os::fd::BorrowedFd<'_>,active:Option<ModePreviewEpoch>,
+        current:&crate::output_scale::ScaledDesktopLayout,choice:DisplayChoice,
+        generation:u64,now:std::time::Instant,
+        guard:impl FnMut()->Result<(),String>,
+    )->Result<PreparedInstalledRefresh,Box<dyn Error>> {
+        use crate::{native_mode_preview::OutputMode,output_scale::InstalledScalePreview};
+        if !self.admits_refresh(active,current,choice) {return Err("stale or unsupported installed refresh choice".into());}
+        let card=InstalledCatalogCard(fd);
+        let selected=self.catalog.revalidate_rendered_choice(&card,active,choice,guard)?;
+        if selected.delta!=DisplayDelta::RefreshOnly {return Err("installed refresh choice changed geometry or orientation".into());}
+        let acquired=self.catalog.routes.iter().map(|route|{
+            let head=self.catalog.heads.iter().find(|head|head.id==route.connector)
+                .ok_or("missing original installed refresh head")?;
+            let timing=self.catalog.timings.iter().find(|timing|timing.crtc==route.crtc)
+                .ok_or("missing original installed refresh CRTC timing")?;
+            Ok::<_,Box<dyn Error>>(OutputMode{connector:u32::from(route.connector),crtc:u32::from(route.crtc),
+                timing:(timing.mode,timing.position),orientation:renderer_orientation(head.rendered.current())})
+        }).collect::<Result<Vec<_>,_>>()?;
+        let original=acquired.iter().find(|mode|mode.connector==choice.connector)
+            .ok_or("missing selected installed refresh route")?;
+        let old=original.timing.0;
+        if old==selected.timing || old.size()!=selected.timing.size() ||
+            protocol_orientation(original.orientation)!=choice.orientation {
+            return Err("installed refresh cannot alter raw size or software transform".into());
+        }
+        let proposed=OutputMode{timing:(selected.timing,original.timing.1),..(*original).clone()};
+        let preview=InstalledScalePreview::prepare_display(current,self.layout_revision,acquired,proposed,
+            |mode:&InstalledRawMode|exact_mode_key(&mode.0),self.catalog.epoch,generation,now)
+            .map_err(|error|format!("installed refresh confirmation plan: {error:?}"))?;
+        Ok(PreparedInstalledRefresh{preview,connector:choice.connector,
+            original:exact_mode_key(&old).ok_or("missing old refresh key")?,
+            candidate:exact_mode_key(&selected.timing).ok_or("missing selected refresh key")?})
+    }
+
+    /// Independent bridge readback for an already event-confirmed
+    /// same-size refresh leg. Only the exact selected CRTC may change
+    /// its raw timing; every connector, encoder, position and spectator
+    /// timing remains the original acquired cohort. Ordinary animation
+    /// can change the front framebuffer, so pin the current coherent
+    /// readback on both sides of the guard instead of the obsolete FB_ID.
+    pub fn verify_refresh_readback(
+        &self,fd:std::os::fd::BorrowedFd<'_>,active:Option<ModePreviewEpoch>,
+        layout:&crate::output_scale::ScaledDesktopLayout,choice:DisplayChoice,
+        restored:bool,mut guard:impl FnMut()->Result<(),String>,
+    )->Result<(),Box<dyn Error>> {
+        if !self.admits_refresh(active,layout,choice) {
+            return Err("stale installed refresh publication".into());
+        }
+        let selected=self.catalog.select_rendered(active,choice).ok_or("lost original selected refresh")?;
+        let original_route=self.catalog.routes.iter().find(|r|r.connector==selected.connector)
+            .ok_or("missing original selected refresh route")?;
+        let mut expected=self.catalog.timings.clone();
+        let timing=expected.iter_mut().find(|mode|mode.crtc==original_route.crtc)
+            .ok_or("missing original selected refresh timing")?;
+        if !restored {timing.mode=selected.timing;}
+        let card=InstalledCatalogCard(fd);
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (live,timings)=inspect_stable_active_outputs_with_timings(&card)?;
+        if !same_catalog_routes(&self.catalog.routes,&live.active) {
+            return Err("installed refresh publication replaced the original CRTC cohort".into());
+        }
+        verify_restored_output_timings(&expected,&timings)?;
+        for route in &live.active {
+            if crate::native_atomic_output_test::read_orientation(&card,*route)?!=OutputOrientation::Normal {
+                return Err("installed refresh unexpectedly changed the hardware plane".into());
+            }
+        }
+        let info=card.get_connector(selected.connector,false)?;
+        if info.state()!=connector::State::Connected || info.current_encoder()!=Some(original_route.original_encoder) ||
+            info.modes().len()>MAX_DRM_MODES {
+            return Err("installed refresh lost the selected connector".into());
+        }
+        let target=expected.iter().find(|mode|mode.crtc==original_route.crtc)
+            .ok_or("missing expected refresh timing")?.mode;
+        let key=exact_mode_key(&target).ok_or("missing expected refresh key")?;
+        let mut choices=info.modes().iter().filter(|mode|exact_mode_key(mode)==Some(key));
+        if choices.next()!=Some(&target) || choices.any(|mode|mode!=&target) {
+            return Err("installed refresh timing is no longer uniquely advertised".into());
+        }
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (after,after_timings)=inspect_stable_active_outputs_with_timings(&card)?;
+        verify_unchanged_scanout_epoch(&live,&timings,&after,&after_timings)?;
+        guard()?;
+        Ok(())
     }
 
     /// The bridge and the actual renderer must call this independently at
@@ -629,6 +792,21 @@ mod tests {
         assert_eq!(renderer.classify(TimingDelta::RefreshOnly,Orientation::Normal),
             Some(DisplayDelta::RefreshOnly));
         assert_eq!(renderer.classify(TimingDelta::RefreshOnly,Orientation::Degrees180),None);
+    }
+
+    #[test]
+    fn installed_scale_plan_same_raw_refresh_catalog_preserves_current_and_rejects_ambiguous_size() {
+        let candidate=|w,h,r,timing|Candidate{key:ExactModeKey{width:w,height:h,refresh_millihz:r},timing};
+        let old=candidate(1024,768,74993,1);
+        let slower=candidate(1024,768,60004,2);
+        let resized=candidate(1280,800,60000,3);
+        let ambiguous=candidate(1024,768,72000,4);
+        let alias=candidate(1024,768,72000,5);
+        let candidates=unambiguous_modes([old,slower,resized,ambiguous,alias]).unwrap();
+        let (choices,index)=keep_same_raw_refresh_choices(candidates.clone(),1).unwrap();
+        assert_eq!(choices,[slower,old]);
+        assert_eq!(index,1);
+        assert!(keep_same_raw_refresh_choices(candidates,99).is_err());
     }
 
     #[test]

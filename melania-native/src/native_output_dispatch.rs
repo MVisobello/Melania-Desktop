@@ -1474,6 +1474,23 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
         Ok(prepared)
     }
 
+    /// Installed full-scene owner can use the existing actual atomic
+    /// selected-refresh TEST_ONLY and event path without widening the
+    /// permitted catalog to arbitrary raw modes. Match its own verified
+    /// projection cohort before handing off to the common KMS admission.
+    #[allow(dead_code)]
+    pub(crate) fn prepare_installed_catalog_selected_refresh(
+        &mut self,
+        catalog:&crate::InstalledOrientationCatalog,
+        choice:melania_control::display_catalog::DisplayChoice,
+        epoch:crate::native_mode_preview::ModePreviewEpoch,
+        current:impl FnMut()->Result<Option<crate::native_mode_preview::ModePreviewEpoch>,String>,
+    )->Result<PreparedSelectedRefresh,String> {
+        let catalog=catalog.renderer_refresh_catalog(Some(epoch),self.scaled_layout(),choice)
+            .ok_or("installed refresh lost original renderer projection or catalog")?;
+        self.prepare_catalog_selected_refresh(catalog,choice,epoch,current)
+    }
+
     /// Check the mode without applying it, on the very descriptor/fronts
     /// that own this presentation epoch. The owner still supplies the live
     /// libseat/udev guard. In particular there is no transferable pass token:
