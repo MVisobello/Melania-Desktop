@@ -69,11 +69,33 @@ impl InstalledScaleScanoutProof {
             routing_revision:self.epoch.generation().get()}
     }
     pub fn readback_modes(&self)->Result<Vec<crate::native_mode_preview::OutputMode<(control::Mode,(u32,u32))>>,Box<dyn Error>> {
+        if self.routes.active.len()!=self.timings.len() ||
+            self.routes.active.len()!=self.projections.len() {
+            return Err("display proof does not cover the acquired raw output cohort".into());
+        }
+        let mut seen_connectors=std::collections::BTreeSet::new();
+        let mut seen_crtcs=std::collections::BTreeSet::new();
         self.routes.active.iter().map(|route|{
-            let timing=self.timings.iter().find(|t|t.crtc==route.crtc)
-                .ok_or("scale proof lacks an acquired raw timing")?;
-            Ok(crate::native_mode_preview::OutputMode{connector:u32::from(route.connector),crtc:u32::from(route.crtc),
-                timing:(timing.mode,timing.position),orientation:OutputOrientation::Normal})
+            let connector=u32::from(route.connector);
+            let crtc=u32::from(route.crtc);
+            if !seen_connectors.insert(connector) || !seen_crtcs.insert(crtc) {
+                return Err("display proof has duplicate acquired routes".into());
+            }
+            let mut timings=self.timings.iter().filter(|t|t.crtc==route.crtc);
+            let timing=timings.next().ok_or("display proof lacks an acquired raw timing")?;
+            let mut projections=self.projections.iter().filter(|p|p.native_head().id==connector);
+            let projection=projections.next().ok_or("display proof lacks rendered projection")?;
+            let raw=projection.native_head();
+            let size=timing.mode.size();
+            if timings.next().is_some() || projections.next().is_some() ||
+                (raw.physical_width,raw.physical_height)!=(u32::from(size.0),u32::from(size.1)) {
+                return Err("rendered raw extent differs from acquired display timing".into());
+            }
+            // The plane itself must still read back Normal. Software
+            // orientation is proven by the complete-cohort rendered
+            // projection; it must never be invented from the UI request.
+            Ok(crate::native_mode_preview::OutputMode{connector,crtc,
+                timing:(timing.mode,timing.position),orientation:projection.orientation()})
         }).collect()
     }
     pub fn verified_receipts(&self)->&[crate::native_output_dispatch::MultiOutputFlipReceipt] {&self.receipts}
@@ -86,6 +108,7 @@ impl InstalledScaleScanoutProof {
         if self.lease!=lease || self.projections!=expected || self.generation==0 {
             return Err("installed scale receipt belongs to a different presentation".into());
         }
+        self.readback_modes()?;
         let card=BorrowedPreviewCard(fd);
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
         let (mut routes,mut timings)=inspect_stable_active_outputs_with_timings(&card)?;
@@ -102,13 +125,114 @@ impl InstalledScaleScanoutProof {
     }
 }
 
-/// Scale-only transition with real complete-cohort TEST_ONLY, repaint,
-/// event matching and live front readback. Caller stages the scene.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum InstalledSameModeChange { ScaleOnly, SoftwareOrientation }
+
+/// A same-raw-mode transaction is never permission to resize a GBM BO
+/// or change physical timings. Only a single selected scale OR a single
+/// software orientation can change, with the entire horizontal logical
+/// cohort reflowed at its exact fractional extent.
+fn validate_installed_same_mode_change(before:&[ScanoutProjection],after:&[ScanoutProjection],
+    kind:InstalledSameModeChange)->bool {
+    if before.len()!=2 || after.len()!=2 {return false;}
+    let horizontal=|projections:&[ScanoutProjection]| {
+        let mut sorted=projections.to_vec();
+        sorted.sort_unstable_by_key(|p|p.native_head().logical_x);
+        let mut edge=0i32;
+        for projection in sorted {
+            let Some(rect)=projection.desktop_head().logical_rect() else {return false;};
+            if (rect.x,rect.y)!=(edge,0) {return false;}
+            let Ok(width)=i32::try_from(rect.width) else {return false;};
+            let Some(next)=edge.checked_add(width) else {return false;};
+            edge=next;
+        }
+        true
+    };
+    if !horizontal(before) || !horizontal(after) ||
+        before[0].native_head().id==before[1].native_head().id ||
+        after[0].native_head().id==after[1].native_head().id {
+        return false;
+    }
+    let mut scales=0;
+    let mut rotations=0;
+    for old in before {
+        let a=old.native_head();
+        let Some(new)=after.iter().find(|p|p.native_head().id==a.id) else {return false;};
+        let b=new.native_head();
+        if (a.physical_width,a.physical_height)!=(b.physical_width,b.physical_height) {
+            return false;
+        }
+        if a.scale!=b.scale {scales+=1;}
+        if old.orientation()!=new.orientation() {rotations+=1;}
+        if kind==InstalledSameModeChange::ScaleOnly &&
+            (old.orientation()!=OutputOrientation::Normal || new.orientation()!=OutputOrientation::Normal) {
+            return false;
+        }
+    }
+    // Preserve the left/right role ordering independently of the slice's
+    // canonical sort by ID. The selected change may shift the seam only.
+    let left=|projections:&[ScanoutProjection]|projections.iter()
+        .min_by_key(|p|p.native_head().logical_x).map(|p|p.native_head().id);
+    left(before)==left(after) && match kind {
+        InstalledSameModeChange::ScaleOnly=>scales==1 && rotations==0,
+        InstalledSameModeChange::SoftwareOrientation=>scales==0 && rotations==1,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn installed_scale_plan_same_mode_renderer_gate_preserves_raw_swapchains() {
+    use crate::output_scale::OutputScale120;
+    let projection=|id,x,w,h,scale,orientation|ScanoutProjection::new(ScaledOutput{
+        id,logical_x:x,logical_y:0,physical_width:w,physical_height:h,
+        scale:OutputScale120::new(scale).unwrap()
+    },orientation).unwrap();
+    let normal=OutputOrientation::Normal;
+    let rotated=OutputOrientation::Degrees90;
+    let before=vec![projection(36,0,1280,800,120,normal),projection(43,1280,1024,768,180,normal)];
+    let after=vec![projection(36,0,1280,800,120,rotated),projection(43,800,1024,768,180,normal)];
+    let kind=InstalledSameModeChange::SoftwareOrientation;
+    assert!(validate_installed_same_mode_change(&before,&after,kind));
+    assert!(validate_installed_same_mode_change(&after,&before,kind));
+    assert!(!validate_installed_same_mode_change(&before,&after,InstalledSameModeChange::ScaleOnly));
+    let scaled=vec![projection(36,0,1280,800,150,normal),projection(43,1024,1024,768,180,normal)];
+    assert!(validate_installed_same_mode_change(&before,&scaled,InstalledSameModeChange::ScaleOnly));
+    assert!(!validate_installed_same_mode_change(&before,&scaled,kind));
+    let raw_resize=vec![projection(36,0,1024,768,120,rotated),projection(43,768,1024,768,180,normal)];
+    let both=vec![projection(36,0,1280,800,120,rotated),projection(43,800,1024,768,180,rotated)];
+    let combined=vec![projection(36,0,1280,800,150,rotated),projection(43,640,1024,768,180,normal)];
+    let stale_seam=vec![after[0],before[1]];
+    let foreign=vec![after[0],projection(99,800,1024,768,180,normal)];
+    for rejected in [raw_resize,both,combined,stale_seam,foreign,before.clone()] {
+        assert!(!validate_installed_same_mode_change(&before,&rejected,kind));
+    }
+}
+
+/// Preserve the installed scale path; rotation remains a distinct,
+/// explicitly selected same-mode transaction, never implicitly enabled
+/// by a scale request.
 fn repaint_installed_scale_layout(
     card:&DrmDeviceFd,flips:&mut NativeMultiOutputFlips<'_,DrmDeviceFd>,
     swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
     plan:&crate::output_scale::PreparedInstalledScaleLayout,
     lease:crate::native_presentation_guard::PresentationToken,generation:u64,
+    draw:impl FnMut(ScanoutProjection,framebuffer::Handle)->Result<(),String>,
+    guard:&mut dyn FnMut()->Result<(),String>,
+)->Result<InstalledScaleScanoutProof,Box<dyn Error>> {
+    repaint_installed_same_mode_layout(card,flips,swapchains,plan,lease,generation,
+        InstalledSameModeChange::ScaleOnly,draw,guard)
+}
+
+/// Same-mode scale/software-rotation transition: actual complete-cohort
+/// TEST_ONLY, draw each raw-sized owned inactive front with its explicit
+/// projection, match events and independently read back the live cohort.
+/// A caller must separately stage and verify the full shell/Wayland scene.
+fn repaint_installed_same_mode_layout(
+    card:&DrmDeviceFd,flips:&mut NativeMultiOutputFlips<'_,DrmDeviceFd>,
+    swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
+    plan:&crate::output_scale::PreparedInstalledScaleLayout,
+    lease:crate::native_presentation_guard::PresentationToken,generation:u64,
+    kind:InstalledSameModeChange,
     mut draw:impl FnMut(ScanoutProjection,framebuffer::Handle)->Result<(),String>,
     guard:&mut dyn FnMut()->Result<(),String>,
 )->Result<InstalledScaleScanoutProof,Box<dyn Error>> {
@@ -123,9 +247,8 @@ fn repaint_installed_scale_layout(
     let previous=flips.scaled_layout().projections().to_vec();
     let candidate=plan.candidate_if_current(flips.scaled_layout())
         .map_err(|e|format!("scale repaint plan is stale: {e:?}"))?.to_vec();
-    if candidate==previous || previous.iter().chain(candidate.iter())
-        .any(|p|p.orientation()!=OutputOrientation::Normal) {
-        return Err("scale repaint requires a changed, unrotated scale-only projection".into());
+    if !validate_installed_same_mode_change(&previous,&candidate,kind) {
+        return Err("display repaint requires exactly one qualified same-raw-mode change".into());
     }
     let (mut routes,mut timings)=inspect_stable_active_outputs_with_timings(card)?;
     routes.active.sort_unstable_by_key(|r|u32::from(r.connector));
@@ -203,7 +326,9 @@ fn repaint_installed_scale_layout(
     live_timings.sort_unstable_by_key(|t|u32::from(t.crtc));
     verify_unchanged_scanout_epoch(&routes,&timings,&live,&live_timings)?;
     guard()?;
-    Ok(InstalledScaleScanoutProof{lease,epoch,generation,projections:candidate,routes,timings,receipts})
+    let proof=InstalledScaleScanoutProof{lease,epoch,generation,projections:candidate,routes,timings,receipts};
+    proof.readback_modes()?;
+    Ok(proof)
 }
 
 /// One verified change to the same two Wayland globals. The worker does
