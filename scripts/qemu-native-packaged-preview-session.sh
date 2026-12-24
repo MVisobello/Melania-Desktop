@@ -243,6 +243,9 @@ if [[ "$expected_outputs" == 2 ]]; then
     ' "$work/render.log" || fail packaged_mixed_scale_missing_scene_repaint_receipts
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED=candidate roles=4' "$work/render.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED=restored roles=4' "$work/render.log" &&
+    grep -Fq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=candidate viewport=' "$work/render.log" &&
+    grep -Fq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=restored viewport=' "$work/render.log" &&
+    grep -Fxq 'MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,150,180' "$work/client.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=4' "$work/render.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles=4' "$work/render.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_CANDIDATE=120,150 crtcs=2' "$work/render.log" &&

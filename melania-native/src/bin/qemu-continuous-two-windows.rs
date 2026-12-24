@@ -341,6 +341,7 @@ struct Client {
     fraction_manager:Option<fraction_manager::WpFractionalScaleManagerV1>,
     viewporter:Option<wp_viewporter::WpViewporter>,
     fractions:[u32;2],
+    right_scale_history:Vec<u32>,
     fractional_probe:bool,
     verify_output_membership:bool,
     multihead_shm:bool,
@@ -777,7 +778,12 @@ wayland_client::delegate_noop!(Client: ignore wp_viewporter::WpViewporter);
 impl Dispatch<fraction::WpFractionalScaleV1,usize> for Client {
     fn event(state:&mut Self,_:&fraction::WpFractionalScaleV1,event:fraction::Event,
              slot:&usize,_:&Connection,_:&QueueHandle<Self>){
-        if let fraction::Event::PreferredScale{scale}=event {state.fractions[*slot]=scale;}
+        if let fraction::Event::PreferredScale{scale}=event {
+            state.fractions[*slot]=scale;
+            if *slot==1 && state.right_scale_history.last()!=Some(&scale) {
+                state.right_scale_history.push(scale);
+            }
+        }
     }
 }
 impl Dispatch<wl_output::WlOutput,()> for Client {
@@ -1833,6 +1839,53 @@ fn main()->Result<(),Box<dyn Error>> {
         std::io::stdout().flush()?;
         buffer.destroy();
         pool.destroy();
+        if installed_mixed && index==2 {
+            // Keep the original pair alive and withhold the next ordinary
+            // commit while the compositor publishes its two verified
+            // scale transitions. The preferred_scale history must show
+            // both actual protocol events, not just the final value.
+            use rustix::event::{poll,PollFd,PollFlags};
+            let deadline=Instant::now()+Duration::from_secs(12);
+            while !state.right_scale_history.windows(3).any(|w|w==[180,150,180]) {
+                let write_pending=match queue.flush() {
+                    Ok(())=>false,
+                    Err(err) if installed_mixed_would_block(&err)=>true,
+                    Err(err)=>return Err(err.into()),
+                };
+                queue.dispatch_pending(&mut state)?;
+                if state.right_scale_history.windows(3).any(|w|w==[180,150,180]) {break;}
+                if Instant::now()>=deadline {
+                    return Err(format!("installed scale wire events missing: {:?}",state.right_scale_history).into());
+                }
+                if let Some(guard)=queue.prepare_read() {
+                    let socket=guard.connection_fd();
+                    let interests=if write_pending {PollFlags::IN|PollFlags::OUT} else {PollFlags::IN};
+                    let mut fds=[PollFd::new(&socket,interests)];
+                    match poll(&mut fds,50) {
+                        Ok(_)=>{},
+                        Err(rustix::io::Errno::INTR)=>continue,
+                        Err(err)=>return Err(err.into()),
+                    }
+                    let flags=fds[0].revents();
+                    if flags.intersects(PollFlags::ERR|PollFlags::HUP|PollFlags::NVAL) {
+                        return Err("scale publication lost the original client".into());
+                    }
+                    if flags.contains(PollFlags::IN) {
+                        match guard.read() {
+                            Ok(_)=>{},
+                            Err(err) if installed_mixed_would_block(&err)=>{},
+                            Err(err)=>return Err(err.into()),
+                        }
+                    }
+                }
+            }
+            if state.fractions!=[120,180] || state.frame_done_count!=2 ||
+                state.output_enters!=[1,1] || state.output_enter_error {
+                return Err("scale publication altered original client roles or ordinary callbacks".into());
+            }
+            println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,150,180");
+            std::io::stdout().flush()?;
+        }
         if let Some((candidate_pool,candidate_buffer))=live_candidate {
             candidate_buffer.destroy();
             candidate_pool.destroy();
