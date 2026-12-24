@@ -293,6 +293,40 @@ impl NativeDisplayCatalog {
         Ok(selection)
     }
 
+    /// Prepare a mode/orientation transaction for the installed full
+    /// scene using the exact revalidated catalog, not the QEMU fixture
+    /// mode list. The caller must still stage every client/layer, execute
+    /// actual atomic TEST_ONLY and repaint, and verify real KMS and Wayland
+    /// publication before the preview can start or receive confirmation.
+    pub(crate) fn revalidate_installed_display_preview(
+        &self,card:&DrmDeviceFd,active:Option<ModePreviewEpoch>,choice:DisplayChoice,
+        layout:&crate::output_scale::ScaledDesktopLayout,layout_revision:u64,
+        generation:u64,now:std::time::Instant,guard:impl FnMut()->Result<(),String>,
+    )->Result<crate::output_scale::InstalledScalePreview<Mode>,Box<dyn Error>> {
+        use crate::native_mode_preview::OutputMode;
+        let selection=self.revalidate_rendered_choice(card,active,choice,guard)?;
+        let orientation=|o:Orientation|match o {
+            Orientation::Normal=>OutputOrientation::Normal,
+            Orientation::Degrees90=>OutputOrientation::Degrees90,
+            Orientation::Degrees180=>OutputOrientation::Degrees180,
+            Orientation::Degrees270=>OutputOrientation::Degrees270,
+        };
+        let acquired=self.routes.iter().map(|route|{
+            let head=self.heads.iter().find(|head|head.id==route.connector)
+                .ok_or("revalidated installed catalog lost current head")?;
+            let timing=self.timings.iter().find(|timing|timing.crtc==route.crtc)
+                .ok_or("revalidated installed catalog lost current timing")?;
+            Ok::<_,Box<dyn Error>>(OutputMode{connector:u32::from(route.connector),crtc:u32::from(route.crtc),
+                timing:timing.mode,orientation:orientation(head.rendered.current())})
+        }).collect::<Result<Vec<_>,_>>()?;
+        let original=acquired.iter().find(|mode|mode.connector==u32::from(selection.connector))
+            .ok_or("revalidated installed display selection lost its route")?;
+        let proposed=OutputMode{timing:selection.timing,orientation:orientation(choice.orientation),..(*original).clone()};
+        crate::output_scale::InstalledScalePreview::prepare_display(layout,layout_revision,
+            acquired,proposed,exact_mode_key,self.epoch,generation,now)
+            .map_err(|error|format!("installed display candidate: {error:?}").into())
+    }
+
     pub(crate) fn select(&self,active:Option<ModePreviewEpoch>,choice:DisplayChoice)
         ->Option<(connector::Handle,Mode)> {
         self.select_rendered(active,choice)?.timing_only()

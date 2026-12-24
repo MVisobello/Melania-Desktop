@@ -358,6 +358,75 @@ impl PreparedInstalledScaleLayout {
     pub fn original_projections(&self)->&[ScanoutProjection] {&self.original}
 }
 
+/// CPU-side installed display timing/orientation preparation. The
+/// selected full timing must come from the compositor's revalidated
+/// kernel catalog, never from public width/height/Hz supplied by a
+/// client. The complete acquired route cohort remains immutable.
+impl PreparedInstalledScaleLayout {
+    fn prepare_display<M:Clone+Eq>(
+        current:&ScaledDesktopLayout,expected_revision:u64,
+        acquired:&[crate::native_mode_preview::OutputMode<M>],
+        selected:&crate::native_mode_preview::OutputMode<M>,
+        key:impl Fn(&M)->Option<crate::outputs::ExactModeKey>,
+    )->Result<(Self,Vec<crate::native_mode_preview::OutputMode<M>>),crate::native_mode_preview::PreviewError> {
+        use crate::native_mode_preview::PreviewError;
+        if current.logical().revision()!=expected_revision {return Err(PreviewError::StaleRequest);}
+        let original=current.projections().to_vec();
+        if original.len()!=2 || acquired.len()!=original.len() {return Err(PreviewError::InvalidPlan);}
+        let mut ordered=original.clone();
+        ordered.sort_unstable_by_key(|p|(p.native_head().logical_x,p.native_head().id));
+        let mut old_edge=0i32;
+        let mut new_edge=0i32;
+        let mut candidate=Vec::with_capacity(2);
+        let mut proposed=Vec::with_capacity(2);
+        let mut found=false;
+        for projection in ordered {
+            let raw=projection.native_head();
+            let old=projection.desktop_head().logical_rect().ok_or(PreviewError::InvalidPlan)?;
+            if (old.x,old.y)!=(old_edge,0) {return Err(PreviewError::InvalidPlan);}
+            old_edge=old_edge.checked_add(i32::try_from(old.width).map_err(|_|PreviewError::InvalidPlan)?)
+                .ok_or(PreviewError::InvalidPlan)?;
+            let mut matching=acquired.iter().filter(|mode|mode.connector==raw.id);
+            let mode=matching.next().ok_or(PreviewError::InvalidPlan)?;
+            if matching.next().is_some() || mode.crtc==0 || mode.orientation!=projection.orientation() ||
+                proposed.iter().any(|out:&crate::native_mode_preview::OutputMode<M>|out.crtc==mode.crtc) {
+                return Err(PreviewError::InvalidPlan);
+            }
+            let old_key=key(&mode.timing).ok_or(PreviewError::InvalidPlan)?;
+            if (u32::from(old_key.width),u32::from(old_key.height))!=(raw.physical_width,raw.physical_height) ||
+                old_key.refresh_millihz==0 {return Err(PreviewError::InvalidPlan);}
+            let next=if mode.connector==selected.connector {
+                found=true;
+                if selected.crtc!=mode.crtc {return Err(PreviewError::StaleRequest);}
+                let changed_timing=selected.timing!=mode.timing;
+                let changed_orientation=selected.orientation!=mode.orientation;
+                // Same timing and orientation is not a request. A combined
+                // mode+orientation change is not yet a qualified operation.
+                if changed_timing==changed_orientation {return Err(PreviewError::InvalidPlan);}
+                if changed_timing && key(&selected.timing)==Some(old_key) {
+                    return Err(PreviewError::InvalidPlan); // ambiguous timing metadata
+                }
+                (*selected).clone()
+            } else {(*mode).clone()};
+            let new_key=key(&next.timing).ok_or(PreviewError::InvalidPlan)?;
+            if new_key.refresh_millihz==0 {return Err(PreviewError::InvalidPlan);}
+            let next_projection=ScanoutProjection::new(ScaledOutput{
+                logical_x:new_edge,logical_y:0,
+                physical_width:u32::from(new_key.width),physical_height:u32::from(new_key.height),..raw
+            },next.orientation).ok_or(PreviewError::InvalidPlan)?;
+            new_edge=new_edge.checked_add(i32::try_from(next_projection.desktop_head().logical_rect()
+                .ok_or(PreviewError::InvalidPlan)?.width).map_err(|_|PreviewError::InvalidPlan)?)
+                .ok_or(PreviewError::InvalidPlan)?;
+            candidate.push(next_projection);
+            proposed.push(next);
+        }
+        if !found {return Err(PreviewError::StaleRequest);}
+        let mut checked=ScaledDesktopLayout::default();
+        checked.reconfigure_projected(candidate).map_err(|_|PreviewError::InvalidPlan)?;
+        Ok((Self{revision:expected_revision,original,candidate:checked.projections().to_vec()},proposed))
+    }
+}
+
 /// Binds a prepared scale-only geometry to exact DRM timings and the
 /// existing native preview confirmation state machine. In particular a
 /// geometry-only change cannot be kept on the strength of a UI request,
@@ -423,6 +492,29 @@ impl<M:Clone+Eq> InstalledScalePreview<M> {
             .map_err(|_|PreviewError::InvalidPlan)?;
         let candidate_modes=Self::combine(acquired,&candidate)
             .map_err(|_|PreviewError::InvalidPlan)?;
+        let policy=NativeModePreview::new(epoch,generation,before,candidate_modes.clone(),now)?;
+        Ok(Self{layout,candidate,candidate_modes,policy})
+    }
+
+    /// Use the same receipt and 50-second confirmation machinery for a
+    /// catalog-qualified timing or software orientation change. Preparing
+    /// the geometry never implies that KMS TEST_ONLY or fresh shell frame
+    /// admission has succeeded.
+    pub(crate) fn prepare_display(
+        current:&ScaledDesktopLayout,expected_revision:u64,
+        acquired:Vec<crate::native_mode_preview::OutputMode<M>>,
+        selected:crate::native_mode_preview::OutputMode<M>,
+        key:impl Fn(&M)->Option<crate::outputs::ExactModeKey>,
+        epoch:crate::native_mode_preview::ModePreviewEpoch,generation:u64,
+        now:std::time::Instant,
+    )->Result<Self,crate::native_mode_preview::PreviewError> {
+        use crate::native_mode_preview::{NativeModePreview,PreviewError};
+        let (layout,proposed)=PreparedInstalledScaleLayout::prepare_display(
+            current,expected_revision,&acquired,&selected,key)?;
+        let candidate=layout.candidate_if_current(current)
+            .map_err(|_|PreviewError::StaleRequest)?.to_vec();
+        let before=Self::combine(acquired,layout.original_projections())?;
+        let candidate_modes=Self::combine(proposed,&candidate)?;
         let policy=NativeModePreview::new(epoch,generation,before,candidate_modes.clone(),now)?;
         Ok(Self{layout,candidate,candidate_modes,policy})
     }
@@ -663,6 +755,75 @@ mod installed_scale_layout_tests {
             crtc:drm::control::from_u32(crtc).unwrap(),
             framebuffer:drm::control::from_u32(52).unwrap(),generation,vblank:1,
         }
+    }
+
+    #[test]
+    fn installed_scale_plan_display_mode_and_rotation_use_raw_timing_and_full_logical_bounds() {
+        use crate::{outputs::ExactModeKey,native_mode_preview::{OutputMode,PreviewError,PreviewState,MODE_CONFIRMATION_WINDOW}};
+        use std::time::{Instant,Duration};
+        let (mut original,epoch,_)=scale_preview_setup();
+        let placements=installed_horizontal_scale_placements(&original,43,180).unwrap();
+        let scale=PreparedInstalledScaleLayout::prepare(&original,original.logical().revision(),&placements).unwrap();
+        original.reconfigure_projected(scale.candidate_if_current(&original).unwrap().to_vec()).unwrap();
+        let raw=|width,height,refresh_millihz,id| (ExactModeKey{width,height,refresh_millihz},id);
+        let acquired=vec![
+            OutputMode{connector:36,crtc:35,timing:raw(1280,800,74994,1),orientation:OutputOrientation::Normal},
+            OutputMode{connector:43,crtc:42,timing:raw(1024,768,74993,2),orientation:OutputOrientation::Normal},
+        ];
+        let key=|mode:&(ExactModeKey,u32)|Some(mode.0);
+        let start=Instant::now();
+        let selected=OutputMode{orientation:OutputOrientation::Degrees90,..acquired[0].clone()};
+        let mut p=InstalledScalePreview::prepare_display(&original,original.logical().revision(),
+            acquired.clone(),selected.clone(),key,epoch,7,start).unwrap();
+        let mut trial=original.clone();
+        trial.reconfigure_projected(p.candidate_if_current(&original,Some(epoch),start).unwrap().to_vec()).unwrap();
+        assert_eq!((trial.logical().get(36).unwrap().width,trial.logical().get(36).unwrap().height),(800,1280));
+        assert_eq!(trial.logical().get(43).unwrap().x,800);
+        assert_eq!(trial.projections()[0].native_head().physical_width,1280);
+        assert_eq!(trial.projections()[1].native_head().scale.numerator(),180);
+        let real=vec![selected.clone(),acquired[1].clone()];
+        assert!(p.observe(&scale_flip(36,35,7),Some(epoch),start));
+        assert_eq!(p.verify_publication(&trial,&trial,real.clone(),Some(epoch),start),Err(PreviewError::UnverifiedReadback));
+        assert!(p.observe(&scale_flip(43,42,7),Some(epoch),start));
+        assert_eq!(p.verify_publication(&trial,&trial,acquired.clone(),Some(epoch),start),Err(PreviewError::UnverifiedReadback));
+        assert_eq!(p.verify_publication(&trial,&original,real.clone(),Some(epoch),start),Err(PreviewError::UnverifiedReadback));
+        let shown=start+Duration::from_secs(2);
+        let deadline=shown+MODE_CONFIRMATION_WINDOW;
+        assert_eq!(p.verify_publication(&trial,&trial,real,Some(epoch),shown),Ok(PreviewState::AwaitingConfirmation(deadline)));
+        assert_eq!(p.tick(Some(epoch),deadline),PreviewState::RestoreRequired);
+        assert_eq!(p.begin_restore(8,Some(epoch),deadline).unwrap(),original.projections());
+        for (c,r) in [(36,35),(43,42)] {assert!(p.observe(&scale_flip(c,r,8),Some(epoch),deadline));}
+        assert_eq!(p.verify_publication(&original,&original,acquired.clone(),Some(epoch),deadline),Ok(PreviewState::Restored));
+
+        // A primary mode changes the seam; a same-size refresh changes
+        // raw timings only. Both preserve the original scale on each head.
+        let timing=OutputMode{timing:raw(1024,768,60004,3),..acquired[0].clone()};
+        let plan=PreparedInstalledScaleLayout::prepare_display(&original,original.logical().revision(),
+            &acquired,&timing,key).unwrap().0;
+        let mut new=original.clone();
+        new.reconfigure_projected(plan.candidate_if_current(&original).unwrap().to_vec()).unwrap();
+        assert_eq!(new.logical().get(43).unwrap().x,1024);
+        assert_eq!(new.logical().get(36).unwrap().height,768);
+        let refresh=OutputMode{timing:raw(1280,800,60000,4),..acquired[0].clone()};
+        let (refresh_plan,refresh_modes)=PreparedInstalledScaleLayout::prepare_display(&original,
+            original.logical().revision(),&acquired,&refresh,key).unwrap();
+        assert_eq!(refresh_plan.candidate_if_current(&original).unwrap(),original.projections());
+        assert_eq!(refresh_modes[0],refresh);
+
+        // A stale catalog or invented route never gains a proposal.
+        let invalid=[
+            acquired[0].clone(),
+            OutputMode{crtc:99,..timing.clone()},
+            OutputMode{connector:99,..timing.clone()},
+            OutputMode{orientation:OutputOrientation::Degrees180,..timing.clone()},
+            OutputMode{timing:raw(1280,800,74994,99),..acquired[0].clone()},
+        ];
+        for selected in invalid {
+            assert!(PreparedInstalledScaleLayout::prepare_display(&original,original.logical().revision(),&acquired,&selected,key).is_err());
+        }
+        assert!(PreparedInstalledScaleLayout::prepare_display(&original,original.logical().revision()+1,&acquired,&timing,key).is_err());
+        let mut wrong=acquired.clone();wrong[1].crtc=35;
+        assert!(PreparedInstalledScaleLayout::prepare_display(&original,original.logical().revision(),&wrong,&timing,key).is_err());
     }
 
     #[test]
