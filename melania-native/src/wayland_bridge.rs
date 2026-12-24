@@ -8304,7 +8304,8 @@ fn stage_installed_shm_backend<'a>(
     package:&'a native_shell_child::PackagedShell,
     mixed_scale_preview:bool,
 )->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,
-    native_shell_child::ShellSource<'a>,Option<(melania_native::session_lock::InstalledSessionLockController,String)>),Box<dyn Error>> {
+    native_shell_child::ShellSource<'a>,Option<(melania_native::session_lock::InstalledSessionLockController,String)>,
+    Option<std::sync::mpsc::Receiver<LiveMultiModeEvent>>),Box<dyn Error>> {
     package.check_renderer_seat(seat_name)?;
     let presenter_fd=owner.duplicate_live_fd()?;
     let identity_fd=owner.duplicate_live_fd()?;
@@ -8315,7 +8316,7 @@ fn stage_installed_shm_backend<'a>(
     sender.set_write_timeout(Some(Duration::from_secs(7)))?;
     let (gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
     let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(1);
-    let (mode_tx,_unused_diagnostic_mode_rx)=std::sync::mpsc::sync_channel(1);
+    let (mode_tx,mode_rx)=std::sync::mpsc::sync_channel(1);
     let lock_layout=installed_lock_supported_layout();
     if mixed_scale_preview && lock_layout.is_some() {
         return Err("isolated mixed-scale proof does not admit the untested protected wake path".into());
@@ -8380,7 +8381,7 @@ fn stage_installed_shm_backend<'a>(
     })();
     match ready {
         Ok(ready)=>Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx),live_lock:None},
-            ready,native_shell_child::ShellSource::VerifiedPackage(package),controller)),
+            ready,native_shell_child::ShellSource::VerifiedPackage(package),controller,mixed_scale_preview.then_some(mode_rx))),
         Err(error)=>{
             drop(gpu_tx);
             drop(worker);
@@ -9041,6 +9042,110 @@ impl LiveMultiModeBridge {
             if notice.restored {"restored"} else {"candidate"},width,height);
         Ok(())
     }
+}
+
+/// Check the retained renderer's complete candidate against independently
+/// staged Wayland geometry and the original borrowed DRM FD. Do not send
+/// wl_output/protocol events yet: this admission step is replay-safe and
+/// does not release the pending ordinary stream frame.
+fn verify_installed_scale_scene(
+    state:&BridgeState,notice:&melania_native::native_gbm_scanout::InstalledScaleSceneNotice,
+    owner:&OwnedSeatCard,pinned:&mut Option<Vec<(u64,WlSurface)>>,
+    restored:&mut bool,
+)->Result<(),Box<dyn Error>> {
+    use melania_native::{output_scale::{InstalledScalePlacement,PreparedInstalledScaleLayout},
+        retained_gpu_layout::NativeSceneBand};
+    use std::os::fd::AsFd;
+    if *restored || notice.restored!=pinned.is_some() ||
+        notice.generation()!=(1u64<<63)+if notice.restored {3} else {2} ||
+        !state.installed_renderer_transport || state.known_window_surfaces.live_count()!=4 ||
+        state.known_window_surfaces.retiring_count()!=0 ||
+        state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty() {
+        return Err("stale installed scale scene notice or changed role inventory".into());
+    }
+    let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
+        .ok_or("installed scale scene lacks original seat presentation")?;
+    let current=state.verified_shm_outputs.as_ref().ok_or("missing original installed outputs")?;
+    if current.legacy_physical_scale.is_some() || current.layout.projections().len()!=2 {
+        return Err("installed scale scene lost its original two-output desktop".into());
+    }
+    let primary=current.layout.outputs().iter().min_by_key(|head|head.logical_x)
+        .ok_or("missing original primary output")?;
+    let requests=current.layout.outputs().iter().map(|head| {
+        let scale=match (head.scale.numerator(),notice.restored) {
+            (120,_)=>head.scale,
+            (180,true)=>head.scale,
+            (180,false)=>OutputScale120::new(150).map_err(|_|"invalid scale trial")?,
+            _=>return Err("unexpected installed scale baseline"),
+        };
+        Ok(InstalledScalePlacement{connector:head.id,logical_x:head.logical_x,
+            logical_y:head.logical_y,scale})
+    }).collect::<Result<Vec<_>,_>>()?;
+    let mut layout=ScaledDesktopLayout::default();
+    if notice.restored {
+        layout.reconfigure_projected(current.layout.projections().to_vec())
+            .map_err(|e|format!("restored scale staging: {e:?}"))?;
+    } else {
+        let plan=PreparedInstalledScaleLayout::prepare(&current.layout,
+            current.layout.logical().revision(),&requests).map_err(|e|format!("bridge scale staging: {e:?}"))?;
+        layout.reconfigure_projected(plan.candidate_if_current(&current.layout)
+            .map_err(|e|format!("bridge scale plan: {e:?}"))?.to_vec())
+            .map_err(|e|format!("bridge scale geometry: {e:?}"))?;
+    }
+    let heads=layout.logical().outputs();
+    let w=heads.iter().map(|h|i64::from(h.x)+i64::from(h.width)).max().ok_or("empty scale width")?;
+    let h=heads.iter().map(|h|h.height).min().ok_or("empty scale height")?;
+    let viewport=GpuViewport::new(i32::try_from(w)?,i32::try_from(h)?)?;
+    if notice.viewport!=viewport {return Err("renderer and bridge scale viewport disagree".into());}
+    let next=DirectOutputLayout{layout,legacy_physical_scale:None};
+    let staged=if notice.restored {state.direct_gpu_layout.clone()} else {
+        state.direct_gpu_layout.stage_mode_viewport(&current.layout,&next.layout,viewport)?
+    };
+    let mut expected=Vec::new();
+    let mut roles=Vec::new();
+    for slot in 1..=4 {
+        let surface=state.known_window_surfaces.get(slot)
+            .filter(|surface|surface.is_alive()).ok_or("scale scene lost original surface")?;
+        let rect=if slot<=2 {
+            let index=state.retained_shell_index(surface).ok_or("scale scene lost original layer")?;
+            let role=state.retained_panel_probe[index].as_ref().ok_or("scale scene lost layer binding")?;
+            let band=if slot==1 {NativeSceneBand::Top} else {NativeSceneBand::Background};
+            if role.slot!=slot || !role.mapped || role.destroyed ||
+                NativeSceneBand::from(role.role.band())!=band || role.binding.connector()!=primary.id ||
+                !role.binding.still_current(&state.presented_output_membership,&current.layout) ||
+                current.layout.projections().iter().find(|p|p.native_head().id==primary.id)!=
+                    next.layout.projections().iter().find(|p|p.native_head().id==primary.id) {
+                return Err("scale scene changed its pinned shell output or band".into());
+            }
+            role.pointer_area.ok_or("scale scene lacks confirmed layer rectangle")?.rect
+        } else {
+            if state.retained_shell_index(surface).is_some() ||
+                !state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) ||
+                staged.is_visible(slot)!=Some(true) {
+                return Err("scale scene lost its original XDG role".into());
+            }
+            let old=state.direct_gpu_layout.geometry(slot).ok_or("missing original XDG geometry")?;
+            let new=staged.geometry(slot).ok_or("missing staged XDG geometry")?;
+            if current.assignment(old,None)?.entered!=next.assignment(new,None)?.entered {
+                return Err("scale scene changed XDG connector membership".into());
+            }
+            new
+        };
+        roles.push((slot,surface.clone()));
+        expected.push((slot,rect));
+    }
+    if expected!=notice.rects || pinned.as_ref().is_some_and(|old|old!=&roles) {
+        return Err("renderer scale scene differs from independently staged Wayland roles".into());
+    }
+    let fd=owner.live_fd()?;
+    notice.proof.verify_live_scanout(fd.as_fd(),epoch,next.layout.projections())?;
+    if state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(epoch) {
+        return Err("installed scale scene lost its presentation epoch".into());
+    }
+    if notice.restored {pinned.take();*restored=true;} else {*pinned=Some(roles);}
+    println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED={} roles=4",
+        if notice.restored {"restored"} else {"candidate"});
+    Ok(())
 }
 
 #[derive(PartialEq)]
@@ -10926,6 +11031,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     let mut multi_mode_rx=None;
     let mut multi_retire_rx:Option<(QemuSleepRoute,std::sync::mpsc::Receiver<QemuSleepRoute>)>=None;
     let mut multi_mode_bridge=LiveMultiModeBridge::default();
+    let mut installed_scale_pinned_roles:Option<Vec<(u64,WlSurface)>>=None;
+    let mut installed_scale_restored=false;
     let mut direct_shm_connector=None;
     if installed_login.is_some() && (!integrated_kms || !persistent_kms || !multihead_shm) {
         return Err("installed compositor admission requires the persistent integrated two-output worker".into());
@@ -11018,7 +11125,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             installed_wake_baseline=Some((owner.identity(),read_seat_route(owner)?));
             let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                 .ok_or("no current Wayland presentation epoch for installed worker")?;
-            let (staged,ready,source,lock)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package,mixed_scale_preview)?;
+            let (staged,ready,source,lock,modes)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package,mixed_scale_preview)?;
+            multi_mode_rx=modes;
             if let Some((controller,layout))=lock {
                 state.installed_lock_primary=ready.projections.iter()
                     .min_by_key(|projection|projection.native_head().logical_x)
@@ -12445,7 +12553,17 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     display.flush_clients()?;
                     notice.observed.try_send(ack).map_err(|_|"selected refresh publication acknowledgment expired")?;
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) if multi_mode_bridge.saved.is_some()=>{
+                Ok(LiveMultiModeEvent::InstalledScale(notice))=>{
+                    if !mixed_scale_preview {
+                        return Err("installed scale witness on a non-installed preview lane".into());
+                    }
+                    let owner=integrated_drm.as_ref().ok_or("scale scene lacks original DRM card")?;
+                    verify_installed_scale_scene(&state,&notice,owner,&mut installed_scale_pinned_roles,
+                        &mut installed_scale_restored)?;
+                    notice.observed.try_send(notice.proof).map_err(|_|"scale scene bridge receipt expired")?;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) if multi_mode_bridge.saved.is_some() ||
+                    installed_scale_pinned_roles.is_some()=>{
                     return Err("native multihead mode worker vanished before Wayland restore".into());
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty|std::sync::mpsc::TryRecvError::Disconnected)=>{},

@@ -206,6 +206,36 @@ pub enum QemuLiveModeEvent {
     Preview(QemuLiveModeNotice),
     Withdrawal(QemuLiveWithdrawalNotice),
     SelectedRefresh(QemuSelectedRefreshNotice),
+    InstalledScale(InstalledScaleSceneNotice),
+}
+/// In-process witness for a settled retained-scene repaint. The receiver
+/// independently checks the original seat FD and staged role geometry.
+/// This handshake is not permission to submit or complete a client frame.
+pub struct InstalledScaleSceneNotice {
+    pub restored:bool,
+    pub proof:InstalledScaleScanoutProof,
+    pub viewport:GpuViewport,
+    pub rects:Vec<(u64,crate::retained_gpu_layout::GpuRect)>,
+    pub observed:std::sync::mpsc::SyncSender<InstalledScaleScanoutProof>,
+}
+impl InstalledScaleSceneNotice {
+    pub fn generation(&self)->u64 {self.proof.generation}
+}
+fn attest_installed_scale_scene(
+    lane:&QemuLiveModeLane,proof:InstalledScaleScanoutProof,restored:bool,
+    viewport:GpuViewport,scene:&RecoverableLogicalScene,
+)->Result<InstalledScaleScanoutProof,Box<dyn Error>> {
+    let (observed,ack)=std::sync::mpsc::sync_channel(1);
+    let mut rects=scene.windows().iter().map(|role|(role.id,role.rect)).collect::<Vec<_>>();
+    rects.sort_unstable_by_key(|(slot,_)|*slot);
+    let generation=proof.generation;
+    lane.1.try_send(QemuLiveModeEvent::InstalledScale(InstalledScaleSceneNotice{
+        restored,proof,viewport,rects,observed})).map_err(|_|"installed scale bridge unavailable")?;
+    let proof=ack.recv_timeout(std::time::Duration::from_secs(2))?;
+    if proof.lease!=lane.0 || proof.generation!=generation {
+        return Err("installed scale bridge returned a stale receipt".into());
+    }
+    Ok(proof)
 }
 pub struct QemuSelectedRefreshNotice {
     pub publication:crate::native_output_dispatch::SelectedRefreshPublication,
@@ -3241,6 +3271,8 @@ fn run_active_multi_shm(
                 let shown=repaint_installed_scale_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
                     (1u64<<63)+2,|out,fb|draw(&mut renderer,RenderPass::Desktop(&trial,None,false),out,fb),&mut guard)?;
                 shown.verify_live_scanout(card.as_fd(),mode_lane.0,candidate.projections())?;
+                let shown=attest_installed_scale_scene(&mode_lane,shown,false,candidate_viewport,&trial)?;
+                shown.verify_live_scanout(card.as_fd(),mode_lane.0,candidate.projections())?;
                 println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=4");
                 let restore=original.iter().map(|p|{
                     let h=p.native_head();
@@ -3255,6 +3287,9 @@ fn run_active_multi_shm(
                     settled.projections!=original {
                     return Err("live scale scene restoration lost its original acquisition".into());
                 }
+                settled.verify_live_scanout(card.as_fd(),mode_lane.0,&original)?;
+                // Use the original worker viewport, not candidate rounding.
+                let settled=attest_installed_scale_scene(&mode_lane,settled,true,viewport,&scene)?;
                 settled.verify_live_scanout(card.as_fd(),mode_lane.0,&original)?;
                 installed_live_scale_repaint_done=true;
                 println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles=4");
