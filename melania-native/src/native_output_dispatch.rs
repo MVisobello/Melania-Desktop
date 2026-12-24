@@ -1200,6 +1200,76 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
     }
 
 
+    /// Rebind the dispatcher after a genuinely verified one-head detach.
+    /// Unlike a same-route timing change, a removed connector necessarily
+    /// retires the previous routing epoch. Preserve the surviving CRTC's
+    /// real monotonic flip ledger, but never let a receipt from the two-head
+    /// epoch authorize publication in the new one-head cohort.
+    #[allow(dead_code)]
+    pub(crate) fn adopt_installed_withdrawal(
+        &mut self,receipt:&crate::native_atomic_output_test::InstalledWithdrawalReceipt,
+        staged:&crate::output_scale::ScaledDesktopLayout,
+        mut guard:impl FnMut()->Result<(),String>,
+    )->Result<MultiOutputScanoutEpoch,String> {
+        let result=(||->Result<MultiOutputScanoutEpoch,String>{
+            if !self.ready_for_selected_refresh() || self.outputs.len()!=2 ||
+                receipt.scope.routing_revision!=self.epoch.generation().get() ||
+                receipt.scope.presentation.normal_generation().is_none() || receipt.generation==0 {
+                return Err("installed withdrawal lost the original idle two-head epoch".into());
+            }
+            // The orphan is already gone. Compare against frozen owned
+            // dispatch routes; never revalidate the predecessor as live.
+            let survivor=self.outputs.iter().position(|output|
+                output.route.connector==receipt.survivor.connector).ok_or("withdrawal lost surviving original dispatch route")?;
+            let removed=self.outputs.iter().position(|output|
+                output.route.connector==receipt.removed.connector).ok_or("withdrawal lost removed original dispatch route")?;
+            let old=&self.outputs[survivor];
+            let gone=&self.outputs[removed];
+            let mut expected=old.route;expected.original_fb=old.front;
+            let mut expected_gone=gone.route;expected_gone.original_fb=gone.front;
+            if survivor==removed || expected!=receipt.survivor || expected_gone!=receipt.removed ||
+                old.timing!=receipt.survivor_timing || gone.buffers!=receipt.removed_owned {
+                return Err("withdrawal receipt did not match the retained dispatcher ownership".into());
+            }
+            let [projection]=staged.projections() else {return Err("withdrawal has no sole surviving projection".into());};
+            let previous=self.scaled_layout.projections().iter().find(|p|p.native_head().id==u32::from(receipt.survivor.connector))
+                .ok_or("withdrawal lost original surviving projection")?;
+            let raw=projection.native_head();let before=previous.native_head();
+            if (raw.id,raw.physical_width,raw.physical_height,raw.scale,projection.orientation())!=
+                (before.id,before.physical_width,before.physical_height,before.scale,previous.orientation()) ||
+                (raw.logical_x,raw.logical_y)!=(0,0) {
+                return Err("withdrawal did not preserve the exact surviving raw mode/scale/transform".into());
+            }
+            receipt.verify_current(self.card,&mut guard).map_err(|error|error.to_string())?;
+            let pair=old.buffers;
+            let front=old.front;
+            let mut next=Self::capture_at_fronts(self.card,&[(receipt.survivor.connector,pair)],
+                Some(&[(receipt.survivor.connector,front)]))?;
+            if next.epoch==self.epoch {return Err("withdrawal did not allocate a new routing identity".into());}
+            next.require_startup_epoch(&crate::native_output_topology::NativeOutputTopology{active:vec![receipt.survivor]},
+                std::slice::from_ref(&receipt.survivor_timing))?;
+            next.qemu_counter=self.qemu_counter;
+            next.scaled_layout=self.scaled_layout.clone();
+            if !next.reconfigure_projected_layout(staged.projections().to_vec())? ||
+                next.scaled_layout.projections()!=staged.projections() ||
+                next.dirty_outputs()!=vec![raw.id] || !next.verify_quiescent_topology()? {
+                return Err("withdrawal did not stage a fresh survivor repaint in the new epoch".into());
+            }
+            receipt.verify_current(self.card,&mut guard).map_err(|error|error.to_string())?;
+            // No modeset touched this survivor. Move its actual ledger,
+            // not a fabricated vblank or old ordinary frame completion.
+            next.outputs[0].ledger=std::mem::take(&mut self.outputs[survivor].ledger);
+            let epoch=next.epoch;
+            self.revoke();
+            *self=next;
+            println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_DISPATCH_ADOPTED generation={} routing_revision={} connector={}",
+                receipt.generation,epoch.generation(),raw.id);
+            Ok(epoch)
+        })();
+        if result.is_err() {self.revoke();}
+        result
+    }
+
     /// Execute a selected leg on the original owned descriptor. The outer
     /// supervisor must park all other DRM readers and submitters and retain
     /// console recovery until the caller verifies the full UI transaction.
