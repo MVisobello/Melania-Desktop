@@ -144,6 +144,77 @@ impl RefreshConfirmation {
     }
 }
 
+/// Installed full-scene refresh shares exactly one confirmation object
+/// between Wayland's authenticated Settings endpoint and the renderer.
+/// The bridge never blocks on a kernel modeset and never reports Idle
+/// until the actual renderer has verified Keep or published Restore.
+pub struct InstalledRefreshControl {
+    inner:std::sync::Mutex<RefreshConfirmation>,
+    settled:std::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum InstalledRefreshDecision { Keep, Restore, Reprobe }
+
+impl InstalledRefreshControl {
+    pub(crate) fn new(confirmation:RefreshConfirmation)->Self {
+        Self{inner:std::sync::Mutex::new(confirmation),
+            settled:std::sync::atomic::AtomicBool::new(false)}
+    }
+    /// Only the exact original presentation and routing identity can
+    /// queue a decision. A command never waits for the renderer to finish
+    /// an ioctl; Pending remains visible until settlement.
+    pub fn request(&self,active:Option<ModePreviewEpoch>,command:ModeCommand,now:Instant)->ModeReply {
+        use std::sync::atomic::Ordering;
+        let pending=if command==ModeCommand::Status {ModeReply::Pending}else{ModeReply::Rejected};
+        if self.settled.load(Ordering::Acquire) {
+            return if command==ModeCommand::Status {ModeReply::Idle}else{ModeReply::Rejected};
+        }
+        let Ok(mut confirmation)=self.inner.try_lock() else {return pending;};
+        let scanout=confirmation.scope().scanout;
+        let active=active.map(|epoch|(epoch,scanout));
+        match confirmation.request(active,command,now) {
+            ModeReply::Idle=>pending,
+            reply=>reply,
+        }
+    }
+
+    /// The bridge's event loop can fence ordinary submissions when the
+    /// exact decision is ready, including expiry without any UI polling.
+    pub fn decision(&self,active:Option<ModePreviewEpoch>,now:Instant)->Option<InstalledRefreshDecision> {
+        use std::sync::atomic::Ordering;
+        if self.settled.load(Ordering::Acquire) {return None;}
+        let Ok(mut confirmation)=self.inner.try_lock() else {return None;};
+        let scanout=confirmation.scope().scanout;
+        confirmation.advance(active.map(|epoch|(epoch,scanout)),now).map(|decision|match decision {
+            RefreshDecision::Keep=>InstalledRefreshDecision::Keep,
+            RefreshDecision::Restore=>InstalledRefreshDecision::Restore,
+            RefreshDecision::Reprobe=>InstalledRefreshDecision::Reprobe,
+        })
+    }
+
+    /// A renderer-only guard. Do not retain it while waiting for the
+    /// bridge to publish a selected-mode receipt or for an ordinary client.
+    pub(crate) fn renderer_confirmation(&self)->Result<std::sync::MutexGuard<'_,RefreshConfirmation>,String> {
+        self.inner.lock().map_err(|_|"installed refresh confirmation was poisoned".into())
+    }
+
+    /// Only after the owning selected-refresh dispatcher verified an
+    /// actual Keep or the exact reverse publication. No caller can mark
+    /// a merely queued decision as settled.
+    pub(crate) fn renderer_settled(&self)->Result<(),String> {
+        use std::sync::atomic::Ordering;
+        let confirmation=self.renderer_confirmation()?;
+        if !confirmation.submitted ||
+            !matches!(confirmation.decision,Some(RefreshDecision::Keep|RefreshDecision::Restore)) ||
+            confirmation.restore_publication.is_some() {
+            return Err("installed refresh decision has not completed actual publication".into());
+        }
+        self.settled.store(true,Ordering::Release);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +231,38 @@ mod tests {
         let now = Instant::now();
         (RefreshConfirmation::new(scope, NonZeroU64::new((1 << 63) | 2).unwrap(), now).unwrap(),
          (epoch, scanout), now)
+    }
+
+    #[test]
+    fn installed_scale_plan_refresh_control_pending_until_renderer_verified_settlement() {
+        let (confirmation,live,now)=fixture();
+        let control=InstalledRefreshControl::new(confirmation);
+        assert_eq!(control.request(Some(live.0),ModeCommand::Status,now),ModeReply::Pending);
+        assert!(control.renderer_settled().is_err());
+        {
+            let mut confirmation=control.renderer_confirmation().unwrap();
+            let cookie=confirmation.cookie;
+            assert!(confirmation.published(Some(live),cookie,now));
+            // Never wait on a renderer-held lock in the Wayland event loop.
+            assert_eq!(control.request(Some(live.0),ModeCommand::Status,now),ModeReply::Pending);
+        }
+        assert_eq!(control.request(Some(live.0),ModeCommand::Status,now),
+            ModeReply::Preview{generation:9,remaining_ms:50000});
+        assert_eq!(control.request(Some(live.0),ModeCommand::Revert(8),now),ModeReply::Rejected);
+        assert_eq!(control.request(Some(live.0),ModeCommand::Revert(9),now),ModeReply::Accepted);
+        assert_eq!(control.request(Some(live.0),ModeCommand::Status,now),ModeReply::Pending);
+        assert_eq!(control.decision(Some(live.0),now),Some(InstalledRefreshDecision::Restore));
+        assert!(control.renderer_settled().is_err());
+        {
+            let mut confirmation=control.renderer_confirmation().unwrap();
+            assert!(confirmation.reverse_verified(NonZeroU64::new((1<<63)|3).unwrap(),now));
+        }
+        assert!(control.renderer_settled().is_err());
+        assert_eq!(control.request(Some(live.0),ModeCommand::Status,now),ModeReply::Pending);
+        control.renderer_confirmation().unwrap().restore_published();
+        assert!(control.renderer_settled().is_ok());
+        assert_eq!(control.request(Some(live.0),ModeCommand::Status,now),ModeReply::Idle);
+        assert_eq!(control.request(Some(live.0),ModeCommand::Keep(9),now),ModeReply::Rejected);
     }
 
     #[test]
