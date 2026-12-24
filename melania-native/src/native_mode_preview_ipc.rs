@@ -18,7 +18,12 @@ pub struct QemuPreviewSocket {
 }
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-enum DisplayRequest { Catalog(CatalogCommand), Mode(ModeCommand), Scale(ScaleCommand) }
+pub enum DisplayRequest { Catalog(CatalogCommand), Mode(ModeCommand), Scale(ScaleCommand) }
+
+/// The full installed compositor owns one admission state machine for all
+/// three public command families. A mismatched reply fails closed.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum InstalledDisplayReply { Catalog(CatalogReply), Mode(ModeReply), Scale(ScaleReply) }
 
 impl DisplayRequest {
     fn parse(line:&str)->Option<Self> {
@@ -87,6 +92,20 @@ impl QemuPreviewSocket {
             DisplayRequest::Mode(command)=>mode(command).wire(),
             DisplayRequest::Catalog(_)=>CatalogReply::Rejected.wire(),
             DisplayRequest::Scale(command)=>scale(command).wire(),
+        })
+    }
+
+    /// One same-user authenticated socket, one common owner. A catalog
+    /// and scale request cannot race through separate state machines;
+    /// the caller decides both from the same fenced scene state.
+    pub fn pump_installed_request(&mut self,mut handler:impl FnMut(DisplayRequest)->InstalledDisplayReply)->io::Result<()> {
+        self.pump_display(|request|match (request,handler(request)) {
+            (DisplayRequest::Catalog(_),InstalledDisplayReply::Catalog(reply))=>reply.wire(),
+            (DisplayRequest::Mode(_),InstalledDisplayReply::Mode(reply))=>reply.wire(),
+            (DisplayRequest::Scale(_),InstalledDisplayReply::Scale(reply))=>reply.wire(),
+            (DisplayRequest::Catalog(_),_)=>CatalogReply::Rejected.wire(),
+            (DisplayRequest::Mode(_),_)=>ModeReply::Rejected.wire(),
+            (DisplayRequest::Scale(_),_)=>ScaleReply::Rejected.wire(),
         })
     }
 

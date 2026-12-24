@@ -4481,7 +4481,7 @@ fn qemu_output_gpu_frames(
 mod multi_worker;
 #[doc(hidden)]
 pub use multi_worker::{run_installed_protected_wake,run_verified_installed_shm_worker,run_verified_installed_shm_with_lock_endpoint,run_verified_installed_mixed_scale_worker};
-pub use multi_worker::{InstalledScaleRequest,InstalledScaleSceneNotice,InstalledScaleScanoutProof,QemuLiveModeEvent,QemuLiveModeLane,QemuLiveModeNotice,QemuLiveWithdrawalNotice,QemuMultiShmReady,QemuVerifiedOutput,run_qemu_multi_shm_worker};
+pub use multi_worker::{InstalledGeometrySelection,InstalledScaleRequest,InstalledScaleSceneNotice,InstalledScaleScanoutProof,QemuLiveModeEvent,QemuLiveModeLane,QemuLiveModeNotice,QemuLiveWithdrawalNotice,QemuMultiShmReady,QemuVerifiedOutput,run_qemu_multi_shm_worker};
 
 #[path="native_gbm_dual_wake.rs"]
 mod dual_wake;

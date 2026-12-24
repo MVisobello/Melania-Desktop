@@ -13345,7 +13345,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     Some(installed_scale_layer_roles(&state,choice.connector,ScaleLayerCheck::Boundary)?)
                 } else {None};
                 let generation=if restore_due {installed_scale_generations.restoration()} else {installed_scale_generations.candidate()};
-                requests.try_send(melania_native::native_gbm_scanout::InstalledScaleRequest{lease,last,choice,generation,layer_reflow,restored:restore_due,kept:keep_due})
+                requests.try_send(melania_native::native_gbm_scanout::InstalledScaleRequest{lease,last,choice:melania_native::native_gbm_scanout::InstalledGeometrySelection::Scale(choice),generation,layer_reflow,restored:restore_due,kept:keep_due})
                     .map_err(|_|"installed scale boundary request channel unavailable")?;
                 println!("MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_REQUESTED={} generation={}",last.sequence,last.generation);
             }

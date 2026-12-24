@@ -328,10 +328,40 @@ pub enum QemuLiveModeEvent {
 /// This handshake is not permission to submit or complete a client frame.
 /// Only a bridge that has finished the exact ordinary KMS receipt and
 /// fenced new submissions can initiate the trial at a stream boundary.
+/// The existing scale path and the prospective installed orientation
+/// path both carry an exact user choice. Orientation additionally pins
+/// the catalog that was verified from the original owned DRM descriptor.
+#[derive(Clone)]
+pub enum InstalledGeometrySelection {
+    Scale(melania_control::display_catalog::ScaleChoice),
+    Orientation {
+        choice:melania_control::display_catalog::DisplayChoice,
+        catalog:std::sync::Arc<crate::InstalledOrientationCatalog>,
+    },
+}
+impl InstalledGeometrySelection {
+    pub fn connector(&self)->u32 {
+        match self {Self::Scale(choice)=>choice.connector,Self::Orientation{choice,..}=>choice.connector}
+    }
+    fn same_transaction(&self,other:&Self)->bool {
+        match (self,other) {
+            (Self::Scale(a),Self::Scale(b))=>a==b,
+            (Self::Orientation{choice:a,catalog:before},Self::Orientation{choice:b,catalog:after})=>
+                a==b && std::sync::Arc::ptr_eq(before,after),
+            _=>false,
+        }
+    }
+    fn renderer_change(&self)->InstalledSameModeChange {
+        match self {
+            Self::Scale(_)=>InstalledSameModeChange::ScaleOnly,
+            Self::Orientation{..}=>InstalledSameModeChange::SoftwareOrientation,
+        }
+    }
+}
 pub struct InstalledScaleRequest {
     pub lease:crate::native_presentation_guard::PresentationToken,
     pub last:FrameIdentity,
-    pub choice:melania_control::display_catalog::ScaleChoice,
+    pub choice:InstalledGeometrySelection,
     pub generation:u64,
     pub layer_reflow:Option<Vec<crate::layer_surface_layout::LayerReflowRole>>,
     pub restored:bool,
@@ -3356,7 +3386,7 @@ fn run_active_multi_shm(
         };
         let mut installed_scale_generations=crate::output_scale::InstalledScaleGenerations::default();
         let mut installed_scale_admitted=None;
-        let mut installed_scale_original:Option<(Vec<ScanoutProjection>,RecoverableLogicalScene,InstalledScaleScanoutProof,GpuViewport,melania_control::display_catalog::ScaleChoice)>=None;
+        let mut installed_scale_original:Option<(Vec<ScanoutProjection>,RecoverableLogicalScene,InstalledScaleScanoutProof,GpuViewport,InstalledGeometrySelection)>=None;
         let mut active_viewport=viewport;
         'present: loop {
             // A complete four-role picture alone is insufficient: an
@@ -3377,7 +3407,7 @@ fn run_active_multi_shm(
                 use crate::{output_scale::{InstalledScalePlacement,PreparedInstalledScaleLayout,
                     ScaledDesktopLayout,installed_horizontal_scale_placements},retained_gpu_layout::NativeSceneBand};
                 if let Some((original,original_scene,shown,original_viewport,original_choice))=installed_scale_original.take() {
-                    if request.choice!=original_choice || shown.generation!=installed_scale_generations.candidate() {
+                    if !request.choice.same_transaction(&original_choice) || shown.generation!=installed_scale_generations.candidate() {
                         return Err("installed scale decision does not match the live original transaction".into());
                     }
                     if request.kept {
@@ -3422,13 +3452,30 @@ fn run_active_multi_shm(
                             scene.windows().len());
                         continue 'present;
                     }
-                    let restore=original.iter().map(|p|{
-                        let h=p.native_head();
-                        InstalledScalePlacement{connector:h.id,logical_x:h.logical_x,logical_y:h.logical_y,scale:h.scale}
-                    }).collect::<Vec<_>>();
-                    let plan=PreparedInstalledScaleLayout::prepare(flips.scaled_layout(),
-                        flips.scaled_layout().logical().revision(),&restore)
-                        .map_err(|e|format!("live scale restoration: {e:?}"))?;
+                    let current=flips.scaled_layout();
+                    let layout_revision=current.logical().revision();
+                    let plan=match &original_choice {
+                        InstalledGeometrySelection::Scale(_)=>{
+                            let restore=original.iter().map(|p|{
+                                let h=p.native_head();
+                                InstalledScalePlacement{connector:h.id,logical_x:h.logical_x,logical_y:h.logical_y,scale:h.scale}
+                            }).collect::<Vec<_>>();
+                            PreparedInstalledScaleLayout::prepare(current,layout_revision,&restore)
+                        },
+                        InstalledGeometrySelection::Orientation{choice,..}=>{
+                            let old=original.iter().find(|p|p.native_head().id==choice.connector)
+                                .ok_or("restore lost the original orientation connector")?;
+                            PreparedInstalledScaleLayout::prepare_orientation(current,layout_revision,choice.connector,old.orientation())
+                        },
+                    }.map_err(|e|format!("live display restoration: {e:?}"))?;
+                    if plan.candidate_if_current(current).map_err(|_|"stale display restoration")?!=original.as_slice() {
+                        return Err("display restoration did not independently reconstruct the entire original projection".into());
+                    }
+                    let primary=original.iter().min_by_key(|head|head.native_head().logical_x)
+                        .ok_or("display restoration lost primary connector")?.native_head().id;
+                    if request.layer_reflow.is_some()!=(original_choice.connector()==primary) {
+                        return Err("display restoration lost the exact primary layer reflow".into());
+                    }
                     let restored_scene=if let Some(roles)=request.layer_reflow.as_ref() {
                         let mut target=flips.scaled_layout().clone();
                         target.reconfigure_projected(plan.candidate_if_current(flips.scaled_layout())
@@ -3442,8 +3489,9 @@ fn run_active_multi_shm(
                         new.id!=live.id || !std::ptr::eq(new.pixels(),live.pixels())) {
                         return Err("scale restoration would overwrite newer client pixels".into());
                     }
-                    let settled=repaint_installed_scale_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
-                        request.generation,|out,fb|draw(&mut renderer,RenderPass::Desktop(&restored_scene,None,false),out,fb),&mut guard)?;
+                    let settled=repaint_installed_same_mode_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
+                        request.generation,original_choice.renderer_change(),
+                        |out,fb|draw(&mut renderer,RenderPass::Desktop(&restored_scene,None,false),out,fb),&mut guard)?;
                     if settled.epoch!=shown.epoch || settled.generation<=shown.generation ||
                         settled.projections!=original {
                         return Err("live scale scene restoration lost its original acquisition".into());
@@ -3472,11 +3520,29 @@ fn run_active_multi_shm(
                     return Err("installed live scale repaint has an unexpected layer or window cohort".into());
                 }
                 let choice=request.choice;
-                let requested=installed_horizontal_scale_placements(flips.scaled_layout(),choice.connector,choice.scale120)
-                    .map_err(|e|format!("unsupported or stale selected installed scale head: {e:?}"))?;
-                let plan=PreparedInstalledScaleLayout::prepare(flips.scaled_layout(),
-                    flips.scaled_layout().logical().revision(),&requested)
-                    .map_err(|e|format!("live scale staging: {e:?}"))?;
+                if request.layer_reflow.is_some()!=(choice.connector()==primary) {
+                    return Err("selected display change lost the exact primary layer reflow".into());
+                }
+                let plan=match &choice {
+                    InstalledGeometrySelection::Scale(choice)=>{
+                        let current=flips.scaled_layout();
+                        let requested=installed_horizontal_scale_placements(current,choice.connector,choice.scale120)
+                            .map_err(|e|format!("unsupported or stale selected installed scale head: {e:?}"))?;
+                        PreparedInstalledScaleLayout::prepare(current,current.logical().revision(),&requested)
+                            .map_err(|e|format!("live scale staging: {e:?}"))?
+                    },
+                    InstalledGeometrySelection::Orientation{choice,catalog}=>{
+                        let (epoch,_)=flips.checked_current_fronts()?;
+                        let current=flips.scaled_layout();
+                        let active=crate::native_mode_preview::ModePreviewEpoch{presentation:mode_lane.0,
+                            routing_revision:epoch.generation().get()};
+                        // Resolve the original typed choice a second time
+                        // against the renderer's exact live kernel cohort.
+                        // Only the bridge owns the confirmation policy.
+                        catalog.prepare_renderer(card.as_fd(),Some(active),current,*choice,request.generation,Instant::now(),
+                            &mut guard)?.layout
+                    },
+                };
                 let mut candidate=ScaledDesktopLayout::default();
                 candidate.reconfigure_projected(plan.candidate_if_current(flips.scaled_layout())
                     .map_err(|e|format!("live scale candidate: {e:?}"))?.to_vec())
@@ -3493,8 +3559,9 @@ fn run_active_multi_shm(
                     !std::ptr::eq(new.pixels(),old.pixels())) {
                     return Err("live scale repaint staged a different retained scene".into());
                 }
-                let shown=repaint_installed_scale_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
-                    request.generation,|out,fb|draw(&mut renderer,RenderPass::Desktop(&trial,None,false),out,fb),&mut guard)?;
+                let shown=repaint_installed_same_mode_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
+                    request.generation,choice.renderer_change(),
+                    |out,fb|draw(&mut renderer,RenderPass::Desktop(&trial,None,false),out,fb),&mut guard)?;
                 shown.verify_live_scanout(card.as_fd(),mode_lane.0,candidate.projections())?;
                 let shown=attest_installed_scale_scene(&mode_lane,shown,false,false,candidate_viewport,&trial)?;
                 shown.verify_live_scanout(card.as_fd(),mode_lane.0,candidate.projections())?;

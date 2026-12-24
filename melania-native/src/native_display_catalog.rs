@@ -84,18 +84,21 @@ pub(crate) enum RenderedOrientation {
     /// The caller has explicitly admitted the disposable mixed-density
     /// portrait renderer on this exact connector.
     PortraitCapable { current: Orientation },
+    /// A complete retained-scene presenter has staged the listed software turns.
+    Installed { current: Orientation, orientations:u8 },
 }
 
 impl RenderedOrientation {
     pub(crate) fn current(self) -> Orientation {
         match self {
             Self::HalfTurnCapable { inverted: true } => Orientation::Degrees180,
-            Self::PortraitCapable { current } => current,
+            Self::PortraitCapable { current } | Self::Installed { current,.. } => current,
             _ => Orientation::Normal,
         }
     }
 
     pub(crate) fn mask(self) -> u8 {
+        if let Self::Installed {orientations,..}=self {return orientations;}
         Orientation::Normal.bit() | match self {
             Self::UnrotatedOnly=>0,
             Self::HalfTurnCapable{..}=>Orientation::Degrees180.bit(),
@@ -177,6 +180,15 @@ impl NativeDisplayCatalog {
     pub(crate) fn inspect_with_rendered_orientation(
         card:&DrmDeviceFd,epoch:ModePreviewEpoch,rotation:Option<(connector::Handle,RenderedOrientation)>,
         supported:Option<&[(connector::Handle,Mode)]>,
+        guard:impl FnMut()->Result<(),String>,
+    )->Result<Self,Box<dyn Error>> {
+        let rotations=rotation.into_iter().collect::<Vec<_>>();
+        Self::inspect_with_rendered_orientations(card,epoch,&rotations,supported,guard)
+    }
+
+    fn inspect_with_rendered_orientations(
+        card:&impl ControlDevice,epoch:ModePreviewEpoch,rotations:&[(connector::Handle,RenderedOrientation)],
+        supported:Option<&[(connector::Handle,Mode)]>,
         mut guard:impl FnMut()->Result<(),String>,
     )->Result<Self,Box<dyn Error>> {
         guard()?;
@@ -185,8 +197,10 @@ impl NativeDisplayCatalog {
         if topology.active.is_empty() || topology.active.len()>usize::from(MAX_HEADS) {
             return Err("unsupported active connector inventory for Settings".into());
         }
-        if rotation.is_some_and(|(id,rendered)|
-            !topology.active.iter().any(|route|route.connector==id) || rendered.mask()&rendered.current().bit()==0) {
+        let mut seen=std::collections::BTreeSet::new();
+        if rotations.iter().any(|(id,rendered)|
+            !seen.insert(u32::from(*id)) || !topology.active.iter().any(|route|route.connector==*id) ||
+            rendered.mask()&rendered.current().bit()==0 || rendered.mask()&!0x0f!=0) {
             return Err("software orientation renderer no longer owns its original connector".into());
         }
         let mut heads=Vec::new();
@@ -206,10 +220,8 @@ impl NativeDisplayCatalog {
             let mode=timings.iter().find(|mode|mode.crtc==route.crtc).ok_or("missing current CRTC timing")?;
             let (modes,current)=keep_admitted_choices(candidates,mode.mode,|timing|
                 supported.is_none_or(|supported|supported.contains(&(route.connector,timing))))?;
-            let rendered=match rotation {
-                Some((id,rendered)) if id==route.connector => rendered,
-                _=>RenderedOrientation::UnrotatedOnly,
-            };
+            let rendered=rotations.iter().find(|(id,_)|*id==route.connector)
+                .map_or(RenderedOrientation::UnrotatedOnly,|(_,rendered)|*rendered);
             heads.push(Head{id:route.connector,current,modes,rendered});
         }
         guard()?;
@@ -255,7 +267,7 @@ impl NativeDisplayCatalog {
             .ok_or_else(||"timing-only caller cannot apply a software orientation".into())
     }
 
-    pub(crate) fn revalidate_rendered_choice(&self,card:&DrmDeviceFd,active:Option<ModePreviewEpoch>,
+    pub(crate) fn revalidate_rendered_choice(&self,card:&impl ControlDevice,active:Option<ModePreviewEpoch>,
         choice:DisplayChoice,mut guard:impl FnMut()->Result<(),String>,
     )->Result<SelectedDisplay,Box<dyn Error>> {
         let selection=self.select_rendered(active,choice).ok_or("display choice is no longer current")?;
@@ -345,9 +357,206 @@ impl NativeDisplayCatalog {
     }
 }
 
+/// Narrow read-only wrapper around the live seat's existing descriptor.
+/// It never opens a DRM device, changes master or owns a framebuffer.
+struct InstalledCatalogCard<'a>(std::os::fd::BorrowedFd<'a>);
+impl AsFd for InstalledCatalogCard<'_> {
+    fn as_fd(&self)->std::os::fd::BorrowedFd<'_> {self.0}
+}
+impl drm::Device for InstalledCatalogCard<'_> {}
+impl drm::control::Device for InstalledCatalogCard<'_> {}
+
+fn protocol_orientation(o:OutputOrientation)->Orientation {
+    match o {
+        OutputOrientation::Normal=>Orientation::Normal,
+        OutputOrientation::Degrees90=>Orientation::Degrees90,
+        OutputOrientation::Degrees180=>Orientation::Degrees180,
+        OutputOrientation::Degrees270=>Orientation::Degrees270,
+    }
+}
+fn renderer_orientation(o:Orientation)->OutputOrientation {
+    match o {
+        Orientation::Normal=>OutputOrientation::Normal,
+        Orientation::Degrees90=>OutputOrientation::Degrees90,
+        Orientation::Degrees180=>OutputOrientation::Degrees180,
+        Orientation::Degrees270=>OutputOrientation::Degrees270,
+    }
+}
+
+/// Catalog for an installed same-raw-mode rotation. This deliberately
+/// advertises ONE current raw timing per connector and only orientations
+/// the caller has independently staged in its full retained scene.
+/// Keep the original route/timing/transform and layout revision pinned.
+pub struct InstalledOrientationCatalog {
+    catalog:NativeDisplayCatalog,
+    layout_revision:u64,
+    projections:Vec<crate::output_scale::ScanoutProjection>,
+}
+
+pub type InstalledRawMode=(Mode,(u32,u32));
+
+pub struct PreparedInstalledOrientation {
+    pub layout:crate::output_scale::PreparedInstalledScaleLayout,
+    pub preview:crate::output_scale::InstalledScalePreview<InstalledRawMode>,
+}
+
+fn installed_orientation_inventory(
+    layout:&crate::output_scale::ScaledDesktopLayout,allowed:&[(u32,u8)],
+)->Result<Vec<(connector::Handle,RenderedOrientation)>,Box<dyn Error>> {
+    use crate::output_scale::PreparedInstalledScaleLayout;
+    if layout.projections().len()!=2 || allowed.len()!=2 {
+        return Err("installed orientation requires both original heads".into());
+    }
+    let mut seen=std::collections::BTreeSet::new();
+    allowed.iter().map(|(id,mask)|{
+        if !seen.insert(*id) || *mask&!0x0f!=0 {
+            return Err("invalid or duplicate installed orientation capability".into());
+        }
+        let projection=layout.projections().iter().find(|p|p.native_head().id==*id)
+            .ok_or("orientation capability names a foreign output")?;
+        let current=protocol_orientation(projection.orientation());
+        if *mask&current.bit()==0 {return Err("orientation capability excludes current state".into());}
+        for proposed in Orientation::ALL.into_iter().filter(|o|o!=&current && *mask&o.bit()!=0) {
+            PreparedInstalledScaleLayout::prepare_orientation(layout,layout.logical().revision(),*id,renderer_orientation(proposed))
+                .map_err(|error|format!("orientation capability has invalid geometry: {error:?}"))?;
+        }
+        let connector=drm::control::from_u32(*id).ok_or("invalid installed orientation connector")?;
+        Ok((connector,RenderedOrientation::Installed{current,orientations:*mask}))
+    }).collect()
+}
+
+impl InstalledOrientationCatalog {
+    pub fn inspect(
+        fd:std::os::fd::BorrowedFd<'_>,epoch:ModePreviewEpoch,
+        layout:&crate::output_scale::ScaledDesktopLayout,allowed:&[(u32,u8)],
+        guard:impl FnMut()->Result<(),String>,
+    )->Result<Self,Box<dyn Error>> {
+        let rotations=installed_orientation_inventory(layout,allowed)?;
+        let card=InstalledCatalogCard(fd);
+        let catalog=NativeDisplayCatalog::inspect_with_rendered_orientations(&card,epoch,&rotations,Some(&[]),guard)?;
+        // A caller-supplied logical layout cannot invent a raw mode or an
+        // unseen connector. Verify exact current raw extent on both heads.
+        if catalog.heads.len()!=layout.projections().len() ||
+            catalog.heads.iter().any(|head|{
+                let Some(projection)=layout.projections().iter().find(|p|p.native_head().id==u32::from(head.id)) else {return true;};
+                let raw=projection.native_head();
+                let Some(mode)=head.modes.get(usize::from(head.current)) else {return true;};
+                head.modes.len()!=1 || (raw.physical_width,raw.physical_height)!=(u32::from(mode.key.width),u32::from(mode.key.height)) ||
+                    protocol_orientation(projection.orientation())!=head.rendered.current()
+            }) {
+            return Err("installed orientation catalog differs from original layout or raw timing".into());
+        }
+        Ok(Self{catalog,layout_revision:layout.logical().revision(),projections:layout.projections().to_vec()})
+    }
+
+    fn still_current(&self,active:Option<ModePreviewEpoch>,layout:&crate::output_scale::ScaledDesktopLayout)->bool {
+        active==Some(self.catalog.epoch) && layout.logical().revision()==self.layout_revision &&
+            layout.projections()==self.projections.as_slice()
+    }
+
+    pub fn describe(&self,active:Option<ModePreviewEpoch>,layout:&crate::output_scale::ScaledDesktopLayout,
+        command:CatalogCommand)->CatalogReply {
+        if !self.still_current(active,layout) {return CatalogReply::Rejected;}
+        self.catalog.describe(active,command)
+    }
+
+    pub fn admits(&self,active:Option<ModePreviewEpoch>,layout:&crate::output_scale::ScaledDesktopLayout,choice:DisplayChoice)->bool {
+        self.still_current(active,layout) && self.catalog.select_rendered(active,choice)
+            .is_some_and(|selected|matches!(selected.delta,DisplayDelta::SoftwareOrientation{..}))
+    }
+
+    /// The bridge and the actual renderer must call this independently at
+    /// the authenticated quiescent boundary. The original CRTC/timing
+    /// witnesses are captured from kernel readback by inspect, not the UI.
+    /// No candidate is ever accepted on the strength of the catalog alone.
+    pub fn prepare(
+        &self,fd:std::os::fd::BorrowedFd<'_>,active:Option<ModePreviewEpoch>,
+        current:&crate::output_scale::ScaledDesktopLayout,choice:DisplayChoice,
+        generation:u64,now:std::time::Instant,
+        guard:impl FnMut()->Result<(),String>,
+    )->Result<PreparedInstalledOrientation,Box<dyn Error>> {
+        if !self.admits(active,current,choice) {return Err("stale or unsupported installed orientation choice".into());}
+        self.prepare_renderer(fd,active,current,choice,generation,now,guard)
+    }
+
+    /// The renderer retains its own monotonic layout revision, distinct
+    /// from the bridge's published catalog serial. It must match every
+    /// original projection and the exact lease/catalog choice, then stage
+    /// against its OWN current revision, not override the bridge serial.
+    pub(crate) fn prepare_renderer(
+        &self,fd:std::os::fd::BorrowedFd<'_>,active:Option<ModePreviewEpoch>,
+        current:&crate::output_scale::ScaledDesktopLayout,choice:DisplayChoice,
+        generation:u64,now:std::time::Instant,
+        guard:impl FnMut()->Result<(),String>,
+    )->Result<PreparedInstalledOrientation,Box<dyn Error>> {
+        use crate::{native_mode_preview::OutputMode,output_scale::{InstalledScalePreview,PreparedInstalledScaleLayout}};
+        if current.projections()!=self.projections.as_slice() ||
+            !self.catalog.select_rendered(active,choice).is_some_and(|selected|
+                matches!(selected.delta,DisplayDelta::SoftwareOrientation{..})) {
+            return Err("renderer lost its original selected orientation layout".into());
+        }
+        let revision=current.logical().revision();
+        let card=InstalledCatalogCard(fd);
+        let selected=self.catalog.revalidate_rendered_choice(&card,active,choice,guard)?;
+        let DisplayDelta::SoftwareOrientation{from,to}=selected.delta else {return Err("installed orientation cannot change raw timings".into());};
+        if to!=choice.orientation || from==to {return Err("stale installed orientation transform".into());}
+        let acquired=self.catalog.routes.iter().map(|route|{
+            let head=self.catalog.heads.iter().find(|head|head.id==route.connector)
+                .ok_or("missing original installed orientation head")?;
+            let timing=self.catalog.timings.iter().find(|timing|timing.crtc==route.crtc)
+                .ok_or("missing original installed orientation CRTC timing")?;
+            Ok::<_,Box<dyn Error>>(OutputMode{connector:u32::from(route.connector),crtc:u32::from(route.crtc),
+                timing:(timing.mode,timing.position),orientation:renderer_orientation(head.rendered.current())})
+        }).collect::<Result<Vec<_>,_>>()?;
+        let original=acquired.iter().find(|mode|mode.connector==choice.connector)
+            .ok_or("missing selected installed orientation route")?;
+        if original.timing.0!=selected.timing || protocol_orientation(original.orientation)!=from {
+            return Err("installed orientation changed original raw timing or transform".into());
+        }
+        let proposed=OutputMode{orientation:renderer_orientation(to),..(*original).clone()};
+        let layout=PreparedInstalledScaleLayout::prepare_orientation(current,revision,choice.connector,proposed.orientation)
+            .map_err(|error|format!("installed orientation geometry: {error:?}"))?;
+        let preview=InstalledScalePreview::prepare_display(current,revision,acquired,proposed,
+            |mode:&InstalledRawMode|exact_mode_key(&mode.0),self.catalog.epoch,generation,now)
+            .map_err(|error|format!("installed orientation confirmation plan: {error:?}"))?;
+        Ok(PreparedInstalledOrientation{layout,preview})
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn installed_scale_plan_orientation_catalog_pins_both_heads_and_current_mask() {
+        use crate::output_scale::{ScaledDesktopLayout,ScaledOutput,OutputScale120,ScanoutProjection};
+        use OutputOrientation::*;
+        let raw=|id,x,w,h,scale| ScaledOutput{id,logical_x:x,logical_y:0,
+            physical_width:w,physical_height:h,scale:OutputScale120::new(scale).unwrap()};
+        let mut layout=ScaledDesktopLayout::default();
+        layout.reconfigure_projected(vec![
+            ScanoutProjection::new(raw(36,0,1280,800,120),Normal).unwrap(),
+            ScanoutProjection::new(raw(43,1280,1024,768,180),Degrees90).unwrap()
+        ]).unwrap();
+        let qualified=[(36,Orientation::Normal.bit()|Orientation::Degrees180.bit()),
+            (43,Orientation::Degrees90.bit()|Orientation::Normal.bit()|Orientation::Degrees270.bit())];
+        let inventory=installed_orientation_inventory(&layout,&qualified).unwrap();
+        assert_eq!(inventory[0].1.current(),Orientation::Normal);
+        assert_eq!(inventory[0].1.mask(),qualified[0].1);
+        assert_eq!(inventory[1].1.current(),Orientation::Degrees90);
+        assert_eq!(inventory[1].1.classify(TimingDelta::Unchanged,Orientation::Normal),
+            Some(DisplayDelta::SoftwareOrientation{from:Orientation::Degrees90,to:Orientation::Normal}));
+        assert_eq!(inventory[1].1.classify(TimingDelta::Unchanged,Orientation::Degrees180),None);
+        for rejected in [
+            [(36,1),(36,1)],
+            [(36,1),(99,2)],
+            [(36,1),(43,1)], // excludes current portrait
+            [(36,0x81),(43,2)],
+        ] {
+            assert!(installed_orientation_inventory(&layout,&rejected).is_err());
+        }
+        assert!(installed_orientation_inventory(&layout,&qualified[..1]).is_err());
+    }
+
     #[test]
     fn catalog_survives_front_swaps_but_not_changes_to_its_acquired_routes() {
         use drm::control::from_u32;
