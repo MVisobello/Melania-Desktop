@@ -28,6 +28,7 @@ repeat_keep=no
 primary_scale=no
 orientation_trial=no
 refresh_trial=no
+resolution_trial=no
 scene_roles=4
 packaged_entry=--packaged-session
 if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
@@ -60,6 +61,7 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-refresh-right-revert) scale_decision=revert; refresh_trial=right-refresh-revert; scene_roles=4 ;;
     mixed-scale-refresh-right-keep) scale_decision=keep; refresh_trial=right-refresh-keep; scene_roles=4 ;;
     mixed-scale-refresh-right-expire) scale_decision=expire; refresh_trial=right-refresh-expire; scene_roles=4 ;;
+    mixed-scale-resolution-right-revert) scale_decision=revert; resolution_trial=right-resolution-revert; scene_roles=4 ;;
     *) fail untrusted_packaged_scale_decision ;;
   esac
   [[ "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]] ||
@@ -210,7 +212,7 @@ if [[ "$expected_outputs" == 2 ]]; then
       MELANIA_QEMU_PACKAGED_APP_MIXED_SCALE=YES_DISPOSABLE_QEMU
       "MELANIA_QEMU_PACKAGED_TRIAL_SCALE=$trial_scale" "MELANIA_QEMU_PACKAGED_REPEAT_SCALE=$repeat_scale"
       "MELANIA_QEMU_PACKAGED_REPEAT_KEEP=$repeat_keep" "MELANIA_QEMU_PACKAGED_PRIMARY_SCALE=$primary_scale"
-      "MELANIA_QEMU_PACKAGED_ORIENTATION=$orientation_trial" "MELANIA_QEMU_PACKAGED_REFRESH=$refresh_trial")
+      "MELANIA_QEMU_PACKAGED_ORIENTATION=$orientation_trial" "MELANIA_QEMU_PACKAGED_REFRESH=$refresh_trial" "MELANIA_QEMU_PACKAGED_RESOLUTION=$resolution_trial")
     # Only the root-owned, digest-checked witness chooses the test.
     scale_socket="$(sed -n 's/^MELANIA_NATIVE_QEMU_MODE_PREVIEW_SOCKET=//p' "$work/render.log")"
     [[ "$scale_socket" == "$XDG_RUNTIME_DIR/melania-$child-display-preview.sock" &&
@@ -365,7 +367,7 @@ if [[ "$expected_outputs" == 2 ]]; then
       }
       END {exit !(trial==2 && restored==2 && !bad)}
     ' "$work/render.log" || fail packaged_mixed_scale_missing_repaint_receipts
-    if [[ "$refresh_trial" == no ]]; then
+    if [[ "$refresh_trial" == no && "$resolution_trial" == no ]]; then
     awk -v decision="$scale_decision" '
       /^MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_KMS generation=922337203685477581[01] connector=[0-9]+ crtc=[0-9]+ fb=[0-9]+$/ {
         generation=$2; connector=$3; crtc=$4;
@@ -499,6 +501,61 @@ if [[ "$expected_outputs" == 2 ]]; then
           fail packaged_secondary_orientation_changed_primary_layer
       fi
       printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_INSTALLED_ORIENTATION_PASS=true' >> "$work/render.log"
+    elif [[ "$resolution_trial" != no ]]; then
+      selected="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_RESOLUTION_SELECTED //p' "$work/render.log")"
+      target_connector="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=\([0-9][0-9]*\) size=1024x768 refresh_millihz=74993$/\1/p' "$work/render.log")"
+      target_crtc="$(sed -n "s/^MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_KMS generation=9223372036854775808 connector=$target_connector crtc=\([0-9][0-9]*\) fb=[0-9][0-9]*$/\1/p" "$work/render.log")"
+      chosen="$(sed -n "s/^MELANIA_QEMU_PACKAGED_RESOLUTION_SELECTION_ACCEPTED $selected width=\([0-9][0-9]*\) height=\([0-9][0-9]*\) refresh_millihz=\([0-9][0-9]*\)$/\1 \2 \3/p" "$work/client.log")"
+      read -r raw_w raw_h raw_rate <<< "$chosen"
+      [[ "$target_connector" =~ ^[1-9][0-9]*$ && "$target_crtc" =~ ^[1-9][0-9]*$ &&
+         "$selected" =~ ^revision=[1-9][0-9]*\ connector=$target_connector\ mode=[0-9]+$ &&
+         "$raw_w" =~ ^[1-9][0-9]*$ && "$raw_h" =~ ^[1-9][0-9]*$ && "$raw_rate" =~ ^[1-9][0-9]*$ &&
+         "$raw_w"x"$raw_h" != 1024x768 &&
+         "$(grep -c '^MELANIA_NATIVE_INSTALLED_RESOLUTION_SELECTED ' "$work/render.log")" == 1 ]] ||
+         fail packaged_resolution_selection_not_verified
+      expected_width=$((1280+(raw_w*120+179)/180))
+      expected_height=$(((raw_h*120+179)/180))
+      ((expected_height>=800)) || expected_height=800
+      awk -v target="crtc=$target_crtc" '
+        /^MELANIA_NATIVE_INSTALLED_RESOLUTION_KMS generation=/ {
+          if ($4 !~ /^crtc=[0-9]+$/ || $5 !~ /^sequence=[0-9]+$/ || ++m[$2 SUBSEP $4]>1) bad=1;
+          if($2=="generation=9223372036854775810" && $3=="restored=false") a++;
+          else if($2=="generation=9223372036854775811" && $3=="restored=true") b++;
+          else bad=1;
+        }
+        /^MELANIA_NATIVE_INSTALLED_RESOLUTION_REPAINT_KMS generation=/ {
+          if (!m[$2 SUBSEP $4] || ++f[$2 SUBSEP $4]>1 || ++c[$2 SUBSEP $3]>1 || $5 !~ /^fb=[0-9]+$/) bad=1;
+          if($2=="generation=9223372036854775810") ca++;
+          else if($2=="generation=9223372036854775811") cb++;
+          else bad=1;
+        }
+        END {exit !(a==2 && b==2 && ca==2 && cb==2 &&
+          m["generation=9223372036854775810" SUBSEP target]==1 &&
+          m["generation=9223372036854775811" SUBSEP target]==1 && !bad)}
+      ' "$work/render.log" &&
+      grep -Fxq 'MELANIA_NATIVE_INSTALLED_RESOLUTION_DISPATCH_ADOPTED generation=9223372036854775810 restored=false' "$work/render.log" &&
+      grep -Fxq 'MELANIA_NATIVE_INSTALLED_RESOLUTION_DISPATCH_ADOPTED generation=9223372036854775811 restored=true' "$work/render.log" &&
+      grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=candidate viewport=${expected_width}x${expected_height}" "$work/render.log" &&
+      grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=restored viewport=1963x800' "$work/render.log" &&
+      grep -Fxq "MELANIA_QEMU_PACKAGED_RESOLUTION_WIRE_CANDIDATE=${raw_w}x${raw_h}@${raw_rate} scale120=180" "$work/client.log" &&
+      grep -Fxq "MELANIA_QEMU_PACKAGED_RESOLUTION_WIRE_ROUNDTRIP=1024x768@74993,${raw_w}x${raw_h}@${raw_rate},1024x768@74993 scale120=180" "$work/client.log" &&
+      grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_ACCEPTED generation=9223372036854775810 remaining_ms=[1-9][0-9]*$' "$work/client.log" &&
+      grep -Eq '^MELANIA_NATIVE_INSTALLED_SCALE_REVERTED elapsed_ms=[0-9]+$' "$work/render.log" &&
+      ! grep -q '^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_CONFIGURE generation=' "$work/render.log" &&
+      awk '
+        /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=2 / {a=NR}
+        /^MELANIA_QEMU_PACKAGED_RESOLUTION_WIRE_CANDIDATE=/ {b=NR}
+        /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=3 / {c=NR}
+        /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=4 / {d=NR}
+        /^MELANIA_QEMU_PACKAGED_RESOLUTION_WIRE_ROUNDTRIP=/ {e=NR}
+        /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=5 / {f=NR}
+        END {exit !(a&&a<b&&b<c&&c<d&&d<e&&e<f)}
+      ' "$work/client.log" &&
+      [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=540x336' "$work/render.log")" == 5 ]] &&
+      grep -Fxq 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180' "$work/client.log" &&
+      grep -Fxq 'MELANIA_QEMU_DIRECT_SHM_TWO_OUTPUT_ENTERS_BEFORE_CALLBACKS=true' "$work/client.log" ||
+        fail packaged_installed_resolution_not_verified
+      printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_INSTALLED_RESOLUTION_PASS=true' >> "$work/render.log"
     elif [[ "$refresh_trial" != no ]]; then
       selected="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_REFRESH_SELECTED //p' "$work/render.log")"
       target_connector="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=\([0-9][0-9]*\) size=1024x768 refresh_millihz=74993$/\1/p' "$work/render.log")"
