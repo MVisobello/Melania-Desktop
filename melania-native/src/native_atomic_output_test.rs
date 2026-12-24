@@ -614,6 +614,7 @@ pub(crate) struct InstalledWithdrawalReceipt {
     pub(crate) removed:ActiveOutputRoute,
     pub(crate) survivor_timing:native_output_topology::ActiveOutputTiming<Mode>,
     pub(crate) removed_owned:[framebuffer::Handle;2],
+    pub(crate) survivor_owned:[framebuffer::Handle;2],
     pub(crate) detached_by_worker:bool,
 }
 
@@ -686,12 +687,23 @@ impl InstalledWithdrawalReceipt {
     #[allow(dead_code)]
     pub(crate) fn verify_current(&self,card:&DrmDeviceFd,
         mut guard:impl FnMut()->Result<(),String>)->Result<(),Box<dyn Error>> {
+        self.verify_survivor_front(card,self.survivor.original_fb,&mut guard)
+    }
+    /// After a genuine new survivor repaint, the only permitted change
+    /// from this detached snapshot is that survivor's other owned FB.
+    pub(crate) fn verify_survivor_front(&self,card:&DrmDeviceFd,front:framebuffer::Handle,
+        mut guard:impl FnMut()->Result<(),String>)->Result<(),Box<dyn Error>> {
+        if !self.survivor_owned.contains(&front) || self.removed_owned.contains(&front) {
+            return Err("withdrawal repaint used a framebuffer outside the original survivor pair".into());
+        }
+        let mut survivor=self.survivor;
+        survivor.original_fb=front;
         guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
         installed_modeset_queue_idle(card)?;
         let (live,timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
         native_output_topology::verify_unchanged_scanout_epoch(
-            &native_output_topology::NativeOutputTopology{active:vec![self.survivor]},
+            &native_output_topology::NativeOutputTopology{active:vec![survivor]},
             std::slice::from_ref(&self.survivor_timing),&live,&timings)?;
         verify_installed_removed_scanout(card,self.removed,self.removed_owned)?;
         guard()?;
@@ -815,8 +827,10 @@ pub(crate) fn detach_installed_withdrawn_scanout(
             return Err("actual withdrawal detach failed complete survivor proof".into());
         }
     }
+    let survivor_owned=pairs.iter().find(|(connector,_)|*connector==survivor.connector)
+        .ok_or("withdrawal lost surviving pair")?.1;
     let receipt=InstalledWithdrawalReceipt{scope,generation,survivor,removed,survivor_timing,
-        removed_owned,detached_by_worker:retained};
+        removed_owned,survivor_owned,detached_by_worker:retained};
     receipt.verify_current(card,&mut guard)?;
     println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_DETACHED generation={generation} survivor={} removed={} written={retained}",
         u32::from(survivor.connector),u32::from(removed.connector));

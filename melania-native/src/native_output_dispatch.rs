@@ -1228,7 +1228,7 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
             let mut expected=old.route;expected.original_fb=old.front;
             let mut expected_gone=gone.route;expected_gone.original_fb=gone.front;
             if survivor==removed || expected!=receipt.survivor || expected_gone!=receipt.removed ||
-                old.timing!=receipt.survivor_timing || gone.buffers!=receipt.removed_owned {
+                old.timing!=receipt.survivor_timing || old.buffers!=receipt.survivor_owned || gone.buffers!=receipt.removed_owned {
                 return Err("withdrawal receipt did not match the retained dispatcher ownership".into());
             }
             let [projection]=staged.projections() else {return Err("withdrawal has no sole surviving projection".into());};

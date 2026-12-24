@@ -445,6 +445,78 @@ fn repaint_installed_resolution_layout(
     Ok(proof)
 }
 
+/// Complete a genuinely detached survivor on the same live master FD,
+/// but a newly allocated routing epoch. The caller has already staged
+/// the latest retained scene (including explicit shell reflow), and
+/// independently verified original layer binding authority. No old
+/// frame credit or old preview decision can escape this repaint.
+#[allow(dead_code)]
+fn repaint_installed_withdrawal(
+    card:&DrmDeviceFd,flips:&mut NativeMultiOutputFlips<'_,DrmDeviceFd>,
+    receipt:&crate::native_atomic_output_test::InstalledWithdrawalReceipt,
+    staged:&crate::output_scale::ScaledDesktopLayout,
+    lease:crate::native_presentation_guard::PresentationToken,
+    mut draw:impl FnMut(ScanoutProjection,framebuffer::Handle)->Result<(),String>,
+    guard:&mut dyn FnMut()->Result<(),String>,
+)->Result<InstalledScaleScanoutProof,Box<dyn Error>> {
+    use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
+    if receipt.scope.presentation!=lease ||
+        flips.presentation_epoch().is_none_or(|epoch|epoch.generation().get()!=receipt.scope.routing_revision) {
+        return Err("withdrawal repaint lost original presentation and routing identity".into());
+    }
+    let old_front=receipt.survivor.original_fb;
+    let back=receipt.survivor_owned.into_iter().find(|fb|*fb!=old_front)
+        .ok_or("withdrawal repaint has no original inactive survivor buffer")?;
+    let id=u32::from(receipt.survivor.connector);
+    let [projection]=staged.projections() else {return Err("withdrawal repaint requires exactly one output".into());};
+    if projection.native_head().id!=id {
+        return Err("withdrawal repaint targets a foreign output".into());
+    }
+    guard()?;
+    receipt.verify_current(card,&mut *guard)?;
+    let epoch=flips.adopt_installed_withdrawal(receipt,staged,&mut *guard)?;
+    if flips.render_projected_dirty_outputs(receipt.generation,Duration::from_secs(3),|out,fb,_|{
+        guard()?;
+        if out!=*projection || fb!=back {return Err("withdrawal repaint selected a foreign surviving FB".into());}
+        draw(out,fb)?;
+        guard()
+    })?!=1 {
+        return Err("withdrawal repaint did not submit the real surviving CRTC".into());
+    }
+    let mut frames=Vec::new();
+    while frames.is_empty() {
+        guard()?;
+        flips.check_deadlines(Instant::now())?;
+        if !drm_readable(card)? {continue;}
+        for frame in flips.receive_ready()? {
+            if !frames.is_empty() || frame.generation!=receipt.generation ||
+                frame.connector!=receipt.survivor.connector || frame.crtc!=receipt.survivor.crtc ||
+                frame.framebuffer!=back {
+                return Err("withdrawal repaint received a foreign or duplicate CRTC event".into());
+            }
+            frames.push(frame);
+        }
+    }
+    let (observed,fronts)=flips.checked_current_fronts()?;
+    if epoch!=observed || !flips.dirty_outputs().is_empty() ||
+        fronts!=vec![(id,u32::from(receipt.survivor.crtc),u32::from(back))] ||
+        flips.scaled_layout().projections()!=staged.projections() {
+        return Err("withdrawal repaint did not settle to the exact surviving projection".into());
+    }
+    receipt.verify_survivor_front(card,back,&mut *guard)?;
+    let (routes,timings)=inspect_stable_active_outputs_with_timings(card)?;
+    let mut survivor=receipt.survivor;survivor.original_fb=back;
+    verify_unchanged_scanout_epoch(
+        &crate::native_output_topology::NativeOutputTopology{active:vec![survivor]},
+        std::slice::from_ref(&receipt.survivor_timing),&routes,&timings)?;
+    let proof=InstalledScaleScanoutProof{lease,epoch,generation:receipt.generation,
+        projections:staged.projections().to_vec(),routes,timings,receipts:frames};
+    proof.verify_live_scanout(card.as_fd(),lease,staged.projections())?;
+    println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SURVIVOR_REPAINT generation={} connector={} crtc={} fb={}",
+        receipt.generation,id,u32::from(receipt.survivor.crtc),u32::from(back));
+    Ok(proof)
+}
+
 /// One verified change to the same two Wayland globals. The worker does
 /// not release the matching stream frame before the bridge consumes it.
 pub struct QemuLiveModeNotice {
