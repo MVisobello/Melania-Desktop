@@ -9088,7 +9088,10 @@ fn verify_installed_scale_scene(
     use std::os::fd::AsFd;
     if notice.kept || !state.installed_scale_frame_fence || *restored || notice.restored!=pinned.is_some() ||
         notice.generation()!=(1u64<<63)+if notice.restored {3} else {2} ||
-        !state.installed_renderer_transport || state.known_window_surfaces.live_count()!=4 ||
+        !state.installed_renderer_transport || notice.rects.len()<3 ||
+        state.known_window_surfaces.live_count()!=notice.rects.len() ||
+        notice.rects.windows(2).any(|pair|pair[0].0>=pair[1].0) ||
+        notice.rects[0].0!=1 || notice.rects[1].0!=2 ||
         state.continuous_inflight.is_some() || state.direct_gpu_pending.is_some() ||
         !state.direct_gpu_clients.is_idle() || state.known_window_surfaces.retiring_count()!=0 ||
         state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty() {
@@ -9137,7 +9140,8 @@ fn verify_installed_scale_scene(
     let mut assignments=Vec::new();
     let mut expected=Vec::new();
     let mut roles=Vec::new();
-    for slot in 1..=4 {
+    for (slot,_) in &notice.rects {
+        let slot=*slot;
         let surface=state.known_window_surfaces.get(slot)
             .filter(|surface|surface.is_alive()).ok_or("scale scene lost original surface")?;
         let rect=if slot<=2 {
@@ -9214,7 +9218,7 @@ fn verify_installed_scale_scene(
             updates.push((output,Scale::Fractional(f64::from(head.scale.numerator())/120.0)));
         }
     }
-    if updates.len()!=1 || assignments.len()!=2 {
+    if updates.len()!=1 || assignments.len()!=notice.rects.len()-2 {
         return Err("scale publication did not modify exactly the intended head".into());
     }
     let (width,height)=viewport.size();
@@ -9251,8 +9255,8 @@ fn verify_installed_scale_scene(
             epoch:preview_epoch,published_at,explicit_revert:false});
         println!("MELANIA_NATIVE_INSTALLED_SCALE_CONFIRMATION_STARTED seconds=50");
     }
-    println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED={} roles=4",
-        if notice.restored {"restored"} else {"candidate"});
+    println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED={} roles={}",
+        if notice.restored {"restored"} else {"candidate"},notice.rects.len());
     println!("MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED={} viewport={}x{}",
         if notice.restored {"restored"} else {"candidate"},width,height);
     Ok(())
@@ -9269,7 +9273,8 @@ fn confirm_installed_scale_scene(
     if !notice.kept || notice.restored || notice.generation()!=generation ||
         !notice.proof.verified_receipts().is_empty() || !state.installed_scale_frame_fence ||
         state.continuous_inflight.is_some() || state.direct_gpu_pending.is_some() || !state.direct_gpu_clients.is_idle() ||
-        state.known_window_surfaces.live_count()!=4 || state.known_window_surfaces.retiring_count()!=0 ||
+        state.known_window_surfaces.live_count()!=saved.roles.len() ||
+        state.known_window_surfaces.retiring_count()!=0 ||
         state.direct_gpu_layout!=saved.candidate_scene ||
         state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty() ||
         notice.viewport!=state.direct_gpu_layout.viewport() {
@@ -11673,7 +11678,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     }
     let mut native_shell_child=if native_shell_start && !installed_renderer {
         installed_login.ok_or("missing authenticated native shell login check")?(&seat_name)?;
-        let child=shell_source.spawn_role(socket,ShellProcessRole::Panel)?;
+        let child=shell_source.spawn_role(socket,ShellProcessRole::Panel,installed_scale_control.as_ref().map(|endpoint|endpoint.path()))?;
         state.native_shell_child_pid=Some(child.pid());
         println!("MELANIA_NATIVE_SHELL_BOOTSTRAP_CHILD_PID={}",child.pid());
         Some(child)
@@ -12546,7 +12551,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         return Err("duplicate native shell startup authorization".into());
                     }
                     installed_login.ok_or("missing authenticated native shell login check")?(&seat_name)?;
-                    let child=shell_source.spawn_role(socket,ShellProcessRole::Panel)?;
+                    let child=shell_source.spawn_role(socket,ShellProcessRole::Panel,installed_scale_control.as_ref().map(|endpoint|endpoint.path()))?;
                     state.native_shell_child_pid=Some(child.pid());
                     println!("MELANIA_NATIVE_PORTALS_READY=true");
                     println!("MELANIA_NATIVE_SHELL_BOOTSTRAP_CHILD_PID={}",child.pid());
@@ -12562,7 +12567,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         if let Some(child)=native_desktop_child.as_mut() { child.require_alive()?; }
         if desktop_bootstrap && state.native_shell_bootstrap_painted && native_desktop_child.is_none() {
             installed_login.ok_or("missing authenticated desktop bootstrap login check")?(&seat_name)?;
-            let child=shell_source.spawn_role(socket,ShellProcessRole::Desktop)?;
+            let child=shell_source.spawn_role(socket,ShellProcessRole::Desktop,installed_scale_control.as_ref().map(|endpoint|endpoint.path()))?;
             state.native_desktop_child_pid=Some(child.pid());
             println!("MELANIA_NATIVE_DESKTOP_BOOTSTRAP_CHILD_PID={}",child.pid());
             native_desktop_child=Some(child);
@@ -12926,7 +12931,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 let heads=current.layout.outputs();
                 let Some(right)=heads.iter().max_by_key(|head|head.logical_x) else {return ScaleReply::Rejected;};
                 if heads.len()!=2 || right.scale.numerator()!=180 ||
-                    state.presented_output_membership.mapped_count()!=4 {
+                    state.known_window_surfaces.live_count()<3 ||
+                    state.presented_output_membership.mapped_count()!=state.known_window_surfaces.live_count() {
                     return ScaleReply::Rejected;
                 }
                 let offered=ScaleChoice{revision:current.layout.logical().revision(),connector:right.id,scale120:150};
@@ -12958,9 +12964,9 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         if let Some(requests)=installed_scale_requests.as_ref().filter(|_|
             (!installed_scale_requested && installed_scale_choice.is_some()) ||
             (restore_due && !installed_scale_restore_requested && !installed_scale_keep_sent) || keep_due) {
-            if state.known_window_surfaces.live_count()==4 &&
+            if state.known_window_surfaces.live_count()>=3 &&
                 state.known_window_surfaces.retiring_count()==0 &&
-                state.presented_output_membership.mapped_count()==4 &&
+                state.presented_output_membership.mapped_count()==state.known_window_surfaces.live_count() &&
                 state.continuous_inflight.is_none() && state.continuous_pending.is_none() &&
                 state.direct_gpu_pending.is_none() && state.direct_gpu_clients.is_idle() &&
                 state.direct_gpu_shm_waiting.is_empty() && state.direct_gpu_shm_inflight.is_none() &&

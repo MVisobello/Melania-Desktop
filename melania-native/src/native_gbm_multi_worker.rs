@@ -3262,7 +3262,7 @@ fn run_active_multi_shm(
             if let Some(request)=installed_scale_admitted.take() {
                 let request:InstalledScaleRequest=request;
                 if !installed_mixed_scale || installed_live_scale_repaint_done ||
-                    request.lease!=mode_lane.0 || prior!=Some(request.last) || scene.windows().len()!=4 ||
+                    request.lease!=mode_lane.0 || prior!=Some(request.last) || scene.windows().len()<3 ||
                     (request.restored && request.kept) ||
                     (request.restored || request.kept)!=installed_scale_original.is_some() {
                     return Err("installed scale request does not match the settled ordinary frame".into());
@@ -3311,7 +3311,7 @@ fn run_active_multi_shm(
                         proof.verify_live_scanout(card.as_fd(),mode_lane.0,flips.scaled_layout().projections())?;
                         guard()?;
                         installed_live_scale_repaint_done=true;
-                        println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_KEPT=120,150 roles=4");
+                        println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_KEPT=120,150 roles={}",scene.windows().len());
                         continue 'present;
                     }
                     let restore=original.iter().map(|p|{
@@ -3338,7 +3338,7 @@ fn run_active_multi_shm(
                     scene=restored_scene;
                     active_viewport=viewport;
                     installed_live_scale_repaint_done=true;
-                    println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles=4");
+                    println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles={}",scene.windows().len());
                     continue 'present;
                 }
                 let original=flips.scaled_layout().projections().to_vec();
@@ -3348,8 +3348,9 @@ fn run_active_multi_shm(
                     role.layer_output()==Some(primary)) ||
                     !scene.get(2).is_some_and(|role|role.visible && role.band()==NativeSceneBand::Background &&
                     role.layer_output()==Some(primary)) ||
-                    ![3,4].into_iter().all(|slot|scene.get(slot).is_some_and(|role|
-                        role.visible && role.band()==NativeSceneBand::Toplevel && role.layer_output().is_none())) {
+                    !scene.windows().iter().filter(|role|role.id>2).all(|role|
+                        role.visible && role.band()==NativeSceneBand::Toplevel && role.layer_output().is_none()) ||
+                    scene.windows().iter().any(|role|role.id==0) {
                     return Err("installed live scale repaint has an unexpected layer or window cohort".into());
                 }
                 let choice=request.choice;
@@ -3387,7 +3388,7 @@ fn run_active_multi_shm(
                 shown.verify_live_scanout(card.as_fd(),mode_lane.0,candidate.projections())?;
                 let shown=attest_installed_scale_scene(&mode_lane,shown,false,false,candidate_viewport,&trial)?;
                 shown.verify_live_scanout(card.as_fd(),mode_lane.0,candidate.projections())?;
-                println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=4");
+                println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles={}",scene.windows().len());
                 let original_scene=std::mem::replace(&mut scene,trial);
                 active_viewport=candidate_viewport;
                 installed_scale_original=Some((original,original_scene,shown));

@@ -60,6 +60,8 @@ impl QemuPreviewSocket {
         Ok(Self{listener,cleanup,poller:NativeControlPoller::new(),uid})
     }
 
+    pub fn path(&self)->&std::path::Path {&self.cleanup.0}
+
     pub fn announce(&self) {
         println!("MELANIA_NATIVE_QEMU_MODE_PREVIEW_SOCKET={}",self.cleanup.0.display());
     }

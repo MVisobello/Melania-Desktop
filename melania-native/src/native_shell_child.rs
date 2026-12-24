@@ -355,7 +355,7 @@ impl PackagedShell {
         Ok(())
     }
 
-    fn spawn(&self, socket: &std::ffi::OsStr, role: ShellProcessRole)
+    fn spawn(&self, socket: &std::ffi::OsStr, role: ShellProcessRole,preview:Option<&Path>)
         -> Result<NativeShellChild, Box<dyn Error>>
     {
         let uid = self.login.identity().uid();
@@ -363,6 +363,17 @@ impl PackagedShell {
             return Err("packaged shell launch is outside the authenticated user's process".into());
         }
         let mut command = packaged_command(&self.assets, role, uid, &self.home, socket)?;
+        if let Some(path)=preview {
+            // Only the explicit installed diagnostic caller supplies its
+            // own private endpoint. No inherited host variable is read.
+            let expected=PathBuf::from(format!("/run/user/{uid}/melania-{}-display-preview.sock",std::process::id()));
+            let meta=fs::symlink_metadata(path)?;
+            if path!=expected.as_path() || !meta.file_type().is_socket() || meta.uid()!=uid ||
+                meta.mode()&0o777!=0o600 {
+                return Err("invalid compositor-owned Settings endpoint".into());
+            }
+            command.env(melania_control::display_mode::MODE_SOCKET_ENV,path);
+        }
         let before = socket_stamp(uid, socket)?;
         let (login, bus) = (self.login.clone(), self.bus.clone());
         crate::bounded_login_query(move || futures_lite::future::block_on(async {
@@ -383,12 +394,13 @@ pub(super) enum ShellSource<'a> {
 }
 
 impl ShellSource<'_> {
-    pub(super) fn spawn_role(&self, socket: &std::ffi::OsStr, role: ShellProcessRole)
+    pub(super) fn spawn_role(&self, socket: &std::ffi::OsStr, role: ShellProcessRole,preview:Option<&Path>)
         -> Result<NativeShellChild, Box<dyn Error>>
     {
         match self {
+            Self::DisposableQemu if preview.is_some()=>Err("installed Settings endpoint on disposable shell path".into()),
             Self::DisposableQemu => NativeShellChild::spawn_fixture_role(socket, role),
-            Self::VerifiedPackage(p) => p.spawn(socket, role),
+            Self::VerifiedPackage(p) => p.spawn(socket, role,preview),
         }
     }
 }
