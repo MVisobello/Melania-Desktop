@@ -209,6 +209,39 @@ pub fn installed_secondary_scale_placements(
     }).collect())
 }
 
+/// Plan a scale change of either head in a verified side-by-side
+/// desktop. Changing the primary also moves the neighbor to the new
+/// logical seam. The caller must stage all bound layers before applying
+/// this plan; it deliberately does not grant presentation authority.
+pub fn installed_horizontal_scale_placements(
+    current:&ScaledDesktopLayout,connector:u32,scale120:u32,
+)->Result<Vec<InstalledScalePlacement>,crate::output_layout::LayoutError> {
+    use crate::output_layout::LayoutError;
+    let [a,b]=current.outputs() else {return Err(LayoutError::InvalidOutput);};
+    let (left,right)=if a.logical_x<b.logical_x {(a,b)}else{(b,a)};
+    let left_rect=current.logical().get(left.id).ok_or(LayoutError::InvalidOutput)?;
+    if left.logical_x!=0 || left.logical_y!=0 || right.logical_y!=0 ||
+        i64::from(right.logical_x)!=i64::from(left_rect.width) ||
+        (connector!=left.id && connector!=right.id) ||
+        !melania_control::display_catalog::SCALE_OPTIONS.contains(&scale120) {
+        return Err(LayoutError::InvalidOutput);
+    }
+    let chosen=current.projections().iter().find(|p|p.native_head().id==connector)
+        .copied().ok_or(LayoutError::InvalidOutput)?;
+    let scale=OutputScale120::new(scale120).map_err(|_|LayoutError::InvalidOutput)?;
+    if chosen.native_head().scale==scale {return Err(LayoutError::InvalidOutput);}
+    let seam=if connector==left.id {
+        let projected=ScanoutProjection::new(ScaledOutput{scale,..chosen.native_head()},chosen.orientation())
+            .ok_or(LayoutError::InvalidOutput)?;
+        i32::try_from(projected.desktop_head().logical_rect().ok_or(LayoutError::InvalidOutput)?.width)
+            .map_err(|_|LayoutError::InvalidOutput)?
+    } else {right.logical_x};
+    Ok(current.outputs().iter().map(|head|InstalledScalePlacement{
+        connector:head.id,logical_x:if head.id==right.id {seam}else{0},logical_y:0,
+        scale:if head.id==connector {scale}else{head.scale},
+    }).collect())
+}
+
 /// Prepared candidate is only CPU-side. It is not presentation authority:
 /// the live dispatcher must recheck the seat/CRTC epoch, paint the trial
 /// projections, verify every KMS receipt and publish Wayland geometry
@@ -463,6 +496,27 @@ mod installed_scale_layout_tests {
         let mut exhausted=InstalledScaleGenerations(u64::MAX-1);
         assert_eq!(exhausted.advance(),None);
         assert_eq!(exhausted.candidate(),u64::MAX-1);
+    }
+    #[test]
+    fn installed_scale_plan_primary_recalculates_neighbor_seam_without_overlap() {
+        let mut current=ScaledDesktopLayout::default();
+        let left=ScanoutProjection::new(head(36,0,1280,800),OutputOrientation::Normal).unwrap();
+        let right=ScanoutProjection::new(ScaledOutput{scale:OutputScale120::new(180).unwrap(),
+            ..head(43,1280,1024,768)},OutputOrientation::Normal).unwrap();
+        current.reconfigure_projected(vec![left,right]).unwrap();
+        let req=installed_horizontal_scale_placements(&current,36,150).unwrap();
+        let prepared=PreparedInstalledScaleLayout::prepare(&current,current.logical().revision(),&req).unwrap();
+        let mut next=current.clone();
+        next.reconfigure_projected(prepared.candidate_if_current(&current).unwrap().to_vec()).unwrap();
+        assert_eq!((next.logical().get(36).unwrap().width,next.logical().get(36).unwrap().height),(1024,640));
+        assert_eq!(next.logical().get(43).unwrap().x,1024);
+        assert_eq!(next.projections()[1].native_head().physical_width,1024);
+        assert_eq!(next.outputs()[1].scale.numerator(),180);
+        assert_eq!(current.projections(),&[left,right]);
+        assert!(installed_horizontal_scale_placements(&current,36,120).is_err());
+        assert!(installed_horizontal_scale_placements(&current,99,150).is_err());
+        assert_eq!(installed_horizontal_scale_placements(&current,43,150),
+            installed_secondary_scale_placements(&current,43,150));
     }
     #[test]
     fn installed_scale_plan_secondary_choices_preserve_shell_projection() {

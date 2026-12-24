@@ -126,6 +126,72 @@ fn retained_overlay_uses_confirmed_bottom_panel_and_hides_offscreen() {
     assert_eq!(place_above_bottom_panel(request, output, panel), Err(LayoutError::InvalidAnchor));
 }
 
+/// Retained native shell role from the compositor's already confirmed
+/// layer binding, never from a Settings client or its claimed output.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct LayerReflowRole {
+    pub slot:u64,pub connector:u32,pub request:LayerRequest,
+    pub original:crate::retained_gpu_layout::GpuRect,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct LayerReflowGeometry {
+    pub role:LayerReflowRole,
+    pub target:crate::retained_gpu_layout::GpuRect,
+}
+
+/// CPU-side layer anchor plan for a same-cohort display transition.
+/// An open overlay or clipped role requires its own reservation/retirement
+/// transaction and is intentionally not admitted through this first path.
+/// The plan does not send a configure, release a buffer or publish KMS.
+#[derive(Debug)]
+pub struct PreparedLayerReflow {
+    revision:u64,
+    original:Vec<crate::output_scale::ScanoutProjection>,
+    candidate:Vec<crate::output_scale::ScanoutProjection>,
+    roles:Vec<LayerReflowGeometry>,
+}
+impl PreparedLayerReflow {
+    pub fn prepare(
+        current:&crate::output_scale::ScaledDesktopLayout,
+        candidate:&crate::output_scale::ScaledDesktopLayout,
+        roles:&[LayerReflowRole],
+    )->Result<Self,LayoutError> {
+        if roles.is_empty() || roles.len()>16 || current.projections().len()!=candidate.projections().len() ||
+            current.projections().iter().any(|old|!candidate.projections().iter().any(|new|
+                old.native_head().id==new.native_head().id)) {
+            return Err(LayoutError::InvalidOutput);
+        }
+        let mut planned=Vec::with_capacity(roles.len());
+        for role in roles {
+            if role.slot==0 || planned.iter().any(|other:&LayerReflowGeometry|other.role.slot==role.slot) ||
+                !matches!(role.request.layer,ShellLayer::Background|ShellLayer::Top) {
+                return Err(LayoutError::InvalidAnchor);
+            }
+            let old=current.logical().get(role.connector).ok_or(LayoutError::InvalidOutput)?;
+            let new=candidate.logical().get(role.connector).ok_or(LayoutError::InvalidOutput)?;
+            let (before,before_clip)=place_on_output(role.request,old)?;
+            let (target,target_clip)=place_on_output(role.request,new)?;
+            if before!=role.original || before_clip!=Some(before) || target_clip!=Some(target) {
+                return Err(LayoutError::InvalidDimensions);
+            }
+            planned.push(LayerReflowGeometry{role:*role,target});
+        }
+        planned.sort_unstable_by_key(|layer|layer.role.slot);
+        Ok(Self{revision:current.logical().revision(),original:current.projections().to_vec(),
+            candidate:candidate.projections().to_vec(),roles:planned})
+    }
+    pub fn geometry_if_current<'a>(&'a self,
+        current:&crate::output_scale::ScaledDesktopLayout,
+        candidate:&crate::output_scale::ScaledDesktopLayout,
+    )->Result<&'a [LayerReflowGeometry],LayoutError>{
+        if self.revision!=current.logical().revision() || self.original.as_slice()!=current.projections() ||
+            self.candidate.as_slice()!=candidate.projections() {
+            return Err(LayoutError::InvalidOutput);
+        }
+        Ok(&self.roles)
+    }
+}
+
 fn axis(output:i64,length:u32,start:bool,end:bool,
         start_margin:i32,end_margin:i32)->Result<(i32,u32),LayoutError>
 {

@@ -1081,6 +1081,67 @@ impl RecoverableLogicalScene {
         }
         Ok(next)
     }
+    /// Stage a changed output-bound shell geometry using complete,
+    /// independently prepared anchors. Pixels are the latest retained
+    /// Arc only; a subsequent actual configure/ACK and newly submitted
+    /// buffer still needs an ordinary KMS receipt. No callbacks here.
+    pub(crate) fn stage_installed_layer_reflow(
+        &self,from:&crate::output_scale::ScaledDesktopLayout,
+        to:&crate::output_scale::ScaledDesktopLayout,viewport:GpuViewport,
+        plan:&crate::layer_surface_layout::PreparedLayerReflow,
+    )->Result<Self,&'static str>{
+        let geometry=plan.geometry_if_current(from,to).map_err(|_|"stale retained layer reflow plan")?;
+        if GpuViewport::for_installed_horizontal_heads(to.logical().outputs())?!=viewport {
+            return Err("retained reflow viewport does not match the candidate");
+        }
+        let mut next=self.clone();
+        let mut layers=0usize;
+        for window in &mut next.windows {
+            if window.band==NativeSceneBand::Toplevel && window.layer_output.is_none() {
+                window.rect=viewport.stage_mode_rect(window.rect,from,to)?;
+                continue;
+            }
+            let staged=geometry.iter().find(|entry|entry.role.slot==window.id)
+                .ok_or("retained reflow lost a layer role")?;
+            if !window.visible || window.layer_output!=Some(staged.role.connector) ||
+                window.band!=NativeSceneBand::from(staged.role.request.layer) ||
+                window.rect!=staged.role.original {
+                return Err("retained reflow changed original layer identity or geometry");
+            }
+            window.rect=staged.target;
+            layers+=1;
+        }
+        if layers!=geometry.len() {return Err("retained reflow contains an unknown layer");}
+        Ok(next)
+    }
+
+    /// Restore the previous placement of original toplevels and layers
+    /// after a fresh layer anchor plan has been derived from the
+    /// candidate, while retaining the latest pixels of each original role.
+    pub(crate) fn restore_installed_layer_reflow(
+        &self,original:&Self,from:&crate::output_scale::ScaledDesktopLayout,
+        to:&crate::output_scale::ScaledDesktopLayout,viewport:GpuViewport,
+        plan:&crate::layer_surface_layout::PreparedLayerReflow,
+    )->Result<Self,&'static str>{
+        let mut staged=self.stage_installed_layer_reflow(from,to,viewport,plan)?;
+        if staged.windows.len()!=original.windows.len() {return Err("reflow rollback changed the role cohort");}
+        for (next,before) in staged.windows.iter_mut().zip(&original.windows) {
+            if next.id!=before.id || next.visible!=before.visible || next.band!=before.band ||
+                next.layer_output!=before.layer_output {
+                return Err("reflow rollback changed the role identity");
+            }
+            if next.layer_output.is_none() {
+                if (next.rect.width,next.rect.height)!=(before.rect.width,before.rect.height) {
+                    return Err("reflow rollback changed application extent");
+                }
+                next.rect=before.rect;
+            } else if next.rect!=before.rect {
+                return Err("reflow rollback did not reproduce original shell anchors");
+            }
+        }
+        Ok(staged)
+    }
+
     /// Reposition preview content on the original geometry after expiry.
     /// This first preview path accepts only same-sized redraws of the
     /// existing roles. Carry the confirmed Arc pixels, not old content.
@@ -1239,6 +1300,66 @@ mod recoverable_scene_tests {
         // A layer anchored to the changed output needs actual configure.
         scene.upsert_layer(5,GpuRect{x:1280,..panel},pixels(5),43,Top).unwrap();
         assert!(scene.stage_installed_scale_layout(&baseline,&candidate,GpuViewport::new(2100,615).unwrap()).is_err());
+    }
+
+    #[test]
+    fn installed_scale_plan_primary_reflows_panel_and_desktop_and_restores_latest_pixels() {
+        use crate::output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput,
+            installed_horizontal_scale_placements,PreparedInstalledScaleLayout};
+        use crate::layer_surface_layout::{Anchors,Insets,LayerRequest,LayerReflowRole,
+            PreparedLayerReflow,ShellLayer::{Background,Top,Overlay}};
+        let left=ScaledOutput{id:36,logical_x:0,logical_y:0,physical_width:1280,physical_height:800,
+            scale:OutputScale120::new(120).unwrap()};
+        let right=ScaledOutput{id:43,logical_x:1280,physical_width:1024,physical_height:768,
+            scale:OutputScale120::new(180).unwrap(),..left};
+        let mut original=ScaledDesktopLayout::default();
+        original.reconfigure(vec![left,right]).unwrap();
+        let prepared=PreparedInstalledScaleLayout::prepare(&original,original.logical().revision(),
+            &installed_horizontal_scale_placements(&original,36,150).unwrap()).unwrap();
+        let mut candidate=original.clone();
+        candidate.reconfigure_projected(prepared.candidate_if_current(&original).unwrap().to_vec()).unwrap();
+        let panel_req=LayerRequest{layer:Top,anchors:Anchors{bottom:true,left:true,right:true,top:false},
+            width:0,height:52,margins:Insets::default(),exclusive_zone:52};
+        let desktop_req=LayerRequest{layer:Background,anchors:Anchors{bottom:true,left:true,right:true,top:true},
+            width:0,height:0,margins:Insets::default(),exclusive_zone:-1};
+        let panel=GpuRect{x:0,y:748,width:1280,height:52};
+        let desktop=GpuRect{x:0,y:0,width:1280,height:800};
+        let roles=[LayerReflowRole{slot:1,connector:36,request:panel_req,original:panel},
+            LayerReflowRole{slot:2,connector:36,request:desktop_req,original:desktop}];
+        let plan=PreparedLayerReflow::prepare(&original,&candidate,&roles).unwrap();
+        let mut scene=RecoverableLogicalScene::default();
+        scene.upsert_layer(1,panel,pixels(1),36,Top).unwrap();
+        scene.upsert_layer(2,desktop,pixels(2),36,Background).unwrap();
+        scene.upsert(3,GpuRect{x:20,y:80,width:360,height:224},pixels(3)).unwrap();
+        scene.upsert(4,GpuRect{x:1300,y:100,width:360,height:224},pixels(4)).unwrap();
+        let bounds=GpuViewport::for_installed_horizontal_heads(candidate.logical().outputs()).unwrap();
+        let mut trial=scene.stage_installed_layer_reflow(&original,&candidate,bounds,&plan).unwrap();
+        assert_eq!(trial.get(1).unwrap().rect,GpuRect{x:0,y:588,width:1024,height:52});
+        assert_eq!(trial.get(2).unwrap().rect,GpuRect{x:0,y:0,width:1024,height:640});
+        assert!(trial.get(4).unwrap().rect.x>=1024);
+        for (old,new) in scene.windows().iter().zip(trial.windows()) {
+            assert_eq!(old.id,new.id);
+            assert!(std::ptr::eq(old.pixels(),new.pixels()));
+        }
+        let new_panel=trial.get(1).unwrap().rect;
+        let new_desktop=trial.get(2).unwrap().rect;
+        trial.upsert_layer(1,new_panel,pixels(9),36,Top).unwrap();
+        trial.upsert_layer(2,new_desktop,pixels(8),36,Background).unwrap();
+        let restore=[LayerReflowRole{original:new_panel,..roles[0]},LayerReflowRole{original:new_desktop,..roles[1]}];
+        let mut target=candidate.clone();
+        target.reconfigure_projected(original.projections().to_vec()).unwrap();
+        let reverse=PreparedLayerReflow::prepare(&candidate,&target,&restore).unwrap();
+        let viewport=GpuViewport::for_installed_horizontal_heads(target.logical().outputs()).unwrap();
+        let restored=trial.restore_installed_layer_reflow(&scene,&candidate,&target,viewport,&reverse).unwrap();
+        assert_eq!(restored.get(1).unwrap().rect,panel);
+        assert_eq!(restored.get(2).unwrap().rect,desktop);
+        assert!(std::ptr::eq(trial.get(1).unwrap().pixels(),restored.get(1).unwrap().pixels()));
+        assert!(std::ptr::eq(trial.get(2).unwrap().pixels(),restored.get(2).unwrap().pixels()));
+        assert!(scene.stage_installed_layer_reflow(&original,&candidate,bounds,
+            &PreparedLayerReflow::prepare(&original,&candidate,&roles[..1]).unwrap()).is_err());
+        let bad=LayerReflowRole{request:LayerRequest{layer:Overlay,..panel_req},..roles[0]};
+        assert!(PreparedLayerReflow::prepare(&original,&candidate,&[bad]).is_err());
+        assert!(plan.geometry_if_current(&target,&candidate).is_err());
     }
 
     #[test]
