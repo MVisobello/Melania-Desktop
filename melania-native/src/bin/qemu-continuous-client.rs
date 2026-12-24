@@ -1045,6 +1045,19 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if installed_continuity && _gpu_pointer.is_some()=>true,
         _=>return Err("wake pointer requires the original installed Wayland continuity client".into()),
     };
+    let installed_integer_scale=match std::env::var("MELANIA_QEMU_PACKAGED_APP_INTEGER_SCALE").as_deref() {
+        Err(std::env::VarError::NotPresent)=>1usize,
+        Ok("2") if total==12 && !installed_continuity && !gpu_first && !gpu_second &&
+            !pause_for_gpu && !gpu_move_probe && vt_pause_after.is_none() &&
+            std::env::var("MELANIA_QEMU_CONTINUOUS_CLIENT").as_deref()==Ok("YES_QEMU_VM") &&
+            std::env::var_os("MELANIA_QEMU_CONTINUOUS_CLIENT_DMABUF").is_none()=>2,
+        _=>return Err("integer scale proof requires ordinary disposable packaged SHM client".into()),
+    };
+    let (raster_w,raster_h)=(W*installed_integer_scale,H*installed_integer_scale);
+    if installed_integer_scale==2 {
+        surface.set_buffer_scale(2);
+        println!("MELANIA_QEMU_PACKAGED_APP_INTEGER_SCALE=2");
+    }
     for index in 1..=total {
         // Preserve 1..=total for normal sessions. The two-buffer QEMU
         // probe presents GPU frames 1 and 2 with independent actual KMS
@@ -1054,7 +1067,7 @@ fn main()->Result<(),Box<dyn Error>> {
         // Only the opt-in frame 25 repeats frame 24 exactly; all other
         // frames change the client's *real* owned wl_shm buffer.
         let color_index=if replay_same && index==25 {24} else {index};
-        let mut pixels=vec![0u8;W*H*4];
+        let mut pixels=vec![0u8;raster_w*raster_h*4];
         let red=(30+(color_index*17)%200) as u8;
         let green=(40+(color_index*31)%190) as u8;
         let blue=(25+(color_index*43)%210) as u8;
@@ -1077,12 +1090,12 @@ fn main()->Result<(),Box<dyn Error>> {
         // consecutive QEMU scenarios and on client disconnect.
         std::fs::remove_file(&path)?;
         let buffer=pool.create_buffer(
-            0,W as i32,H as i32,(W*4) as i32,wl_shm::Format::Xrgb8888,&qh,()
+            0,raster_w as i32,raster_h as i32,(raster_w*4) as i32,wl_shm::Format::Xrgb8888,&qh,()
         );
         state.buffer_released=false;
         let _callback=surface.frame(&qh,());
         surface.attach(Some(&buffer),0,0);
-        surface.damage_buffer(0,0,W as i32,H as i32);
+        surface.damage_buffer(0,0,raster_w as i32,raster_h as i32);
         surface.commit();
         let deadline=Instant::now()+Duration::from_secs(if vt_pause_after==Some(2) && index==2 {45} else {10});
         while !state.buffer_released || state.frame_done_count<index {

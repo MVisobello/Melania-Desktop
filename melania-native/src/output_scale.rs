@@ -621,3 +621,30 @@ mod texture_projection_tests {
         assert!(output.project_texture(i32::MAX,0,u32::MAX,5,50,5).is_none());
     }
 }
+
+/// Full-source, normal-transform wl_shm raster divided by an integer
+/// wl_surface buffer scale. No cropping, fractional viewport or output
+/// configuration is authorized by this helper. The caller must pin the
+/// same committed attributes and verified toplevel role.
+pub fn installed_integer_shm_logical_extent(width:i32,height:i32,scale:i32)->Option<(i32,i32)> {
+    use crate::output_layout::MAX_SIDE;
+    if !(1..=4).contains(&scale) || width<=0 || height<=0 ||
+        width as u32>MAX_SIDE || height as u32>MAX_SIDE ||
+        width%scale!=0 || height%scale!=0 {
+        return None;
+    }
+    Some((width/scale,height/scale))
+}
+#[cfg(test)]
+mod installed_integer_shm_tests {
+    use super::*;
+    #[test]
+    fn installed_full_source_keeps_logical_extent_separate_from_raster() {
+        assert_eq!(installed_integer_shm_logical_extent(360,224,1),Some((360,224)));
+        assert_eq!(installed_integer_shm_logical_extent(720,448,2),Some((360,224)));
+        assert_eq!(installed_integer_shm_logical_extent(1440,896,4),Some((360,224)));
+        for (w,h,s) in [(0,224,1),(-1,224,1),(721,448,2),(720,449,2),(720,448,0),(720,448,5),(i32::MAX,448,1)] {
+            assert_eq!(installed_integer_shm_logical_extent(w,h,s),None);
+        }
+    }
+}

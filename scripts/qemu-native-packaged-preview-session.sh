@@ -140,6 +140,9 @@ if [[ "$expected_outputs" == 2 ]]; then
     fail packaged_native_client_wrong_payload
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_START=true' >> "$work/render.log"
   client_fixture=()
+  if [[ "$continuity" != YES_DISPOSABLE_QEMU ]]; then
+    client_fixture=(MELANIA_QEMU_PACKAGED_APP_INTEGER_SCALE=2)
+  fi
   client_budget=30s
   if [[ "$continuity" == YES_DISPOSABLE_QEMU ]]; then
     client_fixture=(MELANIA_QEMU_PACKAGED_APP_CONTINUITY=YES_DISPOSABLE_QEMU)
@@ -171,6 +174,12 @@ if [[ "$expected_outputs" == 2 ]]; then
     }
     END {exit !(seen==12 && !bad)}
   ' "$work/client.log" || fail packaged_native_app_missing_ordered_callbacks
+  if [[ "$continuity" != YES_DISPOSABLE_QEMU ]]; then
+    grep -Fxq 'MELANIA_QEMU_PACKAGED_APP_INTEGER_SCALE=2' "$work/client.log" &&
+    [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_SHM_INTEGER_LOGICAL=360x224 raster=720x448' "$work/render.log")" == 12 ]] ||
+      fail packaged_native_app_integer_scale_not_verified
+    printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_INTEGER_SCALE_PASS=true' >> "$work/render.log"
+  fi
   [[ "$(readlink "/proc/$child/exe")" == "$holder" &&
      "$(readlink "/proc/$panel/exe")" == "$shell_root/melania-panel" &&
      "$(readlink "/proc/$desktop/exe")" == "$shell_root/melania-desktop-surface" ]] ||

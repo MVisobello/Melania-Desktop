@@ -4640,7 +4640,7 @@ impl CompositorHandler for BridgeState {
                 if self.persistent_kms_mode && self.direct_gpu_sender.is_some() && !dma_buffer {
                     // Authenticated installed previews use the typed renderer
                     // profile, not a VM variable. Keep the existing root-role
-                    // filter; never route a layer, popup or unscaled transform
+                    // filter; never route a layer, popup or transformed source
                     // through the normal application SHM queue.
                     let installed_root=self.installed_renderer_transport &&
                         self.native_desktop_bootstrap_painted &&
@@ -4648,7 +4648,7 @@ impl CompositorHandler for BridgeState {
                         with_states(surface,|states|{
                             let mut cached=states.cached_state.get::<SurfaceAttributes>();
                             let attrs=cached.current();
-                            attrs.buffer_scale==1 && attrs.buffer_transform==wl_output::Transform::Normal
+                            (1..=4).contains(&attrs.buffer_scale) && attrs.buffer_transform==wl_output::Transform::Normal
                         });
                     let vm_root=!self.installed_renderer_transport &&
                         std::env::var("MELANIA_NATIVE_RETAINED_SHM_GPU").as_deref()==Ok("YES_QEMU_VM") &&
@@ -4713,6 +4713,25 @@ impl CompositorHandler for BridgeState {
                             return;
                         };
                         Some(size)
+                    } else if installed_root {
+                        // Ordinary installed clients may commit a full-source
+                        // integer-scale SHM raster. Retain the logical extent
+                        // from that same commit, never a later viewport or
+                        // newer configure. Cropping/transform still refused.
+                        let extent=with_states(surface,|states|{
+                            let viewport=*states.cached_state.get::<ViewportCachedState>().current();
+                            let mut cached=states.cached_state.get::<SurfaceAttributes>();
+                            let attrs=cached.current();
+                            if viewport.src.is_some() || viewport.dst.is_some() ||
+                                attrs.buffer_transform!=wl_output::Transform::Normal {return None;}
+                            melania_native::output_scale::installed_integer_shm_logical_extent(
+                                width,height,attrs.buffer_scale)
+                        });
+                        let Some(size)=extent else {buffer.release();return;};
+                        if size==(width,height) {None} else {
+                            println!("MELANIA_NATIVE_INSTALLED_SHM_INTEGER_LOGICAL={}x{} raster={}x{}",size.0,size.1,width,height);
+                            Some(size)
+                        }
                     } else {None};
                     let (role_w,role_h)=logical.unwrap_or((width,height));
                     if !self.persistent_gpu_resize_accepts(surface,role_w,role_h) {

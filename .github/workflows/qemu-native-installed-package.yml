@@ -109,6 +109,7 @@ jobs:
           cargo build --locked -p melania-native --bin melania-native --bin qemu-continuous-client "${native_features[@]}"
           if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview* ]]; then
             cargo test --locked -p melania-native --bin melania-native --features installed-session-preview portal_startup_budget_allows_slow_owner_but_never_replenishes_total
+            cargo test --locked -p melania-native --lib installed_full_source_keeps_logical_extent_separate_from_raster
           fi
           if [[ "${{ steps.variant.outputs.name }}" == greetd-graphical-lock || "${{ steps.variant.outputs.name }}" == greetd-panel-lock || "${{ steps.variant.outputs.name }}" == greetd-shell-startup || "${{ steps.variant.outputs.name }}" == greetd-desktop-startup || "${{ steps.variant.outputs.name }}" == greetd-desktop-pointer || "${{ steps.variant.outputs.name }}" == greetd-start-pointer || "${{ steps.variant.outputs.name }}" == greetd-start-settings || "${{ steps.variant.outputs.name }}" == greetd-start-search || "${{ steps.variant.outputs.name }}" == greetd-start-lock || "${{ steps.variant.outputs.name }}" == greetd-desktop-lock || "${{ steps.variant.outputs.name }}" == greetd-empty-shell-lock ]]; then
             cargo build --locked -p melania-native --bin qemu-continuous-two-windows
