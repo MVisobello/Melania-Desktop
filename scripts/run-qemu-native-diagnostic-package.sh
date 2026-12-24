@@ -289,7 +289,9 @@ fi
 cp payload/SHA256SUMS "$report/payload.sha256"
 printf '%s\n' "$image_hash" > "$report/cloud-image.sha256"
 iso_identity=()
-if [[ "$shell_startup" != no || "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
+if [[ "$shell_startup" != no || "$ordinary_lock" == YES_DISPOSABLE_QEMU ||\
+      "$preview_mixed_scale" == YES_DISPOSABLE_QEMU ]]; then
+  # These installed probes independently require root-owned immutable witnesses.
   iso_identity=(-uid 0 -gid 0)
 fi
 genisoimage -quiet -R -J "${iso_identity[@]}" -V MELANIA_PKG -o payload.iso payload

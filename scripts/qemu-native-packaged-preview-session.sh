@@ -22,12 +22,18 @@ fi
 mixed_scale_preview=no
 packaged_entry=--packaged-session
 if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
-  [[ "$expected_outputs" == 2 && "$continuity" == no &&
+  [[ "$expected_outputs" == 2 && "$continuity" == no ]] ||
+    fail packaged_mixed_scale_incompatible_probe
+  [[ -f "$payload/packaged-preview-mixed-scale" &&
      ! -L "$payload/packaged-preview-mixed-scale" &&
-     "$(stat -c '%u:%a:%F' "$payload/packaged-preview-mixed-scale")" == '0:444:regular file' &&
-     "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale &&
+     "$(stat -c '%u:%a' "$payload/packaged-preview-mixed-scale")" == 0:444 ]] ||
+    fail untrusted_packaged_mixed_scale_witness_identity
+  [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale &&
      "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]] ||
-    fail untrusted_packaged_mixed_scale_witness
+    fail untrusted_packaged_mixed_scale_witness_manifest
+  [[ "$(sha256sum < "$payload/packaged-preview-mixed-scale" | cut -d' ' -f1)" == \
+     "$(grep -E '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS" | cut -d' ' -f1)" ]] ||
+    fail untrusted_packaged_mixed_scale_witness_digest
   mixed_scale_preview=YES_DISPOSABLE_QEMU
   packaged_entry=--packaged-session-mixed-scale-preview
 fi
