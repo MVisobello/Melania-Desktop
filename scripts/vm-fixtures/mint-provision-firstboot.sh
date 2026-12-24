@@ -51,14 +51,18 @@ phase=register_test_entries
 sealed="$m/witnesses/stock-mint-lightdm-sessions.sh"
 printf '%s  %s\n' 7068eac608a329227542c137d56b2a21d7c4fe54ff96facc8f5cc6996bfc6d07 "$sealed" | sha256sum --strict -c
 test "$(cat "$m/SOURCE-COMMIT")" = a9473b09e2d1c9092114c7bb60cd0c5c83a1e927
-test "$(cat "$m/NATIVE-SOURCE-COMMIT")" = a4f8116a29ceed2910c12da7fdd809c7f047aad3
+expected_native_revision=0f2474312def12c1adc1118971fa763240d75468
+# Explicitly pinned to the same immutable package as the host reseal.
+test "$(cat "$m/NATIVE-SOURCE-COMMIT")" = "$expected_native_revision"
 verify_work="$(mktemp -d /run/mint-qa-verifier.XXXXXX)"
 test "$(stat -c '%u:%a' "$verify_work")" = 0:700
 witness="$verify_work/stock-mint-lightdm-sessions.sh"
-python3 - "$sealed" "$witness" <<'PYQA_VERIFY'
+python3 - "$sealed" "$witness" "$expected_native_revision" <<'PYQA_VERIFY'
 from pathlib import Path
-import sys
-a, b = map(Path, sys.argv[1:])
+import sys, re
+a, b = map(Path, sys.argv[1:3])
+expected_native_revision = sys.argv[3]
+assert re.fullmatch(r"[0-9a-f]{40}", expected_native_revision)
 s = a.read_text()
 old = '\\n'.join((
     'for package in melania-native-diagnostic melania-desktop-preview; do',
@@ -70,7 +74,7 @@ assert s.count(old) == 1
 new = old.replace(
     '  [[ "$(dpkg-query',
     '  expected_rev="$source_rev"\n'
-    '  if [[ "$package" = melania-native-diagnostic ]]; then expected_rev=a4f8116a29ceed2910c12da7fdd809c7f047aad3; fi\n'
+    f'  if [[ "$package" = melania-native-diagnostic ]]; then expected_rev={expected_native_revision}; fi\n'
     '  [[ "$(dpkg-query',
 ).replace('= "$source_rev" ]]', '= "$expected_rev" ]]')
 b.write_text(s.replace(old, new))
@@ -440,7 +444,7 @@ emit_render_error() {
     local portal_token
     while IFS= read -r portal_token; do
       receipt "$portal_token"
-    done < <(runuser -u "$user" -- grep -Ex 'MELANIA_NATIVE_PORTAL_DIAGNOSTIC=(gtk_spawn_failed|frontend_spawn_failed|gtk_preflight_occupied|frontend_preflight_occupied|gtk_absence_query_failed|frontend_absence_query_failed|gtk_owner_query_failed|frontend_owner_query_failed|gtk_owner_not_exact|frontend_owner_not_exact|gtk_child_not_live_after_owner|frontend_child_not_live_after_owner|gtk_child_not_live_before_owner|frontend_child_not_live_before_owner|retained_child_not_live|retained_owner_changed|retained_health_query_failed|release_query_failed|sleep_health_drain_failed|wayland_socket_changed|startup_deadline)|MELANIA_NATIVE_PORTALS_(READY|RETIRED)=true' "$render" 2>/dev/null | LC_ALL=C sort -u || true)
+    done < <(runuser -u "$user" -- grep -Ex 'MELANIA_NATIVE_PORTAL_DIAGNOSTIC=(gtk_spawn_failed|frontend_spawn_failed|gtk_preflight_occupied|frontend_preflight_occupied|gtk_absence_query_failed|frontend_absence_query_failed|gtk_owner_query_failed|frontend_owner_query_failed|gtk_owner_not_exact|frontend_owner_not_exact|gtk_child_not_live_after_owner|frontend_child_not_live_after_owner|gtk_child_not_live_before_owner|frontend_child_not_live_before_owner|retained_child_not_live|retained_owner_changed|retained_health_query_failed|release_query_failed|sleep_health_drain_failed|wayland_socket_changed|startup_deadline|absence_after_stop|absence_after_deadline|owner_wrong_phase|owner_after_deadline|startup_witness_changed|unexpected_owner_phase|absence_worker_start_failed|owner_worker_start_failed|ready_child_not_live|ready_witness_missing|health_worker_start_failed|release_child_unrecorded)|MELANIA_NATIVE_PORTAL_STAGE=(gtk_spawned|gtk_owner_verified|frontend_spawned|frontend_owner_verified)|MELANIA_NATIVE_PORTAL_STARTUP_WAIT=(gtk_slow|frontend_slow)|MELANIA_NATIVE_PORTALS_(READY|RETIRED)=true' "$render" 2>/dev/null | LC_ALL=C sort -u || true)
     for category in loader libseat drm panic surface; do
       case "$category" in
         loader) pattern='(error while loading shared libraries|GLIBC_[0-9.]+.*not found|symbol lookup error)' ;;
