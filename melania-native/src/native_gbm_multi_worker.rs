@@ -291,13 +291,28 @@ impl PreviewUploads {
 /// Texture ownership is local to one EGL context and immutable client
 /// pixel allocations. Layout, visibility and rotation may change while
 /// the SHM bytes are shared across both scanouts and the Keep handoff.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct ShmTextureShape {
+    width:usize,
+    height:usize,
+    alpha:crate::owned_shm::AlphaType,
+}
+impl ShmTextureShape {
+    fn of(window:&RecoverableLogicalWindow)->Self {
+        let pixels=window.pixels();
+        Self{width:pixels.width,height:pixels.height,alpha:pixels.alpha}
+    }
+}
 struct PreviewTextureCache<T> {
     entries: std::collections::BTreeMap<u64, (RecoverableLogicalWindow, T)>,
+    // At most one spare per visible role, in the same renderer/EGL epoch.
+    // No spare holds CPU pixel ownership or participates in drawing.
+    spares: std::collections::BTreeMap<u64, (ShmTextureShape,T)>,
 }
 
 impl<T> PreviewTextureCache<T> {
     fn empty() -> Self {
-        Self { entries: std::collections::BTreeMap::new() }
+        Self { entries: std::collections::BTreeMap::new(),spares:std::collections::BTreeMap::new() }
     }
 
     fn synchronize<E>(
@@ -327,7 +342,43 @@ impl<T> PreviewTextureCache<T> {
         Ok(uploads)
     }
 
-    fn clear(&mut self) {self.entries.clear();}
+    /// Installed rendering can recycle a retired memory texture. Never
+    /// overwrite the texture currently associated with a scene: on a
+    /// failed upload all active entries still name their original pixels.
+    /// A spare is consumed before mutation; errors discard that spare.
+    fn synchronize_reusing<E>(
+        &mut self,scene:&RecoverableLogicalScene,
+        mut load:impl FnMut(&RecoverableLogicalWindow,Option<T>)->Result<T,E>,
+    )->Result<PreviewUploads,E> {
+        let mut replacements=Vec::new();
+        let mut uploads=PreviewUploads::default();
+        for window in scene.windows().iter().filter(|window|window.visible) {
+            if self.entries.get(&window.id).is_some_and(|(source,_)|
+                std::ptr::eq(source.pixels(),window.pixels())) {continue;}
+            let key=ShmTextureShape::of(window);
+            let spare=self.spares.remove(&window.id)
+                .and_then(|(shape,tex)|(shape==key).then_some(tex));
+            let tex=load(window,spare)?;
+            uploads.textures+=1;
+            uploads.bytes+=window.pixels().data.len();
+            replacements.push((window.id,(window.clone(),tex)));
+        }
+        self.entries.retain(|id,_|scene.get(*id).is_some_and(|w|w.visible));
+        self.spares.retain(|id,_|scene.get(*id).is_some_and(|w|w.visible));
+        for (id,new) in replacements {
+            let shape=ShmTextureShape::of(&new.0);
+            if let Some((old_source,old_texture))=self.entries.insert(id,new) {
+                // Allocation dimensions and format are immutable. Never
+                // upload into a differently shaped/alpha-mode spare.
+                if ShmTextureShape::of(&old_source)==shape {
+                    self.spares.insert(id,(shape,old_texture));
+                }
+            }
+        }
+        Ok(uploads)
+    }
+
+    fn clear(&mut self) {self.spares.clear();self.entries.clear();}
 
     fn texture(&self,id:u64)->Option<&T> {self.entries.get(&id).map(|(_,tex)|tex)}
 }
@@ -2165,6 +2216,8 @@ fn run_active_multi_shm(
     let work=(||->Result<(),Box<dyn Error>>{
         let mut scene=RecoverableLogicalScene::default();
         let mut textures=PreviewTextureCache::empty();
+        // Correlate bounded render stages with the exact installed SHM job.
+        let installed_scaled_trace=std::cell::Cell::new(None::<(u64,u64)>);
         let pre_sleep_source=std::cell::RefCell::new(None::<smithay::backend::allocator::dmabuf::Dmabuf>);
         enum RenderPass<'a> {
             Desktop(&'a RecoverableLogicalScene, Option<(u64, u64)>, bool),
@@ -2207,11 +2260,39 @@ fn run_active_multi_shm(
                         MakeCurrentError::from(EGLError::ContextLost)).into());
                 }
                 let renderer=renderer.as_mut().ok_or("no installed EGL renderer")?;
-                textures.synchronize(candidate,|window|{
-                    let image=window.pixels();
-                    Ok::<_,Box<dyn Error>>(renderer.import_memory(&image.data,window.format(),
-                        (i32::try_from(image.width)?,i32::try_from(image.height)?).into(),false)?)
-                })?;
+                if profile==ActiveScanoutProfile::InstalledSeat {
+                    if let Some((seq,_))=installed_scaled_trace.get() {
+                        println!("MELANIA_NATIVE_INSTALLED_SHM_INTEGER_UPLOAD_BEGIN={seq}");
+                    }
+                    textures.synchronize_reusing(candidate,|window,spare|{
+                        let image=window.pixels();
+                        let extent=(i32::try_from(image.width)?,i32::try_from(image.height)?);
+                        let reused=spare.is_some();
+                        let tex=match spare {
+                            Some(tex)=>{
+                                renderer.update_memory(&tex,&image.data,
+                                    Rectangle::from_size(extent.into()))?;
+                                tex
+                            },
+                            None=>renderer.import_memory(&image.data,window.format(),extent.into(),false)?,
+                        };
+                        if let Some((seq,role))=installed_scaled_trace.get() {
+                            if role==window.id {
+                                println!("MELANIA_NATIVE_INSTALLED_SHM_INTEGER_TEXTURE_UPDATE={seq} reused={reused}");
+                            }
+                        }
+                        Ok::<_,Box<dyn Error>>(tex)
+                    })?;
+                    if let Some((seq,_))=installed_scaled_trace.get() {
+                        println!("MELANIA_NATIVE_INSTALLED_SHM_INTEGER_UPLOAD_DONE={seq}");
+                    }
+                } else {
+                    textures.synchronize(candidate,|window|{
+                        let image=window.pixels();
+                        Ok::<_,Box<dyn Error>>(renderer.import_memory(&image.data,window.format(),
+                            (i32::try_from(image.width)?,i32::try_from(image.height)?).into(),false)?)
+                    })?;
+                }
                 let dma=pre_sleep_source.borrow();
                 let override_texture=dma.as_ref().map(|source|
                     crate::native_client_dmabuf::import_client_dmabuf(renderer,source)).transpose()?;
@@ -2228,7 +2309,13 @@ fn run_active_multi_shm(
                 let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
                 frame.clear(live_multihead_background(),&[Rectangle::from_size(size.into())])?;
                 draw_oriented_logical_output_scene(&mut frame,output,projection.orientation(),&windows)?;
+                if let Some((seq,_))=installed_scaled_trace.get() {
+                    println!("MELANIA_NATIVE_INSTALLED_SHM_INTEGER_DRAW_DONE={seq}");
+                }
                 frame.finish()?.wait()?;
+                if let Some((seq,_))=installed_scaled_trace.get() {
+                    println!("MELANIA_NATIVE_INSTALLED_SHM_INTEGER_GPU_WAIT_DONE={seq}");
+                }
                 if retained_samples {
                     sample_preview_survivor_roles(renderer,candidate,projection)?;
                     println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_BOTH_SOURCES_SAMPLED connector={} fb={}",
@@ -3392,8 +3479,11 @@ fn run_active_multi_shm(
                 }
                 let oracle=(proof_pixels && !x11_identity && (1..=12).contains(&identity.sequence))
                     .then_some((identity.sequence,job.1));
-                presenter.submit_projected(&mut flips,&scene,job,placement,Duration::from_secs(3),
-                    &mut guard,|candidate,out,fb,_|draw(&mut renderer,RenderPass::Desktop(candidate,oracle,false),out,fb))?;
+                installed_scaled_trace.set(scaled_installed.then_some((identity.sequence,job.1)));
+                let submission=presenter.submit_projected(&mut flips,&scene,job,placement,Duration::from_secs(3),
+                    &mut guard,|candidate,out,fb,_|draw(&mut renderer,RenderPass::Desktop(candidate,oracle,false),out,fb));
+                installed_scaled_trace.set(None);
+                submission?;
                 egl_retry_head.set(None);
                 if scaled_installed {
                     println!("MELANIA_NATIVE_INSTALLED_SHM_INTEGER_WORKER_SUBMITTED={} generation={}",identity.sequence,identity.generation);
@@ -3724,6 +3814,70 @@ mod tests {
         assert!(scene.remove(1));
         assert_eq!(cache.synchronize(&scene,load),Ok(PreviewUploads::default()));
         assert!(cache.texture(1).is_none());
+    }
+
+    #[test]
+    fn installed_texture_spares_are_bounded_and_transactional() {
+        use crate::owned_shm::{AlphaType,OwnedClientPixels};
+        use crate::retained_gpu_layout::GpuRect;
+        let pixels=|bytes|OwnedClientPixels{width:3,height:2,alpha:AlphaType::Opaque,data:vec![bytes;24]};
+        let rect=GpuRect{x:0,y:0,width:3,height:2};
+        let mut scene=RecoverableLogicalScene::default();
+        let mut cache=PreviewTextureCache::empty();
+        let allocations=std::cell::Cell::new(0u32);
+        let load=|window:&RecoverableLogicalWindow,spare:Option<(u32,u8)>|{
+            let id=spare.map(|(id,_)|id).unwrap_or_else(||{
+                let next=allocations.get()+1;allocations.set(next);next
+            });
+            Ok::<_,&str>((id,window.pixels().data[0]))
+        };
+        for frame in 1..=16 {
+            scene.upsert(1,rect,pixels(frame)).unwrap();
+            assert_eq!(cache.synchronize_reusing(&scene,load),Ok(PreviewUploads{textures:1,bytes:24}));
+            assert_eq!(cache.texture(1),Some(&(if frame%2==1 {1}else{2},frame)));
+            assert!(cache.spares.len()<=1);
+        }
+        assert_eq!(allocations.get(),2);
+        // A failed mutation of a spare cannot replace the active owner.
+        let baseline=scene.clone();
+        scene.upsert(1,rect,pixels(17)).unwrap();
+        assert_eq!(cache.synchronize_reusing(&scene,|_,spare|{
+            assert_eq!(spare,Some((1,15)));Err("upload failure")
+        }),Err("upload failure"));
+        assert_eq!(cache.texture(1),Some(&(2,16)));
+        assert!(cache.spares.is_empty());
+        assert_eq!(cache.synchronize_reusing(&baseline,load),Ok(PreviewUploads::default()));
+        cache.synchronize_reusing(&scene,load).unwrap();
+        assert_eq!(allocations.get(),3);
+        scene.set_visible(1,false).unwrap();
+        cache.synchronize_reusing(&scene,load).unwrap();
+        assert!(cache.texture(1).is_none());
+        assert!(cache.spares.is_empty());
+    }
+
+    #[test]
+    fn installed_texture_spare_never_crosses_shape_or_alpha() {
+        use crate::owned_shm::{AlphaType,OwnedClientPixels};
+        use crate::retained_gpu_layout::GpuRect;
+        let rect=GpuRect{x:0,y:0,width:3,height:2};
+        let mut scene=RecoverableLogicalScene::default();
+        let mut cache=PreviewTextureCache::empty();
+        let pixels=|bytes,alpha|OwnedClientPixels{width:3,height:2,alpha,data:vec![bytes;24]};
+        let load=|w:&RecoverableLogicalWindow,spare:Option<u8>|{
+            assert!(spare.is_none());
+            Ok::<_,&str>(w.pixels().data[0])
+        };
+        for b in 1..=2 {
+            scene.upsert(1,rect,pixels(b,AlphaType::Opaque)).unwrap();
+            cache.synchronize_reusing(&scene,load).unwrap();
+        }
+        assert_eq!(cache.spares.len(),1);
+        scene.upsert(1,rect,pixels(3,AlphaType::Premultiplied)).unwrap();
+        cache.synchronize_reusing(&scene,load).unwrap();
+        assert_eq!(cache.texture(1),Some(&3));
+        assert!(cache.spares.is_empty());
+        cache.clear();
+        assert!(cache.entries.is_empty() && cache.spares.is_empty());
     }
 
     #[test]

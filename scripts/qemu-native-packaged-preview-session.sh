@@ -186,7 +186,16 @@ if [[ "$expected_outputs" == 2 ]]; then
     grep -Fxq 'MELANIA_QEMU_PACKAGED_APP_INTEGER_SCALE=2' "$work/client.log" &&
     [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_SHM_INTEGER_LOGICAL=360x224 raster=720x448' "$work/render.log")" == 12 ]] ||
       fail packaged_native_app_integer_scale_not_verified
+    # Exactly two allocation slots for the same-size app; every later
+    # receipt must recycle one of its own retired renderer textures.
+    awk '
+      /^MELANIA_NATIVE_INSTALLED_SHM_INTEGER_TEXTURE_UPDATE=[0-9]+ reused=(true|false)$/ {
+        seen++; want=(seen<=2?"reused=false":"reused=true"); if ($2!=want) bad=1
+      }
+      END {exit !(seen==12 && !bad)}
+    ' "$work/render.log" || fail packaged_native_app_integer_texture_reuse_not_verified
     printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_INTEGER_SCALE_PASS=true' >> "$work/render.log"
+    printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_INTEGER_TEXTURE_REUSE_PASS=true' >> "$work/render.log"
   fi
   [[ "$(readlink "/proc/$child/exe")" == "$holder" &&
      "$(readlink "/proc/$panel/exe")" == "$shell_root/melania-panel" &&
