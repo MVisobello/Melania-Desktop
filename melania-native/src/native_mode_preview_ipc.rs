@@ -72,6 +72,15 @@ impl QemuPreviewSocket {
             |stream|peer_uid(stream)==Some(uid),|command|reply(command))
     }
 
+    /// Same-user installed diagnostic decision lane. Catalog requests
+    /// remain rejected and the handler owns the actual verified policy.
+    pub fn pump_mode_handler(&mut self,mut handler:impl FnMut(ModeCommand)->ModeReply)->io::Result<()> {
+        self.pump_display(|request|match request {
+            DisplayRequest::Mode(command)=>handler(command).wire(),
+            DisplayRequest::Catalog(_)=>CatalogReply::Rejected.wire(),
+        })
+    }
+
     /// Revert is an authenticated request to stop at the next complete
     /// frame boundary. It neither owns the clock nor reports that KMS
     /// already finished restoring. Keep is likewise a queued decision;

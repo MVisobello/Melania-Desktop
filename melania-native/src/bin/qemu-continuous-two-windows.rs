@@ -1844,6 +1844,23 @@ fn main()->Result<(),Box<dyn Error>> {
         std::io::stdout().flush()?;
         buffer.destroy();
         pool.destroy();
+        if installed_mixed && index==4 {
+            if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET") {
+                use melania_control::display_mode::{request,ModeCommand,ModeReply};
+                let path=std::path::PathBuf::from(path);
+                let ModeReply::Preview{generation,remaining_ms}=request(&path,ModeCommand::Status)? else {
+                    return Err("Settings endpoint did not expose the active installed scale preview".into());
+                };
+                if !(1..=50000).contains(&remaining_ms) ||
+                    request(&path,ModeCommand::Revert(generation-1))?!=ModeReply::Rejected ||
+                    request(&path,ModeCommand::Revert(generation))?!=ModeReply::Accepted ||
+                    request(&path,ModeCommand::Revert(generation))?!=ModeReply::Rejected {
+                    return Err("installed scale decision did not reject stale or duplicate requests".into());
+                }
+                println!("MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_ACCEPTED generation={generation} remaining_ms={remaining_ms}");
+                std::io::stdout().flush()?;
+            }
+        }
         if installed_mixed && matches!(index,2|4) {
             // Draw fresh original-role frames 3 and 4 during the actual
             // confirmation interval, then hold the next commit for expiry.
@@ -1892,7 +1909,16 @@ fn main()->Result<(),Box<dyn Error>> {
                 return Err("scale publication altered original client roles or ordinary callbacks".into());
             }
             if trial {println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=180,150");}
-            else {println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,150,180");}
+            else {
+                if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET") {
+                    use melania_control::display_mode::{request,ModeCommand,ModeReply};
+                    if request(std::path::Path::new(&path),ModeCommand::Status)?!=ModeReply::Idle {
+                        return Err("Settings reported an active preview after real revert publication".into());
+                    }
+                    println!("MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_SETTLED=true");
+                }
+                println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,150,180");
+            }
             std::io::stdout().flush()?;
         }
         if let Some((candidate_pool,candidate_buffer))=live_candidate {

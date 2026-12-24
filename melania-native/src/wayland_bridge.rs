@@ -9061,6 +9061,7 @@ struct PublishedInstalledScaleScene {
     policy:melania_native::output_scale::InstalledScalePreview<(drm::control::Mode,(u32,u32))>,
     epoch:melania_native::native_mode_preview::ModePreviewEpoch,
     published_at:Instant,
+    explicit_revert:bool,
 }
 /// Publish geometry and fractional preferences only after independently
 /// staging the full desktop and reading the original DRM master FD.
@@ -9226,7 +9227,8 @@ fn verify_installed_scale_scene(
     if notice.restored {
         if verified!=PreviewState::Restored {return Err("scale restoration was not settled by policy".into());}
         let saved=pinned.take().ok_or("scale restore lost its original policy")?;
-        println!("MELANIA_NATIVE_INSTALLED_SCALE_EXPIRED_RESTORED elapsed_ms={}",saved.published_at.elapsed().as_millis());
+        println!("MELANIA_NATIVE_INSTALLED_SCALE_{} elapsed_ms={}",
+            if saved.explicit_revert {"REVERTED"} else {"EXPIRED_RESTORED"},saved.published_at.elapsed().as_millis());
         *restored=true;
     } else {
         if !matches!(verified,PreviewState::AwaitingConfirmation(_)) {
@@ -9234,7 +9236,7 @@ fn verify_installed_scale_scene(
         }
         *pinned=Some(PublishedInstalledScaleScene{original:before,original_scene:before_scene,
             candidate_scene:staged,roles,policy:new_policy.take().expect("verified scale policy"),
-            epoch:preview_epoch,published_at});
+            epoch:preview_epoch,published_at,explicit_revert:false});
         println!("MELANIA_NATIVE_INSTALLED_SCALE_CONFIRMATION_STARTED seconds=50");
     }
     println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED={} roles=4",
@@ -11132,6 +11134,14 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     let mut multi_retire_rx:Option<(QemuSleepRoute,std::sync::mpsc::Receiver<QemuSleepRoute>)>=None;
     let mut multi_mode_bridge=LiveMultiModeBridge::default();
     let mut installed_scale_pinned_roles:Option<PublishedInstalledScaleScene>=None;
+    // Explicit isolated installed mixed VM only. Reuse the existing
+    // Settings MODE protocol and authenticated same-user private socket.
+    // Normal packaged sessions do not expose this diagnostic endpoint.
+    let mut installed_scale_control=if mixed_scale_preview {
+        let endpoint=melania_native::native_mode_preview_ipc::QemuPreviewSocket::open()?;
+        endpoint.announce();
+        Some(endpoint)
+    } else {None};
     let mut installed_scale_pending_notice:Option<melania_native::native_gbm_scanout::InstalledScaleSceneNotice>=None;
     let mut installed_scale_restored=false;
     let mut direct_shm_connector=None;
@@ -12802,6 +12812,40 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         // after the fourth role appeared; drain it first and fence
         // admissions before sending the exact last acknowledged frame.
         use melania_native::native_mode_preview::PreviewState;
+        if let Some(endpoint)=installed_scale_control.as_mut() {
+            use melania_control::display_mode::{ModeCommand,ModeReply};
+            endpoint.pump_mode_handler(|command|{
+                let Some(saved)=installed_scale_pinned_roles.as_mut() else {
+                    return if command==ModeCommand::Status {ModeReply::Idle} else {ModeReply::Rejected};
+                };
+                let active=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
+                    .map(|presentation|melania_native::native_mode_preview::ModePreviewEpoch{
+                        presentation,routing_revision:saved.epoch.routing_revision});
+                let now=Instant::now();
+                match command {
+                    ModeCommand::Status=>match saved.policy.confirmation_window(active,now) {
+                        Some((generation,remaining))=>ModeReply::Preview{generation,
+                            remaining_ms:remaining.as_nanos().div_ceil(1_000_000) as u64},
+                        _ if matches!(saved.policy.tick(active,now),PreviewState::RestoreRequired|PreviewState::Restoring)=>ModeReply::Pending,
+                        _=>ModeReply::Idle,
+                    },
+                    ModeCommand::Revert(id) if saved.policy.confirmation_window(active,now)
+                        .is_some_and(|(generation,_)|generation==id) &&
+                        !state.lock_input.input_blocked() =>
+                    {
+                        if saved.policy.request_revert(id,active,now).is_ok() {
+                            saved.explicit_revert=true;
+                            println!("MELANIA_NATIVE_INSTALLED_SCALE_REVERT_ACCEPTED generation={id}");
+                            ModeReply::Accepted
+                        } else {ModeReply::Rejected}
+                    },
+                    // Keep additionally needs fresh settled renderer state,
+                    // not the old preview FB_ID. Until that is joined to
+                    // this endpoint, reject rather than report success.
+                    _=>ModeReply::Rejected,
+                }
+            })?;
+        }
         let restore_due=if let Some(saved)=installed_scale_pinned_roles.as_mut() {
             let active=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                 .map(|presentation|melania_native::native_mode_preview::ModePreviewEpoch{
