@@ -601,6 +601,228 @@ impl InstalledResolutionReceipt {
     }
 }
 
+/// Actual installed two-head withdrawal, scoped to the current acquired
+/// route and owned fronts. It can retire a disconnected orphan CRTC but
+/// does not choose a replacement mode, move a window, or acknowledge the
+/// surviving Wayland output. Those require an independently staged and
+/// freshly painted survivor scene under a new routing revision.
+#[allow(dead_code)]
+pub(crate) struct InstalledWithdrawalReceipt {
+    pub(crate) scope:crate::native_mode_preview::ModePreviewEpoch,
+    pub(crate) generation:u64,
+    pub(crate) survivor:ActiveOutputRoute,
+    pub(crate) removed:ActiveOutputRoute,
+    pub(crate) survivor_timing:native_output_topology::ActiveOutputTiming<Mode>,
+    pub(crate) removed_owned:[framebuffer::Handle;2],
+    pub(crate) detached_by_worker:bool,
+}
+
+fn installed_withdrawal_owned_pairs(
+    expected:&native_output_topology::NativeOutputTopology,
+    pairs:&[(connector::Handle,[framebuffer::Handle;2])],
+)->bool {
+    if expected.active.len()!=2 || pairs.len()!=2 {return false;}
+    let mut ids=BTreeSet::new();
+    expected.active.iter().all(|route|{
+        let mut matching=pairs.iter().filter(|(connector,_)|*connector==route.connector);
+        let Some((_,pair))=matching.next() else {return false;};
+        matching.next().is_none() && pair.contains(&route.original_fb) &&
+            pair.iter().all(|fb|ids.insert(u32::from(*fb)))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn installed_scale_plan_withdrawal_cannot_borrow_old_or_foreign_scanout_pairs() {
+    fn route(id:u32,crtc:u32,fb:u32)->ActiveOutputRoute {
+        ActiveOutputRoute{connector:drm::control::from_u32(id).unwrap(),
+            crtc:drm::control::from_u32(crtc).unwrap(),
+            original_encoder:drm::control::from_u32(id+1000).unwrap(),
+            original_fb:drm::control::from_u32(fb).unwrap(),width:1024,height:768}
+    }
+    let a=route(10,20,30);let b=route(11,21,40);
+    let fb=|id|drm::control::from_u32::<framebuffer::Handle>(id).unwrap();
+    let expected=native_output_topology::NativeOutputTopology{active:vec![a,b]};
+    let good=[(a.connector,[fb(30),fb(31)]),(b.connector,[fb(40),fb(41)])];
+    assert!(installed_withdrawal_owned_pairs(&expected,&good));
+    assert!(!installed_withdrawal_owned_pairs(&expected,&[(a.connector,[fb(30),fb(40)]),good[1]]));
+    assert!(!installed_withdrawal_owned_pairs(&expected,&[(a.connector,[fb(31),fb(32)]),good[1]]));
+    assert!(!installed_withdrawal_owned_pairs(&expected,&[good[0],good[0]]));
+    assert!(!installed_withdrawal_owned_pairs(&expected,&good[..1]));
+}
+
+/// Strict independent scanout readback after a connector has genuinely
+/// disconnected. A detached CRTC must have no plane on either of the
+/// old owned framebuffers, including planes outside the active inventory.
+fn verify_installed_removed_scanout(
+    card:&DrmDeviceFd,removed:ActiveOutputRoute,pair:[framebuffer::Handle;2],
+)->Result<(),Box<dyn Error>> {
+    let descriptor=card.get_connector(removed.connector,false)?;
+    let scanout=card.get_crtc(removed.crtc)?;
+    if descriptor.state()!=connector::State::Disconnected || descriptor.current_encoder().is_some() ||
+        scanout.mode().is_some() || scanout.framebuffer().is_some() ||
+        get_property(card,removed.connector,b"CRTC_ID")?.1!=0 ||
+        get_property(card,removed.crtc,b"ACTIVE")?.1!=0 ||
+        get_property(card,removed.crtc,b"MODE_ID")?.1!=0 {
+        return Err("installed withdrawal has not detached its original connector and CRTC".into());
+    }
+    let planes=card.plane_handles()?;
+    if planes.is_empty() || planes.len()>MAX_PLANES {return Err("unknown plane inventory after installed withdrawal".into());}
+    for plane in planes {
+        let state=card.get_plane(plane)?;
+        let crtc=get_property(card,plane,b"CRTC_ID")?.1;
+        let raw=get_property(card,plane,b"FB_ID")?.1;
+        if state.crtc()==Some(removed.crtc) || crtc==u64::from(u32::from(removed.crtc)) ||
+            state.framebuffer().is_some_and(|fb|pair.contains(&fb)) ||
+            pair.iter().any(|fb|raw==u64::from(u32::from(*fb))) ||
+            raw!=state.framebuffer().map(|fb|u64::from(u32::from(fb))).unwrap_or(0) {
+            return Err("withdrawn CRTC or owned buffer is still bound to a hardware plane".into());
+        }
+    }
+    Ok(())
+}
+
+impl InstalledWithdrawalReceipt {
+    #[allow(dead_code)]
+    pub(crate) fn verify_current(&self,card:&DrmDeviceFd,
+        mut guard:impl FnMut()->Result<(),String>)->Result<(),Box<dyn Error>> {
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        installed_modeset_queue_idle(card)?;
+        let (live,timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        native_output_topology::verify_unchanged_scanout_epoch(
+            &native_output_topology::NativeOutputTopology{active:vec![self.survivor]},
+            std::slice::from_ref(&self.survivor_timing),&live,&timings)?;
+        verify_installed_removed_scanout(card,self.removed,self.removed_owned)?;
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        Ok(())
+    }
+}
+
+/// Detach ONLY the one actually disconnected, still-owned orphan. The
+/// caller must park all ordinary submitters/readers at the exact idle
+/// front boundary before entering. The surviving CRTC is not included in
+/// the write; never guess a fallback timing from a stale connector.
+/// Uncertain ioctl outcomes cannot authorize buffer retirement.
+#[allow(dead_code)]
+pub(crate) fn detach_installed_withdrawn_scanout(
+    card:&DrmDeviceFd,expected:&native_output_topology::NativeOutputTopology,
+    timings:&[native_output_topology::ActiveOutputTiming<Mode>],
+    pairs:&[(connector::Handle,[framebuffer::Handle;2])],
+    scope:crate::native_mode_preview::ModePreviewEpoch,generation:u64,
+    uncertain:&std::sync::atomic::AtomicBool,mut guard:impl FnMut()->Result<(),String>,
+)->Result<InstalledWithdrawalReceipt,Box<dyn Error>> {
+    use std::sync::atomic::Ordering;
+    if scope.presentation.normal_generation().is_none() || scope.routing_revision==0 || generation==0 ||
+        uncertain.load(Ordering::Acquire) || !installed_withdrawal_owned_pairs(expected,pairs) {
+        return Err("withdrawal lacks its original idle owned two-head cohort".into());
+    }
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    installed_modeset_queue_idle(card)?;
+    card.set_client_capability(ClientCapability::Atomic,true)?;
+    let read=||->Result<_,Box<dyn Error>>{
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (live,live_timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        let survivor=live.single_active()?;
+        let removed=*expected.active.iter().find(|route|route.connector!=survivor.connector)
+            .ok_or("withdrawal lost named original connector")?;
+        native_output_topology::verify_single_preview_survivor(expected,timings,removed.connector,&live,&live_timings)?;
+        let survivor_timing=*live_timings.first().ok_or("withdrawal lost surviving timing")?;
+        let removed_timing=timings.iter().find(|timing|timing.crtc==removed.crtc)
+            .ok_or("withdrawal lost old timing")?;
+        if read_orientation(card,survivor)?!=crate::native_mode_preview::OutputOrientation::Normal {
+            return Err("withdrawal requires the verified original primary plane".into());
+        }
+        let (_,removed_pair)=pairs.iter().find(|(connector,_)|*connector==removed.connector)
+            .ok_or("withdrawal lost removed owned swapchain")?;
+        let descriptor=card.get_connector(removed.connector,false)?;
+        if descriptor.state()!=connector::State::Disconnected ||
+            descriptor.current_encoder().is_some_and(|encoder|encoder!=removed.original_encoder) {
+            return Err("withdrawn connector is still connected or has a foreign route".into());
+        }
+        let crtc=card.get_crtc(removed.crtc)?;
+        let id=u64::from(u32::from(removed.crtc));
+        let binding=get_property(card,removed.connector,b"CRTC_ID")?.1;
+        let active=get_property(card,removed.crtc,b"ACTIVE")?.1;
+        let mode=get_property(card,removed.crtc,b"MODE_ID")?.1;
+        let planes=card.plane_handles()?;
+        if planes.is_empty() || planes.len()>MAX_PLANES {return Err("unknown withdrawal plane inventory".into());}
+        let mut attached=None;
+        for plane in planes {
+            let state=card.get_plane(plane)?;
+            let bound=get_property(card,plane,b"CRTC_ID")?.1;
+            let raw=get_property(card,plane,b"FB_ID")?.1;
+            let legacy=state.framebuffer();
+            if raw!=legacy.map(|fb|u64::from(u32::from(fb))).unwrap_or(0) {
+                return Err("withdrawal observed inconsistent plane framebuffer property".into());
+            }
+            if bound==id || state.crtc()==Some(removed.crtc) ||
+                legacy.is_some_and(|fb|removed_pair.contains(&fb)) {
+                if bound!=id || state.crtc()!=Some(removed.crtc) ||
+                    legacy!=Some(removed.original_fb) ||
+                    get_property(card,plane,b"type")?.1!=PlaneType::Primary as u64 ||
+                    attached.replace(plane).is_some() {
+                    return Err("withdrawal would disturb a foreign or inconsistent plane".into());
+                }
+            }
+        }
+        let retained=if binding==0 && active==0 && mode==0 && crtc.mode().is_none() &&
+            crtc.framebuffer().is_none() && attached.is_none() {
+            false
+        } else if binding==id && active==1 && mode!=0 && crtc.mode()==Some(removed_timing.mode) &&
+            crtc.position()==removed_timing.position && crtc.framebuffer()==Some(removed.original_fb) &&
+            attached.is_some() {
+            true
+        } else {
+            return Err("withdrawal CRTC is neither detached nor exact retained ownership".into());
+        };
+        Ok((survivor,removed,survivor_timing,*removed_pair,retained,attached))
+    };
+    let first=read()?;
+    guard()?;
+    if read()?!=first {return Err("withdrawal inventory changed during independent readback".into());}
+    let (survivor,removed,survivor_timing,removed_owned,retained,plane)=first;
+    if retained {
+        let plane=plane.ok_or("withdrawal omitted orphan primary plane")?;
+        let request=||->Result<AtomicModeReq,Box<dyn Error>>{
+            let mut detach=AtomicModeReq::new();
+            for (object,property) in [
+                (removed.connector.into(),get_property(card,removed.connector,b"CRTC_ID")?.0),
+                (removed.crtc.into(),get_property(card,removed.crtc,b"ACTIVE")?.0),
+                (removed.crtc.into(),get_property(card,removed.crtc,b"MODE_ID")?.0),
+                (plane.into(),get_property(card,plane,b"CRTC_ID")?.0),
+                (plane.into(),get_property(card,plane,b"FB_ID")?.0),
+            ] {detach.add_raw_property(object,property,0);}
+            Ok(detach)
+        };
+        let test=request()?;
+        guard()?;
+        if read()?!=first {return Err("withdrawal changed before TEST_ONLY".into());}
+        card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,test)?;
+        guard()?;
+        if read()?!=first {return Err("withdrawal TEST_ONLY changed the original survivor".into());}
+        installed_modeset_queue_idle(card)?;
+        let detach=request()?;
+        guard()?;
+        if read()?!=first {return Err("withdrawal changed before real detach".into());}
+        uncertain.store(true,Ordering::Release);
+        card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET,detach)?;
+        guard()?;
+        let after=read()?;
+        if after!=(survivor,removed,survivor_timing,removed_owned,false,None) || read()?!=after {
+            return Err("actual withdrawal detach failed complete survivor proof".into());
+        }
+    }
+    let receipt=InstalledWithdrawalReceipt{scope,generation,survivor,removed,survivor_timing,
+        removed_owned,detached_by_worker:retained};
+    receipt.verify_current(card,&mut guard)?;
+    println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_DETACHED generation={generation} survivor={} removed={} written={retained}",
+        u32::from(survivor.connector),u32::from(removed.connector));
+    Ok(receipt)
+}
+
 /// Complete snapshot of one atomic presentation. Construction is local to
 /// the KMS worker, after both routed page-flips and exact kernel readback.
 /// The event records are paired by physical CRTC, never vector order.
