@@ -1055,6 +1055,11 @@ pub struct ScaledDesktopLayout {
 impl ScaledDesktopLayout {
     pub fn outputs(&self)->&[ScaledOutput] {&self.outputs}
     pub fn logical(&self)->&crate::output_layout::OutputLayout {&self.logical}
+    /// A verified same-geometry timing transaction also invalidates the
+    /// user's cached display catalogue even when no logical rect changes.
+    pub fn invalidate_timing_revision(&mut self) {
+        self.logical.invalidate_projection_revision();
+    }
     pub fn reconfigure(&mut self,outputs:Vec<ScaledOutput>)
         ->Result<bool,crate::output_layout::LayoutError> {
         use crate::{native_mode_preview::OutputOrientation::Normal,output_layout::LayoutError};

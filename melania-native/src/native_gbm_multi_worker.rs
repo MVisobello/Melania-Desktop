@@ -322,6 +322,9 @@ pub enum QemuLiveModeEvent {
     Withdrawal(QemuLiveWithdrawalNotice),
     SelectedRefresh(QemuSelectedRefreshNotice),
     InstalledScale(InstalledScaleSceneNotice),
+    InstalledRefresh(InstalledRefreshNotice),
+    InstalledRefreshReady{control:std::sync::Arc<crate::InstalledRefreshControl>,generation:u64},
+    InstalledRefreshSettled{control:std::sync::Arc<crate::InstalledRefreshControl>,generation:u64,restored:bool},
 }
 /// In-process witness for a settled retained-scene repaint. The receiver
 /// independently checks the original seat FD and staged role geometry.
@@ -338,23 +341,29 @@ pub enum InstalledGeometrySelection {
         choice:melania_control::display_catalog::DisplayChoice,
         catalog:std::sync::Arc<crate::InstalledOrientationCatalog>,
     },
+    Refresh {
+        choice:melania_control::display_catalog::DisplayChoice,
+        catalog:std::sync::Arc<crate::InstalledOrientationCatalog>,
+    },
 }
 impl InstalledGeometrySelection {
     pub fn connector(&self)->u32 {
-        match self {Self::Scale(choice)=>choice.connector,Self::Orientation{choice,..}=>choice.connector}
+        match self {Self::Scale(choice)=>choice.connector,Self::Orientation{choice,..}|Self::Refresh{choice,..}=>choice.connector}
     }
     fn same_transaction(&self,other:&Self)->bool {
         match (self,other) {
             (Self::Scale(a),Self::Scale(b))=>a==b,
-            (Self::Orientation{choice:a,catalog:before},Self::Orientation{choice:b,catalog:after})=>
+            (Self::Orientation{choice:a,catalog:before},Self::Orientation{choice:b,catalog:after})|
+            (Self::Refresh{choice:a,catalog:before},Self::Refresh{choice:b,catalog:after})=>
                 a==b && std::sync::Arc::ptr_eq(before,after),
             _=>false,
         }
     }
-    fn renderer_change(&self)->InstalledSameModeChange {
+    fn renderer_change(&self)->Result<InstalledSameModeChange,Box<dyn Error>> {
         match self {
-            Self::Scale(_)=>InstalledSameModeChange::ScaleOnly,
-            Self::Orientation{..}=>InstalledSameModeChange::SoftwareOrientation,
+            Self::Scale(_)=>Ok(InstalledSameModeChange::ScaleOnly),
+            Self::Orientation{..}=>Ok(InstalledSameModeChange::SoftwareOrientation),
+            Self::Refresh{..}=>Err("raw refresh cannot enter a geometry repaint".into()),
         }
     }
 }
@@ -396,6 +405,16 @@ fn attest_installed_scale_scene(
 }
 pub struct QemuSelectedRefreshNotice {
     pub publication:crate::native_output_dispatch::SelectedRefreshPublication,
+    pub observed:std::sync::mpsc::SyncSender<crate::native_output_dispatch::SelectedRefreshPublished>,
+}
+/// Exact same-raw-size KMS selected refresh event. The bridge verifies
+/// the original acquired cohort independently before publishing, and
+/// acknowledges this very cookie. No ordinary frame callback is implied.
+pub struct InstalledRefreshNotice {
+    pub publication:crate::native_output_dispatch::SelectedRefreshPublication,
+    pub control:std::sync::Arc<crate::InstalledRefreshControl>,
+    pub restored:bool,
+    pub generation:u64,
     pub observed:std::sync::mpsc::SyncSender<crate::native_output_dispatch::SelectedRefreshPublished>,
 }
 pub type QemuLiveModeLane=(crate::native_presentation_guard::PresentationToken,
@@ -1104,6 +1123,28 @@ fn send_live_refresh_notice(
         }
     }
     Err("selected Wayland publication was not acknowledged".into())
+}
+
+fn send_installed_refresh_notice(
+    publication:crate::native_output_dispatch::SelectedRefreshPublication,
+    control:&std::sync::Arc<crate::InstalledRefreshControl>,restored:bool,generation:u64,
+    lane:&QemuLiveModeLane,mut guard:impl FnMut()->Result<(),String>,
+)->Result<crate::native_output_dispatch::SelectedRefreshPublished,Box<dyn Error>> {
+    let (observed,reply)=std::sync::mpsc::sync_channel(1);
+    guard()?;
+    lane.1.try_send(QemuLiveModeEvent::InstalledRefresh(InstalledRefreshNotice{
+        publication,control:std::sync::Arc::clone(control),restored,generation,observed,
+    })).map_err(|_|"installed refresh publication queue unavailable")?;
+    let deadline=Instant::now()+Duration::from_secs(2);
+    while Instant::now()<deadline {
+        guard()?;
+        match reply.recv_timeout(Duration::from_millis(8)) {
+            Ok(ack)=>{guard()?;return Ok(ack);}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{},
+        }
+    }
+    Err("installed refresh publication was not acknowledged".into())
 }
 
 struct LiveModeAdmission {
@@ -3387,6 +3428,8 @@ fn run_active_multi_shm(
         let mut installed_scale_generations=crate::output_scale::InstalledScaleGenerations::default();
         let mut installed_scale_admitted=None;
         let mut installed_scale_original:Option<(Vec<ScanoutProjection>,RecoverableLogicalScene,InstalledScaleScanoutProof,GpuViewport,InstalledGeometrySelection)>=None;
+        let mut installed_refresh_original:Option<(InstalledGeometrySelection,
+            crate::native_output_dispatch::PreparedSelectedRefresh,std::sync::Arc<crate::InstalledRefreshControl>)>=None;
         let mut active_viewport=viewport;
         'present: loop {
             // A complete four-role picture alone is insufficient: an
@@ -3399,11 +3442,83 @@ fn run_active_multi_shm(
                 if !installed_mixed_scale || request.generation!=expected_generation ||
                     request.lease!=mode_lane.0 || prior!=Some(request.last) || scene.windows().len()<3 ||
                     (request.restored && request.kept) ||
-                    (request.restored || request.kept)!=installed_scale_original.is_some() {
+                    (request.restored || request.kept)!=(installed_scale_original.is_some() || installed_refresh_original.is_some()) {
                     return Err("installed scale request does not match the settled ordinary frame".into());
                 }
                 println!("MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_ACCEPTED={} generation={}",
                     request.last.sequence,request.last.generation);
+                if let InstalledGeometrySelection::Refresh{choice,catalog}=&request.choice {
+                    use crate::native_selected_refresh_event::{SelectedRefreshEventScope,SelectedRefreshLeg};
+                    use crate::native_output_dispatch::SelectedRefreshSettlement;
+                    if installed_scale_original.is_some() || request.layer_reflow.is_some() {
+                        return Err("same-size refresh unexpectedly requested a geometry or layer change".into());
+                    }
+                    let (scanout,_)=flips.checked_current_fronts()?;
+                    let epoch=crate::native_mode_preview::ModePreviewEpoch{presentation:mode_lane.0,
+                        routing_revision:scanout.generation().get()};
+                    if let Some((original,plan,control))=installed_refresh_original.take() {
+                        if !request.choice.same_transaction(&original) {
+                            return Err("installed refresh decision belongs to a different catalog".into());
+                        }
+                        let settlement={
+                            let mut txn=control.renderer_confirmation()?;
+                            flips.settle_catalog_selected_refresh(&plan,&mut txn,&refresh_attempted,&refresh_uncertain,
+                                Instant::now(),||{guard()?;Ok(Some(epoch))})?
+                        };
+                        match settlement {
+                            SelectedRefreshSettlement::Kept if request.kept=>{},
+                            SelectedRefreshSettlement::Restored(receipt) if request.restored=>{
+                                let notice={
+                                    let txn=control.renderer_confirmation()?;
+                                    flips.catalog_refresh_notice(&plan,&txn,&receipt,||{guard()?;Ok(Some(epoch))})?
+                                };
+                                println!("MELANIA_NATIVE_INSTALLED_REFRESH_KMS generation={} restored=true crtc={} cookie={} sequence={}",request.generation,u32::from(receipt.crtc),receipt.cookie,receipt.sequence);
+                                let ack=send_installed_refresh_notice(notice,&control,true,request.generation,&mode_lane,&mut guard)?;
+                                let mut txn=control.renderer_confirmation()?;
+                                if !flips.finish_catalog_refresh_restore(&plan,&mut txn,&receipt,ack,&refresh_uncertain,
+                                    ||{guard()?;Ok(Some(epoch))})? {
+                                    return Err("installed reverse refresh did not settle to original owned scanout".into());
+                                }
+                            },
+                            SelectedRefreshSettlement::Reprobe=>return Err("installed refresh lost its original acquisition".into()),
+                            _=>return Err("installed refresh decision did not match the confirmed renderer state".into()),
+                        }
+                        control.renderer_settled()?;
+                        mode_lane.1.try_send(QemuLiveModeEvent::InstalledRefreshSettled{
+                            control,generation:request.generation,restored:request.restored,
+                        }).map_err(|_|"installed refresh bridge lost settlement")?;
+                        installed_scale_generations.advance().ok_or("installed refresh generation exhausted")?;
+                        println!("MELANIA_NATIVE_INSTALLED_REFRESH_SETTLED generation={} restored={}",request.generation,request.restored);
+                    } else {
+                        if request.restored || request.kept {return Err("installed refresh lacks original transaction".into());}
+                        let qualified=catalog.renderer_refresh_catalog(Some(epoch),flips.scaled_layout(),*choice)
+                            .ok_or("installed refresh stale renderer catalog/projection")?;
+                        let scope=SelectedRefreshEventScope{preview:epoch,scanout,
+                            operation:std::num::NonZeroU64::new(request.generation).ok_or("zero refresh generation")?,
+                            leg:SelectedRefreshLeg::Apply};
+                        let (plan,receipt,txn)=flips.apply_catalog_selected_refresh(
+                            qualified,*choice,scope,&refresh_attempted,&refresh_uncertain,
+                            ||{guard()?;Ok(Some(scope))})?;
+                        let control=std::sync::Arc::new(crate::InstalledRefreshControl::new(txn));
+                        let notice={
+                            let txn=control.renderer_confirmation()?;
+                            flips.catalog_refresh_notice(&plan,&txn,&receipt,||{guard()?;Ok(Some(epoch))})?
+                        };
+                        println!("MELANIA_NATIVE_INSTALLED_REFRESH_KMS generation={} restored=false crtc={} cookie={} sequence={}",request.generation,u32::from(receipt.crtc),receipt.cookie,receipt.sequence);
+                        let ack=send_installed_refresh_notice(notice,&control,false,request.generation,&mode_lane,&mut guard)?;
+                        {
+                            let mut txn=control.renderer_confirmation()?;
+                            flips.finish_catalog_refresh_apply(&plan,&mut txn,&receipt,ack,||{guard()?;Ok(Some(epoch))})?;
+                        }
+                        mode_lane.1.try_send(QemuLiveModeEvent::InstalledRefreshReady{
+                            control:std::sync::Arc::clone(&control),generation:request.generation,
+                        }).map_err(|_|"installed refresh bridge unavailable after publication")?;
+                        println!("MELANIA_NATIVE_INSTALLED_REFRESH_READY generation={} connector={}",request.generation,choice.connector);
+                        installed_refresh_original=Some((request.choice,plan,control));
+                    }
+                    continue 'present;
+                }
+                if installed_refresh_original.is_some() {return Err("geometry request attempted during installed refresh".into());}
                 use crate::{output_scale::{InstalledScalePlacement,PreparedInstalledScaleLayout,
                     ScaledDesktopLayout,installed_horizontal_scale_placements},retained_gpu_layout::NativeSceneBand};
                 if let Some((original,original_scene,shown,original_viewport,original_choice))=installed_scale_original.take() {
@@ -3467,6 +3582,7 @@ fn run_active_multi_shm(
                                 .ok_or("restore lost the original orientation connector")?;
                             PreparedInstalledScaleLayout::prepare_orientation(current,layout_revision,choice.connector,old.orientation())
                         },
+                        InstalledGeometrySelection::Refresh{..}=>return Err("refresh cannot restore through geometry path".into()),
                     }.map_err(|e|format!("live display restoration: {e:?}"))?;
                     if plan.candidate_if_current(current).map_err(|_|"stale display restoration")?!=original.as_slice() {
                         return Err("display restoration did not independently reconstruct the entire original projection".into());
@@ -3490,7 +3606,7 @@ fn run_active_multi_shm(
                         return Err("scale restoration would overwrite newer client pixels".into());
                     }
                     let settled=repaint_installed_same_mode_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
-                        request.generation,original_choice.renderer_change(),
+                        request.generation,original_choice.renderer_change()?,
                         |out,fb|draw(&mut renderer,RenderPass::Desktop(&restored_scene,None,false),out,fb),&mut guard)?;
                     if settled.epoch!=shown.epoch || settled.generation<=shown.generation ||
                         settled.projections!=original {
@@ -3542,6 +3658,7 @@ fn run_active_multi_shm(
                         catalog.prepare_renderer(card.as_fd(),Some(active),current,*choice,request.generation,Instant::now(),
                             &mut guard)?.layout
                     },
+                    InstalledGeometrySelection::Refresh{..}=>return Err("refresh cannot enter geometry path".into()),
                 };
                 let mut candidate=ScaledDesktopLayout::default();
                 candidate.reconfigure_projected(plan.candidate_if_current(flips.scaled_layout())
@@ -3560,7 +3677,7 @@ fn run_active_multi_shm(
                     return Err("live scale repaint staged a different retained scene".into());
                 }
                 let shown=repaint_installed_same_mode_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
-                    request.generation,choice.renderer_change(),
+                    request.generation,choice.renderer_change()?,
                     |out,fb|draw(&mut renderer,RenderPass::Desktop(&trial,None,false),out,fb),&mut guard)?;
                 shown.verify_live_scanout(card.as_fd(),mode_lane.0,candidate.projections())?;
                 let shown=attest_installed_scale_scene(&mode_lane,shown,false,false,candidate_viewport,&trial)?;
@@ -3616,7 +3733,7 @@ fn run_active_multi_shm(
                     match requests.try_recv() {
                         Ok(request)=>return Ok(Some(LiveBoundary::InstalledScale(request))),
                         Err(TryRecvError::Empty)=>{},
-                        Err(TryRecvError::Disconnected) if installed_scale_original.is_some()=>return Err(io::Error::other("installed scale request channel closed during preview")),
+                        Err(TryRecvError::Disconnected) if installed_scale_original.is_some() || installed_refresh_original.is_some()=>return Err(io::Error::other("installed display request channel closed during preview")),
                         Err(TryRecvError::Disconnected)=>{},
                     }
                 }
@@ -3629,7 +3746,7 @@ fn run_active_multi_shm(
             let (identity,job,admitted)=match event {
                 ReadEvent::Closed if live_lock.is_some() && !live_lock_completed=>
                     return Err("isolated renderer stopped before verified live lock hold".into()),
-                ReadEvent::Closed if installed_scale_original.is_some()=>
+                ReadEvent::Closed if installed_scale_original.is_some() || installed_refresh_original.is_some()=>
                     return Err("installed scale renderer stopped before verified restore".into()),
                 ReadEvent::Closed=>break,
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
@@ -4356,7 +4473,7 @@ fn run_active_multi_shm(
         }
     }
     if !atomic && !withdrawn {
-        if selected_refresh && (refresh_attempted.load(std::sync::atomic::Ordering::Acquire) ||
+        if (selected_refresh || installed_mixed_scale) && (refresh_attempted.load(std::sync::atomic::Ordering::Acquire) ||
             refresh_uncertain.load(std::sync::atomic::Ordering::Acquire)) {
             // An unproved modeset/lease must not fall through to a legacy
             // write based on pre-preview output IDs.

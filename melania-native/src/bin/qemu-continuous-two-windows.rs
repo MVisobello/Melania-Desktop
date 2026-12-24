@@ -1143,8 +1143,28 @@ fn main()->Result<(),Box<dyn Error>> {
              std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_some() &&
                 std::env::var("MELANIA_QEMU_PACKAGED_GUI_DECISION").as_deref()==Ok("revert") &&
                 std::env::var("MELANIA_QEMU_PACKAGED_ORIENTATION").as_deref()==Ok("right90-revert"))=>true,
+        Ok("right90-keep") if installed_mixed && !repeat_scale && !primary_scale &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_some() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_none() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
+        Ok("right90-expire") if installed_mixed && !repeat_scale && !primary_scale &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET").is_some() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_none() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_none() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
         _=>return Err("orientation trial requires the isolated packaged guest".into()),
     };
+    let orientation_expiry=installed_orientation && std::env::var("MELANIA_QEMU_PACKAGED_ORIENTATION").as_deref()==Ok("right90-expire");
+    let installed_refresh=match std::env::var("MELANIA_QEMU_PACKAGED_REFRESH").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("no") if installed_mixed=>false,
+        Ok("right-refresh-revert") if installed_mixed && !installed_orientation && !primary_scale && !repeat_scale &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_some() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
+        _=>return Err("refresh fixture requires isolated installed two-head guest".into()),
+    };
+    let mut installed_refresh_rate=0u32;
+    let mut installed_refresh_done=0u32;
     let orientation_primary=installed_orientation && std::env::var("MELANIA_QEMU_PACKAGED_ORIENTATION").as_deref()==Ok("primary90-revert");
     let orientation_slot=if orientation_primary {0}else{1};
     let mut installed_orientation_done=0u32;
@@ -1667,7 +1687,7 @@ fn main()->Result<(),Box<dyn Error>> {
             (W*5/4,H*5/4)
         } else if dense_frame {
             let slot=if index%2==1 {0}else{1};
-            if installed_mixed && !installed_orientation && !primary_scale && (index==4 || installed_keep || repeat_scale && index==8) {
+            if installed_mixed && !installed_orientation && !installed_refresh && !primary_scale && (index==4 || installed_keep || repeat_scale && index==8) {
                 let requested=if repeat_scale && index==8 {210}else{trial_scale};
                 if state.fractions[slot]!=requested {return Err("trial window did not receive selected fractional preference".into());}
                 (W*requested as usize/120,H*requested as usize/120)
@@ -1943,7 +1963,15 @@ fn main()->Result<(),Box<dyn Error>> {
                     _=>return Err("Settings Keep did not find the live preview".into()),
                 }
             };
-            let expected_kept=if primary_scale {[trial_scale,180]}else{[120,trial_scale]};
+            let expected_kept=if installed_orientation {[120,180]}else if primary_scale {[trial_scale,180]}else{[120,trial_scale]};
+            let orientation_kept=|state:&Client| {
+                !installed_orientation || state.original_membership_outputs[1].as_ref().is_some_and(|right|
+                    state.paired_transforms.iter().any(|(output,angle)|output==right && *angle==wl_output::Transform::_270) &&
+                    state.paired_done.iter().any(|(output,mode,origin,_)|output==right && *mode==(1024,768,74993) && *origin==(1280,0))) &&
+                    state.original_membership_outputs[0].as_ref().is_some_and(|left|
+                        state.paired_transforms.iter().any(|(output,angle)|output==left && *angle==wl_output::Transform::Normal) &&
+                        state.paired_done.iter().any(|(output,mode,origin,_)|output==left && *mode==(1280,800,74994) && *origin==(0,0)))
+            };
             if !(1..=50000).contains(&remaining_ms) {return Err("invalid Keep deadline".into());}
             if gui_keep {
                 // Read-only witness; the actual GTK button alone decides.
@@ -1975,7 +2003,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     Err(err)=>return Err(err.into()),
                 };
                 queue.dispatch_pending(&mut state)?;
-                if state.fractions!=expected_kept || state.frame_done_count!=4 || state.output_enter_error {
+                if state.fractions!=expected_kept || state.frame_done_count!=4 || state.output_enter_error || !orientation_kept(&state) {
                     return Err("unconfirmed scale change while retained Keep was idle".into());
                 }
                 if let Some(guard)=queue.prepare_read() {
@@ -2001,7 +2029,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 }
             }
             queue.dispatch_pending(&mut state)?;
-            if state.fractions!=expected_kept || state.frame_done_count!=4 ||
+            if state.fractions!=expected_kept || state.frame_done_count!=4 || !orientation_kept(&state) ||
                 state.output_enters!=[1,1] || state.output_enter_error ||
                 request(&path,ModeCommand::Status)?!=ModeReply::Idle ||
                 (!gui_keep && request(&path,ModeCommand::Revert(generation))?!=ModeReply::Rejected) {
@@ -2016,11 +2044,143 @@ fn main()->Result<(),Box<dyn Error>> {
                 }
                 println!("MELANIA_QEMU_PACKAGED_PRIMARY_KEPT_SEAM=1024");
             }
+            if installed_orientation {
+                println!("MELANIA_QEMU_PACKAGED_ORIENTATION_KEEP_PAST_DEADLINE=270 raw=1024x768 scale120=180 elapsed_ms={}",start.elapsed().as_millis());
+            }
             println!("MELANIA_QEMU_PACKAGED_SCALE_KEEP_PAST_DEADLINE elapsed_ms={}",start.elapsed().as_millis());
             std::io::stdout().flush()?;
         }
         if installed_gui && index==2 {
             println!("MELANIA_QEMU_PACKAGED_GUI_WAITING=true");
+            std::io::stdout().flush()?;
+        }
+        if installed_refresh && index==2 {
+            use melania_control::display_catalog::{request,CatalogCommand,CatalogReply,DisplayChoice,Orientation};
+            let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
+                .ok_or("missing authenticated refresh endpoint")?);
+            let right=state.original_membership_outputs[1].as_ref().ok_or("missing original refresh output")?;
+            installed_refresh_done=state.paired_done.iter().find(|(output,_,_,_)|output==right)
+                .ok_or("missing original refresh done receipt")?.3;
+            let deadline=Instant::now()+Duration::from_secs(8);
+            let revision=loop {
+                match request(&path,CatalogCommand::List)? {
+                    CatalogReply::Catalog{revision,heads:2}=>break revision,
+                    CatalogReply::Rejected if Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),
+                    _=>return Err("installed refresh catalog did not expose both original heads".into()),
+                }
+            };
+            let mut selected=None;
+            for head in 0..2u8 {
+                let CatalogReply::Head{revision:r,connector,current,modes,orientations}
+                    =request(&path,CatalogCommand::Head{revision,index:head})? else {
+                    return Err("missing refresh catalog head".into());
+                };
+                if r!=revision || current>=modes || orientations&Orientation::Normal.bit()==0 {
+                    return Err("refresh catalog has stale head metadata".into());
+                }
+                let CatalogReply::Mode{revision:r,connector:id,index,width,height,refresh_millihz}
+                    =request(&path,CatalogCommand::Mode{revision,connector,index:current})? else {
+                    return Err("refresh catalog lost the current raw mode".into());
+                };
+                if (r,id,index)!=(revision,connector,current) {
+                    return Err("refresh catalog replaced original current mode".into());
+                }
+                if (width,height,refresh_millihz)!=(1024,768,74993) {continue;}
+                let mut best=None;
+                for index in 0..modes {
+                    if index==current {continue;}
+                    let CatalogReply::Mode{revision:r,connector:id,index:row,width,height,refresh_millihz}
+                        =request(&path,CatalogCommand::Mode{revision,connector,index})? else {
+                        return Err("refresh catalog lost alternate raw mode".into());
+                    };
+                    if (r,id,row)!=(revision,connector,index) || (width,height)!=(1024,768) || refresh_millihz==74993 {
+                        return Err("installed refresh catalog admitted a different raw extent or ambiguous current timing".into());
+                    }
+                    if best.is_none() || refresh_millihz==60004 {best=Some((index,refresh_millihz));}
+                }
+                let (mode,rate)=best.ok_or("no distinct advertised same-size refresh timing")?;
+                if selected.replace((DisplayChoice{revision,connector,mode,orientation:Orientation::Normal},current,rate)).is_some() {
+                    return Err("duplicate right-head refresh catalog".into());
+                }
+            }
+            let (choice,current,rate)=selected.ok_or("missing right-hand original refresh selection")?;
+            if request(&path,CatalogCommand::Try(DisplayChoice{revision:revision+1,..choice}))?!=CatalogReply::Rejected ||
+                request(&path,CatalogCommand::Try(DisplayChoice{connector:choice.connector+100,..choice}))?!=CatalogReply::Rejected ||
+                request(&path,CatalogCommand::Try(DisplayChoice{mode:current,..choice}))?!=CatalogReply::Rejected ||
+                request(&path,CatalogCommand::Try(DisplayChoice{orientation:Orientation::Degrees90,..choice}))?!=CatalogReply::Rejected ||
+                request(&path,CatalogCommand::Try(choice))?!=CatalogReply::Queued ||
+                request(&path,CatalogCommand::Try(choice))?!=CatalogReply::Rejected {
+                return Err("installed refresh admitted stale, foreign, no-op, combined or duplicate choice".into());
+            }
+            installed_refresh_rate=rate;
+            println!("MELANIA_QEMU_PACKAGED_REFRESH_SELECTION_ACCEPTED revision={revision} connector={} mode={} refresh_millihz={rate}",choice.connector,choice.mode);
+        }
+        if installed_refresh && matches!(index,2|4) {
+            use rustix::event::{poll,PollFd,PollFlags};
+            let trial=index==2;
+            let right=state.original_membership_outputs[1].clone().ok_or("missing original refresh output")?;
+            let left=state.original_membership_outputs[0].clone().ok_or("missing original refresh spectator")?;
+            let rate=if trial {i32::try_from(installed_refresh_rate)?}else{74993};
+            let deadline=Instant::now()+Duration::from_secs(20);
+            let observed=|state:&Client| {
+                state.paired_done.iter().any(|(output,mode,origin,done)|output==&right &&
+                    *mode==(1024,768,rate) && *origin==(1280,0) && *done>installed_refresh_done) &&
+                state.paired_done.iter().any(|(output,mode,origin,_)|output==&left &&
+                    *mode==(1280,800,74994) && *origin==(0,0)) &&
+                [&left,&right].into_iter().all(|head|state.paired_transforms.iter().any(|(output,angle)|
+                    output==head && *angle==wl_output::Transform::Normal))
+            };
+            while !observed(&state) {
+                let write_pending=match queue.flush() {
+                    Ok(())=>false,
+                    Err(err) if installed_mixed_would_block(&err)=>true,
+                    Err(err)=>return Err(err.into()),
+                };
+                queue.dispatch_pending(&mut state)?;
+                if observed(&state) {break;}
+                if Instant::now()>=deadline {return Err("installed refresh did not publish actual selected mode".into());}
+                if let Some(guard)=queue.prepare_read() {
+                    let socket=guard.connection_fd();
+                    let interests=if write_pending {PollFlags::IN|PollFlags::OUT}else{PollFlags::IN};
+                    let mut fds=[PollFd::new(&socket,interests)];
+                    match poll(&mut fds,50) {
+                        Ok(_)=>{},
+                        Err(rustix::io::Errno::INTR)=>continue,
+                        Err(err)=>return Err(err.into()),
+                    }
+                    let flags=fds[0].revents();
+                    if flags.intersects(PollFlags::ERR|PollFlags::HUP|PollFlags::NVAL) {return Err("refresh lost original client".into());}
+                    if flags.contains(PollFlags::IN) {
+                        match guard.read() {
+                            Ok(_)=>{},
+                            Err(err) if installed_mixed_would_block(&err)=>{},
+                            Err(err)=>return Err(err.into()),
+                        }
+                    }
+                }
+            }
+            installed_refresh_done=state.paired_done.iter().find(|(output,_,_,_)|output==&right)
+                .ok_or("missing refresh done")?.3;
+            use melania_control::display_mode::{request,ModeCommand,ModeReply};
+            let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
+                .ok_or("missing refresh confirmation endpoint")?);
+            let deadline=Instant::now()+Duration::from_secs(16);
+            loop {
+                match request(&path,ModeCommand::Status)? {
+                    ModeReply::Preview{generation,remaining_ms} if trial && generation==(1u64<<63)+2 &&
+                        (1..=50000).contains(&remaining_ms)=>break,
+                    ModeReply::Idle if !trial=>break,
+                    ModeReply::Pending if Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),
+                    _=>return Err("installed refresh policy not settled after real wire".into()),
+                }
+            }
+            queue.dispatch_pending(&mut state)?;
+            if state.fractions!=[120,180] || state.frame_done_count!=index ||
+                state.output_enters!=[1,1] || state.output_enter_error {
+                return Err("installed refresh altered original role, scale or callbacks".into());
+            }
+            if trial {println!("MELANIA_QEMU_PACKAGED_REFRESH_WIRE_CANDIDATE=74993,{} raw=1024x768 scale120=180",installed_refresh_rate);}
+            else {println!("MELANIA_QEMU_PACKAGED_REFRESH_WIRE_ROUNDTRIP=74993,{},74993 raw=1024x768 scale120=180",installed_refresh_rate);}
             std::io::stdout().flush()?;
         }
         if installed_orientation && index==2 {
@@ -2044,11 +2204,11 @@ fn main()->Result<(),Box<dyn Error>> {
             };
             let mut selected=None;
             for head in 0..2u8 {
-                let CatalogReply::Head{revision:returned,connector,current,modes:1,orientations}
+                let CatalogReply::Head{revision:returned,connector,current,modes,orientations}
                     =request(&path,CatalogCommand::Head{revision,index:head})? else {
                     return Err("orientation catalog exposed unqualified raw modes".into());
                 };
-                if returned!=revision || current!=0 {return Err("stale orientation catalog head".into());}
+                if returned!=revision || current>=modes {return Err("stale orientation catalog head".into());}
                 let CatalogReply::Mode{revision:r,connector:id,index,width,height,refresh_millihz}
                     =request(&path,CatalogCommand::Mode{revision,connector,index:current})? else {
                     return Err("orientation catalog lost original raw timing".into());
@@ -2068,7 +2228,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 (CatalogReply::CurrentOrientation{revision,connector:choice.connector,orientation:Orientation::Normal}) ||
                 request(&path,CatalogCommand::Try(DisplayChoice{revision:revision+1,..choice}))?!=CatalogReply::Rejected ||
                 request(&path,CatalogCommand::Try(DisplayChoice{connector:choice.connector+100,..choice}))?!=CatalogReply::Rejected ||
-                request(&path,CatalogCommand::Try(DisplayChoice{mode:1,..choice}))?!=CatalogReply::Rejected ||
+                request(&path,CatalogCommand::Try(DisplayChoice{mode:choice.mode+1,..choice}))?!=CatalogReply::Rejected ||
                 request(&path,CatalogCommand::Try(DisplayChoice{orientation:Orientation::Normal,..choice}))?!=CatalogReply::Rejected ||
                 request(&path,CatalogCommand::Try(choice))?!=CatalogReply::Queued ||
                 request(&path,CatalogCommand::Try(choice))?!=CatalogReply::Rejected {
@@ -2077,13 +2237,13 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_PACKAGED_ORIENTATION_SELECTION_ACCEPTED revision={revision} connector={} degrees=90",choice.connector);
             }
         }
-        if installed_orientation && matches!(index,2|4) {
+        if installed_orientation && (index==2 || index==4 && !installed_keep) {
             use rustix::event::{poll,PollFd,PollFlags};
             let trial=index==2;
             let target=state.original_membership_outputs[orientation_slot].clone().ok_or("missing selected output")?;
             let neighbor=state.original_membership_outputs[1-orientation_slot].clone().ok_or("missing neighboring output")?;
             let wanted=if trial {wl_output::Transform::_270}else{wl_output::Transform::Normal};
-            let deadline=Instant::now()+Duration::from_secs(if trial {if installed_gui {35}else{16}}else{20});
+            let deadline=Instant::now()+Duration::from_secs(if trial {if installed_gui {35}else{16}}else if orientation_expiry {70}else{20});
             let target_mode=if orientation_primary {(1280,800,74994)}else{(1024,768,74993)};
             let target_origin=if orientation_primary {(0,0)}else{(1280,0)};
             let neighbor_mode=if orientation_primary {(1024,768,74993)}else{(1280,800,74994)};
@@ -2182,7 +2342,7 @@ fn main()->Result<(),Box<dyn Error>> {
             }
             std::io::stdout().flush()?;
         }
-        if installed_mixed && !installed_orientation && (index==2 || repeat_scale && index==6) && !installed_gui {
+        if installed_mixed && !installed_orientation && !installed_refresh && (index==2 || repeat_scale && index==6) && !installed_gui {
             use melania_control::display_catalog::{request_scale,ScaleChoice,ScaleCommand,ScaleReply};
             let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
                 .ok_or("missing authenticated installed scale selection endpoint")?);
@@ -2806,9 +2966,13 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_TWO_XDG_ROLES=true");
         }
         if state.multihead_mixed_scale {
-            let expected=if installed_keep && primary_scale {[trial_scale,180]}
+            let expected=if installed_orientation {[120,180]}else if installed_keep && primary_scale {[trial_scale,180]}
                 else {[120,if installed_keep {trial_scale}else{180}]};
             if state.fractions!=expected {return Err("native multihead fractional preferences were not distinct".into());}
+            if installed_orientation && installed_keep && !state.original_membership_outputs[1].as_ref().is_some_and(|right|
+                state.paired_transforms.iter().any(|(output,angle)|output==right && *angle==wl_output::Transform::_270)) {
+                return Err("retained orientation changed during later ordinary callbacks".into());
+            }
             println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES={},{}",expected[0],expected[1]);
         }
     }

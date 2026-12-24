@@ -547,6 +547,20 @@ pub struct SelectedRefreshPublication {
     pub(crate) spectators: Vec<(u32, crate::outputs::ExactModeKey)>,
 }
 
+impl SelectedRefreshPublication {
+    /// Installed bridge independently pins its actual original catalog
+    /// and exact selected change. Do not acknowledge a different event,
+    /// mode key, connector, leg, lease or transaction generation.
+    pub fn matches_installed_refresh(&self,prepared:&crate::PreparedInstalledRefresh,
+        epoch:crate::native_mode_preview::ModePreviewEpoch,candidate_generation:u64,restored:bool)->bool {
+        use crate::native_selected_refresh_event::SelectedRefreshLeg;
+        self.scope.preview==epoch && self.scope.scanout.generation().get()==epoch.routing_revision &&
+            self.scope.operation.get()==candidate_generation && self.selected==prepared.connector &&
+            self.scope.leg==(if restored {SelectedRefreshLeg::Restore}else{SelectedRefreshLeg::Apply}) &&
+            (self.old,self.next)==(if restored {(prepared.candidate,prepared.original)}else{(prepared.original,prepared.candidate)})
+    }
+}
+
 pub struct SelectedRefreshPublished {
     pub(crate) scope: crate::native_selected_refresh_event::SelectedRefreshEventScope,
     pub(crate) cookie: std::num::NonZeroU64,

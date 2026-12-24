@@ -9169,6 +9169,41 @@ struct PublishedInstalledScaleScene {
     published_at:Instant,
     explicit_revert:bool,
 }
+struct InstalledRefreshBridgeScene {
+    prepared:melania_native::PreparedInstalledRefresh,
+    layout:RetainedGpuLayout,
+    roles:Vec<(u64,WlSurface)>,
+}
+fn installed_refresh_roles(state:&BridgeState)->Result<Vec<(u64,WlSurface)>,Box<dyn Error>> {
+    let current=state.verified_shm_outputs.as_ref().ok_or("missing installed refresh layout")?;
+    let primary=current.layout.outputs().iter().min_by_key(|head|head.logical_x)
+        .ok_or("missing refresh shell output")?.id;
+    let layers=installed_scale_layer_roles(state,primary,ScaleLayerCheck::Catalog)?;
+    let mut roles=Vec::new();
+    for layer in layers {
+        let surface=state.known_window_surfaces.get(layer.slot).filter(|surface|surface.is_alive())
+            .ok_or("installed refresh lost original visible shell surface")?;
+        roles.push((layer.slot,surface.clone()));
+    }
+    for (slot,rect) in state.direct_gpu_layout.bottom_to_top().filter(|(slot,_)|*slot>2) {
+        let surface=state.known_window_surfaces.get(slot).filter(|surface|surface.is_alive())
+            .ok_or("installed refresh lost original application")?;
+        if state.direct_gpu_layout.is_visible(slot)!=Some(true) ||
+            !state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) ||
+            state.presented_output_membership.assignment(surface)!=Some(&current.assignment(rect,None)?) {
+            return Err("installed refresh lost original app membership".into());
+        }
+        roles.push((slot,surface.clone()));
+    }
+    roles.sort_unstable_by_key(|(slot,_)|*slot);
+    if roles.len()!=state.known_window_surfaces.live_count() ||
+        roles.len()<3 || state.known_window_surfaces.retiring_count()!=0 ||
+        roles.len()!=state.presented_output_membership.mapped_count() {
+        return Err("installed refresh scene role inventory changed".into());
+    }
+    Ok(roles)
+}
+
 fn installed_layer_reflow_pending(state:&BridgeState)->bool {
     state.retained_panel_probe.iter().flatten().any(|role|role.reflow_pending.is_some())
 }
@@ -9361,6 +9396,7 @@ fn verify_installed_scale_scene(
                 prepared.layout.candidate_if_current(&current.layout)
                     .map_err(|e|format!("bridge orientation plan: {e:?}"))?.to_vec()
             },
+            InstalledGeometrySelection::Refresh{..}=>return Err("refresh reached geometry publication".into()),
         };
         layout.reconfigure_projected(candidate).map_err(|e|format!("bridge display geometry: {e:?}"))?;
     }
@@ -9458,6 +9494,7 @@ fn verify_installed_scale_scene(
                 .map_err(|e|format!("installed scale confirmation plan: {e:?}"))?),
             InstalledGeometrySelection::Orientation{..}=>Some(prepared_orientation.take()
                 .ok_or("orientation notice lost its original confirmation policy")?.preview),
+            InstalledGeometrySelection::Refresh{..}=>return Err("refresh reached geometry confirmation".into()),
         }
     };
     let policy=if let Some(saved)=pinned.as_mut() {&mut saved.policy}
@@ -9475,6 +9512,7 @@ fn verify_installed_scale_scene(
     let kind=match choice {
         InstalledGeometrySelection::Scale(_)=>InstalledSameModeChange::Scale,
         InstalledGeometrySelection::Orientation{..}=>InstalledSameModeChange::Orientation,
+        InstalledGeometrySelection::Refresh{..}=>return Err("refresh reached geometry output batch".into()),
     };
     for change in installed_same_mode_updates(current.layout.projections(),next.layout.projections(),
         choice.connector(),kind)
@@ -11539,6 +11577,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     let mut installed_orientation_epoch:Option<melania_native::native_mode_preview::ModePreviewEpoch>=None;
     let mut installed_orientation_catalog:Option<Arc<melania_native::InstalledOrientationCatalog>>=None;
     let mut installed_orientation_prepared:Option<melania_native::PreparedInstalledOrientation>=None;
+    let mut installed_refresh_prepared:Option<InstalledRefreshBridgeScene>=None;
+    let mut installed_refresh_control:Option<Arc<melania_native::InstalledRefreshControl>>=None;
     let mut installed_scale_restore_requested=false;
     let mut installed_scale_keep:Option<u64>=None;
     let mut installed_scale_keep_sent=false;
@@ -13097,6 +13137,108 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     display.flush_clients()?;
                     notice.observed.try_send(ack).map_err(|_|"selected refresh publication acknowledgment expired")?;
                 }
+                Ok(LiveMultiModeEvent::InstalledRefresh(notice))=>{
+                    use std::os::fd::AsFd;
+                    let expected_generation=if notice.restored {installed_scale_generations.restoration()}else{installed_scale_generations.candidate()};
+                    if !mixed_scale_preview || notice.generation!=expected_generation ||
+                        !state.installed_scale_frame_fence || !installed_scale_requested ||
+                        state.continuous_inflight.is_some() || state.direct_gpu_pending.is_some() ||
+                        !state.installed_scale_deferred_shm_is_safe() {
+                        return Err("installed refresh notice crossed an active ordinary frame".into());
+                    }
+                    let Some(InstalledGeometrySelection::Refresh{choice,catalog})=installed_scale_choice.as_ref()
+                        else {return Err("installed refresh event lacks selected catalog".into());};
+                    let prepared=installed_refresh_prepared.as_ref().ok_or("installed refresh lost original scene proof")?;
+                    let current=state.verified_shm_outputs.as_ref().ok_or("installed refresh lost original layout")?;
+                    let active=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
+                        .ok_or("installed refresh lost active presentation")?;
+                    let epoch=installed_orientation_epoch.filter(|epoch|epoch.presentation==active)
+                        .ok_or("installed refresh lost original acquisition")?;
+                    if prepared.roles!=installed_refresh_roles(&state)? || prepared.layout!=state.direct_gpu_layout ||
+                        !notice.publication.matches_installed_refresh(&prepared.prepared,epoch,
+                            installed_scale_generations.candidate(),notice.restored) ||
+                        notice.restored!=installed_refresh_control.is_some() ||
+                        installed_refresh_control.as_ref().is_some_and(|control|!Arc::ptr_eq(control,&notice.control)) {
+                        return Err("installed refresh selected event, scope or retained roles changed".into());
+                    }
+                    let owner=integrated_drm.as_ref().ok_or("installed refresh lost original DRM owner")?;
+                    let fd=owner.live_fd()?;
+                    catalog.verify_refresh_readback(fd.as_fd(),Some(epoch),&current.layout,*choice,notice.restored,||{
+                        if state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(active) {
+                            return Err("installed refresh lost original live presentation".into());
+                        }
+                        owner.live_fd().map(|_|()).map_err(|error|error.to_string())
+                    })?;
+                    let ack=state.presented_output_membership.publish_selected_refresh(
+                        &notice.publication,Some(active),epoch.routing_revision)?;
+                    if !notice.restored {installed_refresh_control=Some(Arc::clone(&notice.control));}
+                    display.flush_clients()?;
+                    notice.observed.try_send(ack).map_err(|_|"installed refresh bridge acknowledgment expired")?;
+                    println!("MELANIA_NATIVE_INSTALLED_REFRESH_WAYLAND_PUBLISHED generation={} restored={} connector={} refresh_millihz={}",
+                        notice.generation,notice.restored,choice.connector,
+                        if notice.restored {prepared.prepared.original.refresh_millihz}else{prepared.prepared.candidate.refresh_millihz});
+                }
+                Ok(LiveMultiModeEvent::InstalledRefreshReady{control,generation})=>{
+                    if generation!=installed_scale_generations.candidate() || !state.installed_scale_frame_fence ||
+                        !installed_refresh_control.as_ref().is_some_and(|active|Arc::ptr_eq(active,&control)) {
+                        return Err("installed refresh ready receipt replaced the original transaction".into());
+                    }
+                    state.installed_scale_frame_fence=false;
+                    state.submit_continuous_frame()?;
+                }
+                Ok(LiveMultiModeEvent::InstalledRefreshSettled{control,generation,restored})=>{
+                    use std::os::fd::AsFd;
+                    let expected_generation=if restored {installed_scale_generations.restoration()}else{installed_scale_generations.candidate()};
+                    if generation!=expected_generation || !state.installed_scale_frame_fence ||
+                        !installed_refresh_control.as_ref().is_some_and(|active|Arc::ptr_eq(active,&control)) ||
+                        !state.installed_scale_deferred_shm_is_safe() {
+                        return Err("installed refresh settlement replaced the original transaction".into());
+                    }
+                    let Some(InstalledGeometrySelection::Refresh{choice,catalog})=installed_scale_choice.as_ref()
+                        else {return Err("installed refresh settlement lost catalog choice".into());};
+                    let prepared=installed_refresh_prepared.as_ref().ok_or("installed refresh settlement lost scene")?;
+                    if prepared.roles!=installed_refresh_roles(&state)? || prepared.layout!=state.direct_gpu_layout {
+                        return Err("installed refresh settlement changed original roles".into());
+                    }
+                    let active=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
+                        .ok_or("installed refresh lost active presentation")?;
+                    let epoch=installed_orientation_epoch.filter(|epoch|epoch.presentation==active)
+                        .ok_or("installed refresh lost original acquisition")?;
+                    let current=state.verified_shm_outputs.as_ref().ok_or("installed refresh lost layout")?;
+                    let owner=integrated_drm.as_ref().ok_or("installed refresh lost DRM owner")?;
+                    let fd=owner.live_fd()?;
+                    catalog.verify_refresh_readback(fd.as_fd(),Some(epoch),&current.layout,*choice,restored,||{
+                        if state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(active) {
+                            return Err("installed refresh lost live presentation".into());
+                        }
+                        owner.live_fd().map(|_|()).map_err(|error|error.to_string())
+                    })?;
+                    // Raw timing changed even though no logical rectangle
+                    // changed. Refresh the exact retained shell bindings
+                    // to the next published catalog revision atomically.
+                    let mut next=current.layout.clone();
+                    next.invalidate_timing_revision();
+                    let bindings=state.retained_panel_probe.iter().enumerate().filter_map(|(index,role)|role.as_ref().map(|role|(index,role)))
+                        .map(|(index,role)|Ok::<_,Box<dyn Error>>((index,role.binding.stage_unchanged_output_revision(
+                            &state.presented_output_membership,&current.layout,&next)?)))
+                        .collect::<Result<Vec<_>,_>>()?;
+                    for (index,binding) in bindings {
+                        state.retained_panel_probe[index].as_mut().expect("verified retained shell binding").binding=binding;
+                    }
+                    state.verified_shm_outputs.as_mut().expect("verified original output layout").layout=next;
+                    installed_scale_generations.advance().ok_or("installed refresh generation exhausted")?;
+                    installed_scale_requested=false;
+                    installed_scale_restore_requested=false;
+                    installed_scale_keep_sent=false;
+                    installed_scale_choice=None;
+                    installed_orientation_catalog=None;
+                    installed_refresh_prepared=None;
+                    installed_refresh_control=None;
+                    installed_scale_keep=None;
+                    state.installed_scale_last_frame=None;
+                    state.installed_scale_frame_fence=false;
+                    state.submit_continuous_frame()?;
+                }
                 Ok(LiveMultiModeEvent::InstalledScale(notice))=>{
                     if !mixed_scale_preview {
                         return Err("installed scale witness on a non-installed preview lane".into());
@@ -13250,6 +13392,15 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             use melania_native::native_mode_preview_ipc::{DisplayRequest,InstalledDisplayReply};
             endpoint.pump_installed_request(|request|match request {
                 DisplayRequest::Mode(command)=>InstalledDisplayReply::Mode((||{
+                if let Some(control)=installed_refresh_control.as_ref() {
+                    if command!=ModeCommand::Status && state.lock_input.input_blocked() {return ModeReply::Rejected;}
+                    let active=installed_orientation_epoch.filter(|epoch|
+                        state.native_presentation_guard.ticket(state.lifecycle.seat_active())==Some(epoch.presentation));
+                    return control.request(active,command,Instant::now());
+                }
+                if matches!(installed_scale_choice.as_ref(),Some(InstalledGeometrySelection::Refresh{..})) {
+                    return if command==ModeCommand::Status {ModeReply::Pending}else{ModeReply::Rejected};
+                }
                 if installed_layer_reflow_pending(&state) {
                     return if command==ModeCommand::Status {ModeReply::Pending} else {ModeReply::Rejected};
                 }
@@ -13387,7 +13538,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     }).collect::<Vec<_>>();
                     let Some(owner)=integrated_drm.as_ref() else {return CatalogReply::Rejected;};
                     let Ok(fd)=owner.live_fd() else {return CatalogReply::Rejected;};
-                    match melania_native::InstalledOrientationCatalog::inspect(fd.as_fd(),epoch,&current.layout,&masks,||{
+                    match melania_native::InstalledOrientationCatalog::inspect_with_refresh(fd.as_fd(),epoch,&current.layout,&masks,||{
                         if state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(epoch.presentation) {
                             return Err("display catalog lost original seat".into());
                         }
@@ -13407,12 +13558,24 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                             choice.revision,choice.connector,choice.orientation.degrees());
                         return CatalogReply::Queued;
                     }
+                    if catalog.admits_refresh(Some(epoch),&current.layout,choice) && installed_refresh_roles(&state).is_ok() {
+                        installed_scale_choice=Some(InstalledGeometrySelection::Refresh{choice,catalog:Arc::clone(catalog)});
+                        println!("MELANIA_NATIVE_INSTALLED_REFRESH_SELECTED revision={} connector={} mode={}",
+                            choice.revision,choice.connector,choice.mode);
+                        return CatalogReply::Queued;
+                    }
                     return CatalogReply::Rejected;
                 }
                 catalog.describe(Some(epoch),&current.layout,command)
 
                 })()),
             })?;
+        }
+        let refresh_decision=installed_refresh_control.as_ref().and_then(|control|
+            control.decision(installed_orientation_epoch.filter(|epoch|
+                state.native_presentation_guard.ticket(state.lifecycle.seat_active())==Some(epoch.presentation)),Instant::now()));
+        if refresh_decision==Some(melania_native::InstalledRefreshDecision::Reprobe) {
+            return Err("installed refresh lost its original presentation epoch".into());
         }
         let restore_due=if let Some(saved)=installed_scale_pinned_roles.as_mut() {
             let active=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
@@ -13423,17 +13586,17 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 PreviewState::ReprobeRequired=>return Err("installed scale timer lost its presentation epoch".into()),
                 _=>false,
             }
-        } else {false};
+        } else {refresh_decision==Some(melania_native::InstalledRefreshDecision::Restore)};
         let recovery_now=Instant::now();
         installed_scale_recovery.check_restore_boundary(recovery_now,restore_due && !installed_scale_restore_requested,
             installed_layer_reflow_pending(&state))?;
         installed_scale_recovery.check_restored_reflow(recovery_now,installed_layer_reflow_pending(&state))?;
         if restore_due && !installed_scale_keep_sent {installed_scale_keep=None;}
-        let keep_due=installed_scale_keep.is_some() && !installed_scale_keep_sent && !restore_due;
+        let keep_due=(installed_scale_keep.is_some() || refresh_decision==Some(melania_native::InstalledRefreshDecision::Keep)) && !installed_scale_keep_sent && !restore_due;
         if let Some(requests)=installed_scale_requests.as_ref().filter(|_|
             (!installed_scale_requested && installed_scale_choice.is_some()) ||
             (restore_due && !installed_scale_restore_requested && !installed_scale_keep_sent) || keep_due) {
-            let primary_change=installed_scale_choice.as_ref().is_some_and(|choice|state.verified_shm_outputs.as_ref()
+            let primary_change=installed_scale_choice.as_ref().is_some_and(|choice|!matches!(choice,InstalledGeometrySelection::Refresh{..}) && state.verified_shm_outputs.as_ref()
                 .and_then(|current|current.layout.outputs().iter().min_by_key(|head|head.logical_x))
                 .is_some_and(|primary|primary.id==choice.connector()));
             let layers_settled=!primary_change || state.retained_panel_probe.iter().flatten()
@@ -13455,6 +13618,11 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                                 catalog.admits(installed_orientation_epoch,&current.layout,*choice)) &&
                                 installed_orientation_candidate_supported(&state,choice.connector,choice.orientation)
                         },
+                        InstalledGeometrySelection::Refresh{choice,catalog}=>{
+                            state.verified_shm_outputs.as_ref().is_some_and(|current|
+                                catalog.admits_refresh(installed_orientation_epoch,&current.layout,*choice)) &&
+                                installed_refresh_roles(&state).is_ok()
+                        },
                     }) {
                     // Scene changed between selection and the confirmed ordinary
                     // boundary. Do not send an unsupported request to KMS.
@@ -13467,16 +13635,18 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     .ok_or("scale request lacks an active presentation")?;
                 state.installed_scale_frame_fence=true;
                 if restore_due {
-                    let saved=installed_scale_pinned_roles.as_mut().ok_or("scale expiry lost original plan")?;
-                    saved.policy.begin_restore(installed_scale_generations.restoration(),Some(saved.epoch),Instant::now())
-                        .map_err(|e|format!("installed scale expiry rollback: {e:?}"))?;
+                    if installed_refresh_control.is_none() {
+                        let saved=installed_scale_pinned_roles.as_mut().ok_or("scale expiry lost original plan")?;
+                        saved.policy.begin_restore(installed_scale_generations.restoration(),Some(saved.epoch),Instant::now())
+                            .map_err(|e|format!("installed scale expiry rollback: {e:?}"))?;
+                    }
                     installed_scale_restore_requested=true;
                 } else if keep_due {installed_scale_keep_sent=true;}
                 else {installed_scale_requested=true;}
                 let choice=installed_scale_choice.as_ref().cloned().ok_or("display boundary lacks an authenticated selected head")?;
                 let primary=state.verified_shm_outputs.as_ref().and_then(|current|
                     current.layout.outputs().iter().min_by_key(|head|head.logical_x)).map(|head|head.id);
-                let layer_reflow=if primary==Some(choice.connector()) && !keep_due {
+                let layer_reflow=if !matches!(&choice,InstalledGeometrySelection::Refresh{..}) && primary==Some(choice.connector()) && !keep_due {
                     Some(installed_scale_layer_roles(&state,choice.connector(),ScaleLayerCheck::Boundary)?)
                 } else {None};
                 let generation=if restore_due {installed_scale_generations.restoration()} else {installed_scale_generations.candidate()};
@@ -13504,6 +13674,37 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                                 installed_scale_choice=None;
                                 installed_orientation_catalog=None;
                                 println!("MELANIA_NATIVE_INSTALLED_ORIENTATION_SELECTION_INVALIDATED=true");
+                                continue;
+                            },
+                        }
+                    }
+                }
+                if !restore_due && !keep_due {
+                    if let InstalledGeometrySelection::Refresh{choice,catalog}=&choice {
+                        use std::os::fd::AsFd;
+                        let preparation=(||->Result<InstalledRefreshBridgeScene,Box<dyn Error>>{
+                            let owner=integrated_drm.as_ref().ok_or("refresh lost original DRM owner")?;
+                            let fd=owner.live_fd()?;
+                            let current=state.verified_shm_outputs.as_ref().ok_or("refresh lost original layout")?;
+                            let epoch=installed_orientation_epoch.filter(|epoch|epoch.presentation==lease)
+                                .ok_or("refresh lost initial acquisition")?;
+                            let roles=installed_refresh_roles(&state)?;
+                            let prepared=catalog.prepare_refresh(fd.as_fd(),Some(epoch),&current.layout,*choice,generation,Instant::now(),||{
+                                if state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) {
+                                    return Err("refresh lost original seat".into());
+                                }
+                                owner.live_fd().map(|_|()).map_err(|error|error.to_string())
+                            })?;
+                            Ok(InstalledRefreshBridgeScene{prepared,layout:state.direct_gpu_layout.clone(),roles})
+                        })();
+                        match preparation {
+                            Ok(prepared)=>installed_refresh_prepared=Some(prepared),
+                            Err(_)=>{
+                                state.installed_scale_frame_fence=false;
+                                installed_scale_requested=false;
+                                installed_scale_choice=None;
+                                installed_orientation_catalog=None;
+                                println!("MELANIA_NATIVE_INSTALLED_REFRESH_SELECTION_INVALIDATED=true");
                                 continue;
                             },
                         }

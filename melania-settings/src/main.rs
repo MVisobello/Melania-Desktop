@@ -723,8 +723,8 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
                             return gtk::glib::ControlFlow::Continue;
                         }
                         let mode_ok=mode.model().and_then(|model|model.downcast::<gtk::StringList>().ok())
-                            .is_some_and(|model|model.n_items()==1 && mode.selected()==0 &&
-                                model.string(0).is_some_and(|label|label.starts_with("1024 × 768") && label.ends_with("(attuale)")));
+                            .is_some_and(|model|mode.selected()<model.n_items() &&
+                                model.string(mode.selected()).is_some_and(|label|label.starts_with("1024 × 768") && label.ends_with("(attuale)")));
                         let selected=rotation.model().and_then(|model|model.downcast::<gtk::StringList>().ok())
                             .and_then(|model|(0..model.n_items()).find(|&index|model.string(index).as_deref()==Some("90°")));
                         let apply=find(&card,&|w|w.downcast_ref::<Button>().and_then(|b|b.label()).as_deref()==Some("Prova per 50 secondi"))
