@@ -1172,10 +1172,11 @@ fn main()->Result<(),Box<dyn Error>> {
             std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
         _=>return Err("refresh fixture requires isolated installed two-head guest".into()),
     };
+    let primary_resolution=std::env::var("MELANIA_QEMU_PACKAGED_RESOLUTION").as_deref()==Ok("primary-resolution-revert");
     let installed_resolution=match std::env::var("MELANIA_QEMU_PACKAGED_RESOLUTION").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("no") if installed_mixed=>false,
-        Ok("right-resolution-revert") if installed_mixed && !installed_orientation && !installed_refresh &&
+        Ok("primary-resolution-revert"|"right-resolution-revert") if installed_mixed && !installed_orientation && !installed_refresh &&
             !primary_scale && !repeat_scale &&
             std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_some() &&
             std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
@@ -1183,6 +1184,7 @@ fn main()->Result<(),Box<dyn Error>> {
     };
     let mut resolution_key=(0u16,0u16,0u32);
     let mut resolution_done=0u32;
+    let mut resolution_neighbor_done=0u32;
     let refresh_expiry=installed_refresh && std::env::var("MELANIA_QEMU_PACKAGED_REFRESH").as_deref()==Ok("right-refresh-expire");
     let mut installed_refresh_rate=0u32;
     let mut installed_refresh_done=0u32;
@@ -2224,8 +2226,12 @@ fn main()->Result<(),Box<dyn Error>> {
             use melania_control::display_catalog::{request,CatalogCommand,CatalogReply,DisplayChoice,Orientation};
             let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
                 .ok_or("missing authenticated resolution endpoint")?);
-            let right=state.original_membership_outputs[1].as_ref().ok_or("missing original resolution output")?;
-            resolution_done=state.paired_done.iter().find(|(output,_,_,_)|output==right)
+            let target_slot=usize::from(!primary_resolution);
+            let target=state.original_membership_outputs[target_slot].as_ref().ok_or("missing original resolution output")?;
+            let neighbor=state.original_membership_outputs[1-target_slot].as_ref().ok_or("missing original resolution neighbor")?;
+            resolution_neighbor_done=state.paired_done.iter().find(|(output,_,_,_)|output==neighbor)
+                .ok_or("missing original resolution neighbor done receipt")?.3;
+            resolution_done=state.paired_done.iter().find(|(output,_,_,_)|output==target)
                 .ok_or("missing original resolution done receipt")?.3;
             let deadline=Instant::now()+Duration::from_secs(8);
             let revision=loop {
@@ -2251,7 +2257,8 @@ fn main()->Result<(),Box<dyn Error>> {
                 if (r,id,index)!=(revision,connector,current) {
                     return Err("resolution catalog replaced original current mode".into());
                 }
-                if (width,height,refresh_millihz)!=(1024,768,74993) {continue;}
+                let baseline=if primary_resolution {(1280,800,74994)}else{(1024,768,74993)};
+                if (width,height,refresh_millihz)!=baseline {continue;}
                 let mut best=None;
                 for index in 0..modes {
                     if index==current {continue;}
@@ -2262,9 +2269,9 @@ fn main()->Result<(),Box<dyn Error>> {
                     if (r,id,row)!=(revision,connector,index) {
                         return Err("installed resolution catalog returned stale mode row".into());
                     }
-                    if (width,height)==(1024,768) || width<600 || height<400 {continue;}
+                    if (width,height)==(baseline.0,baseline.1) || primary_resolution && width==baseline.0 || width<(if primary_resolution {800}else{600}) || height<400 {continue;}
                     let candidate=(index,width,height,refresh_millihz);
-                    if best.is_none() || (width,height,refresh_millihz)==(800,600,60317) {
+                    if best.is_none() || (width,height,refresh_millihz)==(if primary_resolution {(1024,768,74993)}else{(800,600,60317)}) {
                         best=Some(candidate);
                     }
                 }
@@ -2288,16 +2295,21 @@ fn main()->Result<(),Box<dyn Error>> {
         if installed_resolution && (index==2 || index==4 && !installed_keep) {
             use rustix::event::{poll,PollFd,PollFlags};
             let trial=index==2;
-            let right=state.original_membership_outputs[1].clone().ok_or("missing original resolution output")?;
-            let left=state.original_membership_outputs[0].clone().ok_or("missing original resolution spectator")?;
-            let wire=if trial {(i32::try_from(resolution_key.0)?,i32::try_from(resolution_key.1)?,i32::try_from(resolution_key.2)?)}else{(1024,768,74993)};
+            let target_slot=usize::from(!primary_resolution);
+            let target=state.original_membership_outputs[target_slot].clone().ok_or("missing original resolution output")?;
+            let neighbor=state.original_membership_outputs[1-target_slot].clone().ok_or("missing original resolution spectator")?;
+            let baseline=if primary_resolution {(1280,800,74994)}else{(1024,768,74993)};
+            let wire=if trial {(i32::try_from(resolution_key.0)?,i32::try_from(resolution_key.1)?,i32::try_from(resolution_key.2)?)}else{baseline};
+            let target_origin=if primary_resolution {(0,0)}else{(1280,0)};
+            let neighbor_mode=if primary_resolution {(1024,768,74993)}else{(1280,800,74994)};
+            let neighbor_origin=if primary_resolution {(if trial {wire.0}else{1280},0)}else{(0,0)};
             let deadline=Instant::now()+Duration::from_secs(30);
             let observed=|state:&Client| {
-                state.paired_done.iter().any(|(output,mode,origin,done)|output==&right &&
-                    *mode==wire && *origin==(1280,0) && *done>resolution_done) &&
-                state.paired_done.iter().any(|(output,mode,origin,_)|output==&left &&
-                    *mode==(1280,800,74994) && *origin==(0,0)) &&
-                [&left,&right].into_iter().all(|head|state.paired_transforms.iter().any(|(output,angle)|
+                state.paired_done.iter().any(|(output,mode,origin,done)|output==&target &&
+                    *mode==wire && *origin==target_origin && *done>resolution_done) &&
+                state.paired_done.iter().any(|(output,mode,origin,done)|output==&neighbor &&
+                    *mode==neighbor_mode && *origin==neighbor_origin && (!primary_resolution || *done>resolution_neighbor_done)) &&
+                [&neighbor,&target].into_iter().all(|head|state.paired_transforms.iter().any(|(output,angle)|
                     output==head && *angle==wl_output::Transform::Normal))
             };
             while !observed(&state) {
@@ -2329,16 +2341,24 @@ fn main()->Result<(),Box<dyn Error>> {
                     }
                 }
             }
-            resolution_done=state.paired_done.iter().find(|(output,_,_,_)|output==&right)
+            resolution_done=state.paired_done.iter().find(|(output,_,_,_)|output==&target)
                 .ok_or("missing resolution done")?.3;
+            resolution_neighbor_done=state.paired_done.iter().find(|(output,_,_,_)|output==&neighbor)
+                .ok_or("missing resolution neighbor done")?.3;
             use melania_control::display_mode::{request,ModeCommand,ModeReply};
             let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
                 .ok_or("missing resolution confirmation endpoint")?);
-            let deadline=Instant::now()+Duration::from_secs(16);
+            let start=Instant::now();
+            let deadline=start+Duration::from_secs(16);
             loop {
                 match request(&path,ModeCommand::Status)? {
                     ModeReply::Preview{generation,remaining_ms} if trial && generation==(1u64<<63)+2 &&
-                        (1..=50000).contains(&remaining_ms)=>break,
+                        (1..=50000).contains(&remaining_ms)=>{
+                            if primary_resolution {
+                                println!("MELANIA_QEMU_PACKAGED_PRIMARY_RESOLUTION_LAYER_SETTLED_BEFORE_FRAME3 elapsed_ms={} remaining_ms={remaining_ms}",start.elapsed().as_millis());
+                            }
+                            break
+                        },
                     ModeReply::Idle if !trial=>break,
                     ModeReply::Pending if Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),
                     _=>return Err("installed resolution policy not settled after real wire".into()),
@@ -2349,7 +2369,10 @@ fn main()->Result<(),Box<dyn Error>> {
                 state.output_enters!=[1,1] || state.output_enter_error {
                 return Err("installed resolution altered original role, scale or callbacks".into());
             }
-            if trial {println!("MELANIA_QEMU_PACKAGED_RESOLUTION_WIRE_CANDIDATE={}x{}@{} scale120=180",resolution_key.0,resolution_key.1,resolution_key.2);}
+            if primary_resolution {
+                if trial {println!("MELANIA_QEMU_PACKAGED_PRIMARY_RESOLUTION_WIRE_CANDIDATE={}x{}@{} scale120=120 seam={}",resolution_key.0,resolution_key.1,resolution_key.2,wire.0);}
+                else {println!("MELANIA_QEMU_PACKAGED_PRIMARY_RESOLUTION_WIRE_ROUNDTRIP=1280x800@74994,{}x{}@{},1280x800@74994 scale120=120 seam=1280",resolution_key.0,resolution_key.1,resolution_key.2);}
+            } else if trial {println!("MELANIA_QEMU_PACKAGED_RESOLUTION_WIRE_CANDIDATE={}x{}@{} scale120=180",resolution_key.0,resolution_key.1,resolution_key.2);}
             else {println!("MELANIA_QEMU_PACKAGED_RESOLUTION_WIRE_ROUNDTRIP=1024x768@74993,{}x{}@{},1024x768@74993 scale120=180",resolution_key.0,resolution_key.1,resolution_key.2);}
             std::io::stdout().flush()?;
         }
