@@ -665,7 +665,7 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
     let trial_scale=std::env::var("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_SCALE").unwrap_or_else(|_|"150".into());
     let primary=std::env::var("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_PRIMARY").as_deref()==Ok("yes");
     let (trial_label,witness_suffix)=match (trial_scale.as_str(),decision.as_str(),primary) {
-        ("150","revert",true)=>("125%","-primary"),
+        ("150",_,true)=>("125%","-primary"),
         ("150",_,false)=>("125%",""),
         ("210","revert",false)=>("175%","-175"),
         _=>return,

@@ -1130,9 +1130,9 @@ fn main()->Result<(),Box<dyn Error>> {
             (std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_some() &&
              std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none() ||
              std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_some() &&
-             std::env::var("MELANIA_QEMU_PACKAGED_GUI_DECISION").as_deref()==Ok("revert") &&
+             matches!(std::env::var("MELANIA_QEMU_PACKAGED_GUI_DECISION").as_deref(),Ok("revert"|"keep"|"expire")) &&
              std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_none())=>true,
-        _=>return Err("primary scale test requires isolated Revert".into()),
+        _=>return Err("primary scale test requires isolated registered decision".into()),
     };
     let mut previous_scale_choice:Option<melania_control::display_catalog::ScaleChoice>=None;
     let gui_decision=std::env::var("MELANIA_QEMU_PACKAGED_GUI_DECISION").ok();
@@ -1647,7 +1647,7 @@ fn main()->Result<(),Box<dyn Error>> {
         let dense_frame=if dense_left {(index>=3 && index%2==1) || index>=11}
             else {state.multihead_mixed_scale && index>=4 && index%2==0 &&
                 (!state.preview_withdrawal || index<=10)};
-        let (client_w,client_h)=if primary_scale && index==3 {
+        let (client_w,client_h)=if primary_scale && (index==3 || installed_keep && index>=5 && index%2==1) {
             if state.fractions!=[150,180] {return Err("primary trial lacks real fractional preference".into());}
             (W*5/4,H*5/4)
         } else if dense_frame {
@@ -1920,9 +1920,15 @@ fn main()->Result<(),Box<dyn Error>> {
             let path=std::path::PathBuf::from(std::env::var_os(if gui_keep {
                 "MELANIA_QEMU_PACKAGED_GUI_SOCKET"
             }else{"MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET"}).ok_or("missing Keep witness endpoint")?);
-            let ModeReply::Preview{generation,remaining_ms}=request(&path,ModeCommand::Status)? else {
-                return Err("Settings Keep did not find the live preview".into());
+            let deadline=Instant::now()+Duration::from_secs(16);
+            let (generation,remaining_ms)=loop {
+                match request(&path,ModeCommand::Status)? {
+                    ModeReply::Preview{generation,remaining_ms}=>break (generation,remaining_ms),
+                    ModeReply::Pending if primary_scale && Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),
+                    _=>return Err("Settings Keep did not find the live preview".into()),
+                }
             };
+            let expected_kept=if primary_scale {[trial_scale,180]}else{[120,trial_scale]};
             if !(1..=50000).contains(&remaining_ms) {return Err("invalid Keep deadline".into());}
             if gui_keep {
                 // Read-only witness; the actual GTK button alone decides.
@@ -1954,7 +1960,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     Err(err)=>return Err(err.into()),
                 };
                 queue.dispatch_pending(&mut state)?;
-                if state.fractions!=[120,trial_scale] || state.frame_done_count!=4 || state.output_enter_error {
+                if state.fractions!=expected_kept || state.frame_done_count!=4 || state.output_enter_error {
                     return Err("unconfirmed scale change while retained Keep was idle".into());
                 }
                 if let Some(guard)=queue.prepare_read() {
@@ -1980,11 +1986,20 @@ fn main()->Result<(),Box<dyn Error>> {
                 }
             }
             queue.dispatch_pending(&mut state)?;
-            if state.fractions!=[120,trial_scale] || state.frame_done_count!=4 ||
+            if state.fractions!=expected_kept || state.frame_done_count!=4 ||
                 state.output_enters!=[1,1] || state.output_enter_error ||
                 request(&path,ModeCommand::Status)?!=ModeReply::Idle ||
                 (!gui_keep && request(&path,ModeCommand::Revert(generation))?!=ModeReply::Rejected) {
                 return Err("kept scale expired or changed an original client role".into());
+            }
+            if primary_scale {
+                if state.left_scale_history.last()!=Some(&trial_scale) ||
+                    !state.original_membership_outputs[1].as_ref().is_some_and(|right|
+                        state.paired_done.iter().any(|(output,mode,origin,_)|output==right &&
+                            *mode==(1024,768,74993) && *origin==(1024,0))) {
+                    return Err("retained primary scale lost its verified neighbor seam".into());
+                }
+                println!("MELANIA_QEMU_PACKAGED_PRIMARY_KEPT_SEAM=1024");
             }
             println!("MELANIA_QEMU_PACKAGED_SCALE_KEEP_PAST_DEADLINE elapsed_ms={}",start.elapsed().as_millis());
             std::io::stdout().flush()?;
@@ -2579,9 +2594,10 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_TWO_XDG_ROLES=true");
         }
         if state.multihead_mixed_scale {
-            let expected_right=if installed_keep {trial_scale}else{180};
-            if state.fractions!=[120,expected_right] {return Err("native multihead fractional preferences were not distinct".into());}
-            println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,{expected_right}");
+            let expected=if installed_keep && primary_scale {[trial_scale,180]}
+                else {[120,if installed_keep {trial_scale}else{180}]};
+            if state.fractions!=expected {return Err("native multihead fractional preferences were not distinct".into());}
+            println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES={},{}",expected[0],expected[1]);
         }
     }
     if state.fractional_probe || state.multihead_pointer_probe || state.bound_absolute_probe {

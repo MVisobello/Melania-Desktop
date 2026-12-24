@@ -48,6 +48,8 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-repeat-keep-revert) scale_decision=keep; repeat_scale=yes; repeat_keep=yes ;;
     mixed-scale-primary-revert) scale_decision=revert; primary_scale=yes ;;
     mixed-scale-gui-revert-primary) scale_decision=revert; primary_scale=yes; gui_decision=revert; scene_roles=5 ;;
+    mixed-scale-gui-keep-primary) scale_decision=keep; primary_scale=yes; gui_decision=keep; scene_roles=5 ;;
+    mixed-scale-gui-expire-primary) scale_decision=expire; primary_scale=yes; gui_decision=expire; scene_roles=5 ;;
     *) fail untrusted_packaged_scale_decision ;;
   esac
   [[ "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]] ||
@@ -395,10 +397,13 @@ if [[ "$expected_outputs" == 2 ]]; then
           ! grep -Eq '^MELANIA_NATIVE_INSTALLED_SCALE_EXPIRED_RESTORED elapsed_ms=' "$work/render.log" &&
           awk '/^MELANIA_NATIVE_INSTALLED_SCALE_REVERTED elapsed_ms=[0-9]+$/ {sub(/^.*=/,""); if ($0+0>0 && $0+0<50000) good++} END {exit !(good==1)}' "$work/render.log";
         else ! grep -Eq 'MELANIA_NATIVE_INSTALLED_SCALE_(EXPIRED_RESTORED|REVERTED) elapsed_ms=' "$work/render.log"; fi; } &&
-      grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_KEPT=120,$trial_scale roles=$scene_roles" "$work/render.log" &&
-      grep -Fxq "MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,$trial_scale" "$work/client.log" &&
+      grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_KEPT=$scene_candidate roles=$scene_roles" "$work/render.log" &&
+      grep -Fxq "MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=$scene_candidate" "$work/client.log" &&
       [[ "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=$trial_raster" "$work/render.log")" == "$(if [[ "$repeat_keep" == yes ]]; then echo 4; else echo 5; fi)" ]] &&
-      ! grep -Fq 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=540x336' "$work/render.log" ||
+      { if [[ "$primary_scale" == yes ]]; then
+          [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=540x336' "$work/render.log")" == 5 ]] &&
+          grep -Fxq 'MELANIA_QEMU_PACKAGED_PRIMARY_KEPT_SEAM=1024' "$work/client.log";
+        else ! grep -Fq 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=540x336' "$work/render.log"; fi; } ||
         fail packaged_mixed_scale_keep_not_verified
     else
       grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED=restored roles=$scene_roles" "$work/render.log" &&
@@ -465,7 +470,7 @@ if [[ "$expected_outputs" == 2 ]]; then
       # Real shell configure identities and subsequent ordinary KMS ACKs
       # must be present for both changed primary layer extents and their
       # restoration. The initial scale repaint itself is not a layer ACK.
-      awk '
+      awk -v decision="$scale_decision" '
         /^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_CONFIGURE generation=/ {
           key=$2 SUBSEP $3; if (++config[key]!=1) bad=1; serial[key]=$4; size[key]=$5 SUBSEP $6;
         }
@@ -478,17 +483,25 @@ if [[ "$expected_outputs" == 2 ]]; then
           sequence=$1; sub(/^.*=/,"",sequence); ordinary[$3 SUBSEP sequence]++;
         }
         END {
-          for (g=0;g<2;g++) for (s=1;s<=2;s++) {
+          for (g=0;g<(decision=="keep"?1:2);g++) for (s=1;s<=2;s++) {
             gen=(g?"generation=9223372036854775811":"generation=9223372036854775810");
             key=gen SUBSEP ("slot=" s);
             expected=(g?"width=1280":"width=1024") SUBSEP (s==1?"height=60":(g?"height=800":"height=640"));
             if (config[key]!=1 || receipt[key]!=1 || size[key]!=expected ||
                 ordinary[("slot=" s) SUBSEP seq[key]]!=1) bad=1;
-          } exit !!bad;
+          }
+          if (decision=="keep") for(s=1;s<=2;s++){
+            key="generation=9223372036854775811" SUBSEP ("slot=" s);
+            if(config[key]||receipt[key]) bad=1;
+          }
+          exit !!bad;
         }
       ' "$work/render.log" &&
       grep -Fxq 'MELANIA_QEMU_PACKAGED_PRIMARY_SEAM=1024' "$work/client.log" &&
-      grep -Fxq 'MELANIA_QEMU_PACKAGED_PRIMARY_SEAM=1280' "$work/client.log" ||
+      { if [[ "$scale_decision" == keep ]]; then
+          ! grep -Fxq 'MELANIA_QEMU_PACKAGED_PRIMARY_SEAM=1280' "$work/client.log" &&
+          grep -Fxq 'MELANIA_QEMU_PACKAGED_PRIMARY_KEPT_SEAM=1024' "$work/client.log";
+        else grep -Fxq 'MELANIA_QEMU_PACKAGED_PRIMARY_SEAM=1280' "$work/client.log"; fi; } ||
         fail packaged_primary_layer_reflow_not_verified
       printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_PRIMARY_LAYER_REFLOW_VERIFIED=true' >> "$work/render.log"
     fi
