@@ -2119,8 +2119,46 @@ fn main()->Result<(),Box<dyn Error>> {
                 return Err("scale publication altered original client roles or ordinary callbacks".into());
             }
             if primary_scale {println!("MELANIA_QEMU_PACKAGED_PRIMARY_SEAM={}",if trial {1024}else{1280});}
-            if trial {println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE={baseline},{requested}");}
-            else {
+            if trial {
+                println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE={baseline},{requested}");
+                // Separate the two asynchronous stages in the disposable
+                // primary-shell fixture: actual layer reconfiguration
+                // and ordinary original-role rendering. The real compositor
+                // returns Pending until BOTH fresh shell KMS receipts have
+                // arrived. Wait for that independently verified condition
+                // within the existing 16s shell recovery budget before
+                // starting the unchanged ordinary frame-3 deadline.
+                // This does not delay or extend the real 50s preview.
+                if primary_scale {
+                    use melania_control::display_mode::{request,ModeCommand,ModeReply};
+                    let path=std::path::PathBuf::from(std::env::var_os(if installed_gui {
+                        "MELANIA_QEMU_PACKAGED_GUI_SOCKET"
+                    }else{"MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET"}).ok_or("missing primary layer settle endpoint")?);
+                    let start=Instant::now();
+                    let deadline=start+Duration::from_secs(16);
+                    loop {
+                        if Instant::now()>=deadline {
+                            return Err("primary layer reflow did not settle before the ordinary frame test".into());
+                        }
+                        match request(&path,ModeCommand::Status)? {
+                            ModeReply::Preview{generation,remaining_ms}
+                                if generation==(1u64<<63)+2 && Instant::now()<deadline &&
+                                    (1..=50000).contains(&remaining_ms)=>{
+                                    println!("MELANIA_QEMU_PACKAGED_PRIMARY_LAYER_SETTLED_BEFORE_FRAME3 elapsed_ms={} remaining_ms={remaining_ms}",
+                                        start.elapsed().as_millis());
+                                    break;
+                                },
+                            ModeReply::Pending=>thread::sleep(Duration::from_millis(50)),
+                            _=>return Err("primary layer reflow lost the exact live trial".into()),
+                        }
+                    }
+                    queue.dispatch_pending(&mut state)?;
+                    if state.frame_done_count!=index || state.fractions!=expected ||
+                        state.output_enters!=[1,1] || state.output_enter_error {
+                        return Err("primary reflow wait altered original client state".into());
+                    }
+                }
+            } else {
                 if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET")
                     .or_else(||std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET")) {
                     use melania_control::display_mode::{request,ModeCommand,ModeReply};

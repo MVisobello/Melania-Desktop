@@ -498,6 +498,18 @@ if [[ "$expected_outputs" == 2 ]]; then
         }
       ' "$work/render.log" &&
       grep -Fxq 'MELANIA_QEMU_PACKAGED_PRIMARY_SEAM=1024' "$work/client.log" &&
+      awk '
+        /^MELANIA_QEMU_PACKAGED_PRIMARY_LAYER_SETTLED_BEFORE_FRAME3 elapsed_ms=/ {
+          if (++settled!=1 || frame3) bad=1;
+          split($2,e,"="); split($3,r,"=");
+          if (e[2] !~ /^[0-9]+$/ || e[2]+0>=16000 ||
+              r[2] !~ /^[0-9]+$/ || r[2]+0<1 || r[2]+0>50000) bad=1;
+        }
+        /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=3 window=A$/ {
+          if (++frame3!=1 || settled!=1) bad=1;
+        }
+        END {if (settled!=1 || frame3!=1) bad=1; exit !!bad}
+      ' "$work/client.log" &&
       { if [[ "$scale_decision" == keep ]]; then
           ! grep -Fxq 'MELANIA_QEMU_PACKAGED_PRIMARY_SEAM=1280' "$work/client.log" &&
           grep -Fxq 'MELANIA_QEMU_PACKAGED_PRIMARY_KEPT_SEAM=1024' "$work/client.log";
