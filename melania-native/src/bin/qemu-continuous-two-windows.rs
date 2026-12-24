@@ -1951,6 +1951,16 @@ fn main()->Result<(),Box<dyn Error>> {
             let ScaleReply::Ready{revision,connector,current120,offered120}=request_scale(&path,ScaleCommand::Query)? else {
                 return Err("installed scale catalog did not expose actual adjustable head".into());
             };
+            let ScaleReply::Options{revision:catalog_revision,connector:catalog_connector,current120:catalog_current,mask}
+                =request_scale(&path,ScaleCommand::Options)? else {
+                return Err("installed scale endpoint lacks the multiple-choice catalog".into());
+            };
+            let options=melania_control::display_catalog::scale_options(mask).collect::<Vec<_>>();
+            if (catalog_revision,catalog_connector,catalog_current)!=(revision,connector,current120) ||
+                !options.contains(&120) || !options.contains(&150) || options.contains(&current120) {
+                return Err("installed scale catalog did not offer compatible distinct choices".into());
+            }
+            println!("MELANIA_QEMU_PACKAGED_SCALE_OPTIONS_VERIFIED={:?}",options);
             let choice=ScaleChoice{revision,connector,scale120:offered120};
             if (current120,offered120)!=(180,150) ||
                 request_scale(&path,ScaleCommand::Try(ScaleChoice{revision:revision+1,..choice}))?!=ScaleReply::Rejected ||

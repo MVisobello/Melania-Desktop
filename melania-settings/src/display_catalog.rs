@@ -302,7 +302,7 @@ pub fn append_native_scale(page:&GtkBox) {
     page.append(&card);
 
     // One bounded worker and one outstanding request for the entire row.
-    // Merely opening Schermo sends QUERY; only a deliberate click sends TRY.
+    // Merely opening Schermo sends OPTIONS; only a deliberate click sends TRY.
     let (tx,rx)=mpsc::sync_channel::<ScaleCommand>(1);
     let (answer_tx,answer_rx)=mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -312,7 +312,7 @@ pub fn append_native_scale(page:&GtkBox) {
     });
     #[derive(Default)]
     struct ScaleState {
-        offered:Option<(ScaleChoice,u32)>,
+        offered:Option<(u64,u32,u32,u16)>,
         busy:bool,
         applied:bool,
         next:Option<std::time::Instant>,
@@ -326,8 +326,11 @@ pub fn append_native_scale(page:&GtkBox) {
         apply.connect_clicked(move |button|{
             let (Some(selector),Some(feedback))=(selector.upgrade(),feedback.upgrade()) else {return;};
             let mut state=state.borrow_mut();
-            if state.busy || state.applied || selector.selected()!=1 {return;}
-            let Some((choice,_))=state.offered else {return;};
+            if state.busy || state.applied {return;}
+            let Some((revision,connector,_,mask))=state.offered else {return;};
+            let Some(index)=selector.selected().checked_sub(1) else {return;};
+            let Some(scale120)=display_catalog::scale_options(mask).nth(index as usize) else {return;};
+            let choice=ScaleChoice{revision,connector,scale120};
             if tx.try_send(ScaleCommand::Try(choice)).is_ok() {
                 state.busy=true;
                 button.set_sensitive(false);
@@ -347,15 +350,16 @@ pub fn append_native_scale(page:&GtkBox) {
             state.busy=false;
             state.next=Some(now+Duration::from_secs(1));
             match (command,answer) {
-                (ScaleCommand::Query,Some(ScaleReply::Ready{revision,connector,current120,offered120}))
-                    if current120!=offered120=>{
-                    let choice=ScaleChoice{revision,connector,scale120:offered120};
-                    if state.offered!=Some((choice,current120)) {
+                (ScaleCommand::Options,Some(ScaleReply::Options{revision,connector,current120,mask}))=>{
+                    let catalog=(revision,connector,current120,mask);
+                    if state.offered!=Some(catalog) {
                         status.set_text(&format!("Connettore {connector} · scala attuale {}",scale_label(current120)));
-                        replace_labels(&selector,vec![format!("{} (attuale)",scale_label(current120)),scale_label(offered120)]);
+                        let mut labels=vec![format!("{} (attuale)",scale_label(current120))];
+                        labels.extend(display_catalog::scale_options(mask).map(scale_label));
+                        replace_labels(&selector,labels);
                         selector.set_selected(0);
                     }
-                    state.offered=Some((choice,current120));
+                    state.offered=Some(catalog);
                     state.applied=false;
                     card.set_visible(true);
                 },
@@ -367,7 +371,7 @@ pub fn append_native_scale(page:&GtkBox) {
                     state.offered=None;
                     feedback.set_text("Modifica non accettata. Attendi il nuovo elenco delle scale.");
                 },
-                (ScaleCommand::Query,_)=>{
+                (ScaleCommand::Query|ScaleCommand::Options,_)=>{
                     state.offered=None;
                     // During a preview the existing confirmation banner is
                     // authoritative. Never leave a stale scale selectable.
@@ -375,12 +379,14 @@ pub fn append_native_scale(page:&GtkBox) {
                 },
             }
         }
-        if !state.busy && state.next.is_none_or(|next|now>=next) && tx.try_send(ScaleCommand::Query).is_ok() {
+        if !state.busy && state.next.is_none_or(|next|now>=next) && tx.try_send(ScaleCommand::Options).is_ok() {
             state.busy=true;
         }
         let usable=state.offered.is_some() && !state.applied;
         selector.set_sensitive(usable);
-        apply.set_sensitive(usable && !state.busy && selector.selected()==1);
+        let selected=selector.selected();
+        apply.set_sensitive(usable && !state.busy && selected>0 &&
+            state.offered.is_some_and(|(_,_,_,mask)|selected<=mask.count_ones()));
         glib::ControlFlow::Continue
     });
 }

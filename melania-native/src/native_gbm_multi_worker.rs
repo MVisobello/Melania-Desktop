@@ -3273,8 +3273,8 @@ fn run_active_multi_shm(
                 }
                 println!("MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_ACCEPTED={} generation={}",
                     request.last.sequence,request.last.generation);
-                use crate::{output_scale::{InstalledScalePlacement,OutputScale120,PreparedInstalledScaleLayout,
-                    ScaledDesktopLayout},retained_gpu_layout::NativeSceneBand};
+                use crate::{output_scale::{InstalledScalePlacement,PreparedInstalledScaleLayout,
+                    ScaledDesktopLayout,installed_secondary_scale_placements},retained_gpu_layout::NativeSceneBand};
                 if let Some((original,original_scene,shown))=installed_scale_original.take() {
                     if request.kept {
                         // The candidate may already have redrawn many
@@ -3313,7 +3313,9 @@ fn run_active_multi_shm(
                         proof.verify_live_scanout(card.as_fd(),mode_lane.0,flips.scaled_layout().projections())?;
                         guard()?;
                         installed_live_scale_repaint_done=true;
-                        println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_KEPT=120,150 roles={}",scene.windows().len());
+                        println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_KEPT={} roles={}",
+                            flips.scaled_layout().outputs().iter().map(|h|h.scale.numerator().to_string()).collect::<Vec<_>>().join(","),
+                            scene.windows().len());
                         continue 'present;
                     }
                     let restore=original.iter().map(|p|{
@@ -3340,7 +3342,9 @@ fn run_active_multi_shm(
                     scene=restored_scene;
                     active_viewport=viewport;
                     installed_live_scale_repaint_done=true;
-                    println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles={}",scene.windows().len());
+                    println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED={} roles={}",
+                        flips.scaled_layout().outputs().iter().map(|h|h.scale.numerator().to_string()).collect::<Vec<_>>().join(","),
+                        scene.windows().len());
                     continue 'present;
                 }
                 let original=flips.scaled_layout().projections().to_vec();
@@ -3356,17 +3360,8 @@ fn run_active_multi_shm(
                     return Err("installed live scale repaint has an unexpected layer or window cohort".into());
                 }
                 let choice=request.choice;
-                if choice.connector==primary || choice.scale120!=150 ||
-                    !original.iter().any(|p|p.native_head().id==choice.connector && p.native_head().scale.numerator()==180) {
-                    return Err("unsupported or stale selected installed scale head".into());
-                }
-                let requested=original.iter().map(|p|{
-                    let h=p.native_head();
-                    Ok::<_,Box<dyn Error>>(InstalledScalePlacement{connector:h.id,logical_x:h.logical_x,
-                        logical_y:h.logical_y,scale:if h.id==choice.connector {
-                            OutputScale120::new(choice.scale120).map_err(|_|"invalid live trial scale")?
-                        } else {h.scale}})
-                }).collect::<Result<Vec<_>,_>>()?;
+                let requested=installed_secondary_scale_placements(flips.scaled_layout(),choice.connector,choice.scale120)
+                    .map_err(|e|format!("unsupported or stale selected installed scale head: {e:?}"))?;
                 let plan=PreparedInstalledScaleLayout::prepare(flips.scaled_layout(),
                     flips.scaled_layout().logical().revision(),&requested)
                     .map_err(|e|format!("live scale staging: {e:?}"))?;
@@ -3387,7 +3382,9 @@ fn run_active_multi_shm(
                 shown.verify_live_scanout(card.as_fd(),mode_lane.0,candidate.projections())?;
                 let shown=attest_installed_scale_scene(&mode_lane,shown,false,false,candidate_viewport,&trial)?;
                 shown.verify_live_scanout(card.as_fd(),mode_lane.0,candidate.projections())?;
-                println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles={}",scene.windows().len());
+                println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE={} roles={}",
+                    candidate.outputs().iter().map(|h|h.scale.numerator().to_string()).collect::<Vec<_>>().join(","),
+                    scene.windows().len());
                 let original_scene=std::mem::replace(&mut scene,trial);
                 active_viewport=candidate_viewport;
                 installed_scale_original=Some((original,original_scene,shown));

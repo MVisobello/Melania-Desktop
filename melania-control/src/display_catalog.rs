@@ -140,17 +140,27 @@ pub fn request(path:&std::path::Path,command:CatalogCommand)->std::io::Result<Ca
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct ScaleChoice {pub revision:u64,pub connector:u32,pub scale120:u32}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum ScaleCommand {Query,Try(ScaleChoice)}
+pub enum ScaleCommand {Query,Options,Try(ScaleChoice)}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum ScaleReply {
     Ready{revision:u64,connector:u32,current120:u32,offered120:u32},
+    Options{revision:u64,connector:u32,current120:u32,mask:u16},
     Queued,Rejected,
+}
+/// Common fractional scales in ascending order. The mask is a capability,
+/// not a promise that a later scene will still fit the selected output.
+pub const SCALE_OPTIONS:[u32;10]=[120,150,180,210,240,270,300,360,420,480];
+pub const SCALE_OPTION_MASK:u16=(1<<SCALE_OPTIONS.len())-1;
+pub fn scale_options(mask:u16)->impl Iterator<Item=u32> {
+    SCALE_OPTIONS.into_iter().enumerate().filter_map(move |(i,scale)|
+        (mask & (1u16<<i)!=0).then_some(scale))
 }
 fn scale120(field:&str)->Option<u32> {number(field).filter(|n|(120..=480).contains(n))}
 impl ScaleCommand {
     pub fn parse(line:&str)->Option<Self> {
         match fields(line,crate::MAX_COMMAND)?.as_slice(){
             ["SCALE","QUERY"]=>Some(Self::Query),
+            ["SCALE","OPTIONS"]=>Some(Self::Options),
             ["SCALE","TRY",rev,id,scale]=>Some(Self::Try(ScaleChoice{
                 revision:revision(rev)?,connector:connector(id)?,scale120:scale120(scale)?})),
             _=>None,
@@ -158,6 +168,7 @@ impl ScaleCommand {
     }
     pub fn wire(self)->String {match self {
         Self::Query=>"SCALE QUERY\n".into(),
+        Self::Options=>"SCALE OPTIONS\n".into(),
         Self::Try(c)=>format!("SCALE TRY {} {} {}\n",c.revision,c.connector,c.scale120),
     }}
 }
@@ -165,6 +176,12 @@ impl ScaleReply {
     pub fn parse(line:&str)->Option<Self> {match fields(line,MAX_CATALOG_REPLY)?.as_slice(){
         ["SCALE","READY",rev,id,current,offered]=>Some(Self::Ready{revision:revision(rev)?,
             connector:connector(id)?,current120:scale120(current)?,offered120:scale120(offered)?}),
+        ["SCALE","OPTIONS",rev,id,current,mask]=>{
+            let current120=scale120(current)?;
+            let mask:u16=number(mask)?;
+            if mask==0 || mask & !SCALE_OPTION_MASK!=0 || scale_options(mask).any(|s|s==current120) {return None;}
+            Some(Self::Options{revision:revision(rev)?,connector:connector(id)?,current120,mask})
+        },
         ["SCALE","QUEUED"]=>Some(Self::Queued),
         ["SCALE","REJECTED"]=>Some(Self::Rejected),
         _=>None,
@@ -172,6 +189,8 @@ impl ScaleReply {
     pub fn wire(self)->String {match self{
         Self::Ready{revision,connector,current120,offered120}=>
             format!("SCALE READY {revision} {connector} {current120} {offered120}\n"),
+        Self::Options{revision,connector,current120,mask}=>
+            format!("SCALE OPTIONS {revision} {connector} {current120} {mask}\n"),
         Self::Queued=>"SCALE QUEUED\n".into(),
         Self::Rejected=>"SCALE REJECTED\n".into(),
     }}
@@ -191,6 +210,14 @@ fn scale_catalog_framing_is_revision_and_connector_qualified(){
     }
     let reply=ScaleReply::Ready{revision:1,connector:43,current120:180,offered120:150};
     assert_eq!(ScaleReply::parse(&reply.wire()),Some(reply));
+    assert_eq!(ScaleCommand::parse(&ScaleCommand::Options.wire()),Some(ScaleCommand::Options));
+    let options=ScaleReply::Options{revision:1,connector:43,current120:180,mask:3};
+    assert_eq!(ScaleReply::parse(&options.wire()),Some(options));
+    assert_eq!(scale_options(3).collect::<Vec<_>>(),[120,150]);
+    for invalid in ["SCALE OPTIONS 1 43 180 0\n","SCALE OPTIONS 1 43 180 4\n",
+        "SCALE OPTIONS 1 43 180 1024\n","SCALE OPTIONS 0 43 180 3\n"] {
+        assert_eq!(ScaleReply::parse(invalid),None);
+    }
 }
 
 #[cfg(test)]

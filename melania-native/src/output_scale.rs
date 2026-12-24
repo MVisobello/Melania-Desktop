@@ -166,6 +166,29 @@ pub struct InstalledScalePlacement {
     pub scale:OutputScale120,
 }
 
+/// Until changed-output layer reflow is implemented, offer only the
+/// secondary, horizontally adjacent output while leaving the primary
+/// shell projection byte-for-byte unchanged. No raw mode mutation.
+pub fn installed_secondary_scale_placements(
+    current:&ScaledDesktopLayout,connector:u32,scale120:u32,
+)->Result<Vec<InstalledScalePlacement>,crate::output_layout::LayoutError> {
+    use crate::output_layout::LayoutError;
+    let [a,b]=current.outputs() else {return Err(LayoutError::InvalidOutput);};
+    let (left,right)=if a.logical_x<b.logical_x {(a,b)}else{(b,a)};
+    let left_rect=current.logical().get(left.id).ok_or(LayoutError::InvalidOutput)?;
+    if left.logical_x!=0 || left.logical_y!=0 || right.logical_y!=0 ||
+        i64::from(right.logical_x)!=i64::from(left_rect.width) ||
+        right.id!=connector || right.scale.numerator()==scale120 ||
+        !melania_control::display_catalog::SCALE_OPTIONS.contains(&scale120) {
+        return Err(LayoutError::InvalidOutput);
+    }
+    let scale=OutputScale120::new(scale120).map_err(|_|LayoutError::InvalidOutput)?;
+    Ok(current.outputs().iter().map(|head|InstalledScalePlacement{
+        connector:head.id,logical_x:head.logical_x,logical_y:head.logical_y,
+        scale:if head.id==connector {scale} else {head.scale},
+    }).collect())
+}
+
 /// Prepared candidate is only CPU-side. It is not presentation authority:
 /// the live dispatcher must recheck the seat/CRTC epoch, paint the trial
 /// projections, verify every KMS receipt and publish Wayland geometry
@@ -397,6 +420,26 @@ mod installed_scale_layout_tests {
     fn choice(connector:u32,logical_x:i32,scale:u32)->InstalledScalePlacement {
         InstalledScalePlacement{connector,logical_x,logical_y:0,
             scale:OutputScale120::new(scale).unwrap()}
+    }
+    #[test]
+    fn installed_scale_plan_secondary_choices_preserve_shell_projection() {
+        let mut current=ScaledDesktopLayout::default();
+        let left=ScanoutProjection::new(head(36,0,1280,800),OutputOrientation::Normal).unwrap();
+        let right=ScanoutProjection::new(ScaledOutput{scale:OutputScale120::new(180).unwrap(),
+            ..head(43,1280,1024,768)},OutputOrientation::Normal).unwrap();
+        current.reconfigure_projected(vec![left,right]).unwrap();
+        for scale in [120,150,210,240,480] {
+            let placed=installed_secondary_scale_placements(&current,43,scale).unwrap();
+            let plan=PreparedInstalledScaleLayout::prepare(&current,current.logical().revision(),&placed).unwrap();
+            let candidate=plan.candidate_if_current(&current).unwrap();
+            assert_eq!(candidate[0],left);
+            assert_eq!(candidate[1].native_head().scale.numerator(),scale);
+            assert_eq!(candidate[1].native_head().physical_width,1024);
+        }
+        for (connector,scale) in [(36,150),(43,180),(43,175),(99,120)] {
+            assert_eq!(installed_secondary_scale_placements(&current,connector,scale),Err(LayoutError::InvalidOutput));
+        }
+        assert_eq!(current.projections(),&[left,right]);
     }
     #[test]
     fn installed_scale_plan_preserves_modes_rotation_and_mixed_output_geometry() {

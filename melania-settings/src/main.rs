@@ -696,12 +696,14 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
                         .and_then(|w|w.downcast::<Button>().ok());
                     if let (Some(select),Some(apply))=(select,apply) {
                         let offered=select.model().and_then(|m|m.downcast::<gtk::StringList>().ok());
-                        if offered.as_ref().is_some_and(|m|m.n_items()==2&&m.string(0).as_deref()==Some("150% (attuale)")&&m.string(1).as_deref()==Some("125%")) {
+                        if let Some(selected)=offered.as_ref().filter(|m|m.string(0).as_deref()==Some("150% (attuale)") &&
+                            (1..m.n_items()).any(|index|m.string(index).as_deref()==Some("100%")))
+                            .and_then(|m|(1..m.n_items()).find(|&index|m.string(index).as_deref()==Some("125%"))) {
                             if phase==0 && select.is_sensitive() {
-                                select.set_selected(1);
+                                select.set_selected(selected);
                                 eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_CHOICE_SELECTED=true");
                                 phase=1;
-                            } else if phase==1 && select.selected()==1 && apply.is_sensitive() {
+                            } else if phase==1 && select.selected()==selected && apply.is_sensitive() {
                                 apply.emit_clicked();
                                 eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_SCALE_CLICKED=true");
                                 phase=2;

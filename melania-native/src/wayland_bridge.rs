@@ -9126,6 +9126,53 @@ struct PublishedInstalledScaleScene {
     published_at:Instant,
     explicit_revert:bool,
 }
+/// A query advertises only options the current retained scene can stage
+/// without changing a layer output or moving a mapped app to another
+/// connector. Selection is rechecked at the fenced frame boundary.
+fn installed_scale_candidate_supported(
+    state:&BridgeState,choice:melania_control::display_catalog::ScaleChoice,
+)->bool {
+    use melania_native::output_scale::{PreparedInstalledScaleLayout,installed_secondary_scale_placements};
+    let check=||->Result<(),Box<dyn Error>> {
+        let current=state.verified_shm_outputs.as_ref().ok_or("missing scale catalog outputs")?;
+        if choice.revision!=current.layout.logical().revision() || current.legacy_physical_scale.is_some() ||
+            state.known_window_surfaces.retiring_count()!=0 {
+            return Err("stale scale catalog".into());
+        }
+        let requests=installed_secondary_scale_placements(&current.layout,choice.connector,choice.scale120)
+            .map_err(|e|format!("scale catalog placement: {e:?}"))?;
+        let plan=PreparedInstalledScaleLayout::prepare(&current.layout,choice.revision,&requests)
+            .map_err(|e|format!("scale catalog plan: {e:?}"))?;
+        let mut layout=ScaledDesktopLayout::default();
+        layout.reconfigure_projected(plan.candidate_if_current(&current.layout)
+            .map_err(|e|format!("scale catalog revision: {e:?}"))?.to_vec())
+            .map_err(|e|format!("scale catalog geometry: {e:?}"))?;
+        let viewport=GpuViewport::for_installed_horizontal_heads(layout.logical().outputs())?;
+        let staged=state.direct_gpu_layout.stage_mode_viewport(&current.layout,&layout,viewport)?;
+        let next=DirectOutputLayout{layout,legacy_physical_scale:None};
+        let mut apps=0;
+        for (slot,old) in state.direct_gpu_layout.bottom_to_top().filter(|(slot,_)|*slot>2) {
+            let surface=state.known_window_surfaces.get(slot).filter(|s|s.is_alive())
+                .ok_or("scale catalog lost application")?;
+            if !state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) ||
+                state.retained_shell_index(surface).is_some() || staged.is_visible(slot)!=Some(true) {
+                return Err("scale catalog cannot stage non-XDG or hidden role".into());
+            }
+            let new=staged.geometry(slot).ok_or("scale catalog missing staged app")?;
+            let before=current.assignment(old,None)?;
+            let after=next.assignment(new,before.preferred.map(|(id,_)|id))?;
+            if before.entered!=after.entered || state.presented_output_membership.assignment(surface)!=Some(&before) {
+                return Err("scale catalog changes application connector membership".into());
+            }
+            apps+=1;
+        }
+        if apps+2!=state.known_window_surfaces.live_count() {
+            return Err("scale catalog role inventory changed".into());
+        }
+        Ok(())
+    };
+    check().is_ok()
+}
 /// Publish geometry and fractional preferences only after independently
 /// staging the full desktop and reading the original DRM master FD.
 /// A separate repaint is never permission to complete a client frame.
@@ -9157,16 +9204,16 @@ fn verify_installed_scale_scene(
     }
     let primary=current.layout.outputs().iter().min_by_key(|head|head.logical_x)
         .ok_or("missing original primary output")?;
-    let requests=baseline.layout.outputs().iter().map(|head| {
-        let scale=if notice.restored || head.id!=choice.connector {head.scale} else {
-            if head.scale.numerator()!=180 || choice.scale120!=150 {
-                return Err("unexpected installed scale baseline or selected candidate");
-            }
-            OutputScale120::new(choice.scale120).map_err(|_|"invalid scale trial")?
-        };
-        Ok(InstalledScalePlacement{connector:head.id,logical_x:head.logical_x,
-            logical_y:head.logical_y,scale})
-    }).collect::<Result<Vec<_>,_>>()?;
+    let requests=if notice.restored {
+        baseline.layout.outputs().iter().map(|head|InstalledScalePlacement{connector:head.id,
+            logical_x:head.logical_x,logical_y:head.logical_y,scale:head.scale}).collect::<Vec<_>>()
+    } else {
+        if choice.revision!=baseline.layout.logical().revision() {
+            return Err("stale installed scale catalog revision".into());
+        }
+        melania_native::output_scale::installed_secondary_scale_placements(&baseline.layout,choice.connector,choice.scale120)
+            .map_err(|e|format!("unexpected installed scale selection: {e:?}"))?
+    };
     let mut layout=ScaledDesktopLayout::default();
     if notice.restored {
         layout.reconfigure_projected(baseline.layout.projections().to_vec())
@@ -12980,16 +13027,26 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 let Some(current)=state.verified_shm_outputs.as_ref() else {return ScaleReply::Rejected;};
                 let heads=current.layout.outputs();
                 let Some(right)=heads.iter().max_by_key(|head|head.logical_x) else {return ScaleReply::Rejected;};
-                if heads.len()!=2 || right.scale.numerator()!=180 ||
-                    state.known_window_surfaces.live_count()<3 ||
+                if heads.len()!=2 || state.known_window_surfaces.live_count()<3 ||
                     state.presented_output_membership.mapped_count()!=state.known_window_surfaces.live_count() {
                     return ScaleReply::Rejected;
                 }
-                let offered=ScaleChoice{revision:current.layout.logical().revision(),connector:right.id,scale120:150};
+                let revision=current.layout.logical().revision();
+                let connector=right.id;
+                let current120=right.scale.numerator();
+                let choices=melania_control::display_catalog::SCALE_OPTIONS;
+                let mask=choices.into_iter().enumerate().fold(0u16,|mask,(i,scale120)| {
+                    if installed_scale_candidate_supported(&state,ScaleChoice{revision,connector,scale120}) {
+                        mask | (1u16<<i)
+                    } else {mask}
+                });
+                let mut options=melania_control::display_catalog::scale_options(mask);
                 match command {
-                    ScaleCommand::Query=>ScaleReply::Ready{revision:offered.revision,connector:offered.connector,
-                        current120:right.scale.numerator(),offered120:offered.scale120},
-                    ScaleCommand::Try(choice) if choice==offered=>{
+                    ScaleCommand::Query if mask!=0=>ScaleReply::Ready{revision,connector,current120,
+                        offered120:options.find(|s|*s==150).or_else(||melania_control::display_catalog::scale_options(mask).next()).expect("nonempty catalog")},
+                    ScaleCommand::Options if mask!=0=>ScaleReply::Options{revision,connector,current120,mask},
+                    ScaleCommand::Try(choice) if choice.revision==revision && choice.connector==connector &&
+                        melania_control::display_catalog::scale_options(mask).any(|s|s==choice.scale120)=>{
                         installed_scale_choice=Some(choice);
                         println!("MELANIA_NATIVE_INSTALLED_SCALE_SELECTED revision={} connector={} scale120={}",
                             choice.revision,choice.connector,choice.scale120);
@@ -13023,6 +13080,14 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 state.direct_gpu_removal_queue.is_empty() && state.direct_gpu_removal_inflight.is_none() &&
                 state.continuous_client_ledger.waiting_len()==0 &&
                 state.window_interaction.active_key().is_none() && state.pointer_buttons_held.is_empty() {
+                if !restore_due && !keep_due && installed_scale_choice.is_some_and(|choice|
+                    !installed_scale_candidate_supported(&state,choice)) {
+                    // Scene changed between selection and the confirmed ordinary
+                    // boundary. Do not send an unsupported request to KMS.
+                    installed_scale_choice=None;
+                    println!("MELANIA_NATIVE_INSTALLED_SCALE_SELECTION_INVALIDATED=true");
+                    continue;
+                }
                 let last=state.installed_scale_last_frame.ok_or("scale request lacks a confirmed ordinary frame")?;
                 let lease=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                     .ok_or("scale request lacks an active presentation")?;
