@@ -538,7 +538,7 @@ struct BridgeState {
     // These globals are absent in the normal bridge; only the fixed-size,
     // one-output direct SHM proof can publish a matching 150% viewport.
     fractional_qemu:Option<(u32,FractionalScaleManagerState,ViewporterState)>,
-    multihead_fractional_qemu:Option<(FractionalScaleManagerState,ViewporterState)>,
+    multihead_fractional:Option<(FractionalScaleManagerState,ViewporterState)>,
     verified_shm_outputs:Option<DirectOutputLayout>,
     presented_output_membership:NativeOutputMembership,
     pixel_probe:bool,
@@ -4689,7 +4689,7 @@ impl CompositorHandler for BridgeState {
                             return;
                         }
                     }
-                    let logical=if self.multihead_fractional_qemu.is_some() {
+                    let logical=if self.multihead_fractional.is_some() {
                         let size=with_states(surface,|states|{
                             let viewport=*states.cached_state.get::<ViewportCachedState>().current();
                             let (scale,transform)={
@@ -4712,6 +4712,9 @@ impl CompositorHandler for BridgeState {
                             self.continuous_submission_failure.record("unsupported multihead SHM viewport or transform".into());
                             return;
                         };
+                        if installed_root && size!=(width,height) {
+                            println!("MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL={}x{} raster={}x{}",size.0,size.1,width,height);
+                        }
                         Some(size)
                     } else if installed_root {
                         // Ordinary installed clients may commit a full-source
@@ -8299,6 +8302,7 @@ fn installed_lock_supported_layout()->Option<String>{
 fn stage_installed_shm_backend<'a>(
     owner:&OwnedSeatCard, card_path:&Path, seat_name:&str, epoch:PresentationToken,
     package:&'a native_shell_child::PackagedShell,
+    mixed_scale_preview:bool,
 )->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,
     native_shell_child::ShellSource<'a>,Option<(melania_native::session_lock::InstalledSessionLockController,String)>),Box<dyn Error>> {
     package.check_renderer_seat(seat_name)?;
@@ -8312,7 +8316,11 @@ fn stage_installed_shm_backend<'a>(
     let (gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
     let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(1);
     let (mode_tx,_unused_diagnostic_mode_rx)=std::sync::mpsc::sync_channel(1);
-    let (controller,endpoint)=if let Some(layout)=installed_lock_supported_layout() {
+    let lock_layout=installed_lock_supported_layout();
+    if mixed_scale_preview && lock_layout.is_some() {
+        return Err("isolated mixed-scale proof does not admit the untested protected wake path".into());
+    }
+    let (controller,endpoint)=if let Some(layout)=lock_layout {
         let (controller,endpoint)=melania_native::session_lock::InstalledSessionLockController::pair();
         (Some((controller,layout)),Some(endpoint))
     } else {(None,None)};
@@ -8320,11 +8328,14 @@ fn stage_installed_shm_backend<'a>(
     let presenter=std::thread::Builder::new().name("melania-installed-kms".into()).spawn(move || {
         use melania_native::native_gbm_scanout::{
             run_verified_installed_shm_worker,run_verified_installed_shm_with_lock_endpoint,
+            run_verified_installed_mixed_scale_worker,
         };
         let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
         let guard=||melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
             &path,&identity_fd,Some(identity)).map(|_|());
-        let result=if let Some(endpoint)=endpoint {
+        let result=if mixed_scale_preview {
+            run_verified_installed_mixed_scale_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),guard)
+        } else if let Some(endpoint)=endpoint {
             run_verified_installed_shm_with_lock_endpoint(
                 receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),endpoint,guard)
         } else {
@@ -8340,6 +8351,22 @@ fn stage_installed_shm_backend<'a>(
         if ready.projections.is_empty() || ready.isolated_refresh_routing.is_some() ||
             ready.live_half_turn_connector.is_some() || ready.live_portrait_connector.is_some() {
             return Err("installed renderer reported an inadmissible startup receipt".into());
+        }
+        let mut heads=ready.projections.iter().map(|p|p.desktop_head()).collect::<Vec<_>>();
+        heads.sort_unstable_by_key(|head|head.logical_x);
+        if mixed_scale_preview {
+            let [left,right]=heads.as_slice() else {return Err("mixed-scale receipt lacks two acquired outputs".into());};
+            if (left.logical_x,left.logical_y,left.physical_width,left.physical_height,left.scale.numerator())
+                !=(0,0,1280,800,120) ||
+                (right.logical_x,right.logical_y,right.physical_width,right.physical_height,right.scale.numerator())
+                !=(1280,0,1024,768,180) || ready.viewport.size()!=(1963,512) ||
+                ready.projections.iter().any(|p|p.orientation()!=
+                    melania_native::native_mode_preview::OutputOrientation::Normal) {
+                return Err("mixed-scale receipt did not match the typed boot cohort".into());
+            }
+            println!("MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_CONFIRMED=120,180");
+        } else if heads.iter().any(|head|head.scale.numerator()!=120) {
+            return Err("ordinary packaged startup cannot silently adopt a test scale".into());
         }
         Ok(ready)
     })();
@@ -9782,7 +9809,7 @@ pub fn run_for_installed_login(check:&InstalledLoginCheck<'_>) -> Result<(),Box<
 }
 
 fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<(),Box<dyn Error>> {
-    run_with_profile(installed_login,None,false)
+    run_with_profile(installed_login,None,false,false)
 }
 
 /// Validate this same authenticated seat and the root-owned shell assets.
@@ -9792,15 +9819,20 @@ pub(crate) fn run_for_verified_package(
     check:&InstalledLoginCheck<'_>,
     login:Arc<melania_native::native_logind_session::NativeLoginSnapshot>,
     xwayland:bool,
+    mixed_scale_preview:bool,
 )->Result<(),Box<dyn Error>> {
     let package=native_shell_child::PackagedShell::observe(login)?;
-    run_with_profile(Some(check),Some(&package),xwayland)
+    run_with_profile(Some(check),Some(&package),xwayland,mixed_scale_preview)
 }
 
 fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     package:Option<&native_shell_child::PackagedShell>,
     xwayland:bool,
+    mixed_scale_preview:bool,
 )->Result<(),Box<dyn Error>> {
+    if mixed_scale_preview && (package.is_none() || xwayland) {
+        return Err("typed mixed-scale preview requires its own authenticated VM session".into());
+    }
     if xwayland && (!cfg!(all(feature="installed-session-preview",melania_staged_xwayland)) || package.is_none()) {
         return Err("XWayland preview requires the explicit authenticated package entry".into());
     }
@@ -9912,7 +9944,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         primary_selection:PrimarySelectionState::new::<BridgeState>(&handle),
         display_handle:handle.clone(),
         output_manager:OutputManagerState::new_with_xdg_output::<BridgeState>(&handle),
-        fractional_qemu:None,multihead_fractional_qemu:None,verified_shm_outputs:None,presented_output_membership:NativeOutputMembership::default(),
+        fractional_qemu:None,multihead_fractional:None,verified_shm_outputs:None,presented_output_membership:NativeOutputMembership::default(),
         output,
         pixel_probe:std::env::var("MELANIA_NATIVE_CLIENT_PIXELS")
             .as_deref()==Ok("YES_QEMU_VM"),pixel_ready:false,
@@ -10978,7 +11010,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             installed_wake_baseline=Some((owner.identity(),read_seat_route(owner)?));
             let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                 .ok_or("no current Wayland presentation epoch for installed worker")?;
-            let (staged,ready,source,lock)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package)?;
+            let (staged,ready,source,lock)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package,mixed_scale_preview)?;
             if let Some((controller,layout))=lock {
                 state.installed_lock_primary=ready.projections.iter()
                     .min_by_key(|projection|projection.native_head().logical_x)
@@ -11093,7 +11125,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 head.id,key.width,key.height,key.refresh_millihz);
         }
         if layout.outputs().iter().any(|head|head.scale.numerator()!=120) {
-            state.multihead_fractional_qemu=Some((
+            state.multihead_fractional=Some((
                 FractionalScaleManagerState::new::<BridgeState>(&handle),
                 ViewporterState::new::<BridgeState>(&handle)));
         }
@@ -13572,7 +13604,7 @@ impl BridgeState {
                 self.release_unsampled_x11_buffer(buffer);
                 return;
             };
-            if self.multihead_fractional_qemu.is_some() {
+            if self.multihead_fractional.is_some() {
                 let one_to_one=with_states(surface,|states|{
                     let viewport=*states.cached_state.get::<ViewportCachedState>().current();
                     let mut attrs=states.cached_state.get::<SurfaceAttributes>();

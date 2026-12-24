@@ -64,6 +64,16 @@ fi
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 preview_shell_deb="${MELANIA_QEMU_PACKAGED_PREVIEW_SHELL_DEB:-}"
 preview_outputs="${MELANIA_QEMU_PACKAGED_PREVIEW_OUTPUTS:-}"
+preview_mixed_scale="${MELANIA_QEMU_PACKAGED_PREVIEW_MIXED_SCALE:-no}"
+case "$preview_mixed_scale" in
+  no) ;;
+  YES_DISPOSABLE_QEMU)
+    [[ "$login_load" == packaged-preview && "$preview_outputs" == 2 &&
+       "$ordinary_lock" == no && "$ordinary_s3" == no && -z "$lock_support" ]] ||
+      die 'Mixed-scale packaged preview requires two ordinary disposable outputs'
+    ;;
+  *) die 'Invalid packaged mixed-scale preview setting' ;;
+esac
 if [[ "$login_load" == packaged-preview ]]; then
   preview_outputs="${preview_outputs:-1}"
   [[ "$preview_outputs" =~ ^[12]$ && -n "$preview_shell_deb" &&
@@ -224,6 +234,11 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     install -m 0444 "$preview_shell_deb" payload/packaged-preview-shell.deb
     printf '%s\n' "$preview_outputs" > payload/packaged-preview-outputs
     files+=(login-workload login-packaged-preview-session.sh packaged-preview-shell.deb packaged-preview-outputs)
+    if [[ "$preview_mixed_scale" == YES_DISPOSABLE_QEMU ]]; then
+      printf '%s\n' mixed-scale > payload/packaged-preview-mixed-scale
+      chmod 0444 payload/packaged-preview-mixed-scale
+      files+=(packaged-preview-mixed-scale)
+    fi
     if [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
       printf '%s\n' ordinary-lock > payload/packaged-preview-lock
       chmod 0444 payload/packaged-preview-lock

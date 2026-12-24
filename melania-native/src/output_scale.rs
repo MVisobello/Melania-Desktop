@@ -155,6 +155,143 @@ impl ScaledOutput {
     }
 }
 
+/// Complete scale-only layout request for an already acquired output.
+/// Connector identity, raw mode and orientation come from the captured
+/// layout, not from Settings or inherited environment.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct InstalledScalePlacement {
+    pub connector:u32,
+    pub logical_x:i32,
+    pub logical_y:i32,
+    pub scale:OutputScale120,
+}
+
+/// Prepared candidate is only CPU-side. It is not presentation authority:
+/// the live dispatcher must recheck the seat/CRTC epoch, paint the trial
+/// projections, verify every KMS receipt and publish Wayland geometry
+/// together. Retain the old projections for the bounded preview rollback.
+#[derive(Debug)]
+pub struct PreparedInstalledScaleLayout {
+    revision:u64,
+    original:Vec<ScanoutProjection>,
+    candidate:Vec<ScanoutProjection>,
+}
+
+impl PreparedInstalledScaleLayout {
+    pub fn prepare(
+        current:&ScaledDesktopLayout,expected_revision:u64,
+        requests:&[InstalledScalePlacement],
+    )->Result<Self,crate::output_layout::LayoutError> {
+        use crate::output_layout::{LayoutError,MAX_LAYOUT_OUTPUTS};
+        if expected_revision!=current.logical().revision() {
+            return Err(LayoutError::StaleRevision);
+        }
+        let original=current.projections().to_vec();
+        if original.is_empty() || requests.len()!=original.len() ||
+            requests.len()>MAX_LAYOUT_OUTPUTS {
+            return Err(LayoutError::InvalidOutput);
+        }
+        let mut candidate=Vec::with_capacity(requests.len());
+        for request in requests {
+            if candidate.iter().any(|mapping:&ScanoutProjection|
+                mapping.native_head().id==request.connector) {
+                return Err(LayoutError::DuplicateOutput);
+            }
+            let old=original.iter().copied().find(|projection|
+                projection.native_head().id==request.connector)
+                .ok_or(LayoutError::InvalidOutput)?;
+            let raw=ScaledOutput{
+                logical_x:request.logical_x,logical_y:request.logical_y,
+                scale:request.scale,..old.native_head()
+            };
+            candidate.push(ScanoutProjection::new(raw,old.orientation())
+                .ok_or(LayoutError::InvalidOutput)?);
+        }
+        // Validate the entire cohort at once: no intermediate overlap,
+        // fake connector, invalid scale, or unbounded rectangle.
+        let mut checked=ScaledDesktopLayout::default();
+        checked.reconfigure_projected(candidate)?;
+        Ok(Self{revision:expected_revision,original,candidate:checked.projections().to_vec()})
+    }
+
+    /// Reject obsolete/foreign requests even if the caller accidentally
+    /// reloaded a different layout carrying the same numeric revision.
+    pub fn candidate_if_current<'a>(&'a self,current:&ScaledDesktopLayout)
+        ->Result<&'a [ScanoutProjection],crate::output_layout::LayoutError> {
+        use crate::output_layout::LayoutError;
+        if current.logical().revision()!=self.revision || current.projections()!=self.original.as_slice() {
+            return Err(LayoutError::StaleRevision);
+        }
+        Ok(&self.candidate)
+    }
+
+    pub fn original_projections(&self)->&[ScanoutProjection] {&self.original}
+}
+
+#[cfg(test)]
+mod installed_scale_layout_tests {
+    use super::*;
+    use crate::{native_mode_preview::OutputOrientation,output_layout::LayoutError};
+
+    fn head(id:u32,x:i32,w:u32,h:u32)->ScaledOutput {
+        ScaledOutput{id,logical_x:x,logical_y:0,physical_width:w,physical_height:h,
+            scale:OutputScale120::new(120).unwrap()}
+    }
+    fn choice(connector:u32,logical_x:i32,scale:u32)->InstalledScalePlacement {
+        InstalledScalePlacement{connector,logical_x,logical_y:0,
+            scale:OutputScale120::new(scale).unwrap()}
+    }
+    #[test]
+    fn installed_scale_plan_preserves_modes_rotation_and_mixed_output_geometry() {
+        let mut current=ScaledDesktopLayout::default();
+        let left=ScanoutProjection::new(head(36,0,1280,800),OutputOrientation::Normal).unwrap();
+        let right=ScanoutProjection::new(head(43,1280,1024,768),OutputOrientation::Degrees90).unwrap();
+        current.reconfigure_projected(vec![left,right]).unwrap();
+        let revision=current.logical().revision();
+        let plan=PreparedInstalledScaleLayout::prepare(&current,revision,
+            &[choice(43,854,240),choice(36,0,180)]).unwrap();
+        // Preflight must not alter live routing.
+        assert_eq!(current.projections(),&[left,right]);
+        assert_eq!(current.logical().revision(),revision);
+        let mut trial=ScaledDesktopLayout::default();
+        trial.reconfigure_projected(plan.candidate_if_current(&current).unwrap().to_vec()).unwrap();
+        let projected=trial.projections();
+        assert_eq!((projected[0].native_head().physical_width,projected[0].native_head().physical_height),(1280,800));
+        assert_eq!((projected[1].native_head().physical_width,projected[1].native_head().physical_height),(1024,768));
+        assert_eq!(projected[1].orientation(),OutputOrientation::Degrees90);
+        assert_eq!(trial.logical().get(36).unwrap().width,854);
+        assert_eq!(trial.logical().get(43).unwrap().width,384);
+        assert_eq!(trial.logical().route(853.0,12.0).unwrap().0,36);
+        assert_eq!(trial.logical().route(854.0,12.0).unwrap().0,43);
+        assert_eq!(trial.surface_output_assignment(800,0,160,50,None).preferred.unwrap().0,43);
+        assert_eq!(plan.original_projections(),&[left,right]);
+        // A subsequent real-layout publication cannot consume this old plan.
+        current.reconfigure_projected(projected.to_vec()).unwrap();
+        assert_eq!(plan.candidate_if_current(&current),Err(LayoutError::StaleRevision));
+    }
+    #[test]
+    fn installed_scale_plan_rejects_stale_foreign_duplicate_or_overlap() {
+        let mut layout=ScaledDesktopLayout::default();
+        layout.reconfigure(vec![head(36,0,1280,800),head(43,1280,1024,768)]).unwrap();
+        let revision=layout.logical().revision();
+        for (requested,error) in [
+            (vec![choice(36,0,180)],LayoutError::InvalidOutput),
+            (vec![choice(36,0,180),choice(99,854,120)],LayoutError::InvalidOutput),
+            (vec![choice(36,0,180),choice(36,854,120)],LayoutError::DuplicateOutput),
+            (vec![choice(36,0,180),choice(43,853,120)],LayoutError::OverlappingOutputs),
+        ] {
+            assert_eq!(PreparedInstalledScaleLayout::prepare(&layout,revision,&requested).unwrap_err(),error);
+        }
+        assert_eq!(PreparedInstalledScaleLayout::prepare(&layout,revision+1,&[choice(36,0,180),choice(43,854,120)]).unwrap_err(),LayoutError::StaleRevision);
+        let plan=PreparedInstalledScaleLayout::prepare(&layout,revision,&[choice(36,0,180),choice(43,854,120)]).unwrap();
+        let mut foreign=ScaledDesktopLayout::default();
+        foreign.reconfigure(vec![head(36,0,1920,1080),head(43,1920,1024,768)]).unwrap();
+        assert_eq!(foreign.logical().revision(),revision);
+        assert_eq!(plan.candidate_if_current(&foreign),Err(LayoutError::StaleRevision));
+        assert_eq!(layout.logical().revision(),revision);
+    }
+}
+
 /// A validated, atomically replaceable mixed-scale logical layout. DRM
 /// framebuffer offsets never enter this coordinate system. This is not
 /// fractional-scale Wayland protocol negotiation or a modeset.

@@ -1714,10 +1714,10 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
     }
     match bootstrap.as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,None,ActiveScanoutProfile::DisposableQemu,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,None,ActiveScanoutProfile::DisposableQemu,false,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{
             crate::native_atomic_output_test::with_qemu_secondary_output(
-                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,None,ActiveScanoutProfile::DisposableQemu,guard))?;
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,None,ActiveScanoutProfile::DisposableQemu,false,guard))?;
             if let Some(retirement)=retirement {
                 // Both the inner renderer and the outer secondary plane
                 // have restored their own baselines. Prove the original
@@ -1835,7 +1835,26 @@ pub(crate) fn run_installed_shm_with_lock(
     // No synthetic output bootstrap, privileged fixture lock channel,
     // disposable display previews or QEMU wake transactions.
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,installed_lock,None,
-        ActiveScanoutProfile::InstalledSeat,seat_guard)
+        ActiveScanoutProfile::InstalledSeat,false,seat_guard)
+}
+
+/// Explicit, VM-only typed boot-scale proof. This does not expose a
+/// user setting or permit a physical machine to select a test projection.
+#[doc(hidden)]
+pub fn run_verified_installed_mixed_scale_worker(
+    stream:UnixStream,card:DrmDeviceFd,
+    gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
+    ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
+    mode_lane:QemuLiveModeLane,
+    seat_guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
+    if !installed_preview_uses_vm_counter(&card) ||
+        !installed_renderer_environment_isolated(names.iter().map(|key|key.as_os_str())) {
+        return Err("installed mixed-scale proof requires the isolated QEMU kernel renderer".into());
+    }
+    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,None,None,
+        ActiveScanoutProfile::InstalledSeat,true,seat_guard)
 }
 
 type InstalledWakeRoute=(
@@ -1863,7 +1882,7 @@ pub fn run_installed_protected_wake(
         return Err("installed protected wake requires an isolated protected epoch".into());
     }
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,Some(endpoint.0),Some(expected),
-        ActiveScanoutProfile::InstalledSeat,seat_guard)
+        ActiveScanoutProfile::InstalledSeat,false,seat_guard)
 }
 
 // Do not mistake unrelated device/allocator failures for lost EGL state.
@@ -1920,6 +1939,7 @@ fn run_active_multi_shm(
     installed_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::InstalledRendererRequest>>,
     wake_route:Option<InstalledWakeRoute>,
     profile:ActiveScanoutProfile,
+    installed_mixed_scale:bool,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let mut guard=||->Result<(),String>{
@@ -2075,6 +2095,43 @@ fn run_active_multi_shm(
     flips.require_startup_epoch(&topology,&timings)?;
     if let Some(clock)=startup_clock {
         println!("MELANIA_NATIVE_QEMU_STARTUP_SWAPCHAINS_READY_MS={}",clock.elapsed().as_millis());
+    }
+    if installed_mixed_scale {
+        use crate::output_scale::{InstalledScalePlacement,OutputScale120,PreparedInstalledScaleLayout};
+        if profile!=ActiveScanoutProfile::InstalledSeat || wake_route.is_some() ||
+            installed_lock.is_some() || !installed_preview_uses_vm_counter(&card) {
+            return Err("mixed-scale boot requires the dedicated unprotected installed VM proof".into());
+        }
+        let current=flips.scaled_layout();
+        let mut heads=current.outputs().to_vec();
+        heads.sort_unstable_by_key(|head|(head.logical_x,head.id));
+        let [left,right]=heads.as_slice() else {return Err("installed mixed scale requires two acquired heads".into());};
+        if (left.logical_x,left.logical_y,left.physical_width,left.physical_height,left.scale.numerator())
+            !=(0,0,1280,800,120) ||
+            (right.logical_x,right.logical_y,right.physical_width,right.physical_height,right.scale.numerator())
+            !=(1280,0,1024,768,120) {
+            return Err("installed mixed scale requires the original verified QEMU geometry".into());
+        }
+        for (head,expected) in [(left,1),(right,2)] {
+            let route=topology.active.iter().find(|r|u32::from(r.connector)==head.id)
+                .ok_or("installed scale proof lost the acquired route")?;
+            let info=card.get_connector(route.connector,false)?;
+            if info.interface()!=connector::Interface::Virtual || info.interface_id()!=expected {
+                return Err("installed scale proof refuses a foreign output".into());
+            }
+        }
+        let plan=PreparedInstalledScaleLayout::prepare(current,current.logical().revision(),&[
+            InstalledScalePlacement{connector:left.id,logical_x:0,logical_y:0,
+                scale:OutputScale120::new(120).map_err(|_|"invalid original scale")?},
+            InstalledScalePlacement{connector:right.id,logical_x:1280,logical_y:0,
+                scale:OutputScale120::new(180).map_err(|_|"invalid trial scale")?},
+        ]).map_err(|e|format!("installed scale preparation: {e:?}"))?;
+        let candidate=plan.candidate_if_current(current)
+            .map_err(|e|format!("installed scale revision: {e:?}"))?.to_vec();
+        guard()?;
+        flips.reconfigure_projected_layout(candidate)?;
+        guard()?;
+        println!("MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_PROJECTED=120,180");
     }
     match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").as_deref() {
         Err(std::env::VarError::NotPresent)=>{},

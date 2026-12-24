@@ -19,6 +19,18 @@ if [[ -e "$payload/packaged-preview-lock" ]]; then
     fail packaged_lock_support_is_not_installed
   continuity=YES_DISPOSABLE_QEMU
 fi
+mixed_scale_preview=no
+packaged_entry=--packaged-session
+if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
+  [[ "$expected_outputs" == 2 && "$continuity" == no &&
+     ! -L "$payload/packaged-preview-mixed-scale" &&
+     "$(stat -c '%u:%a:%F' "$payload/packaged-preview-mixed-scale")" == '0:444:regular file' &&
+     "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale &&
+     "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]] ||
+    fail untrusted_packaged_mixed_scale_witness
+  mixed_scale_preview=YES_DISPOSABLE_QEMU
+  packaged_entry=--packaged-session-mixed-scale-preview
+fi
 holder=/usr/lib/melania-native-diagnostic/melania-native
 shell_root=/usr/lib/melania-desktop-preview/target/debug
 [[ "$(stat -c '%u:%a' "$holder")" == 0:755 &&
@@ -61,7 +73,7 @@ record_drm_inventory() {
 record_drm_inventory before > "$work/render.log"
 # Retain the real PAM-provided session ID and owned runtime. There is
 # deliberately no fixture variable, fake HOME, or redirected console input.
-env -i PATH=/usr/bin:/bin TERM="${TERM:-linux}"   HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME"   XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_ID="$XDG_SESSION_ID"   LIBSEAT_BACKEND=logind "$holder" --packaged-session >> "$work/render.log" 2>&1 &
+env -i PATH=/usr/bin:/bin TERM="${TERM:-linux}"   HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME"   XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_ID="$XDG_SESSION_ID"   LIBSEAT_BACKEND=logind "$holder" "$packaged_entry" >> "$work/render.log" 2>&1 &
 child=$!
 end=$((SECONDS+45))
 while ((SECONDS < end)); do
@@ -140,7 +152,12 @@ if [[ "$expected_outputs" == 2 ]]; then
     fail packaged_native_client_wrong_payload
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_START=true' >> "$work/render.log"
   client_fixture=()
-  if [[ "$continuity" != YES_DISPOSABLE_QEMU ]]; then
+  if [[ "$mixed_scale_preview" == YES_DISPOSABLE_QEMU ]]; then
+    client_fixture=(MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM
+      MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM
+      MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU
+      MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU)
+  elif [[ "$continuity" != YES_DISPOSABLE_QEMU ]]; then
     client_fixture=(MELANIA_QEMU_PACKAGED_APP_INTEGER_SCALE=2)
   fi
   # Scaled fixture: 12 independently deadline-bounded frames (10s each)
@@ -179,13 +196,31 @@ if [[ "$expected_outputs" == 2 ]]; then
                   (wake_pointer=="no" ? pointers==0 : pointers==1 && returned<pointer && pointer<seven))}
     ' "$work/client.log" || fail packaged_original_role_did_not_continue
   fi
-  awk -F= '
-    /^MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=[1-9][0-9]*$/ {
-      if ($2 != ++seen) bad=1
-    }
-    END {exit !(seen==12 && !bad)}
-  ' "$work/client.log" || fail packaged_native_app_missing_ordered_callbacks
-  if [[ "$continuity" != YES_DISPOSABLE_QEMU ]]; then
+  if [[ "$mixed_scale_preview" == YES_DISPOSABLE_QEMU ]]; then
+    awk '
+      /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=[1-9][0-9]* window=[AB]$/ {
+        split($1,index_parts,"="); seen++;
+        if (index_parts[2]!=seen || $2!=(seen%2?"window=A":"window=B")) bad=1
+      }
+      END {exit !(seen==12 && !bad)}
+    ' "$work/client.log" || fail packaged_mixed_scale_missing_ordered_callbacks
+    grep -Fxq 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180' "$work/client.log" &&
+    grep -Fxq 'MELANIA_QEMU_DIRECT_SHM_TWO_OUTPUT_ENTERS_BEFORE_CALLBACKS=true' "$work/client.log" &&
+    grep -Fxq 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_CONFIRMED=120,180' "$work/render.log" &&
+    [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=540x336' "$work/render.log")" == 5 ]] &&
+    grep -Eq '^MELANIA_NATIVE_DIRECT_SHM_OUTPUT_ENTER slot=3 connector=[0-9]+ scale120=120$' "$work/render.log" &&
+    grep -Eq '^MELANIA_NATIVE_DIRECT_SHM_OUTPUT_ENTER slot=4 connector=[0-9]+ scale120=180$' "$work/render.log" ||
+      fail packaged_mixed_scale_not_verified
+    printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_MIXED_SCALE_PASS=true' >> "$work/render.log"
+  else
+    awk -F= '
+      /^MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=[1-9][0-9]*$/ {
+        if ($2 != ++seen) bad=1
+      }
+      END {exit !(seen==12 && !bad)}
+    ' "$work/client.log" || fail packaged_native_app_missing_ordered_callbacks
+  fi
+  if [[ "$mixed_scale_preview" != YES_DISPOSABLE_QEMU && "$continuity" != YES_DISPOSABLE_QEMU ]]; then
     grep -Fxq 'MELANIA_QEMU_PACKAGED_APP_INTEGER_SCALE=2' "$work/client.log" &&
     [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_SHM_INTEGER_LOGICAL=360x224 raster=720x448' "$work/render.log")" == 12 ]] ||
       fail packaged_native_app_integer_scale_not_verified
