@@ -117,6 +117,13 @@ jobs:
           fi
           if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-mixed-scale ]]; then
             cargo build --locked -p melania-native --bin qemu-continuous-two-windows
+            # This variant already installs dbus-daemon. Validate original
+            # broker identity/release on the test's own disposable broker,
+            # never the CI runner's user session.
+            cargo test --locked -p melania-native --lib native_user_bus::tests
+            cargo test --locked -p melania-native --lib actual_private_broker_refuses_foreign_and_proves_exact_release -- --ignored
+            cargo test --locked -p melania-native --lib native_logind_session::tests
+            cargo test --locked -p melania-native --bin melania-native --features installed-session-preview portal_bus_observation_rejects_stale_or_expired_generation
           fi
           if [[ "${{ steps.variant.outputs.name }}" == greetd-graphical-lock || "${{ steps.variant.outputs.name }}" == greetd-panel-lock || "${{ steps.variant.outputs.name }}" == greetd-shell-startup || "${{ steps.variant.outputs.name }}" == greetd-desktop-startup || "${{ steps.variant.outputs.name }}" == greetd-desktop-pointer || "${{ steps.variant.outputs.name }}" == greetd-start-pointer || "${{ steps.variant.outputs.name }}" == greetd-start-settings || "${{ steps.variant.outputs.name }}" == greetd-start-search || "${{ steps.variant.outputs.name }}" == greetd-start-lock || "${{ steps.variant.outputs.name }}" == greetd-desktop-lock || "${{ steps.variant.outputs.name }}" == greetd-empty-shell-lock ]]; then
             cargo build --locked -p melania-native --bin qemu-continuous-two-windows
