@@ -170,6 +170,9 @@ jobs:
           if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview* ]]; then
             cargo build --locked -p melania-desktop-surface --bin melania-desktop-surface
             cargo build --locked -p melania-settings --bin melania-settings
+            if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-mixed-scale ]]; then
+              cargo test --locked -p melania-settings --bin melania-settings display_catalog::tests
+            fi
             pkg="$(mktemp -d)"
             root="$pkg/usr/lib/melania-desktop-preview"
             install -d -m 0755 "$pkg/DEBIAN" "$root/target/debug" "$root/target/melania-labwc-session/lib"

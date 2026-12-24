@@ -5,7 +5,7 @@ use melania_control::{
     display_catalog::{self,CatalogCommand,CatalogReply,DisplayChoice,Orientation},
     display_mode::MODE_SOCKET_ENV,
 };
-use std::{cell::RefCell,path::PathBuf,rc::Rc,sync::{atomic::{AtomicBool,Ordering},mpsc,Arc},time::Duration};
+use std::{cell::RefCell,path::PathBuf,rc::Rc,sync::{atomic::{AtomicBool,Ordering},mpsc,Arc},time::{Duration,Instant}};
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 struct Head {
@@ -47,7 +47,7 @@ fn heads(mut request:impl FnMut(CatalogCommand)->Option<CatalogReply>)->Option<V
         let CatalogReply::Head{revision:observed,connector,current,modes,orientations}=
             request(CatalogCommand::Head{revision,index})? else {return None;};
         if observed!=revision || connector==0 || current>=modes || modes>display_catalog::MAX_MODES ||
-            (orientations & !0x0f)!=0 || (orientations & Orientation::Normal.bit())==0 ||
+            (orientations & !0x0f)!=0 || orientations==0 ||
             list.iter().any(|head|head.connector==connector) {return None;}
         let orientation=if orientations==Orientation::Normal.bit() {
             // Compatibility with unrotated-only compositors.
@@ -77,9 +77,10 @@ fn modes(head:Head,mut request:impl FnMut(CatalogCommand)->Option<CatalogReply>)
 }
 
 enum Work {List,Modes(Head),Apply(DisplayChoice)}
-enum Result {Heads(Option<Vec<Head>>),Modes(Head,Option<Vec<Row>>),Applied(bool)}
+enum Result {Heads(Option<Vec<Head>>),Modes(Head,Option<Vec<Row>>),Applied(Option<CatalogReply>)}
 #[derive(Default)]
-struct State {heads:Vec<Head>,loaded:Option<Head>,rows:Vec<Row>,busy:bool,attempted:Option<Head>}
+struct State {heads:Vec<Head>,loaded:Option<Head>,rows:Vec<Row>,busy:bool,attempted:Option<Head>,
+    next_list:Option<Instant>,preferred_connector:Option<u32>}
 
 fn replace_labels(picker:&DropDown,labels:Vec<String>) {
     let refs=labels.iter().map(String::as_str).collect::<Vec<_>>();
@@ -105,6 +106,7 @@ pub fn append_native_modes(page:&GtkBox) {
     rotation.set_tooltip_text(Some("Orientamento del monitor"));
     rotation.set_visible(false);
     let status=Label::new(None);
+    status.set_widget_name("melania-native-mode-feedback");
     status.set_wrap(true);
     status.set_xalign(0.0);
     let buttons=GtkBox::new(GtkOrientation::Horizontal,8);
@@ -136,7 +138,7 @@ pub fn append_native_modes(page:&GtkBox) {
             let result=match next {
                 Work::List=>Result::Heads(heads(request)),
                 Work::Modes(head)=>Result::Modes(head,modes(head,request)),
-                Work::Apply(choice)=>Result::Applied(request(CatalogCommand::Try(choice))==Some(CatalogReply::Queued)),
+                Work::Apply(choice)=>Result::Applied(request(CatalogCommand::Try(choice))),
             };
             if reply_tx.send(result).is_err() {break;}
         }
@@ -151,6 +153,7 @@ pub fn append_native_modes(page:&GtkBox) {
             let mut state=state.borrow_mut();
             if !state.busy && tx.try_send(Work::List).is_ok() {
                 state.busy=true;
+                state.next_list=None;
                 button.set_sensitive(false);
                 if let Some(mode)=mode.upgrade() {mode.set_sensitive(false);}
                 if let Some(rotation)=rotation.upgrade() {rotation.set_sensitive(false);rotation.set_visible(false);}
@@ -202,6 +205,9 @@ pub fn append_native_modes(page:&GtkBox) {
             state.busy=false;
             match result {
                 Result::Heads(list)=>{
+                    if let Some(connector)=state.heads.get(screen.selected() as usize).map(|head|head.connector) {
+                        state.preferred_connector=Some(connector);
+                    }
                     state.loaded=None;
                     state.attempted=None;
                     state.rows.clear();
@@ -209,9 +215,20 @@ pub fn append_native_modes(page:&GtkBox) {
                     replace_labels(&screen,state.heads.iter().enumerate().map(|(index,head)|
                         format!("Schermo {} · connettore {}",index+1,head.connector)).collect());
                     replace_labels(&mode,Vec::new());
-                    if !state.heads.is_empty() {screen.set_selected(0);}
+                    if !state.heads.is_empty() {
+                        let selected=state.preferred_connector.and_then(|id|
+                            state.heads.iter().position(|head|head.connector==id)).unwrap_or(0);
+                        screen.set_selected(selected as u32);
+                        state.next_list=None;
+                        status.set_text("");
+                    } else {
+                        // The installed compositor may not be quiescent
+                        // yet, especially while this very Settings window
+                        // maps or a preview owns both fronts. Retry READS
+                        // only; never retry the user's Apply command.
+                        state.next_list=Some(Instant::now()+Duration::from_secs(1));
+                    }
                     card.set_visible(!state.heads.is_empty());
-                    status.set_text("");
                 },
                 Result::Modes(head,list)=>{
                     if state.heads.get(screen.selected() as usize)==Some(&head) {
@@ -230,23 +247,40 @@ pub fn append_native_modes(page:&GtkBox) {
                         if let Some(index)=choices.iter().position(|orientation|*orientation==head.orientation) {
                             rotation.set_selected(index as u32);
                         }
-                        status.set_text(if state.loaded.is_none() {"Configurazione cambiata. Aggiorna i monitor."} else {""});
+                        if state.loaded.is_none() {
+                            state.next_list=Some(Instant::now()+Duration::from_secs(1));
+                            status.set_text("Configurazione cambiata. Attendi il nuovo elenco dei monitor.");
+                        } else {status.set_text("");}
                     }
                 },
-                Result::Applied(accepted)=>{
+                Result::Applied(answer)=>{
                     // A queued request is not a displayed mode. The per-
                     // session confirmation card appears only after KMS.
-                    status.set_text(if accepted {"Richiesta inviata. Attendi la conferma sullo schermo."}
-                        else {"Modifica non accettata. Aggiorna i monitor e riprova."});
+                    // Distinguish an explicit rejection from unknown
+                    // transport; a timeout must not trigger another Try.
+                    status.set_text(match answer {
+                        Some(CatalogReply::Queued)=>"Richiesta inviata. Attendi la conferma sullo schermo.",
+                        Some(CatalogReply::Rejected)=>"Modifica non accettata. Attendi il nuovo elenco dei monitor.",
+                        _=>"Risposta non disponibile. Attendi lo stato aggiornato del compositore.",
+                    });
                     state.loaded=None;
                     state.rows.clear();
+                    state.next_list=Some(Instant::now()+Duration::from_secs(1));
                     replace_labels(&mode,Vec::new());
                 },
             }
         }
+        if !state.busy && state.next_list.is_some_and(|when|Instant::now()>=when) &&
+            tx.try_send(Work::List).is_ok() {
+            state.next_list=None;
+            state.busy=true;
+            state.loaded=None;
+            state.rows.clear();
+            replace_labels(&mode,Vec::new());
+        }
         let selected=state.heads.get(screen.selected() as usize).copied();
         if let Some(head)=selected {
-            if !state.busy && state.attempted!=Some(head) && tx.try_send(Work::Modes(head)).is_ok() {
+            if !state.busy && state.next_list.is_none() && state.attempted!=Some(head) && tx.try_send(Work::Modes(head)).is_ok() {
                 state.attempted=Some(head);
                 state.loaded=None;
                 state.rows.clear();
@@ -255,7 +289,7 @@ pub fn append_native_modes(page:&GtkBox) {
                 status.set_text("Lettura delle modalità del monitor…");
             }
         }
-        let usable=!state.busy && state.loaded.is_some() && state.loaded==selected;
+        let usable=!state.busy && state.next_list.is_none() && state.loaded.is_some() && state.loaded==selected;
         mode.set_sensitive(usable);
         rotation.set_visible(usable && selected.is_some_and(|head|head.orientations.count_ones()>1));
         rotation.set_sensitive(usable);
@@ -443,6 +477,24 @@ mod tests {
                 Some(CatalogReply::CurrentOrientation{revision:12,connector,orientation}),
             other=>other
         }).is_none());
+    }
+
+    #[test]
+    fn current_portrait_mask_does_not_invent_an_unavailable_normal_orientation() {
+        let request=|command|match command {
+            CatalogCommand::List=>Some(CatalogReply::Catalog{revision:14,heads:1}),
+            CatalogCommand::Head{revision:14,index:0}=>Some(CatalogReply::Head{
+                revision:14,connector:43,current:0,modes:1,orientations:2|8}),
+            CatalogCommand::CurrentOrientation{revision:14,connector:43}=>
+                Some(CatalogReply::CurrentOrientation{revision:14,connector:43,orientation:Orientation::Degrees90}),
+            _=>None,
+        };
+        let head=heads(request).unwrap()[0];
+        let row=Row{index:0,width:1024,height:768,rate:74993};
+        assert_eq!(head.orientation_choices().collect::<Vec<_>>(),[Orientation::Degrees90,Orientation::Degrees270]);
+        assert!(head.choice(row,Orientation::Normal).is_none());
+        assert_eq!(head.choice(row,Orientation::Degrees270),Some(DisplayChoice{
+            revision:14,connector:43,mode:0,orientation:Orientation::Degrees270}));
     }
 
     #[test]

@@ -71,8 +71,9 @@ preview_mixed_scale="${MELANIA_QEMU_PACKAGED_PREVIEW_MIXED_SCALE:-no}"
 # Revert/Keep/expiry. Local runners may use the same typed selector.
 preview_scale_decision="${MELANIA_QEMU_PACKAGED_SCALE_DECISION:-}"
 if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
-      "${GITHUB_REF_NAME:-}" =~ ^probe/packaging/native-greetd-packaged-preview-mixed-scale/dec([123456789abcdef])[0-9a-f]{7,36}$ ]]; then
+      "${GITHUB_REF_NAME:-}" =~ ^probe/packaging/native-greetd-packaged-preview-mixed-scale/dec([0123456789abcdef])[0-9a-f]{7,36}$ ]]; then
   case "${BASH_REMATCH[1]}" in
+    0) preview_scale_decision=orientation-primary90-revert ;;
     1) preview_scale_decision=expire ;;
     2) preview_scale_decision=revert ;;
     3) preview_scale_decision=keep ;;
@@ -90,9 +91,13 @@ if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
     f) preview_scale_decision=orientation-right90-revert ;;
   esac
 fi
+if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
+      "${GITHUB_REF_NAME:-}" =~ ^probe/packaging/native-greetd-packaged-preview-mixed-scale/dea1[0-9a-f]{7,36}$ ]]; then
+  preview_scale_decision=orientation-gui-right90-revert
+fi
 preview_scale_decision="${preview_scale_decision:-expire}"
 case "$preview_scale_decision:$preview_mixed_scale" in
-  expire:no|expire:YES_DISPOSABLE_QEMU|revert:YES_DISPOSABLE_QEMU|keep:YES_DISPOSABLE_QEMU|gui-revert:YES_DISPOSABLE_QEMU|gui-keep:YES_DISPOSABLE_QEMU|gui-expire:YES_DISPOSABLE_QEMU|gui-revert-175:YES_DISPOSABLE_QEMU|revert-175:YES_DISPOSABLE_QEMU|repeat-revert:YES_DISPOSABLE_QEMU|repeat-keep-revert:YES_DISPOSABLE_QEMU|primary-revert:YES_DISPOSABLE_QEMU|gui-revert-primary:YES_DISPOSABLE_QEMU|gui-keep-primary:YES_DISPOSABLE_QEMU|gui-expire-primary:YES_DISPOSABLE_QEMU|orientation-right90-revert:YES_DISPOSABLE_QEMU) ;;
+  expire:no|expire:YES_DISPOSABLE_QEMU|revert:YES_DISPOSABLE_QEMU|keep:YES_DISPOSABLE_QEMU|gui-revert:YES_DISPOSABLE_QEMU|gui-keep:YES_DISPOSABLE_QEMU|gui-expire:YES_DISPOSABLE_QEMU|gui-revert-175:YES_DISPOSABLE_QEMU|revert-175:YES_DISPOSABLE_QEMU|repeat-revert:YES_DISPOSABLE_QEMU|repeat-keep-revert:YES_DISPOSABLE_QEMU|primary-revert:YES_DISPOSABLE_QEMU|gui-revert-primary:YES_DISPOSABLE_QEMU|gui-keep-primary:YES_DISPOSABLE_QEMU|gui-expire-primary:YES_DISPOSABLE_QEMU|orientation-right90-revert:YES_DISPOSABLE_QEMU|orientation-primary90-revert:YES_DISPOSABLE_QEMU|orientation-gui-right90-revert:YES_DISPOSABLE_QEMU) ;;
   *) die 'Invalid packaged scale decision or non-mixed decision scope' ;;
 esac
 case "$preview_mixed_scale" in

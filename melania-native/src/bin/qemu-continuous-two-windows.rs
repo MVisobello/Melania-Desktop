@@ -1137,12 +1137,18 @@ fn main()->Result<(),Box<dyn Error>> {
     let installed_orientation=match std::env::var("MELANIA_QEMU_PACKAGED_ORIENTATION").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("no") if installed_mixed=>false,
-        Ok("right90-revert") if installed_mixed && !repeat_scale && !primary_scale &&
-            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_some() &&
-            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
+        Ok("right90-revert"|"primary90-revert") if installed_mixed && !repeat_scale && !primary_scale &&
+            (std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_some() &&
+                std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none() ||
+             std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_some() &&
+                std::env::var("MELANIA_QEMU_PACKAGED_GUI_DECISION").as_deref()==Ok("revert") &&
+                std::env::var("MELANIA_QEMU_PACKAGED_ORIENTATION").as_deref()==Ok("right90-revert"))=>true,
         _=>return Err("orientation trial requires the isolated packaged guest".into()),
     };
+    let orientation_primary=installed_orientation && std::env::var("MELANIA_QEMU_PACKAGED_ORIENTATION").as_deref()==Ok("primary90-revert");
+    let orientation_slot=if orientation_primary {0}else{1};
     let mut installed_orientation_done=0u32;
+    let mut installed_orientation_neighbor_done=0u32;
     let mut previous_scale_choice:Option<melania_control::display_catalog::ScaleChoice>=None;
     let gui_decision=std::env::var("MELANIA_QEMU_PACKAGED_GUI_DECISION").ok();
     let installed_gui=installed_mixed && std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_some() &&
@@ -2019,11 +2025,15 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         if installed_orientation && index==2 {
             use melania_control::display_catalog::{request,CatalogCommand,CatalogReply,DisplayChoice,Orientation};
-            let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
+            let path=std::path::PathBuf::from(std::env::var_os(if installed_gui {"MELANIA_QEMU_PACKAGED_GUI_SOCKET"}else{"MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET"})
                 .ok_or("missing authenticated orientation endpoint")?);
-            let right=state.original_membership_outputs[1].as_ref().ok_or("missing original right output")?;
-            installed_orientation_done=state.paired_done.iter().find(|(output,_,_,_)|output==right)
-                .ok_or("original right output has no done receipt")?.3;
+            let target=state.original_membership_outputs[orientation_slot].as_ref().ok_or("missing original orientation output")?;
+            let neighbor=state.original_membership_outputs[1-orientation_slot].as_ref().ok_or("missing original neighboring output")?;
+            installed_orientation_done=state.paired_done.iter().find(|(output,_,_,_)|output==target)
+                .ok_or("original orientation output has no done receipt")?.3;
+            installed_orientation_neighbor_done=state.paired_done.iter().find(|(output,_,_,_)|output==neighbor)
+                .ok_or("original neighboring output has no done receipt")?.3;
+            if !installed_gui {
             let deadline=Instant::now()+Duration::from_secs(8);
             let revision=loop {
                 match request(&path,CatalogCommand::List)? {
@@ -2046,14 +2056,14 @@ fn main()->Result<(),Box<dyn Error>> {
                 if (r,id,index)!=(revision,connector,current) {
                     return Err("orientation catalog returned a replaced mode".into());
                 }
-                if (width,height,refresh_millihz)==(1024,768,74993) &&
+                if (width,height,refresh_millihz)==(if orientation_primary {(1280,800,74994)}else{(1024,768,74993)}) &&
                     orientations&Orientation::Degrees90.bit()!=0 {
                     if selected.replace(DisplayChoice{revision,connector,mode:current,orientation:Orientation::Degrees90}).is_some() {
-                        return Err("orientation catalog offered duplicate right head".into());
+                        return Err("orientation catalog offered duplicate selected head".into());
                     }
                 }
             }
-            let choice=selected.ok_or("no verified right-head portrait orientation")?;
+            let choice=selected.ok_or("no verified selected-head portrait orientation")?;
             if request(&path,CatalogCommand::CurrentOrientation{revision,connector:choice.connector})?!=
                 (CatalogReply::CurrentOrientation{revision,connector:choice.connector,orientation:Orientation::Normal}) ||
                 request(&path,CatalogCommand::Try(DisplayChoice{revision:revision+1,..choice}))?!=CatalogReply::Rejected ||
@@ -2065,21 +2075,27 @@ fn main()->Result<(),Box<dyn Error>> {
                 return Err("orientation catalog accepted stale, foreign, no-op, raw timing or duplicate choice".into());
             }
             println!("MELANIA_QEMU_PACKAGED_ORIENTATION_SELECTION_ACCEPTED revision={revision} connector={} degrees=90",choice.connector);
+            }
         }
         if installed_orientation && matches!(index,2|4) {
             use rustix::event::{poll,PollFd,PollFlags};
             let trial=index==2;
-            let right=state.original_membership_outputs[1].clone().ok_or("missing right output")?;
-            let left=state.original_membership_outputs[0].clone().ok_or("missing left output")?;
+            let target=state.original_membership_outputs[orientation_slot].clone().ok_or("missing selected output")?;
+            let neighbor=state.original_membership_outputs[1-orientation_slot].clone().ok_or("missing neighboring output")?;
             let wanted=if trial {wl_output::Transform::_270}else{wl_output::Transform::Normal};
-            let deadline=Instant::now()+Duration::from_secs(if trial {16}else{20});
+            let deadline=Instant::now()+Duration::from_secs(if trial {if installed_gui {35}else{16}}else{20});
+            let target_mode=if orientation_primary {(1280,800,74994)}else{(1024,768,74993)};
+            let target_origin=if orientation_primary {(0,0)}else{(1280,0)};
+            let neighbor_mode=if orientation_primary {(1024,768,74993)}else{(1280,800,74994)};
+            let neighbor_origin=if orientation_primary {(if trial {800}else{1280},0)}else{(0,0)};
             let observed=|state:&Client| {
-                state.paired_done.iter().any(|(output,mode,origin,done)|output==&right &&
-                    *mode==(1024,768,74993) && *origin==(1280,0) && *done>installed_orientation_done) &&
-                state.paired_transforms.iter().any(|(output,angle)|output==&right && *angle==wanted) &&
-                state.paired_transforms.iter().any(|(output,angle)|output==&left && *angle==wl_output::Transform::Normal) &&
-                state.paired_done.iter().any(|(output,mode,origin,_)|output==&left &&
-                    *mode==(1280,800,74994) && *origin==(0,0))
+                state.paired_done.iter().any(|(output,mode,origin,done)|output==&target &&
+                    *mode==target_mode && *origin==target_origin && *done>installed_orientation_done) &&
+                state.paired_transforms.iter().any(|(output,angle)|output==&target && *angle==wanted) &&
+                state.paired_transforms.iter().any(|(output,angle)|output==&neighbor && *angle==wl_output::Transform::Normal) &&
+                state.paired_done.iter().any(|(output,mode,origin,done)|output==&neighbor &&
+                    *mode==neighbor_mode && *origin==neighbor_origin &&
+                    (!orientation_primary || *done>installed_orientation_neighbor_done))
             };
             while !observed(&state) {
                 let write_pending=match queue.flush() {
@@ -2112,25 +2128,57 @@ fn main()->Result<(),Box<dyn Error>> {
                     }
                 }
             }
-            installed_orientation_done=state.paired_done.iter().find(|(output,_,_,_)|output==&right)
+            installed_orientation_done=state.paired_done.iter().find(|(output,_,_,_)|output==&target)
                 .ok_or("missing orientation done receipt")?.3;
+            installed_orientation_neighbor_done=state.paired_done.iter().find(|(output,_,_,_)|output==&neighbor)
+                .ok_or("missing neighbor done receipt")?.3;
             if state.fractions!=[120,180] || state.frame_done_count!=index ||
                 state.output_enters!=[1,1] || state.output_enter_error {
                 return Err("orientation changed original role membership, scale or callbacks".into());
             }
             use melania_control::display_mode::{request,ModeCommand,ModeReply};
-            let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
+            let path=std::path::PathBuf::from(std::env::var_os(if installed_gui {"MELANIA_QEMU_PACKAGED_GUI_SOCKET"}else{"MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET"})
                 .ok_or("missing orientation status endpoint")?);
-            let status=request(&path,ModeCommand::Status)?;
-            if trial {
-                if !matches!(status,ModeReply::Preview{generation,remaining_ms}
-                    if generation==(1u64<<63)+2 && (1..=50000).contains(&remaining_ms)) {
-                    return Err("orientation wire lacked its actual confirmation window".into());
+            // The primary shell may have a fresh configure pending after
+            // the actual output event. Wait for its real ordinary KMS ACKs
+            // before starting frame 3/5; the compositor's timer is untouched.
+            let started=Instant::now();
+            let deadline=started+Duration::from_secs(16);
+            let status=loop {
+                match request(&path,ModeCommand::Status)? {
+                    ModeReply::Pending if orientation_primary && Instant::now()<deadline=>
+                        thread::sleep(Duration::from_millis(50)),
+                    status=>break status,
                 }
-                println!("MELANIA_QEMU_PACKAGED_ORIENTATION_WIRE_CANDIDATE=normal,270 raw=1024x768 scale120=180");
+            };
+            if trial {
+                let ModeReply::Preview{generation,remaining_ms}=status else {
+                    return Err("orientation wire lacked its actual confirmation window".into());
+                };
+                if generation!=(1u64<<63)+2 || !(1..=50000).contains(&remaining_ms) {
+                    return Err("orientation wire has invalid confirmation bounds".into());
+                }
+                if orientation_primary {
+                    if started.elapsed()>=Duration::from_secs(16) {
+                        return Err("primary orientation shell stage expired".into());
+                    }
+                    println!("MELANIA_QEMU_PACKAGED_PRIMARY_LAYER_SETTLED_BEFORE_FRAME3 elapsed_ms={} remaining_ms={remaining_ms}",started.elapsed().as_millis());
+                    println!("MELANIA_QEMU_PACKAGED_ORIENTATION_WIRE_CANDIDATE=normal,270 raw=1280x800 scale120=120 seam=800");
+                } else {
+                    println!("MELANIA_QEMU_PACKAGED_ORIENTATION_WIRE_CANDIDATE=normal,270 raw=1024x768 scale120=180");
+                }
             } else {
                 if status!=ModeReply::Idle {return Err("orientation restored but preview remained active".into());}
-                println!("MELANIA_QEMU_PACKAGED_ORIENTATION_WIRE_ROUNDTRIP=normal,270,normal raw=1024x768 scale120=180");
+                if orientation_primary {
+                    println!("MELANIA_QEMU_PACKAGED_ORIENTATION_WIRE_ROUNDTRIP=normal,270,normal raw=1280x800 scale120=120 seam=1280");
+                } else {
+                    println!("MELANIA_QEMU_PACKAGED_ORIENTATION_WIRE_ROUNDTRIP=normal,270,normal raw=1024x768 scale120=180");
+                }
+            }
+            queue.dispatch_pending(&mut state)?;
+            if state.fractions!=[120,180] || state.frame_done_count!=index ||
+                state.output_enters!=[1,1] || state.output_enter_error {
+                return Err("orientation shell stage changed original role or ordinary callback".into());
             }
             std::io::stdout().flush()?;
         }
