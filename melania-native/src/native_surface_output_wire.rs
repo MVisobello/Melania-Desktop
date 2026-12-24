@@ -67,10 +67,12 @@ pub struct LayerOutputBinding {
     output:Output,
     projection:ScanoutProjection,
     revision:u64,
+    automatic:bool,
 }
 
 impl LayerOutputBinding {
     pub fn connector(&self)->u32 {self.projection.native_head().id}
+    pub fn automatic_output(&self)->bool {self.automatic}
 
     pub fn place(&self,request:crate::layer_surface_layout::LayerRequest)
         ->Result<(crate::retained_gpu_layout::GpuRect,Option<crate::retained_gpu_layout::GpuRect>),
@@ -108,7 +110,7 @@ impl LayerOutputBinding {
             !next.projections().contains(&self.projection) {
             return Err("retained layer binding changed during display publication");
         }
-        Ok(Self{output:self.output.clone(),projection:self.projection,revision:next.logical().revision()})
+        Ok(Self{output:self.output.clone(),projection:self.projection,revision:next.logical().revision(),automatic:self.automatic})
     }
 
     /// Stage the replacement projection only for a server-admitted
@@ -128,7 +130,30 @@ impl LayerOutputBinding {
         }
         let projection=next.projections().iter().find(|p|p.native_head().id==self.connector())
             .copied().ok_or("reflow replaced bound connector")?;
-        Ok(Self{output:self.output.clone(),projection,revision:next.logical().revision()})
+        Ok(Self{output:self.output.clone(),projection,revision:next.logical().revision(),automatic:self.automatic})
+    }
+
+    /// Stage a new binding before the bridge retires the removed global.
+    /// Only an automatically placed layer may move to another output;
+    /// an explicitly selected removed wl_output must be closed/recreated.
+    pub fn stage_withdrawal_revision(&self,membership:&NativeOutputMembership,
+        live:&ScaledDesktopLayout,next:&ScaledDesktopLayout,
+        plan:&crate::layer_surface_layout::PreparedLayerWithdrawal,slot:u64,
+    )->Result<Self,&'static str>{
+        if !self.still_current(membership,live) ||
+            live.logical().revision().checked_add(1)!=Some(next.logical().revision()) {
+            return Err("retained withdrawal lost original layer resource");
+        }
+        let geometry=plan.geometry_if_current(live,next).map_err(|_|"stale layer withdrawal binding plan")?;
+        let target=geometry.iter().find(|entry|entry.role.slot==slot && entry.role.connector==self.connector())
+            .ok_or("retained withdrawal lacks original layer slot")?.target_connector;
+        if target!=self.connector() && !self.automatic {
+            return Err("explicitly bound removed layer must be closed before reconfiguration");
+        }
+        let output=membership.outputs.get(&target).cloned().ok_or("withdrawal lost original surviving wl_output")?;
+        let projection=next.projections().iter().find(|p|p.native_head().id==target)
+            .copied().ok_or("withdrawal lost surviving projection")?;
+        Ok(Self{output,projection,revision:next.logical().revision(),automatic:self.automatic})
     }
 
     /// Build the producer-side retained job from an actual, owned buffer.
@@ -239,7 +264,7 @@ impl NativeOutputMembership {
         };
         let projection=live.projections().iter().find(|p|p.native_head().id==id).copied()
             .ok_or("chosen layer output has no live projection")?;
-        Ok(LayerOutputBinding{output:output.clone(),projection,revision:live.logical().revision()})
+        Ok(LayerOutputBinding{output:output.clone(),projection,revision:live.logical().revision(),automatic:requested.is_none()})
     }
 
     /// Keep the existing connector global, coordinates, transform and
@@ -988,9 +1013,12 @@ mod probe {
                             let output=routing.registered_output(2).unwrap();
                             let resource=output.client_outputs(&client).next().unwrap();
                             let binding=routing.bind_layer_output(surface,Some(&resource),Some(1),&layout).unwrap();
+                            assert!(!binding.automatic_output());
                             assert_eq!(binding.connector(),2);
                             assert!(binding.still_current(&routing,&layout));
-                            assert_eq!(routing.bind_layer_output(surface,None,Some(1),&layout).unwrap().connector(),1);
+                            let automatic=routing.bind_layer_output(surface,None,Some(1),&layout).unwrap();
+                            assert_eq!(automatic.connector(),1);
+                            assert!(automatic.automatic_output());
                             assert!(routing.bind_layer_output(surface,None,None,&layout).is_err());
                             let mut unchanged=layout.clone();
                             unchanged.reconfigure(vec![make_output(1,0,720,600,120).1,layout.outputs()[1]]).unwrap();

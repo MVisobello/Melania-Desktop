@@ -1115,6 +1115,65 @@ impl RecoverableLogicalScene {
         Ok(next)
     }
 
+    /// Reflow genuinely retained application pixels and independently
+    /// anchored shell roles onto a surviving normalized head. Oversized
+    /// windows remain intact and clipped rather than silently resized or
+    /// discarded. A layer explicitly bound to a removed global must be
+    /// closed by the bridge instead of being silently migrated.
+    #[allow(dead_code)]
+    pub(crate) fn stage_installed_withdrawal(
+        &self,from:&crate::output_scale::ScaledDesktopLayout,
+        to:&crate::output_scale::ScaledDesktopLayout,viewport:GpuViewport,
+        plan:&crate::layer_surface_layout::PreparedLayerWithdrawal,
+    )->Result<Self,&'static str>{
+        let geometry=plan.geometry_if_current(from,to).map_err(|_|"stale retained withdrawal layer plan")?;
+        let output=to.logical().get(plan.survivor()).ok_or("withdrawal lost normalized survivor")?;
+        if (output.x,output.y)!=(0,0) || to.logical().outputs().len()!=1 ||
+            GpuViewport::new(i32::try_from(output.width).map_err(|_|"survivor width overflow")?,
+                i32::try_from(output.height).map_err(|_|"survivor height overflow")?)?!=viewport {
+            return Err("retained withdrawal viewport does not match survivor");
+        }
+        let mut next=self.clone();
+        let mut layers=0usize;
+        for window in &mut next.windows {
+            if window.band==NativeSceneBand::Toplevel && window.layer_output.is_none() {
+                let w=u32::try_from(window.rect.width).map_err(|_|"invalid original withdrawal window width")?;
+                let h=u32::try_from(window.rect.height).map_err(|_|"invalid original withdrawal window height")?;
+                let assignment=from.surface_output_assignment(window.rect.x,window.rect.y,w,h,None);
+                let anchor=assignment.preferred.and_then(|(id,_)|from.logical().get(id));
+                if window.visible && anchor.is_none() {return Err("withdrawal lost a visible original application anchor");}
+                let (x,y)=anchor.map(|head|{
+                    (i32::try_from(i64::from(window.rect.x)-i64::from(head.x)).unwrap_or(0),
+                     i32::try_from(i64::from(window.rect.y)-i64::from(head.y)).unwrap_or(0))
+                }).unwrap_or((DECORATION_MARGIN,DECORATION_MARGIN));
+                let margin=DECORATION_MARGIN;
+                let axis=|pos:i32,size:i32,extent:i32|->Result<i32,&'static str>{
+                    if size<=0 || extent<=0 {return Err("invalid surviving window geometry");}
+                    // Preserve oversized sources/geometry with their top
+                    // and left edge visible for subsequent user resizing.
+                    let max=extent.checked_sub(size).and_then(|n|n.checked_sub(margin))
+                        .ok_or("withdrawal window extent overflow")?;
+                    Ok(if max<margin {margin.min(extent-1).max(0)}else{pos.clamp(margin,max)})
+                };
+                window.rect.x=axis(x,window.rect.width,viewport.width)?;
+                window.rect.y=axis(y,window.rect.height,viewport.height)?;
+                continue;
+            }
+            let staged=geometry.iter().find(|entry|entry.role.slot==window.id)
+                .ok_or("withdrawal found an unqualified retained layer")?;
+            if !window.visible || window.layer_output!=Some(staged.role.connector) ||
+                window.band!=NativeSceneBand::from(staged.role.request.layer) ||
+                window.rect!=staged.role.original || staged.target_connector!=plan.survivor() {
+                return Err("withdrawal changed original layer identity or geometry");
+            }
+            window.rect=staged.target;
+            window.layer_output=Some(staged.target_connector);
+            layers+=1;
+        }
+        if layers!=geometry.len() {return Err("withdrawal contains a missing original shell role");}
+        Ok(next)
+    }
+
     /// Restore the previous placement of original toplevels and layers
     /// after a fresh layer anchor plan has been derived from the
     /// candidate, while retaining the latest pixels of each original role.
@@ -1996,4 +2055,44 @@ fn translated_diagnostic_keeps_raw_timings_and_rotates_only_the_right_projection
     }
     current.reconfigure(vec![left,ScaledOutput{logical_x:1345,..right}]).unwrap();
     assert!(stage(&current,&modes).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn installed_scale_plan_withdrawal_preserves_oversized_and_hidden_original_pixels() {
+    use crate::{layer_surface_layout::{Anchors,Insets,LayerRequest,LayerReflowRole,PreparedLayerWithdrawal,ShellLayer},
+        native_mode_preview::OutputOrientation::Normal,
+        output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput,ScanoutProjection},
+        owned_shm::{OwnedClientPixels,AlphaType}};
+    let projection=|id,x,w,h,scale|ScanoutProjection::new(ScaledOutput{id,logical_x:x,logical_y:0,
+        physical_width:w,physical_height:h,scale:OutputScale120::new(scale).unwrap()},Normal).unwrap();
+    let mut before=ScaledDesktopLayout::default();
+    before.reconfigure_projected(vec![projection(1,0,1280,800,120),projection(2,1280,1024,768,180)]).unwrap();
+    let mut after=before.clone();
+    after.reconfigure_projected(vec![projection(2,0,1024,768,180)]).unwrap();
+    let panel=LayerRequest{layer:ShellLayer::Top,anchors:Anchors{top:true,left:true,right:true,bottom:false},
+        width:0,height:40,margins:Insets::default(),exclusive_zone:40};
+    let desktop=LayerRequest{layer:ShellLayer::Background,anchors:Anchors{top:true,bottom:true,left:true,right:true},
+        width:0,height:0,margins:Insets::default(),exclusive_zone:0};
+    let roles=[
+        LayerReflowRole{slot:1,connector:1,request:panel,original:GpuRect{x:0,y:0,width:1280,height:40}},
+        LayerReflowRole{slot:2,connector:1,request:desktop,original:GpuRect{x:0,y:0,width:1280,height:800}},
+    ];
+    let mut live=RecoverableLogicalScene::default();
+    let pixels=|n|OwnedClientPixels{width:120,height:80,alpha:AlphaType::Opaque,data:vec![n;120*80*4]};
+    live.upsert_layer(1,roles[0].original,pixels(1),1,ShellLayer::Top).unwrap();
+    live.upsert_layer(2,roles[1].original,pixels(2),1,ShellLayer::Background).unwrap();
+    let oversized=GpuRect{x:100,y:80,width:700,height:550};
+    live.upsert(3,oversized,pixels(3)).unwrap();
+    live.upsert(4,GpuRect{x:1350,y:60,width:120,height:80},pixels(4)).unwrap();
+    live.set_visible(4,false).unwrap();
+    let plan=PreparedLayerWithdrawal::prepare(&before,&after,1,&roles).unwrap();
+    let staged=live.stage_installed_withdrawal(&before,&after,GpuViewport::new(683,512).unwrap(),&plan).unwrap();
+    assert_eq!(staged.get(1).unwrap().layer_output(),Some(2));
+    assert_eq!(staged.get(2).unwrap().rect,GpuRect{x:0,y:0,width:683,height:512});
+    assert_eq!((staged.get(3).unwrap().rect.width,staged.get(3).unwrap().rect.height),(700,550));
+    assert!(!staged.get(4).unwrap().visible);
+    assert_eq!(staged.get(4).unwrap().rect.x,70);
+    assert!(staged.windows().iter().zip(live.windows()).all(|(new,old)|
+        new.id==old.id && std::ptr::eq(new.pixels(),old.pixels())));
 }

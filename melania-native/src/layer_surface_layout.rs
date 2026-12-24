@@ -192,6 +192,110 @@ impl PreparedLayerReflow {
     }
 }
 
+/// A separately qualified one-head withdrawal layer plan. Its output
+/// membership changes only from an already-admitted original binding;
+/// the bridge still has to distinguish automatic server-owned anchors
+/// from explicit client-selected outputs (which must be closed/recreated).
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct LayerWithdrawalGeometry {
+    pub role:LayerReflowRole,
+    pub target_connector:u32,
+    pub target:crate::retained_gpu_layout::GpuRect,
+}
+#[derive(Debug)]
+pub struct PreparedLayerWithdrawal {
+    revision:u64,
+    original:Vec<crate::output_scale::ScanoutProjection>,
+    candidate:Vec<crate::output_scale::ScanoutProjection>,
+    removed:u32,
+    survivor:u32,
+    roles:Vec<LayerWithdrawalGeometry>,
+}
+impl PreparedLayerWithdrawal {
+    pub fn prepare(
+        current:&crate::output_scale::ScaledDesktopLayout,
+        candidate:&crate::output_scale::ScaledDesktopLayout,
+        removed:u32,roles:&[LayerReflowRole],
+    )->Result<Self,LayoutError> {
+        let [next]=candidate.projections() else {return Err(LayoutError::InvalidOutput);};
+        let raw=next.native_head();
+        if current.projections().len()!=2 || raw.id==removed || (raw.logical_x,raw.logical_y)!=(0,0) ||
+            !current.projections().iter().any(|head|head.native_head().id==removed) ||
+            roles.is_empty() || roles.len()>16 {
+            return Err(LayoutError::InvalidOutput);
+        }
+        let old=current.projections().iter().find(|head|head.native_head().id==raw.id)
+            .ok_or(LayoutError::InvalidOutput)?;
+        let prior=old.native_head();
+        if (prior.physical_width,prior.physical_height,prior.scale,old.orientation())!=
+            (raw.physical_width,raw.physical_height,raw.scale,next.orientation()) {
+            return Err(LayoutError::InvalidOutput);
+        }
+        let mut planned=Vec::new();
+        for role in roles {
+            if role.slot==0 || planned.iter().any(|other:&LayerWithdrawalGeometry|other.role.slot==role.slot) ||
+                !matches!(role.request.layer,ShellLayer::Background|ShellLayer::Top) {
+                return Err(LayoutError::InvalidAnchor);
+            }
+            let old=current.logical().get(role.connector).ok_or(LayoutError::InvalidOutput)?;
+            let target=candidate.logical().get(raw.id).ok_or(LayoutError::InvalidOutput)?;
+            let (before,before_clip)=place_on_output(role.request,old)?;
+            let (target,target_clip)=place_on_output(role.request,target)?;
+            if before!=role.original || before_clip!=Some(before) || target_clip!=Some(target) {
+                return Err(LayoutError::InvalidDimensions);
+            }
+            planned.push(LayerWithdrawalGeometry{role:*role,target_connector:raw.id,target});
+        }
+        planned.sort_unstable_by_key(|layer|layer.role.slot);
+        Ok(Self{revision:current.logical().revision(),original:current.projections().to_vec(),
+            candidate:candidate.projections().to_vec(),removed,survivor:raw.id,roles:planned})
+    }
+    pub fn removed(&self)->u32 {self.removed}
+    pub fn survivor(&self)->u32 {self.survivor}
+    pub fn geometry_if_current<'a>(&'a self,
+        current:&crate::output_scale::ScaledDesktopLayout,
+        candidate:&crate::output_scale::ScaledDesktopLayout,
+    )->Result<&'a [LayerWithdrawalGeometry],LayoutError>{
+        if self.revision!=current.logical().revision() || self.original.as_slice()!=current.projections() ||
+            self.candidate.as_slice()!=candidate.projections() {
+            return Err(LayoutError::InvalidOutput);
+        }
+        Ok(&self.roles)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn installed_scale_plan_withdrawal_reflows_shell_roles_to_exact_surviving_output() {
+    use crate::{native_mode_preview::OutputOrientation::Normal,
+        output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput,ScanoutProjection},
+        retained_gpu_layout::GpuRect};
+    let projection=|id,x,w,h,scale|ScanoutProjection::new(ScaledOutput{id,logical_x:x,logical_y:0,
+        physical_width:w,physical_height:h,scale:OutputScale120::new(scale).unwrap()},Normal).unwrap();
+    let mut before=ScaledDesktopLayout::default();
+    before.reconfigure_projected(vec![projection(1,0,1280,800,120),projection(2,1280,1024,768,180)]).unwrap();
+    let mut after=before.clone();
+    after.reconfigure_projected(vec![projection(2,0,1024,768,180)]).unwrap();
+    let panel=LayerRequest{layer:ShellLayer::Top,anchors:Anchors{top:true,left:true,right:true,bottom:false},
+        width:0,height:40,margins:Insets::default(),exclusive_zone:40};
+    let desktop=LayerRequest{layer:ShellLayer::Background,anchors:Anchors{top:true,bottom:true,left:true,right:true},
+        width:0,height:0,margins:Insets::default(),exclusive_zone:0};
+    let roles=[
+        LayerReflowRole{slot:1,connector:1,request:panel,original:GpuRect{x:0,y:0,width:1280,height:40}},
+        LayerReflowRole{slot:2,connector:1,request:desktop,original:GpuRect{x:0,y:0,width:1280,height:800}},
+    ];
+    let plan=PreparedLayerWithdrawal::prepare(&before,&after,1,&roles).unwrap();
+    let planned=plan.geometry_if_current(&before,&after).unwrap();
+    assert_eq!(planned[0].target_connector,2);
+    assert_eq!(planned[0].target,GpuRect{x:0,y:0,width:683,height:40});
+    assert_eq!(planned[1].target,GpuRect{x:0,y:0,width:683,height:512});
+    assert!(PreparedLayerWithdrawal::prepare(&before,&after,2,&roles).is_err());
+    let mut wrong=before.clone();
+    wrong.reconfigure_projected(vec![projection(2,0,1024,768,150)]).unwrap();
+    assert!(PreparedLayerWithdrawal::prepare(&before,&wrong,1,&roles).is_err());
+    assert!(plan.geometry_if_current(&before,&wrong).is_err());
+}
+
 fn axis(output:i64,length:u32,start:bool,end:bool,
         start_margin:i32,end_margin:i32)->Result<(i32,u32),LayoutError>
 {
