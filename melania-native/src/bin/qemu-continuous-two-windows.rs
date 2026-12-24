@@ -1179,8 +1179,20 @@ fn main()->Result<(),Box<dyn Error>> {
             !primary_scale && !repeat_scale &&
             std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_some() &&
             std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
+        Ok("right-resolution-keep") if installed_mixed && !installed_orientation && !installed_refresh &&
+            !primary_scale && !repeat_scale &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_some() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_none() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
+        Ok("right-resolution-expire") if installed_mixed && !installed_orientation && !installed_refresh &&
+            !primary_scale && !repeat_scale &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET").is_some() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_none() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_none() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
         _=>return Err("resolution fixture requires isolated installed two-head guest".into()),
     };
+    let resolution_expiry=installed_resolution && std::env::var("MELANIA_QEMU_PACKAGED_RESOLUTION").as_deref()==Ok("right-resolution-expire");
     let mut resolution_key=(0u16,0u16,0u32);
     let mut resolution_done=0u32;
     let refresh_expiry=installed_refresh && std::env::var("MELANIA_QEMU_PACKAGED_REFRESH").as_deref()==Ok("right-refresh-expire");
@@ -2002,6 +2014,16 @@ fn main()->Result<(),Box<dyn Error>> {
                         state.paired_transforms.iter().any(|(output,angle)|output==left && *angle==wl_output::Transform::Normal) &&
                         state.paired_done.iter().any(|(output,mode,origin,_)|output==left && *mode==(1280,800,74994) && *origin==(0,0)))
             };
+            let resolution_kept=|state:&Client| {
+                !installed_resolution || state.original_membership_outputs[1].as_ref().is_some_and(|right|
+                    state.paired_transforms.iter().any(|(output,angle)|output==right && *angle==wl_output::Transform::Normal) &&
+                    state.paired_done.iter().any(|(output,mode,origin,_)|output==right &&
+                        (u16::try_from(mode.0).ok(),u16::try_from(mode.1).ok(),u32::try_from(mode.2).ok())==
+                        (Some(resolution_key.0),Some(resolution_key.1),Some(resolution_key.2)) && *origin==(1280,0))) &&
+                    state.original_membership_outputs[0].as_ref().is_some_and(|left|
+                        state.paired_transforms.iter().any(|(output,angle)|output==left && *angle==wl_output::Transform::Normal) &&
+                        state.paired_done.iter().any(|(output,mode,origin,_)|output==left && *mode==(1280,800,74994) && *origin==(0,0)))
+            };
             if !(1..=50000).contains(&remaining_ms) {return Err("invalid Keep deadline".into());}
             if gui_keep {
                 // Read-only witness; the actual GTK button alone decides.
@@ -2033,7 +2055,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     Err(err)=>return Err(err.into()),
                 };
                 queue.dispatch_pending(&mut state)?;
-                if state.fractions!=expected_kept || state.frame_done_count!=4 || state.output_enter_error || !orientation_kept(&state) || !refresh_kept(&state) {
+                if state.fractions!=expected_kept || state.frame_done_count!=4 || state.output_enter_error || !orientation_kept(&state) || !refresh_kept(&state) || !resolution_kept(&state) {
                     return Err("unconfirmed scale change while retained Keep was idle".into());
                 }
                 if let Some(guard)=queue.prepare_read() {
@@ -2059,7 +2081,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 }
             }
             queue.dispatch_pending(&mut state)?;
-            if state.fractions!=expected_kept || state.frame_done_count!=4 || !orientation_kept(&state) || !refresh_kept(&state) ||
+            if state.fractions!=expected_kept || state.frame_done_count!=4 || !orientation_kept(&state) || !refresh_kept(&state) || !resolution_kept(&state) ||
                 state.output_enters!=[1,1] || state.output_enter_error ||
                 request(&path,ModeCommand::Status)?!=ModeReply::Idle ||
                 (!gui_keep && request(&path,ModeCommand::Revert(generation))?!=ModeReply::Rejected) {
@@ -2079,6 +2101,10 @@ fn main()->Result<(),Box<dyn Error>> {
             }
             if installed_refresh {
                 println!("MELANIA_QEMU_PACKAGED_REFRESH_KEEP_PAST_DEADLINE={} raw=1024x768 scale120=180 elapsed_ms={}",installed_refresh_rate,start.elapsed().as_millis());
+            }
+            if installed_resolution {
+                println!("MELANIA_QEMU_PACKAGED_RESOLUTION_KEEP_PAST_DEADLINE={}x{}@{} scale120=180 elapsed_ms={}",
+                    resolution_key.0,resolution_key.1,resolution_key.2,start.elapsed().as_millis());
             }
             println!("MELANIA_QEMU_PACKAGED_SCALE_KEEP_PAST_DEADLINE elapsed_ms={}",start.elapsed().as_millis());
             std::io::stdout().flush()?;
@@ -2291,7 +2317,7 @@ fn main()->Result<(),Box<dyn Error>> {
             let right=state.original_membership_outputs[1].clone().ok_or("missing original resolution output")?;
             let left=state.original_membership_outputs[0].clone().ok_or("missing original resolution spectator")?;
             let wire=if trial {(i32::try_from(resolution_key.0)?,i32::try_from(resolution_key.1)?,i32::try_from(resolution_key.2)?)}else{(1024,768,74993)};
-            let deadline=Instant::now()+Duration::from_secs(30);
+            let deadline=Instant::now()+Duration::from_secs(if !trial && resolution_expiry {75}else{30});
             let observed=|state:&Client| {
                 state.paired_done.iter().any(|(output,mode,origin,done)|output==&right &&
                     *mode==wire && *origin==(1280,0) && *done>resolution_done) &&
@@ -3147,6 +3173,12 @@ fn main()->Result<(),Box<dyn Error>> {
                 state.paired_done.iter().any(|(output,mode,origin,_)|output==right && (mode.0,mode.1)==(1024,768) &&
                     u32::try_from(mode.2).ok()==Some(installed_refresh_rate) && *origin==(1280,0))) {
                 return Err("retained refresh changed during later ordinary callbacks".into());
+            }
+            if installed_resolution && installed_keep && !state.original_membership_outputs[1].as_ref().is_some_and(|right|
+                state.paired_done.iter().any(|(output,mode,origin,_)|output==right &&
+                    (u16::try_from(mode.0).ok(),u16::try_from(mode.1).ok(),u32::try_from(mode.2).ok())==
+                    (Some(resolution_key.0),Some(resolution_key.1),Some(resolution_key.2)) && *origin==(1280,0))) {
+                return Err("retained resolution changed during later ordinary callbacks".into());
             }
             println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES={},{}",expected[0],expected[1]);
         }
