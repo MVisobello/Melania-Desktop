@@ -1138,6 +1138,68 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
 }
 
 impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
+    /// A true full mode-change receipt may replace the raw swapchains
+    /// inside the SAME physical route acquisition. The old dispatcher
+    /// must have been idle before the atomic write; never recapture an
+    /// arbitrary kernel mode after a topology/seat error. Re-anchor
+    /// every flip ledger to its actual routed modeset event. The caller
+    /// still owns all BOs and must verify the scene/Wayland publication,
+    /// then issue the ordinary full-damage repaint before taking new work.
+    pub(crate) fn adopt_installed_resolution(
+        &mut self,receipt:&crate::native_atomic_output_test::InstalledResolutionReceipt,
+        swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
+        staged:&crate::output_scale::ScaledDesktopLayout,
+        mut guard:impl FnMut()->Result<(),String>,
+    )->Result<(),String> {
+        use crate::native_output_topology::{NativeOutputTopology,verify_unchanged_scanout_epoch};
+        let result=(||->Result<(),String>{
+            if !self.ready_for_selected_refresh() || receipt.scope.routing_revision!=self.epoch.generation().get() ||
+                receipt.scope.presentation.normal_generation().is_none() || receipt.generation==0 {
+                return Err("installed resolution handoff lost original idle scanout".into());
+            }
+            // Do not call verify_quiescent_topology on the predecessor:
+            // the verified atomic modeset already changed the kernel mode.
+            // Compare its frozen actual before witness to retained fronts.
+            let before=NativeOutputTopology{active:self.outputs.iter().map(|output|{
+                let mut route=output.route;route.original_fb=output.front;route
+            }).collect()};
+            let timings=self.outputs.iter().map(|output|output.timing).collect::<Vec<_>>();
+            verify_unchanged_scanout_epoch(&before,&timings,&receipt.before,&receipt.before_timings)?;
+            receipt.verify_current(self.card,&mut guard).map_err(|error|error.to_string())?;
+            let fronts=receipt.after.active.iter().map(|route|(route.connector,route.original_fb)).collect::<Vec<_>>();
+            let mut next=Self::capture_at_fronts(self.card,swapchains,Some(&fronts))?;
+            next.require_startup_epoch(&receipt.after,&receipt.after_timings)?;
+            // This is a qualified same-seat/route handoff, not permission
+            // to reuse a withdrawn/revoked route or another acquisition.
+            next.epoch=self.epoch;
+            next.qemu_counter=self.qemu_counter;
+            next.scaled_layout=self.scaled_layout.clone();
+            if !next.reconfigure_projected_layout(staged.projections().to_vec())? ||
+                next.scaled_layout.projections()!=staged.projections() {
+                return Err("installed resolution dispatcher did not adopt the staged raw layout".into());
+            }
+            for output in &mut next.outputs {
+                let mut events=receipt.events.iter().filter(|(crtc,_)|*crtc==output.route.crtc);
+                let (_,sequence)=events.next().ok_or("missing actual modeset event for installed CRTC")?;
+                if events.next().is_some() {return Err("duplicate actual modeset CRTC event".into());}
+                output.ledger.anchor_verified_modeset(*sequence)
+                    .map_err(|error|format!("installed modeset ledger anchor: {error:?}"))?;
+            }
+            if !next.verify_quiescent_topology()? ||
+                next.dirty_outputs().len()!=next.outputs.len() {
+                return Err("installed modeset adoption lost verified complete repaint obligation".into());
+            }
+            receipt.verify_current(self.card,&mut guard).map_err(|error|error.to_string())?;
+            *self=next;
+            println!("MELANIA_NATIVE_INSTALLED_RESOLUTION_DISPATCH_ADOPTED generation={} restored={}",
+                receipt.generation,receipt.restored);
+            Ok(())
+        })();
+        if result.is_err() {self.revoke();}
+        result
+    }
+
+
     /// Execute a selected leg on the original owned descriptor. The outer
     /// supervisor must park all other DRM readers and submitters and retain
     /// console recovery until the caller verifies the full UI transaction.

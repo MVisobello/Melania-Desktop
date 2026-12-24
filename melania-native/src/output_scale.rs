@@ -459,7 +459,7 @@ impl PreparedInstalledScaleLayout {
 /// kernel catalog, never from public width/height/Hz supplied by a
 /// client. The complete acquired route cohort remains immutable.
 impl PreparedInstalledScaleLayout {
-    fn prepare_display<M:Clone+Eq>(
+    pub(crate) fn prepare_display<M:Clone+Eq>(
         current:&ScaledDesktopLayout,expected_revision:u64,
         acquired:&[crate::native_mode_preview::OutputMode<M>],
         selected:&crate::native_mode_preview::OutputMode<M>,

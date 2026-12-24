@@ -449,6 +449,158 @@ fn test_targets(
     Ok((targets.len(),receipts))
 }
 
+/// One genuine installed full-resolution atomic transition. The caller
+/// must retain both old and new owned swapchains and the immutable
+/// console snapshot until the exact live topology and new publisher
+/// independently acknowledge this receipt. Never use as ordinary client
+/// frame credit.
+pub(crate) struct InstalledResolutionReceipt {
+    pub(crate) scope:crate::native_mode_preview::ModePreviewEpoch,
+    pub(crate) generation:u64,
+    pub(crate) restored:bool,
+    pub(crate) before:native_output_topology::NativeOutputTopology,
+    pub(crate) before_timings:Vec<native_output_topology::ActiveOutputTiming<Mode>>,
+    pub(crate) after:native_output_topology::NativeOutputTopology,
+    pub(crate) after_timings:Vec<native_output_topology::ActiveOutputTiming<Mode>>,
+    pub(crate) events:Vec<(crtc::Handle,u32)>,
+}
+
+fn installed_modeset_queue_idle(card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
+    use rustix::event::{poll,PollFd,PollFlags};
+    let mut fds=[PollFd::new(card,PollFlags::IN)];
+    poll(&mut fds,0)?;
+    if !fds[0].revents().is_empty() {return Err("installed resolution event queue not exclusively idle".into());}
+    Ok(())
+}
+
+fn installed_resolution_timing_matches(
+    topology:&native_output_topology::NativeOutputTopology,
+    timings:&[native_output_topology::ActiveOutputTiming<Mode>],
+    cohort:&[crate::native_mode_preview::OutputMode<crate::InstalledRawMode>],
+)->bool {
+    topology.active.len()==cohort.len() && timings.len()==cohort.len() &&
+        topology.active.iter().all(|route|cohort.iter().filter(|mode|
+            mode.connector==u32::from(route.connector) && mode.crtc==u32::from(route.crtc) &&
+            (route.width,route.height)==mode.timing.0.size() &&
+            timings.iter().any(|timing|timing.crtc==route.crtc && (timing.mode,timing.position)==mode.timing)
+        ).count()==1)
+}
+
+/// Full installed resolution leg, separate from the isolated QEMU
+/// roundtrip. Actual observed current fronts and all raw timings must
+/// match the independently prepared catalog/role layout. This writes
+/// only a single exact selected new raw timing and both owned newly
+/// painted fronts in one real atomic request. Unknown outcome leaves
+/// uncertainty armed so the outer owner retires rather than dropping
+/// potentially-scanned buffers or guessing a rollback.
+pub(crate) fn apply_installed_resolution_leg(
+    card:&DrmDeviceFd,prepared:&crate::PreparedInstalledResolution,
+    original_layout:&crate::output_scale::ScaledDesktopLayout,
+    current_layout:&crate::output_scale::ScaledDesktopLayout,
+    targets:&[ActiveTarget],scope:crate::native_mode_preview::ModePreviewEpoch,
+    generation:u64,restored:bool,uncertain:&std::sync::atomic::AtomicBool,
+    mut guard:impl FnMut()->Result<(),String>,
+)->Result<InstalledResolutionReceipt,Box<dyn Error>> {
+    use std::sync::atomic::Ordering;
+    use crate::{native_mode_preview::OutputOrientation,output_scale::ScanoutProjection};
+    if generation==0 || scope.presentation.normal_generation().is_none() ||
+        scope.routing_revision==0 || targets.len()!=2 || uncertain.load(Ordering::Acquire)!=restored {
+        return Err("resolution leg lacks its original acquisition or expected transaction phase".into());
+    }
+    let trial=prepared.layout.candidate_if_current(original_layout)
+        .map_err(|_|"resolution catalog lost its original layout")?;
+    let (prior,next,prior_layout,next_layout) = if restored {
+        (&prepared.proposed,&prepared.acquired,trial,original_layout.projections())
+    } else {
+        (&prepared.acquired,&prepared.proposed,original_layout.projections(),trial)
+    };
+    if current_layout.projections()!=prior_layout || prior.len()!=2 || next.len()!=2 {
+        return Err("resolution transaction lost its original projection cohort".into());
+    }
+    let target_mode=next.iter().find(|mode|mode.connector==prepared.connector)
+        .ok_or("resolution selected connector is missing")?;
+    let prior_mode=prior.iter().find(|mode|mode.connector==prepared.connector)
+        .ok_or("resolution selected original connector is missing")?;
+    if prior_mode.timing.0.size()==target_mode.timing.0.size() ||
+        prior_mode.crtc!=target_mode.crtc || prior_mode.orientation!=target_mode.orientation ||
+        prior_mode.timing.1!=target_mode.timing.1 || target_mode.timing.1!=(0,0) ||
+        prior.iter().filter(|head|head.connector!=prepared.connector).any(|head|!next.contains(head)) {
+        return Err("resolution leg is not a single raw extent change on the original cohort".into());
+    }
+    let match_projection=|projections:&[ScanoutProjection],cohort:&[crate::native_mode_preview::OutputMode<crate::InstalledRawMode>]| {
+        cohort.iter().all(|mode|projections.iter().any(|mapping|{
+            let raw=mapping.native_head();
+            raw.id==mode.connector && (raw.physical_width,raw.physical_height)==
+                (u32::from(mode.timing.0.size().0),u32::from(mode.timing.0.size().1)) &&
+                mapping.orientation()==mode.orientation
+        }))
+    };
+    if !match_projection(prior_layout,prior) || !match_projection(next_layout,next) {
+        return Err("resolution raw timing disagrees with software projection".into());
+    }
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    installed_modeset_queue_idle(card)?;
+    let (before,before_timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+    if !installed_resolution_timing_matches(&before,&before_timings,prior) ||
+        before.active.iter().any(|route|!targets.iter().any(|target|target.route==*route)) {
+        return Err("resolution precommit full kernel cohort changed".into());
+    }
+    let route=before.active.iter().find(|route|u32::from(route.connector)==prepared.connector)
+        .ok_or("resolution connector is not active")?;
+    let info=card.get_connector(route.connector,false)?;
+    for mode in [prior_mode.timing.0,target_mode.timing.0] {
+        let key=crate::outputs::exact_mode_key(&mode).ok_or("resolution has invalid exact mode key")?;
+        let mut offerings=info.modes().iter().filter(|offered|crate::outputs::exact_mode_key(offered)==Some(key));
+        if offerings.next()!=Some(&mode) || offerings.any(|offered|offered!=&mode) {
+            return Err("resolution source or destination is no longer uniquely advertised".into());
+        }
+    }
+    for route in &before.active {
+        if read_orientation(card,*route)?!=OutputOrientation::Normal {
+            return Err("installed resolution requires an unrotated physical primary plane".into());
+        }
+    }
+    let desired=[(route.connector,target_mode.timing.0)];
+    // TEST_ONLY owns no authority. The actual write path repeats TEST_ONLY
+    // and coherent readback, with the original live lease guard.
+    test_proposed_modes(card,targets,&desired,&mut guard)?;
+    guard()?;
+    installed_modeset_queue_idle(card)?;
+    uncertain.store(true,Ordering::Release);
+    let events=apply_qemu_modes(card,targets,&desired,&mut guard)?;
+    guard()?;
+    installed_modeset_queue_idle(card)?;
+    let (after,after_timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+    if !installed_resolution_timing_matches(&after,&after_timings,next) ||
+        after.active.len()!=before.active.len() || events.len()!=after.active.len() ||
+        after.active.iter().any(|route|
+            !targets.iter().any(|target|(target.route.connector,target.route.original_encoder,target.route.crtc,target.owned_framebuffer)==
+                (route.connector,route.original_encoder,route.crtc,route.original_fb)) ||
+            event_sequence(&events,route.crtc).is_none()) {
+        return Err("actual resolution mode event differs from complete prepared owned cohort".into());
+    }
+    for route in &after.active {
+        if read_orientation(card,*route)?!=OutputOrientation::Normal {
+            return Err("installed resolution unexpectedly changed a physical primary plane".into());
+        }
+    }
+    guard()?;
+    Ok(InstalledResolutionReceipt{scope,generation,restored,before,before_timings,after,after_timings,events})
+}
+
+impl InstalledResolutionReceipt {
+    pub(crate) fn verify_current(&self,card:&DrmDeviceFd,mut guard:impl FnMut()->Result<(),String>)->Result<(),Box<dyn Error>> {
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (live,timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        native_output_topology::verify_unchanged_scanout_epoch(&self.after,&self.after_timings,&live,&timings)?;
+        installed_modeset_queue_idle(card)?;
+        guard()?;
+        Ok(())
+    }
+}
+
 /// Complete snapshot of one atomic presentation. Construction is local to
 /// the KMS worker, after both routed page-flips and exact kernel readback.
 /// The event records are paired by physical CRTC, never vector order.

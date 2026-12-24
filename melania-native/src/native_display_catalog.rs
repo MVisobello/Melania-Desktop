@@ -52,6 +52,25 @@ fn keep_same_raw_refresh_choices<M:Copy+Eq>(
         .ok_or("current raw refresh mode disappeared")?;
     Ok((choices,u8::try_from(index).map_err(|_|"current refresh index is too large")?))
 }
+/// Keep the current mode, exact same-size refresh rows, and only the
+/// size-changing timings explicitly staged by the full-scene owner.
+/// The input is already deduplicated against the complete kernel catalog.
+fn keep_staged_resolution_choices<M:Copy+Eq>(
+    candidates:Vec<Candidate<M>>,current:M,mut staged:impl FnMut(Candidate<M>)->bool,
+)->Result<(Vec<Candidate<M>>,u8),&'static str>{
+    let baseline=*candidates.iter().find(|mode|mode.timing==current)
+        .ok_or("current resolution mode is absent or ambiguous")?;
+    let choices=candidates.into_iter().filter(|candidate|
+        candidate.timing==current || match timing_delta(baseline,*candidate) {
+            Some(TimingDelta::RefreshOnly)=>true,
+            Some(TimingDelta::Geometry)=>staged(*candidate),
+            _=>false,
+        }).collect::<Vec<_>>();
+    let index=choices.iter().position(|choice|choice.timing==current)
+        .ok_or("current resolution disappeared")?;
+    Ok((choices,u8::try_from(index).map_err(|_|"current resolution index is too large")?))
+}
+
 fn unambiguous_modes<M:Copy+Eq>(
     advertised:impl IntoIterator<Item=Candidate<M>>,
 )->Result<Vec<Candidate<M>>,&'static str> {
@@ -416,6 +435,18 @@ pub struct InstalledOrientationCatalog {
 
 pub type InstalledRawMode=(Mode,(u32,u32));
 
+/// Exact full raw timing selected from the verified kernel inventory.
+/// The scene owner still has to allocate both target swapchains, paint
+/// TEST_ONLY targets and obtain complete actual KMS mode events.
+pub struct PreparedInstalledResolution {
+    pub layout:crate::output_scale::PreparedInstalledScaleLayout,
+    pub preview:crate::output_scale::InstalledScalePreview<InstalledRawMode>,
+    pub connector:u32,
+    pub original:InstalledRawMode,
+    pub candidate:InstalledRawMode,
+    pub acquired:Vec<crate::native_mode_preview::OutputMode<InstalledRawMode>>,
+    pub proposed:Vec<crate::native_mode_preview::OutputMode<InstalledRawMode>>,
+}
 pub struct PreparedInstalledRefresh {
     pub preview:crate::output_scale::InstalledScalePreview<InstalledRawMode>,
     pub connector:u32,
@@ -473,6 +504,55 @@ impl InstalledOrientationCatalog {
         guard:impl FnMut()->Result<(),String>,
     )->Result<Self,Box<dyn Error>> {
         Self::inspect_selected_modes(fd,epoch,layout,allowed,true,guard)
+    }
+
+    /// Full-scene installed resolution catalog (not the currently live
+    /// orientation/refresh-only endpoint). Capture the complete actual
+    /// unambiguous DRM inventory once, then offer a changed raw extent
+    /// only when the caller can stage every original logical role/layer.
+    /// No TEST_ONLY, KMS commit or buffer lifetime authority on its own.
+    pub fn inspect_with_resolution(
+        fd:std::os::fd::BorrowedFd<'_>,epoch:ModePreviewEpoch,
+        layout:&crate::output_scale::ScaledDesktopLayout,allowed:&[(u32,u8)],
+        mut stage:impl FnMut(u32,&crate::output_scale::PreparedInstalledScaleLayout)->bool,
+        guard:impl FnMut()->Result<(),String>,
+    )->Result<Self,Box<dyn Error>> {
+        use crate::{native_mode_preview::OutputMode,output_scale::PreparedInstalledScaleLayout};
+        let rotations=installed_orientation_inventory(layout,allowed)?;
+        let card=InstalledCatalogCard(fd);
+        let mut catalog=NativeDisplayCatalog::inspect_with_rendered_orientations(
+            &card,epoch,&rotations,None,false,guard)?;
+        let acquired=catalog.routes.iter().map(|route|{
+            let head=catalog.heads.iter().find(|head|head.id==route.connector)
+                .ok_or("missing original installed resolution head")?;
+            let timing=catalog.timings.iter().find(|timing|timing.crtc==route.crtc)
+                .ok_or("missing original installed resolution CRTC timing")?;
+            let projection=layout.projections().iter().find(|p|p.native_head().id==u32::from(route.connector))
+                .ok_or("resolution catalog replaced original projection")?;
+            let raw=projection.native_head();
+            if timing.position!=(0,0) || (raw.physical_width,raw.physical_height)!=
+                (u32::from(timing.mode.size().0),u32::from(timing.mode.size().1)) ||
+                protocol_orientation(projection.orientation())!=head.rendered.current() {
+                return Err("resolution catalog raw extent, transform or CRTC position differs".into());
+            }
+            Ok::<_,Box<dyn Error>>(OutputMode{connector:u32::from(route.connector),crtc:u32::from(route.crtc),
+                timing:(timing.mode,timing.position),orientation:projection.orientation()})
+        }).collect::<Result<Vec<_>,_>>()?;
+        if acquired.len()!=layout.projections().len() {return Err("resolution catalog changed original output inventory".into());}
+        for head in &mut catalog.heads {
+            let original=acquired.iter().find(|mode|mode.connector==u32::from(head.id))
+                .ok_or("resolution catalog lost acquired mode")?;
+            let current=original.timing.0;
+            let (rows,index)=keep_staged_resolution_choices(std::mem::take(&mut head.modes),current,|candidate|{
+                let selected=OutputMode{timing:(candidate.timing,original.timing.1),..(*original).clone()};
+                PreparedInstalledScaleLayout::prepare_display(layout,layout.logical().revision(),&acquired,&selected,
+                    |mode:&InstalledRawMode|exact_mode_key(&mode.0)).is_ok_and(|(plan,_)|
+                        stage(original.connector,&plan))
+            })?;
+            head.modes=rows;
+            head.current=index;
+        }
+        Ok(Self{catalog,layout_revision:layout.logical().revision(),projections:layout.projections().to_vec()})
     }
 
     fn inspect_selected_modes(
@@ -572,6 +652,65 @@ impl InstalledOrientationCatalog {
         Ok(PreparedInstalledRefresh{preview,connector:choice.connector,
             original:exact_mode_key(&old).ok_or("missing old refresh key")?,
             candidate:exact_mode_key(&selected.timing).ok_or("missing selected refresh key")?})
+    }
+
+    pub fn admits_resolution(&self,active:Option<ModePreviewEpoch>,
+        layout:&crate::output_scale::ScaledDesktopLayout,choice:DisplayChoice)->bool {
+        self.still_current(active,layout) && self.catalog.select_rendered(active,choice)
+            .is_some_and(|selected|selected.delta==DisplayDelta::Timing)
+    }
+
+    pub fn prepare_resolution(
+        &self,fd:std::os::fd::BorrowedFd<'_>,active:Option<ModePreviewEpoch>,
+        current:&crate::output_scale::ScaledDesktopLayout,choice:DisplayChoice,
+        generation:u64,now:std::time::Instant,
+        guard:impl FnMut()->Result<(),String>,
+    )->Result<PreparedInstalledResolution,Box<dyn Error>> {
+        if !self.admits_resolution(active,current,choice) {return Err("stale or unsupported installed resolution choice".into());}
+        self.prepare_renderer_resolution(fd,active,current,choice,generation,now,guard)
+    }
+
+    /// The actual KMS renderer must call again on its own idle acquisition
+    /// before allocating or testing a replacement output-sized swapchain.
+    pub(crate) fn prepare_renderer_resolution(
+        &self,fd:std::os::fd::BorrowedFd<'_>,active:Option<ModePreviewEpoch>,
+        current:&crate::output_scale::ScaledDesktopLayout,choice:DisplayChoice,
+        generation:u64,now:std::time::Instant,
+        guard:impl FnMut()->Result<(),String>,
+    )->Result<PreparedInstalledResolution,Box<dyn Error>> {
+        use crate::{native_mode_preview::OutputMode,output_scale::{InstalledScalePreview,PreparedInstalledScaleLayout}};
+        if current.projections()!=self.projections.as_slice() ||
+            !self.catalog.select_rendered(active,choice).is_some_and(|selected|selected.delta==DisplayDelta::Timing) {
+            return Err("renderer lost its original selected resolution projection".into());
+        }
+        let card=InstalledCatalogCard(fd);
+        let selected=self.catalog.revalidate_rendered_choice(&card,active,choice,guard)?;
+        if selected.delta!=DisplayDelta::Timing {return Err("resolution choice changed to refresh or orientation".into());}
+        let acquired=self.catalog.routes.iter().map(|route|{
+            let head=self.catalog.heads.iter().find(|head|head.id==route.connector)
+                .ok_or("missing original installed resolution head")?;
+            let timing=self.catalog.timings.iter().find(|timing|timing.crtc==route.crtc)
+                .ok_or("missing original installed resolution CRTC timing")?;
+            Ok::<_,Box<dyn Error>>(OutputMode{connector:u32::from(route.connector),crtc:u32::from(route.crtc),
+                timing:(timing.mode,timing.position),orientation:renderer_orientation(head.rendered.current())})
+        }).collect::<Result<Vec<_>,_>>()?;
+        let original=acquired.iter().find(|mode|mode.connector==choice.connector)
+            .ok_or("missing selected installed resolution route")?;
+        if original.timing.1!=(0,0) || original.timing.0.size()==selected.timing.size() ||
+            protocol_orientation(original.orientation)!=choice.orientation {
+            return Err("installed resolution must change exactly one raw extent without changing software transform".into());
+        }
+        let old=original.timing;
+        let candidate=(selected.timing,original.timing.1);
+        let proposed=OutputMode{timing:candidate,..(*original).clone()};
+        let revision=current.logical().revision();
+        let key=|mode:&InstalledRawMode|exact_mode_key(&mode.0);
+        let (layout,candidate_modes)=PreparedInstalledScaleLayout::prepare_display(current,revision,&acquired,&proposed,key)
+            .map_err(|e|format!("installed resolution layout: {e:?}"))?;
+        let preview=InstalledScalePreview::prepare_display(current,revision,acquired.clone(),proposed,key,
+            self.catalog.epoch,generation,now).map_err(|e|format!("installed resolution confirmation: {e:?}"))?;
+        Ok(PreparedInstalledResolution{layout,preview,connector:choice.connector,original:old,candidate,
+            acquired,proposed:candidate_modes})
     }
 
     /// Independent bridge readback for an already event-confirmed
@@ -807,6 +946,21 @@ mod tests {
         assert_eq!(choices,[slower,old]);
         assert_eq!(index,1);
         assert!(keep_same_raw_refresh_choices(candidates,99).is_err());
+    }
+
+    #[test]
+    fn installed_scale_plan_resolution_catalog_offers_only_staged_distinct_full_timing() {
+        let c=|width,height,refresh_millihz,timing|Candidate{key:ExactModeKey{width,height,refresh_millihz},timing};
+        let original=c(1280,800,74994,1);
+        let slower=c(1280,800,60000,2);
+        let smaller=c(1024,768,60004,3);
+        let unsupported=c(800,600,60000,4);
+        let alias=c(1024,768,74993,5);
+        let ambiguous=c(1024,768,74993,6);
+        let all=unambiguous_modes([original,slower,smaller,unsupported,alias,ambiguous]).unwrap();
+        let (rows,index)=keep_staged_resolution_choices(all,1,|candidate|candidate.timing==3).unwrap();
+        assert_eq!(rows,[smaller,slower,original]);
+        assert_eq!(index,2);
     }
 
     #[test]
