@@ -2076,7 +2076,6 @@ fn preflight_qemu_live_scene<'card>(
                         lease()
                     })?!=2 {return Err("keep did not initialize both owned fronts".into());}
                     let mut boot=std::collections::BTreeSet::new();
-        let mut boot_receipts=Vec::new();
                     while boot.len()!=2 {
                         lease()?;
                         adopted.check_deadlines(Instant::now())?;
@@ -3137,6 +3136,7 @@ fn run_active_multi_shm(
             println!("MELANIA_NATIVE_QEMU_STARTUP_INITIAL_FLIPS_QUEUED_MS={}",clock.elapsed().as_millis());
         }
         let mut boot=std::collections::BTreeSet::new();
+        let mut boot_receipts=Vec::new();
         while boot.len()!=boot_targets.len() {
             guard()?;
             flips.check_deadlines(Instant::now())?;
