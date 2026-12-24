@@ -1143,8 +1143,18 @@ fn main()->Result<(),Box<dyn Error>> {
              std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_some() &&
                 std::env::var("MELANIA_QEMU_PACKAGED_GUI_DECISION").as_deref()==Ok("revert") &&
                 std::env::var("MELANIA_QEMU_PACKAGED_ORIENTATION").as_deref()==Ok("right90-revert"))=>true,
+        Ok("right90-keep") if installed_mixed && !repeat_scale && !primary_scale &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_some() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_none() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
+        Ok("right90-expire") if installed_mixed && !repeat_scale && !primary_scale &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET").is_some() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_none() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_none() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
         _=>return Err("orientation trial requires the isolated packaged guest".into()),
     };
+    let orientation_expiry=installed_orientation && std::env::var("MELANIA_QEMU_PACKAGED_ORIENTATION").as_deref()==Ok("right90-expire");
     let orientation_primary=installed_orientation && std::env::var("MELANIA_QEMU_PACKAGED_ORIENTATION").as_deref()==Ok("primary90-revert");
     let orientation_slot=if orientation_primary {0}else{1};
     let mut installed_orientation_done=0u32;
@@ -1943,7 +1953,15 @@ fn main()->Result<(),Box<dyn Error>> {
                     _=>return Err("Settings Keep did not find the live preview".into()),
                 }
             };
-            let expected_kept=if primary_scale {[trial_scale,180]}else{[120,trial_scale]};
+            let expected_kept=if installed_orientation {[120,180]}else if primary_scale {[trial_scale,180]}else{[120,trial_scale]};
+            let orientation_kept=|state:&Client| {
+                !installed_orientation || state.original_membership_outputs[1].as_ref().is_some_and(|right|
+                    state.paired_transforms.iter().any(|(output,angle)|output==right && *angle==wl_output::Transform::_270) &&
+                    state.paired_done.iter().any(|(output,mode,origin,_)|output==right && *mode==(1024,768,74993) && *origin==(1280,0))) &&
+                    state.original_membership_outputs[0].as_ref().is_some_and(|left|
+                        state.paired_transforms.iter().any(|(output,angle)|output==left && *angle==wl_output::Transform::Normal) &&
+                        state.paired_done.iter().any(|(output,mode,origin,_)|output==left && *mode==(1280,800,74994) && *origin==(0,0)))
+            };
             if !(1..=50000).contains(&remaining_ms) {return Err("invalid Keep deadline".into());}
             if gui_keep {
                 // Read-only witness; the actual GTK button alone decides.
@@ -1975,7 +1993,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     Err(err)=>return Err(err.into()),
                 };
                 queue.dispatch_pending(&mut state)?;
-                if state.fractions!=expected_kept || state.frame_done_count!=4 || state.output_enter_error {
+                if state.fractions!=expected_kept || state.frame_done_count!=4 || state.output_enter_error || !orientation_kept(&state) {
                     return Err("unconfirmed scale change while retained Keep was idle".into());
                 }
                 if let Some(guard)=queue.prepare_read() {
@@ -2001,7 +2019,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 }
             }
             queue.dispatch_pending(&mut state)?;
-            if state.fractions!=expected_kept || state.frame_done_count!=4 ||
+            if state.fractions!=expected_kept || state.frame_done_count!=4 || !orientation_kept(&state) ||
                 state.output_enters!=[1,1] || state.output_enter_error ||
                 request(&path,ModeCommand::Status)?!=ModeReply::Idle ||
                 (!gui_keep && request(&path,ModeCommand::Revert(generation))?!=ModeReply::Rejected) {
@@ -2015,6 +2033,9 @@ fn main()->Result<(),Box<dyn Error>> {
                     return Err("retained primary scale lost its verified neighbor seam".into());
                 }
                 println!("MELANIA_QEMU_PACKAGED_PRIMARY_KEPT_SEAM=1024");
+            }
+            if installed_orientation {
+                println!("MELANIA_QEMU_PACKAGED_ORIENTATION_KEEP_PAST_DEADLINE=270 raw=1024x768 scale120=180 elapsed_ms={}",start.elapsed().as_millis());
             }
             println!("MELANIA_QEMU_PACKAGED_SCALE_KEEP_PAST_DEADLINE elapsed_ms={}",start.elapsed().as_millis());
             std::io::stdout().flush()?;
@@ -2077,13 +2098,13 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_PACKAGED_ORIENTATION_SELECTION_ACCEPTED revision={revision} connector={} degrees=90",choice.connector);
             }
         }
-        if installed_orientation && matches!(index,2|4) {
+        if installed_orientation && (index==2 || index==4 && !installed_keep) {
             use rustix::event::{poll,PollFd,PollFlags};
             let trial=index==2;
             let target=state.original_membership_outputs[orientation_slot].clone().ok_or("missing selected output")?;
             let neighbor=state.original_membership_outputs[1-orientation_slot].clone().ok_or("missing neighboring output")?;
             let wanted=if trial {wl_output::Transform::_270}else{wl_output::Transform::Normal};
-            let deadline=Instant::now()+Duration::from_secs(if trial {if installed_gui {35}else{16}}else{20});
+            let deadline=Instant::now()+Duration::from_secs(if trial {if installed_gui {35}else{16}}else if orientation_expiry {70}else{20});
             let target_mode=if orientation_primary {(1280,800,74994)}else{(1024,768,74993)};
             let target_origin=if orientation_primary {(0,0)}else{(1280,0)};
             let neighbor_mode=if orientation_primary {(1024,768,74993)}else{(1280,800,74994)};
@@ -2806,9 +2827,13 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_TWO_XDG_ROLES=true");
         }
         if state.multihead_mixed_scale {
-            let expected=if installed_keep && primary_scale {[trial_scale,180]}
+            let expected=if installed_orientation {[120,180]}else if installed_keep && primary_scale {[trial_scale,180]}
                 else {[120,if installed_keep {trial_scale}else{180}]};
             if state.fractions!=expected {return Err("native multihead fractional preferences were not distinct".into());}
+            if installed_orientation && installed_keep && !state.original_membership_outputs[1].as_ref().is_some_and(|right|
+                state.paired_transforms.iter().any(|(output,angle)|output==right && *angle==wl_output::Transform::_270)) {
+                return Err("retained orientation changed during later ordinary callbacks".into());
+            }
             println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES={},{}",expected[0],expected[1]);
         }
     }

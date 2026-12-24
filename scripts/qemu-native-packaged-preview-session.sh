@@ -54,6 +54,8 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-orientation-right90-revert) scale_decision=revert; orientation_trial=right90-revert; scene_roles=4 ;;
     mixed-scale-orientation-primary90-revert) scale_decision=revert; orientation_trial=primary90-revert; scene_roles=4 ;;
     mixed-scale-orientation-gui-right90-revert) scale_decision=revert; orientation_trial=right90-revert; gui_decision=revert; scene_roles=5 ;;
+    mixed-scale-orientation-right90-keep) scale_decision=keep; orientation_trial=right90-keep; scene_roles=4 ;;
+    mixed-scale-orientation-right90-expire) scale_decision=expire; orientation_trial=right90-expire; scene_roles=4 ;;
     *) fail untrusted_packaged_scale_decision ;;
   esac
   [[ "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]] ||
@@ -392,19 +394,10 @@ if [[ "$expected_outputs" == 2 ]]; then
         fi; } &&
       ! grep -q '^MELANIA_NATIVE_INSTALLED_SCALE_SELECTED ' "$work/render.log" &&
       grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=candidate viewport=$trial_viewport" "$work/render.log" &&
-      grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=restored viewport=1963x800' "$work/render.log" &&
       grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED=candidate roles=$scene_roles" "$work/render.log" &&
-      grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED=restored roles=$scene_roles" "$work/render.log" &&
       grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,180 roles=$scene_roles" "$work/render.log" &&
-      grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles=$scene_roles" "$work/render.log" &&
       grep -Fxq "MELANIA_QEMU_PACKAGED_ORIENTATION_WIRE_CANDIDATE=$trial_wire" "$work/client.log" &&
-      grep -Fxq "MELANIA_QEMU_PACKAGED_ORIENTATION_WIRE_ROUNDTRIP=$restored_wire" "$work/client.log" &&
       grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_CONFIRMATION_STARTED seconds=50' "$work/render.log" &&
-      grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REVERT_ACCEPTED generation=9223372036854775810' "$work/render.log" &&
-      { if [[ "$gui_decision" == no ]]; then
-          grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_ACCEPTED generation=9223372036854775810 remaining_ms=[1-9][0-9]*$' "$work/client.log";
-        else grep -Fxq 'MELANIA_SETTINGS_PACKAGED_GUI_REVERT_CLICKED=true' "$work/render.log"; fi; } &&
-      awk '/^MELANIA_NATIVE_INSTALLED_SCALE_REVERTED elapsed_ms=[0-9]+$/ {sub(/^.*=/,""); if ($0+0>0 && $0+0<50000) good++} END {exit !(good==1)}' "$work/render.log" &&
       awk '
         /^MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_REQUESTED=/ {sub(/^.*REQUESTED=/,""); request[++requested]=$0}
         /^MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_ACCEPTED=/ {sub(/^.*ACCEPTED=/,""); accepted[++seen]=$0}
@@ -415,7 +408,7 @@ if [[ "$expected_outputs" == 2 ]]; then
         /^MELANIA_QEMU_PACKAGED_ORIENTATION_WIRE_CANDIDATE=/ {b=NR}
         /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=3 / {c=NR}
         /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=4 / {d=NR}
-        /^MELANIA_QEMU_PACKAGED_ORIENTATION_WIRE_ROUNDTRIP=/ {e=NR}
+        /^MELANIA_QEMU_PACKAGED_ORIENTATION_WIRE_ROUNDTRIP=/ || /^MELANIA_QEMU_PACKAGED_ORIENTATION_KEEP_PAST_DEADLINE=/ {e=NR}
         /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=5 / {f=NR}
         END {exit !(a&&a<b&&b<c&&c<d&&d<e&&e<f)}
       ' "$work/client.log" &&
@@ -428,6 +421,34 @@ if [[ "$expected_outputs" == 2 ]]; then
       grep -Eq '^MELANIA_NATIVE_DIRECT_SHM_OUTPUT_ENTER slot=3 connector=[0-9]+ scale120=120$' "$work/render.log" &&
       grep -Eq '^MELANIA_NATIVE_DIRECT_SHM_OUTPUT_ENTER slot=4 connector=[0-9]+ scale120=180$' "$work/render.log" ||
         fail packaged_installed_orientation_not_verified
+      if [[ "$scale_decision" == keep ]]; then
+        grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_KEEP_ACCEPTED generation=9223372036854775810' "$work/render.log" &&
+        awk '/^MELANIA_NATIVE_INSTALLED_SCALE_KEEP_SETTLED generation=9223372036854775810 elapsed_ms=[0-9]+$/ {sub(/^.*=/,""); if ($0+0>0 && $0+0<50000) good++} END {exit !(good==1)}' "$work/render.log" &&
+        grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_IPC_KEEP_SETTLED generation=9223372036854775810 remaining_ms=[1-9][0-9]*$' "$work/client.log" &&
+        awk '/^MELANIA_QEMU_PACKAGED_ORIENTATION_KEEP_PAST_DEADLINE=270 raw=1024x768 scale120=180 elapsed_ms=[0-9]+$/ {sub(/^.*=/,""); if ($0+0>=52000) good++} END {exit !(good==1)}' "$work/client.log" &&
+        grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_KEPT=120,180 roles=$scene_roles" "$work/render.log" &&
+        ! grep -Eq '^MELANIA_NATIVE_INSTALLED_SCALE_(EXPIRED_RESTORED|REVERTED) elapsed_ms=' "$work/render.log" &&
+        ! grep -q '^MELANIA_QEMU_PACKAGED_ORIENTATION_WIRE_ROUNDTRIP=' "$work/client.log" ||
+          fail packaged_orientation_keep_not_verified
+      else
+        grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=restored viewport=1963x800' "$work/render.log" &&
+        grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED=restored roles=$scene_roles" "$work/render.log" &&
+        grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles=$scene_roles" "$work/render.log" &&
+        grep -Fxq "MELANIA_QEMU_PACKAGED_ORIENTATION_WIRE_ROUNDTRIP=$restored_wire" "$work/client.log" ||
+          fail packaged_orientation_restoration_not_verified
+        if [[ "$scale_decision" == revert ]]; then
+          grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REVERT_ACCEPTED generation=9223372036854775810' "$work/render.log" &&
+          { if [[ "$gui_decision" == no ]]; then
+              grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_ACCEPTED generation=9223372036854775810 remaining_ms=[1-9][0-9]*$' "$work/client.log";
+            else grep -Fxq 'MELANIA_SETTINGS_PACKAGED_GUI_REVERT_CLICKED=true' "$work/render.log"; fi; } &&
+          awk '/^MELANIA_NATIVE_INSTALLED_SCALE_REVERTED elapsed_ms=[0-9]+$/ {sub(/^.*=/,""); if ($0+0>0 && $0+0<50000) good++} END {exit !(good==1)}' "$work/render.log" ||
+            fail packaged_orientation_early_revert_not_verified
+        else
+          ! grep -Eq '^MELANIA_NATIVE_INSTALLED_SCALE_(REVERT|KEEP)_ACCEPTED ' "$work/render.log" &&
+          awk '/^MELANIA_NATIVE_INSTALLED_SCALE_EXPIRED_RESTORED elapsed_ms=[0-9]+$/ {sub(/^.*=/,""); if ($0+0>=50000 && $0+0<=65000) good++} END {exit !(good==1)}' "$work/render.log" ||
+            fail packaged_orientation_expiry_not_verified
+        fi
+      fi
       if [[ "$orientation_trial" == primary90-revert ]]; then
         # Both anchored original shell layers must independently supply
         # the new extent and real ordinary KMS receipt on each transition.
