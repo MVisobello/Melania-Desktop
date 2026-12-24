@@ -21,6 +21,7 @@ if [[ -e "$payload/packaged-preview-lock" ]]; then
 fi
 mixed_scale_preview=no
 generic_display=no
+generic_x11=no
 scale_decision=expire
 gui_decision=no
 trial_scale=150
@@ -68,6 +69,7 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-resolution-gui-right-revert) scale_decision=revert; resolution_trial=right-resolution-revert; gui_decision=revert; scene_roles=5 ;;
     mixed-scale-resolution-right-reject-retry) scale_decision=revert; resolution_trial=right-resolution-reject-retry; scene_roles=4 ;;
     mixed-scale-generic-display-revert) scale_decision=revert; generic_display=yes; scene_roles=4 ;;
+    mixed-scale-generic-display-xwayland-revert) scale_decision=revert; generic_display=yes; generic_x11=yes; scene_roles=5 ;;
     *) fail untrusted_packaged_scale_decision ;;
   esac
   [[ "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]] ||
@@ -83,7 +85,9 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     trial_width=1707; trial_height=640; wire_prefix=120; scene_candidate="150,180"
   fi
   mixed_scale_preview=YES_DISPOSABLE_QEMU
-  if [[ "$generic_display" == yes ]]; then
+  if [[ "$generic_x11" == yes ]]; then
+    packaged_entry=--packaged-session-generic-display-xwayland-preview
+  elif [[ "$generic_display" == yes ]]; then
     packaged_entry=--packaged-session-generic-display-preview
   else
     packaged_entry=--packaged-session-mixed-scale-preview
@@ -103,10 +107,12 @@ portal_config=/usr/share/xdg-desktop-portal/melania-native-portals.conf
 child=
 settings_pid=
 client_pid=
+x11_pid=
 shutdown_packaged_child() {
   local code=$?
   if [[ -n "$settings_pid" ]]; then kill -TERM "$settings_pid" 2>/dev/null || true; wait "$settings_pid" || true; fi
   if [[ -n "$client_pid" ]]; then kill -TERM "$client_pid" 2>/dev/null || true; wait "$client_pid" || true; fi
+  if [[ -n "$x11_pid" ]]; then kill -TERM "$x11_pid" 2>/dev/null || true; wait "$x11_pid" || true; fi
   if [[ -n "$child" ]]; then
     kill -TERM "$child" 2>/dev/null || true
     wait "$child" || true
@@ -223,6 +229,7 @@ if [[ "$expected_outputs" == 2 ]]; then
       "MELANIA_QEMU_PACKAGED_TRIAL_SCALE=$trial_scale" "MELANIA_QEMU_PACKAGED_REPEAT_SCALE=$repeat_scale"
       "MELANIA_QEMU_PACKAGED_REPEAT_KEEP=$repeat_keep" "MELANIA_QEMU_PACKAGED_PRIMARY_SCALE=$primary_scale"
       "MELANIA_QEMU_PACKAGED_GENERIC_DISPLAY=$(if [[ "$generic_display" == yes ]]; then echo YES_DISPOSABLE_QEMU; else echo no; fi)"
+      "MELANIA_QEMU_PACKAGED_GENERIC_X11_DISPLAY=$(if [[ "$generic_x11" == yes ]]; then echo YES_DISPOSABLE_QEMU; else echo no; fi)"
       "MELANIA_QEMU_PACKAGED_ORIENTATION=$orientation_trial" "MELANIA_QEMU_PACKAGED_REFRESH=$refresh_trial" "MELANIA_QEMU_PACKAGED_RESOLUTION=$resolution_trial")
     # Only the root-owned, digest-checked witness chooses the test.
     scale_socket="$(sed -n 's/^MELANIA_NATIVE_QEMU_MODE_PREVIEW_SOCKET=//p' "$work/render.log")"
@@ -254,6 +261,7 @@ if [[ "$expected_outputs" == 2 ]]; then
   # Includes the deliberate 52-second retained Keep witness plus the
   # second transaction. Individual frame and preview bounds stay intact.
   if [[ "$repeat_keep" == yes ]]; then client_budget=185s; fi
+  if [[ "$generic_x11" == yes ]]; then client_budget=185s; fi
   if [[ "$continuity" == YES_DISPOSABLE_QEMU ]]; then
     client_fixture=(MELANIA_QEMU_PACKAGED_APP_CONTINUITY=YES_DISPOSABLE_QEMU)
     client_budget=125s
@@ -327,6 +335,92 @@ if [[ "$expected_outputs" == 2 ]]; then
     kill -TERM "$settings_pid" 2>/dev/null || true
     wait "$settings_pid" || true
     settings_pid=
+  elif [[ "$generic_x11" == yes ]]; then
+    # The real X server is a private authenticated child of the installed
+    # compositor. Locate its exact per-session auth file without reading
+    # or logging cookie contents or searching another user's display.
+    end=$((SECONDS+20))
+    while ((SECONDS < end)); do
+      grep -Fxq 'MELANIA_PACKAGED_X11_READY=true' "$work/render.log" && break
+      kill -0 "$child" || fail packaged_generic_x11_renderer_exited
+      sleep .1
+    done
+    grep -Fxq 'MELANIA_PACKAGED_X11_READY=true' "$work/render.log" || fail packaged_generic_x11_not_ready
+    shopt -s nullglob
+    xauth_files=("$XDG_RUNTIME_DIR"/melania-xauth-*/Xauthority)
+    shopt -u nullglob
+    [[ "${#xauth_files[@]}" == 1 && -f "${xauth_files[0]}" && ! -L "${xauth_files[0]}" &&
+       "$(stat -c '%u:%a' "${xauth_files[0]}")" == "$EUID:600" &&
+       "$(stat -c '%u:%a' "$(dirname "${xauth_files[0]}")")" == "$EUID:700" ]] ||
+      fail packaged_generic_x11_authority_unverified
+    xauth="${xauth_files[0]}"
+    stage="$XDG_RUNTIME_DIR/melania-display-x11-stage"
+    [[ ! -e "$stage" && ! -L "$stage" ]] || fail packaged_generic_x11_stage_exists
+    x11_fifo="$work/display-x11-fifo"
+    mkfifo -m 0600 "$x11_fifo"
+    exec {x11_fd}<>"$x11_fifo"
+    x11_title='Melania Display X11'
+    x11_id() {
+      env -i PATH=/usr/bin:/bin HOME="$HOME" DISPLAY=:317 XAUTHORITY="$xauth"         xwininfo -root -tree | awk -v title="\"$x11_title\"" 'index($0,title) {print $1}'
+    }
+    ticket_count() { grep -c '^MELANIA_PACKAGED_X11_WINDOW_KMS_ACK_TICKET=' "$work/render.log" || true; }
+    wait_ticket_after() {
+      local baseline="$1" end=$((SECONDS+16))
+      while ((SECONDS < end)); do
+        [[ "$(ticket_count)" -gt "$baseline" ]] && return 0
+        kill -0 "$x11_pid" || return 1
+        sleep .1
+      done
+      return 1
+    }
+    publish_stage() {
+      local value="$1"
+      (umask 077; printf '%s\n' "$value" > "$stage.tmp")
+      mv -T -- "$stage.tmp" "$stage"
+    }
+    wait_client_line() {
+      local marker="$1" end=$((SECONDS+35))
+      while ((SECONDS < end)); do
+        grep -Fqx "$marker" "$work/client.log" && return 0
+        kill -0 "$client_pid" || return 1
+        sleep .1
+      done
+      return 1
+    }
+    run_client &
+    client_pid=$!
+    wait_client_line 'MELANIA_QEMU_PACKAGED_GENERIC_X11_WAITING=true' || fail packaged_generic_x11_clients_not_ready
+    base_ticket="$(ticket_count)"
+    env -i PATH=/usr/bin:/bin HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME" DISPLAY=:317 XAUTHORITY="$xauth"       xterm -title "$x11_title" -geometry 30x8 -e sh -c 'printf "%s\n" "Melania X11 original"; while IFS= read -r line; do printf "%s\n" "$line"; done < "$1"' sh "$x11_fifo" > "$work/x11.log" 2>&1 &
+    x11_pid=$!
+    wait_ticket_after "$base_ticket" || fail packaged_generic_x11_initial_paint_missing
+    [[ "$(readlink "/proc/$x11_pid/exe")" == /usr/bin/xterm ]] || fail packaged_generic_x11_app_identity_unverified
+    original_xid="$(x11_id)"
+    [[ "$original_xid" =~ ^0x[0-9a-f]+$ ]] || fail packaged_generic_x11_window_identity_missing
+    printf '%s\n' 'MELANIA_QEMU_PACKAGED_GENERIC_X11_ORIGINAL_PAINT=true' >> "$work/render.log"
+    publish_stage ready
+    wait_client_line 'MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=120,150' || fail packaged_generic_x11_candidate_missing
+    base_ticket="$(ticket_count)"
+    printf '%s\n' 'Melania X11 during scale' >&"$x11_fd"
+    wait_ticket_after "$base_ticket" && [[ "$(x11_id)" == "$original_xid" ]] ||
+      fail packaged_generic_x11_candidate_paint_missing
+    printf '%s\n' 'MELANIA_QEMU_PACKAGED_GENERIC_X11_CANDIDATE_PAINT=true' >> "$work/render.log"
+    publish_stage candidate-painted
+    wait_client_line 'MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=120,150,120' || fail packaged_generic_x11_restoration_missing
+    base_ticket="$(ticket_count)"
+    printf '%s\n' 'Melania X11 restored' >&"$x11_fd"
+    wait_ticket_after "$base_ticket" && [[ "$(x11_id)" == "$original_xid" ]] ||
+      fail packaged_generic_x11_restored_paint_missing
+    printf '%s\n' 'MELANIA_QEMU_PACKAGED_GENERIC_X11_RESTORED_PAINT=true' >> "$work/render.log"
+    publish_stage restored-painted
+    wait "$client_pid" || client_status=$?
+    client_pid=
+    [[ "$(x11_id)" == "$original_xid" ]] || fail packaged_generic_x11_original_app_replaced
+    kill -TERM "$x11_pid" 2>/dev/null || true
+    wait "$x11_pid" || true
+    x11_pid=
+    exec {x11_fd}>&-
+    rm -f -- "$stage" "$x11_fifo"
   elif run_client; then
     :
   else
@@ -407,9 +501,9 @@ if [[ "$expected_outputs" == 2 ]]; then
          "$selected" =~ ^revision=[1-9][0-9]*\ connector=$target_connector\ scale120=150$ &&
          "$(grep -c '^MELANIA_NATIVE_INSTALLED_SCALE_SELECTED ' "$work/render.log")" == 1 ]] &&
       grep -Fxq "MELANIA_QEMU_PACKAGED_SCALE_SELECTION_ACCEPTED $selected" "$work/client.log" &&
-      grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=4' "$work/render.log" &&
+      grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=$scene_roles" "$work/render.log" &&
       grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=candidate viewport=2100x800' "$work/render.log" &&
-      grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=4' "$work/render.log" &&
+      grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=$scene_roles" "$work/render.log" &&
       grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=restored viewport=2304x800' "$work/render.log" &&
       grep -Fxq 'MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=120,150' "$work/client.log" &&
       grep -Fxq 'MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=120,150,120' "$work/client.log" &&
@@ -419,6 +513,13 @@ if [[ "$expected_outputs" == 2 ]]; then
       ! grep -q '^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_CONFIGURE generation=' "$work/render.log" &&
       ! grep -q '^MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_CONFIRMED=' "$work/render.log" ||
         fail packaged_generic_display_roundtrip_not_verified
+      if [[ "$generic_x11" == yes ]]; then
+        for phase in ORIGINAL CANDIDATE RESTORED; do
+          grep -Fxq "MELANIA_QEMU_PACKAGED_GENERIC_X11_${phase}_PAINT=true" "$work/render.log" ||
+            fail packaged_generic_x11_paint_receipt_missing
+        done
+        printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_GENERIC_X11_DISPLAY_PASS=true' >> "$work/render.log"
+      fi
       printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_GENERIC_DISPLAY_PASS=true' >> "$work/render.log"
     elif [[ "$orientation_trial" != no ]]; then
       selected="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_ORIENTATION_SELECTED //p' "$work/render.log")"
