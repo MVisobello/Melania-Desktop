@@ -525,6 +525,7 @@ pub struct InstalledScaleRequest {
 pub struct InstalledScaleSceneNotice {
     pub restored:bool,
     pub kept:bool,
+    pub rejected:bool,
     pub proof:InstalledScaleScanoutProof,
     pub viewport:GpuViewport,
     pub rects:Vec<(u64,crate::retained_gpu_layout::GpuRect)>,
@@ -542,10 +543,29 @@ fn attest_installed_scale_scene(
     rects.sort_unstable_by_key(|(slot,_)|*slot);
     let generation=proof.generation;
     lane.1.try_send(QemuLiveModeEvent::InstalledScale(InstalledScaleSceneNotice{
-        restored,kept,proof,viewport,rects,observed})).map_err(|_|"installed scale bridge unavailable")?;
+        restored,kept,rejected:false,proof,viewport,rects,observed})).map_err(|_|"installed scale bridge unavailable")?;
     let proof=ack.recv_timeout(std::time::Duration::from_secs(2))?;
     if proof.lease!=lane.0 || proof.generation!=generation {
         return Err("installed scale bridge returned a stale receipt".into());
+    }
+    Ok(proof)
+}
+/// Notify the bridge of an unsuccessful pre-write trial only. This is
+/// a proof of the unchanged original live fronts, not a compensating KMS
+/// write, confirmation, ordinary presentation or new epoch.
+fn attest_installed_resolution_rejection(
+    lane:&QemuLiveModeLane,proof:InstalledScaleScanoutProof,viewport:GpuViewport,scene:&RecoverableLogicalScene,
+)->Result<InstalledScaleScanoutProof,Box<dyn Error>> {
+    let (observed,ack)=std::sync::mpsc::sync_channel(1);
+    let mut rects=scene.windows().iter().map(|role|(role.id,role.rect)).collect::<Vec<_>>();
+    rects.sort_unstable_by_key(|(slot,_)|*slot);
+    let generation=proof.generation;
+    lane.1.try_send(QemuLiveModeEvent::InstalledScale(InstalledScaleSceneNotice{
+        restored:false,kept:false,rejected:true,proof,viewport,rects,observed}))
+        .map_err(|_|"resolution rejection bridge unavailable")?;
+    let proof=ack.recv_timeout(std::time::Duration::from_secs(2))?;
+    if proof.lease!=lane.0 || proof.generation!=generation || !proof.receipts.is_empty() {
+        return Err("resolution rejection received a stale or presented proof".into());
     }
     Ok(proof)
 }
@@ -3950,6 +3970,14 @@ fn run_active_multi_shm(
                     return Err("live scale repaint staged a different retained scene".into());
                 }
                 let shown=if let Some(prepared)=prepared_resolution {
+                    use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
+                    guard()?;
+                    let (original_epoch,original_fronts)=flips.checked_current_fronts()?;
+                    let (mut original_routes,mut original_timings)=inspect_stable_active_outputs_with_timings(&card)?;
+                    original_routes.active.sort_unstable_by_key(|route|u32::from(route.connector));
+                    original_timings.sort_unstable_by_key(|timing|u32::from(timing.crtc));
+                    let old_buffers=buffers.borrow().iter().map(|(fb,_,_)|u32::from(*fb)).collect::<std::collections::BTreeSet<_>>();
+                    let attempt=(||->Result<_,Box<dyn Error>>{
                     use smithay::backend::allocator::Buffer as _;
                     let id=prepared.connector;
                     let raw=candidate.projections().iter().find(|p|p.native_head().id==id)
@@ -3992,9 +4020,44 @@ fn run_active_multi_shm(
                             staged_resolution_pair.set(None);
                             Ok(())
                         },&mut guard)?;
-                    let old=std::mem::replace(&mut swapchains,next);
-                    installed_resolution_original=Some((prepared,resolution_layout,old));
-                    shown
+                        Ok((shown,next))
+                    })();
+                    match attempt {
+                        Ok((shown,next))=>{
+                            let old=std::mem::replace(&mut swapchains,next);
+                            installed_resolution_original=Some((prepared,resolution_layout,old));
+                            shown
+                        },
+                        Err(error) if !resolution_uncertain.load(std::sync::atomic::Ordering::Acquire)=>{
+                            // A failed allocation, painting or TEST_ONLY can
+                            // be recoverable only if the independent original
+                            // lease, full modes, routes and every owned front
+                            // still match. No uncertain write is downgraded.
+                            guard()?;
+                            let (live_epoch,live_fronts)=flips.checked_current_fronts()?;
+                            let (mut routes,mut timings)=inspect_stable_active_outputs_with_timings(&card)?;
+                            routes.active.sort_unstable_by_key(|route|u32::from(route.connector));
+                            timings.sort_unstable_by_key(|timing|u32::from(timing.crtc));
+                            if live_epoch!=original_epoch || live_fronts!=original_fronts ||
+                                !flips.dirty_outputs().is_empty() || flips.scaled_layout().projections()!=original.as_slice() ||
+                                routes.active.iter().any(|route|!old_buffers.contains(&u32::from(route.original_fb))) {
+                                return Err("resolution rejection lost the original owned presentation".into());
+                            }
+                            verify_unchanged_scanout_epoch(&original_routes,&original_timings,&routes,&timings)?;
+                            staged_resolution_pair.set(None);
+                            buffers.borrow_mut().retain(|(fb,_,_)|old_buffers.contains(&u32::from(*fb)));
+                            let proof=InstalledScaleScanoutProof{lease:mode_lane.0,epoch:live_epoch,
+                                generation:request.generation,projections:original,routes,timings,receipts:Vec::new()};
+                            proof.verify_live_scanout(card.as_fd(),mode_lane.0,flips.scaled_layout().projections())?;
+                            let proof=attest_installed_resolution_rejection(&mode_lane,proof,active_viewport,&scene)?;
+                            proof.verify_live_scanout(card.as_fd(),mode_lane.0,flips.scaled_layout().projections())?;
+                            guard()?;
+                            installed_scale_generations.advance().ok_or("rejected resolution generation exhausted")?;
+                            eprintln!("MELANIA_NATIVE_INSTALLED_RESOLUTION_REJECTED_BEFORE_WRITE generation={} reason={error}",request.generation);
+                            continue 'present;
+                        },
+                        Err(error)=>return Err(error),
+                    }
                 } else {
                     repaint_installed_same_mode_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
                     request.generation,choice.renderer_change()?,

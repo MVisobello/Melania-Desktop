@@ -9367,7 +9367,7 @@ fn verify_installed_scale_scene(
     use melania_native::{output_scale::{PreparedInstalledScaleLayout,InstalledScalePreview},
         native_mode_preview::PreviewState,retained_gpu_layout::NativeSceneBand};
     use std::os::fd::AsFd;
-    if notice.kept || !state.installed_scale_frame_fence || notice.restored!=pinned.is_some() ||
+    if notice.rejected || notice.kept || !state.installed_scale_frame_fence || notice.restored!=pinned.is_some() ||
         notice.generation()!=(if notice.restored {generations.restoration()} else {generations.candidate()}) ||
         !state.installed_renderer_transport || notice.rects.len()<3 ||
         state.known_window_surfaces.live_count()!=notice.rects.len() ||
@@ -9699,6 +9699,60 @@ fn verify_installed_scale_scene(
     Ok(())
 }
 
+/// A renderer may reject an allocation or TEST_ONLY before any write.
+/// Check the untouched original cohort independently, including every
+/// live role and raw kernel timing, before releasing the ordinary fence.
+fn verify_installed_resolution_rejection(
+    state:&BridgeState,notice:&melania_native::native_gbm_scanout::InstalledScaleSceneNotice,
+    owner:&OwnedSeatCard,epoch:melania_native::native_mode_preview::ModePreviewEpoch,
+    baseline:&[melania_native::native_mode_preview::OutputMode<melania_native::InstalledRawMode>],
+)->Result<(),Box<dyn Error>> {
+    use std::os::fd::AsFd;
+    if !notice.rejected || notice.kept || notice.restored ||
+        !notice.proof.verified_receipts().is_empty() || !state.installed_scale_frame_fence ||
+        !state.installed_scale_deferred_shm_is_safe() ||
+        notice.proof.preview_epoch()!=epoch ||
+        state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(epoch.presentation) ||
+        notice.viewport!=state.direct_gpu_layout.viewport() ||
+        state.known_window_surfaces.live_count()!=notice.rects.len() ||
+        state.known_window_surfaces.retiring_count()!=0 || notice.rects.len()<3 ||
+        notice.rects.windows(2).any(|pair|pair[0].0>=pair[1].0) ||
+        notice.rects[0].0!=1 || notice.rects[1].0!=2 ||
+        state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty() {
+        return Err("unproved resolution rejection cannot release the original frame fence".into());
+    }
+    let current=&state.verified_shm_outputs.as_ref().ok_or("rejected resolution lost original layout")?.layout;
+    let fd=owner.live_fd()?;
+    notice.proof.verify_live_scanout(fd.as_fd(),epoch.presentation,current.projections())?;
+    let mut actual=notice.proof.readback_modes()?;
+    let mut expected=baseline.to_vec();
+    actual.sort_unstable_by_key(|mode|mode.connector);
+    expected.sort_unstable_by_key(|mode|mode.connector);
+    if actual!=expected {
+        return Err("rejected resolution changed original raw timing cohort".into());
+    }
+    for (slot,rect) in &notice.rects {
+        let surface=state.known_window_surfaces.get(*slot).filter(|surface|surface.is_alive())
+            .ok_or("rejected resolution lost an original Wayland role")?;
+        let verified=if *slot<=2 {
+            let index=state.retained_shell_index(surface).ok_or("rejected resolution lost shell role")?;
+            let role=state.retained_panel_probe[index].as_ref().ok_or("rejected resolution lost shell binding")?;
+            if !role.mapped || role.destroyed || role.slot!=*slot ||
+                !role.binding.still_current(&state.presented_output_membership,current) {
+                return Err("rejected resolution changed the original layer scope".into());
+            }
+            role.pointer_area.ok_or("rejected resolution lost shell geometry")?.rect
+        } else {
+            if !state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) {
+                return Err("rejected resolution replaced an original XDG role".into());
+            }
+            state.direct_gpu_layout.geometry(*slot).ok_or("rejected resolution lost XDG geometry")?
+        };
+        if &verified!=rect {return Err("rejected resolution changed original scene geometry".into());}
+    }
+    Ok(())
+}
+
 /// Keep does not replay a mode setting or complete an ordinary frame.
 /// Check the live current fronts, unchanged exact raw timings and every
 /// original role against the same candidate before settling the policy.
@@ -9707,7 +9761,7 @@ fn confirm_installed_scale_scene(
     owner:&OwnedSeatCard,saved:&mut PublishedInstalledScaleScene,generation:u64,
 )->Result<(),Box<dyn Error>> {
     use std::os::fd::AsFd;
-    if !notice.kept || notice.restored || notice.generation()!=generation ||
+    if notice.rejected || !notice.kept || notice.restored || notice.generation()!=generation ||
         !notice.proof.verified_receipts().is_empty() || !state.installed_scale_frame_fence ||
         !state.installed_scale_deferred_shm_is_safe() ||
         state.known_window_surfaces.live_count()!=saved.roles.len() ||
@@ -11639,6 +11693,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     let mut installed_orientation_epoch:Option<melania_native::native_mode_preview::ModePreviewEpoch>=None;
     let mut installed_orientation_catalog:Option<Arc<melania_native::InstalledOrientationCatalog>>=None;
     let mut installed_orientation_prepared:Option<melania_native::PreparedInstalledOrientation>=None;
+    let mut installed_resolution_before:Option<Vec<melania_native::native_mode_preview::OutputMode<melania_native::InstalledRawMode>>>=None;
     let mut installed_refresh_prepared:Option<InstalledRefreshBridgeScene>=None;
     let mut installed_refresh_control:Option<Arc<melania_native::InstalledRefreshControl>>=None;
     let mut installed_scale_restore_requested=false;
@@ -13463,6 +13518,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 if matches!(installed_scale_choice.as_ref(),Some(InstalledGeometrySelection::Refresh{..})) {
                     return if command==ModeCommand::Status {ModeReply::Pending}else{ModeReply::Rejected};
                 }
+                if matches!(installed_scale_choice.as_ref(),Some(InstalledGeometrySelection::Resolution{..})) &&
+                    installed_scale_pinned_roles.is_none() {
+                    return if command==ModeCommand::Status {ModeReply::Pending}else{ModeReply::Rejected};
+                }
                 if installed_layer_reflow_pending(&state) {
                     return if command==ModeCommand::Status {ModeReply::Pending} else {ModeReply::Rejected};
                 }
@@ -13741,6 +13800,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                             if !installed_resolution_candidate_supported(&state,choice.connector,&prepared.layout) {
                                 return Err("resolution selection lost its supported complete scene".into());
                             }
+                            installed_resolution_before=Some(prepared.acquired);
                             Ok(melania_native::PreparedInstalledOrientation{layout:prepared.layout,preview:prepared.preview})
                         })();
                         match preparation {
@@ -13831,6 +13891,46 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 println!("MELANIA_NATIVE_INSTALLED_SCALE_FENCE_DEFERRED_SHM={} generation={}",
                     state.direct_gpu_clients.waiting_len(),notice.generation());
                 let owner=integrated_drm.as_ref().ok_or("scale scene lacks original DRM card")?;
+                if notice.rejected {
+                    if notice.generation()!=installed_scale_generations.candidate() || !installed_scale_requested ||
+                        installed_scale_restore_requested || installed_scale_keep_sent || installed_scale_pinned_roles.is_some() ||
+                        installed_orientation_prepared.is_none() ||
+                        !matches!(installed_scale_choice.as_ref(),Some(InstalledGeometrySelection::Resolution{..})) {
+                        return Err("unsolicited or stale installed resolution rejection".into());
+                    }
+                    let epoch=installed_orientation_epoch.ok_or("resolution rejection lost the original acquisition")?;
+                    let baseline=installed_resolution_before.take().ok_or("resolution rejection lost original raw timings")?;
+                    verify_installed_resolution_rejection(&state,&notice,owner,epoch,&baseline)?;
+                    let current=&state.verified_shm_outputs.as_ref().ok_or("rejected resolution lost output layout")?.layout;
+                    let mut next=current.clone();
+                    next.invalidate_timing_revision();
+                    // Reissue catalog revision and retained shell bindings
+                    // without changing any mode, scale, transform or pixel.
+                    let bindings=state.retained_panel_probe.iter().enumerate().filter_map(|(index,role)|role.as_ref().map(|role|(index,role)))
+                        .map(|(index,role)|Ok::<_,Box<dyn Error>>((index,role.binding.stage_unchanged_output_revision(
+                            &state.presented_output_membership,current,&next)?)))
+                        .collect::<Result<Vec<_>,_>>()?;
+                    for (index,binding) in bindings {
+                        state.retained_panel_probe[index].as_mut().expect("verified retained shell binding").binding=binding;
+                    }
+                    state.verified_shm_outputs.as_mut().expect("verified original output layout").layout=next;
+                    display.flush_clients()?;
+                    notice.observed.try_send(notice.proof).map_err(|_|"resolution rejection bridge receipt expired")?;
+                    installed_scale_generations.advance().ok_or("resolution rejection generation exhausted")?;
+                    installed_scale_requested=false;
+                    installed_scale_restore_requested=false;
+                    installed_scale_keep_sent=false;
+                    installed_scale_choice=None;
+                    installed_orientation_catalog=None;
+                    installed_orientation_prepared=None;
+                    installed_scale_keep=None;
+                    state.installed_scale_last_frame=None;
+                    state.installed_scale_frame_fence=false;
+                    println!("MELANIA_NATIVE_INSTALLED_RESOLUTION_REJECTION_VERIFIED=true");
+                    state.submit_continuous_frame()?;
+                    continue;
+                }
+                installed_resolution_before=None;
                 if notice.kept {
                     let generation=installed_scale_keep.take().ok_or("unsolicited installed scale Keep receipt")?;
                     if generation!=installed_scale_generations.candidate() {return Err("stale installed scale Keep generation".into());}
