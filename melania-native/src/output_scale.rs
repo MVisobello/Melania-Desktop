@@ -155,6 +155,26 @@ impl ScaledOutput {
     }
 }
 
+/// Two reserved repaint generations per installed scale transaction.
+/// The first two high bits' namespace values are used only by the boot
+/// proof; ordinary frames use their separate acknowledged sequence.
+/// Never reuse a candidate or restore generation after settlement.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct InstalledScaleGenerations(u64);
+impl Default for InstalledScaleGenerations {
+    fn default()->Self {Self((1u64<<63)+2)}
+}
+impl InstalledScaleGenerations {
+    pub fn candidate(self)->u64 {self.0}
+    pub fn restoration(self)->u64 {self.0+1}
+    pub fn advance(&mut self)->Option<()> {
+        let next=self.0.checked_add(2)?;
+        next.checked_add(1)?;
+        self.0=next;
+        Some(())
+    }
+}
+
 /// Complete scale-only layout request for an already acquired output.
 /// Connector identity, raw mode and orientation come from the captured
 /// layout, not from Settings or inherited environment.
@@ -422,6 +442,29 @@ mod installed_scale_layout_tests {
             scale:OutputScale120::new(scale).unwrap()}
     }
     #[test]
+    fn installed_scale_plan_repeated_generations_and_revision_are_never_reused() {
+        let mut generations=InstalledScaleGenerations::default();
+        assert_eq!((generations.candidate(),generations.restoration()),((1u64<<63)+2,(1u64<<63)+3));
+        let mut current=ScaledDesktopLayout::default();
+        current.reconfigure(vec![head(36,0,1280,800),head(43,1280,1024,768)]).unwrap();
+        let initial=current.logical().revision();
+        let original=current.projections().to_vec();
+        let old=PreparedInstalledScaleLayout::prepare(&current,initial,
+            &installed_secondary_scale_placements(&current,43,150).unwrap()).unwrap();
+        let mut trial=current.clone();
+        trial.reconfigure_projected(old.candidate_if_current(&current).unwrap().to_vec()).unwrap();
+        assert_eq!(trial.logical().revision(),initial+1);
+        trial.reconfigure_projected(original.clone()).unwrap();
+        assert_eq!(trial.logical().revision(),initial+2);
+        assert_eq!(trial.projections(),original);
+        assert_eq!(old.candidate_if_current(&trial),Err(LayoutError::StaleRevision));
+        generations.advance().unwrap();
+        assert_eq!((generations.candidate(),generations.restoration()),((1u64<<63)+4,(1u64<<63)+5));
+        let mut exhausted=InstalledScaleGenerations(u64::MAX-1);
+        assert_eq!(exhausted.advance(),None);
+        assert_eq!(exhausted.candidate(),u64::MAX-1);
+    }
+    #[test]
     fn installed_scale_plan_secondary_choices_preserve_shell_projection() {
         let mut current=ScaledDesktopLayout::default();
         let left=ScanoutProjection::new(head(36,0,1280,800),OutputOrientation::Normal).unwrap();
@@ -602,7 +645,7 @@ mod installed_scale_layout_tests {
 /// A validated, atomically replaceable mixed-scale logical layout. DRM
 /// framebuffer offsets never enter this coordinate system. This is not
 /// fractional-scale Wayland protocol negotiation or a modeset.
-#[derive(Debug,Default)]
+#[derive(Clone,Debug,Default)]
 pub struct ScaledDesktopLayout {
     logical:crate::output_layout::OutputLayout,
     outputs:Vec<ScaledOutput>,

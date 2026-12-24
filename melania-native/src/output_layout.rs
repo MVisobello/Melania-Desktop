@@ -34,7 +34,7 @@ impl DisplayRect {
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum LayoutError {InvalidOutput,DuplicateOutput,OverlappingOutputs,CapacityExceeded,StaleRevision}
-#[derive(Debug,Default)]
+#[derive(Clone,Debug,Default)]
 pub struct OutputLayout {
     outputs:Vec<DisplayRect>,revision:u64,
 }

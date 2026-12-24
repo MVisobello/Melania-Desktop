@@ -1104,6 +1104,15 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("210") if installed_mixed=>210,
         _=>return Err("trial scale selector requires the isolated packaged guest".into()),
     };
+    let repeat_scale=match std::env::var("MELANIA_QEMU_PACKAGED_REPEAT_SCALE").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("no") if installed_mixed=>false,
+        Ok("yes") if installed_mixed && trial_scale==150 &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_some() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
+        _=>return Err("repeat scale fixture requires isolated protocol Revert".into()),
+    };
+    let mut previous_scale_choice:Option<melania_control::display_catalog::ScaleChoice>=None;
     let gui_decision=std::env::var("MELANIA_QEMU_PACKAGED_GUI_DECISION").ok();
     let installed_gui=installed_mixed && std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_some() &&
         matches!(gui_decision.as_deref(),Some("revert"|"keep"|"expire"));
@@ -1618,9 +1627,10 @@ fn main()->Result<(),Box<dyn Error>> {
                 (!state.preview_withdrawal || index<=10)};
         let (client_w,client_h)=if dense_frame {
             let slot=if index%2==1 {0}else{1};
-            if installed_mixed && (index==4 || installed_keep) {
-                if state.fractions[slot]!=trial_scale {return Err("trial window did not receive selected fractional preference".into());}
-                (W*trial_scale as usize/120,H*trial_scale as usize/120)
+            if installed_mixed && (index==4 || installed_keep || repeat_scale && index==8) {
+                let requested=if repeat_scale && index==8 {210}else{trial_scale};
+                if state.fractions[slot]!=requested {return Err("trial window did not receive selected fractional preference".into());}
+                (W*requested as usize/120,H*requested as usize/120)
             } else {
                 if state.fractions[slot]!=180 {return Err("XDG role did not receive the verified 150% preference".into());}
                 (W*3/2,H*3/2)
@@ -1855,7 +1865,7 @@ fn main()->Result<(),Box<dyn Error>> {
         std::io::stdout().flush()?;
         buffer.destroy();
         pool.destroy();
-        if installed_mixed && index==4 {
+        if installed_mixed && (index==4 || repeat_scale && index==8) {
             if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET") {
                 use melania_control::display_mode::{request,ModeCommand,ModeReply};
                 let path=std::path::PathBuf::from(path);
@@ -1863,6 +1873,9 @@ fn main()->Result<(),Box<dyn Error>> {
                     return Err("Settings endpoint did not expose the active installed scale preview".into());
                 };
                 if !(1..=50000).contains(&remaining_ms) ||
+                    (repeat_scale && index==8 && (generation!=(1u64<<63)+4 ||
+                        request(&path,ModeCommand::Keep((1u64<<63)+2))?!=ModeReply::Rejected ||
+                        request(&path,ModeCommand::Revert((1u64<<63)+2))?!=ModeReply::Rejected)) ||
                     request(&path,ModeCommand::Revert(generation-1))?!=ModeReply::Rejected ||
                     request(&path,ModeCommand::Revert(generation))?!=ModeReply::Accepted ||
                     request(&path,ModeCommand::Revert(generation))?!=ModeReply::Rejected {
@@ -1950,7 +1963,7 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_PACKAGED_GUI_WAITING=true");
             std::io::stdout().flush()?;
         }
-        if installed_mixed && index==2 && !installed_gui {
+        if installed_mixed && (index==2 || repeat_scale && index==6) && !installed_gui {
             use melania_control::display_catalog::{request_scale,ScaleChoice,ScaleCommand,ScaleReply};
             let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
                 .ok_or("missing authenticated installed scale selection endpoint")?);
@@ -1967,25 +1980,36 @@ fn main()->Result<(),Box<dyn Error>> {
                 return Err("installed scale catalog did not offer compatible distinct choices".into());
             }
             println!("MELANIA_QEMU_PACKAGED_SCALE_OPTIONS_VERIFIED={:?}",options);
-            let choice=ScaleChoice{revision,connector,scale120:trial_scale};
-            if (current120,offered120)!=(180,150) || !options.contains(&trial_scale) ||
+            let selected_scale=if repeat_scale && index==6 {210}else{trial_scale};
+            let choice=ScaleChoice{revision,connector,scale120:selected_scale};
+            if repeat_scale && index==6 {
+                let prior=previous_scale_choice.ok_or("repeated scale lost previous catalog")?;
+                if revision<=prior.revision || connector!=prior.connector ||
+                    request_scale(&path,ScaleCommand::Try(prior))?!=ScaleReply::Rejected {
+                    return Err("repeated scale accepted a prior catalog revision".into());
+                }
+                println!("MELANIA_QEMU_PACKAGED_SCALE_STALE_PREVIOUS_TRANSACTION_REJECTED=true");
+            }
+            if (current120,offered120)!=(180,150) || !options.contains(&selected_scale) ||
                 request_scale(&path,ScaleCommand::Try(ScaleChoice{revision:revision+1,..choice}))?!=ScaleReply::Rejected ||
                 request_scale(&path,ScaleCommand::Try(ScaleChoice{connector:connector+1,..choice}))?!=ScaleReply::Rejected ||
                 request_scale(&path,ScaleCommand::Try(choice))?!=ScaleReply::Queued ||
                 request_scale(&path,ScaleCommand::Try(choice))?!=ScaleReply::Rejected {
                 return Err("installed scale catalog accepted a stale, foreign or duplicate selection".into());
             }
-            println!("MELANIA_QEMU_PACKAGED_SCALE_SELECTION_ACCEPTED revision={revision} connector={connector} scale120={trial_scale}");
+            previous_scale_choice=Some(choice);
+            println!("MELANIA_QEMU_PACKAGED_SCALE_SELECTION_ACCEPTED revision={revision} connector={connector} scale120={selected_scale}");
         }
-        if installed_mixed && (index==2 || (index==4 && !installed_keep)) {
+        if installed_mixed && (index==2 || (index==4 && !installed_keep) || repeat_scale && matches!(index,6|8)) {
             // Draw fresh original-role frames 3 and 4 during the actual
             // confirmation interval, then hold the next commit for expiry.
             use rustix::event::{poll,PollFd,PollFlags};
-            let trial=index==2;
+            let trial=matches!(index,2|6);
+            let requested=if repeat_scale && index>=6 {210}else{trial_scale};
             let deadline=Instant::now()+Duration::from_secs(if trial {if installed_gui {35}else{12}}else{70});
             let observed=|state:&Client| {
-                if trial {state.right_scale_history.windows(2).any(|w|w==[180,trial_scale])}
-                else {state.right_scale_history.windows(3).any(|w|w==[180,trial_scale,180])}
+                if trial {state.right_scale_history.windows(2).any(|w|w==[180,requested])}
+                else {state.right_scale_history.windows(3).any(|w|w==[180,requested,180])}
             };
             while !observed(&state) {
                 let write_pending=match queue.flush() {
@@ -2020,11 +2044,11 @@ fn main()->Result<(),Box<dyn Error>> {
                     }
                 }
             }
-            if state.fractions!=[120,if trial {trial_scale}else{180}] || state.frame_done_count!=index ||
+            if state.fractions!=[120,if trial {requested}else{180}] || state.frame_done_count!=index ||
                 state.output_enters!=[1,1] || state.output_enter_error {
                 return Err("scale publication altered original client roles or ordinary callbacks".into());
             }
-            if trial {println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=180,{trial_scale}");}
+            if trial {println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=180,{requested}");}
             else {
                 if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET")
                     .or_else(||std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET")) {
@@ -2036,7 +2060,7 @@ fn main()->Result<(),Box<dyn Error>> {
                         println!("MELANIA_QEMU_PACKAGED_GUI_EXPIRE_SETTLED=true");
                     } else {println!("MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_SETTLED=true");}
                 }
-                println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,{trial_scale},180");
+                println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,{requested},180");
             }
             std::io::stdout().flush()?;
         }

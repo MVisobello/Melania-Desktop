@@ -98,6 +98,19 @@ impl LayerOutputBinding {
             live.projections().contains(&self.projection)
     }
 
+    /// Stage a new serial only while the original output resource and
+    /// exact projection remain identical. The caller adopts this binding
+    /// exclusively with the independently verified KMS publication.
+    pub fn stage_unchanged_output_revision(&self,membership:&NativeOutputMembership,
+        live:&ScaledDesktopLayout,next:&ScaledDesktopLayout)->Result<Self,&'static str>{
+        if !self.still_current(membership,live) ||
+            live.logical().revision().checked_add(1)!=Some(next.logical().revision()) ||
+            !next.projections().contains(&self.projection) {
+            return Err("retained layer binding changed during display publication");
+        }
+        Ok(Self{output:self.output.clone(),projection:self.projection,revision:next.logical().revision()})
+    }
+
     /// Build the producer-side retained job from an actual, owned buffer.
     /// The caller passes only committed buffer state and the last
     /// acknowledged layer size (not a pending/rejected configure).
@@ -959,6 +972,14 @@ mod probe {
                             assert!(binding.still_current(&routing,&layout));
                             assert_eq!(routing.bind_layer_output(surface,None,Some(1),&layout).unwrap().connector(),1);
                             assert!(routing.bind_layer_output(surface,None,None,&layout).is_err());
+                            let mut unchanged=layout.clone();
+                            unchanged.reconfigure(vec![make_output(1,0,720,600,120).1,layout.outputs()[1]]).unwrap();
+                            let refreshed=binding.stage_unchanged_output_revision(&routing,&layout,&unchanged).unwrap();
+                            assert!(refreshed.still_current(&routing,&unchanged));
+                            assert!(!binding.still_current(&routing,&unchanged));
+                            let mut changed=layout.clone();
+                            changed.reconfigure(vec![layout.outputs()[0],make_output(2,800,1024,768,180).1]).unwrap();
+                            assert!(binding.stage_unchanged_output_revision(&routing,&layout,&changed).is_err());
                             use crate::layer_surface_layout::{Anchors,Insets,LayerRequest,ShellLayer};
                             let (rect,shown)=binding.place(LayerRequest{layer:ShellLayer::Top,
                                 anchors:Anchors{bottom:true,left:true,right:true,top:false},

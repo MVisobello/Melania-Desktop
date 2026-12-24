@@ -234,6 +234,7 @@ pub struct InstalledScaleRequest {
     pub lease:crate::native_presentation_guard::PresentationToken,
     pub last:FrameIdentity,
     pub choice:melania_control::display_catalog::ScaleChoice,
+    pub generation:u64,
     pub restored:bool,
     pub kept:bool,
 }
@@ -3254,9 +3255,9 @@ fn run_active_multi_shm(
             }
             Ok(())
         };
-        let mut installed_live_scale_repaint_done=false;
+        let mut installed_scale_generations=crate::output_scale::InstalledScaleGenerations::default();
         let mut installed_scale_admitted=None;
-        let mut installed_scale_original:Option<(Vec<ScanoutProjection>,RecoverableLogicalScene,InstalledScaleScanoutProof)>=None;
+        let mut installed_scale_original:Option<(Vec<ScanoutProjection>,RecoverableLogicalScene,InstalledScaleScanoutProof,GpuViewport,melania_control::display_catalog::ScaleChoice)>=None;
         let mut active_viewport=viewport;
         'present: loop {
             // A complete four-role picture alone is insufficient: an
@@ -3265,7 +3266,8 @@ fn run_active_multi_shm(
             // names its exact last accepted ordinary receipt.
             if let Some(request)=installed_scale_admitted.take() {
                 let request:InstalledScaleRequest=request;
-                if !installed_mixed_scale || installed_live_scale_repaint_done ||
+                let expected_generation=if request.restored {installed_scale_generations.restoration()} else {installed_scale_generations.candidate()};
+                if !installed_mixed_scale || request.generation!=expected_generation ||
                     request.lease!=mode_lane.0 || prior!=Some(request.last) || scene.windows().len()<3 ||
                     (request.restored && request.kept) ||
                     (request.restored || request.kept)!=installed_scale_original.is_some() {
@@ -3275,7 +3277,10 @@ fn run_active_multi_shm(
                     request.last.sequence,request.last.generation);
                 use crate::{output_scale::{InstalledScalePlacement,PreparedInstalledScaleLayout,
                     ScaledDesktopLayout,installed_secondary_scale_placements},retained_gpu_layout::NativeSceneBand};
-                if let Some((original,original_scene,shown))=installed_scale_original.take() {
+                if let Some((original,original_scene,shown,original_viewport,original_choice))=installed_scale_original.take() {
+                    if request.choice!=original_choice || shown.generation!=installed_scale_generations.candidate() {
+                        return Err("installed scale decision does not match the live original transaction".into());
+                    }
                     if request.kept {
                         // The candidate may already have redrawn many
                         // frames. Check its current owned fronts rather
@@ -3312,7 +3317,7 @@ fn run_active_multi_shm(
                         let proof=attest_installed_scale_scene(&mode_lane,proof,false,true,kept_viewport,&scene)?;
                         proof.verify_live_scanout(card.as_fd(),mode_lane.0,flips.scaled_layout().projections())?;
                         guard()?;
-                        installed_live_scale_repaint_done=true;
+                        installed_scale_generations.advance().ok_or("installed scale generation exhausted")?;
                         println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_KEPT={} roles={}",
                             flips.scaled_layout().outputs().iter().map(|h|h.scale.numerator().to_string()).collect::<Vec<_>>().join(","),
                             scene.windows().len());
@@ -3331,17 +3336,17 @@ fn run_active_multi_shm(
                         return Err("scale restoration would overwrite newer client pixels".into());
                     }
                     let settled=repaint_installed_scale_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
-                        (1u64<<63)+3,|out,fb|draw(&mut renderer,RenderPass::Desktop(&restored_scene,None,false),out,fb),&mut guard)?;
+                        request.generation,|out,fb|draw(&mut renderer,RenderPass::Desktop(&restored_scene,None,false),out,fb),&mut guard)?;
                     if settled.epoch!=shown.epoch || settled.generation<=shown.generation ||
                         settled.projections!=original {
                         return Err("live scale scene restoration lost its original acquisition".into());
                     }
                     settled.verify_live_scanout(card.as_fd(),mode_lane.0,&original)?;
-                    let settled=attest_installed_scale_scene(&mode_lane,settled,true,false,viewport,&restored_scene)?;
+                    let settled=attest_installed_scale_scene(&mode_lane,settled,true,false,original_viewport,&restored_scene)?;
                     settled.verify_live_scanout(card.as_fd(),mode_lane.0,&original)?;
                     scene=restored_scene;
-                    active_viewport=viewport;
-                    installed_live_scale_repaint_done=true;
+                    active_viewport=original_viewport;
+                    installed_scale_generations.advance().ok_or("installed scale generation exhausted")?;
                     println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED={} roles={}",
                         flips.scaled_layout().outputs().iter().map(|h|h.scale.numerator().to_string()).collect::<Vec<_>>().join(","),
                         scene.windows().len());
@@ -3378,7 +3383,7 @@ fn run_active_multi_shm(
                     return Err("live scale repaint staged a different retained scene".into());
                 }
                 let shown=repaint_installed_scale_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
-                    (1u64<<63)+2,|out,fb|draw(&mut renderer,RenderPass::Desktop(&trial,None,false),out,fb),&mut guard)?;
+                    request.generation,|out,fb|draw(&mut renderer,RenderPass::Desktop(&trial,None,false),out,fb),&mut guard)?;
                 shown.verify_live_scanout(card.as_fd(),mode_lane.0,candidate.projections())?;
                 let shown=attest_installed_scale_scene(&mode_lane,shown,false,false,candidate_viewport,&trial)?;
                 shown.verify_live_scanout(card.as_fd(),mode_lane.0,candidate.projections())?;
@@ -3386,8 +3391,8 @@ fn run_active_multi_shm(
                     candidate.outputs().iter().map(|h|h.scale.numerator().to_string()).collect::<Vec<_>>().join(","),
                     scene.windows().len());
                 let original_scene=std::mem::replace(&mut scene,trial);
-                active_viewport=candidate_viewport;
-                installed_scale_original=Some((original,original_scene,shown));
+                let original_viewport=std::mem::replace(&mut active_viewport,candidate_viewport);
+                installed_scale_original=Some((original,original_scene,shown,original_viewport,choice));
             }
             let eligible=prior.is_some() && scene.windows().len()==2 &&
                 scene.windows().iter().all(|role|role.visible);
@@ -3428,12 +3433,13 @@ fn run_active_multi_shm(
                         Err(TryRecvError::Disconnected)=>return Err(io::Error::other("live lock request channel lost")),
                     }
                 }
-                if let Some(requests)=installed_scale_requests.as_ref().filter(|_|!installed_live_scale_repaint_done) {
+                if let Some(requests)=installed_scale_requests.as_ref() {
                     use std::sync::mpsc::TryRecvError;
                     match requests.try_recv() {
                         Ok(request)=>return Ok(Some(LiveBoundary::InstalledScale(request))),
                         Err(TryRecvError::Empty)=>{},
-                        Err(TryRecvError::Disconnected)=>return Err(io::Error::other("installed scale request channel closed")),
+                        Err(TryRecvError::Disconnected) if installed_scale_original.is_some()=>return Err(io::Error::other("installed scale request channel closed during preview")),
+                        Err(TryRecvError::Disconnected)=>{},
                     }
                 }
                 if let Some(lane)=refresh.as_mut() {return lane.poll(eligible);}

@@ -23,6 +23,7 @@ mixed_scale_preview=no
 scale_decision=expire
 gui_decision=no
 trial_scale=150
+repeat_scale=no
 scene_roles=4
 packaged_entry=--packaged-session
 if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
@@ -41,6 +42,7 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-gui-expire) scale_decision=expire; gui_decision=expire; scene_roles=5 ;;
     mixed-scale-gui-revert-175) scale_decision=revert; gui_decision=revert; scene_roles=5; trial_scale=210 ;;
     mixed-scale-revert-175) scale_decision=revert; trial_scale=210 ;;
+    mixed-scale-repeat-revert) scale_decision=revert; repeat_scale=yes ;;
     *) fail untrusted_packaged_scale_decision ;;
   esac
   [[ "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]] ||
@@ -185,7 +187,7 @@ if [[ "$expected_outputs" == 2 ]]; then
       MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU
       MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU
       MELANIA_QEMU_PACKAGED_APP_MIXED_SCALE=YES_DISPOSABLE_QEMU
-      "MELANIA_QEMU_PACKAGED_TRIAL_SCALE=$trial_scale")
+      "MELANIA_QEMU_PACKAGED_TRIAL_SCALE=$trial_scale" "MELANIA_QEMU_PACKAGED_REPEAT_SCALE=$repeat_scale")
     # Only the root-owned, digest-checked witness chooses the test.
     scale_socket="$(sed -n 's/^MELANIA_NATIVE_QEMU_MODE_PREVIEW_SOCKET=//p' "$work/render.log")"
     [[ "$scale_socket" == "$XDG_RUNTIME_DIR/melania-$child-display-preview.sock" &&
@@ -340,7 +342,8 @@ if [[ "$expected_outputs" == 2 ]]; then
       }
       END {exit !(trial==2 && restored==(decision=="keep"?0:2) && !bad)}
     ' "$work/render.log" || fail packaged_mixed_scale_missing_scene_repaint_receipts
-    selected="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_SCALE_SELECTED //p' "$work/render.log")"
+    selected="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_SCALE_SELECTED //p' "$work/render.log" | sed -n '1p')"
+    [[ "$(grep -c '^MELANIA_NATIVE_INSTALLED_SCALE_SELECTED ' "$work/render.log")" == "$(if [[ "$repeat_scale" == yes ]]; then echo 2; else echo 1; fi)" ]] || fail unexpected_scale_selection_count
     [[ "$selected" =~ ^revision=[1-9][0-9]*\ connector=[1-9][0-9]*\ scale120=${trial_scale}$ ]] &&
     { if [[ "$gui_decision" != no ]]; then
         grep -Fxq 'MELANIA_QEMU_DM_PACKAGED_GUI_WIDGETS_VERIFIED=true' "$work/render.log";
@@ -348,10 +351,10 @@ if [[ "$expected_outputs" == 2 ]]; then
         [[ "$(grep -Fxc "MELANIA_QEMU_PACKAGED_SCALE_SELECTION_ACCEPTED $selected" "$work/client.log")" == 1 ]];
       fi; } &&
     grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED=candidate roles=$scene_roles" "$work/render.log" &&
-    awk '
+    awk -v repeats="$repeat_scale" '
       /^MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_REQUESTED=/ {sub(/^.*REQUESTED=/,""); request[++requested]=$0}
       /^MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_ACCEPTED=/ {sub(/^.*ACCEPTED=/,""); accepted[++seen]=$0}
-      END {exit !(requested==2 && seen==2 && request[1]==accepted[1] && request[2]==accepted[2] && request[1]!=request[2])}
+      END {n=(repeats=="yes"?4:2); if(requested!=n||seen!=n) exit 1; for(i=1;i<=n;i++) if(request[i]!=accepted[i]||(i>1&&request[i]==request[i-1])) exit 1}
     ' "$work/render.log" &&
     grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=candidate viewport=${trial_width}x800" "$work/render.log" &&
     grep -Fxq "MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=180,$trial_scale" "$work/client.log" &&
@@ -384,7 +387,7 @@ if [[ "$expected_outputs" == 2 ]]; then
       grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles=$scene_roles" "$work/render.log" &&
       grep -Fxq 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180' "$work/client.log" &&
       [[ "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=$trial_raster" "$work/render.log")" == 1 ]] &&
-      [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=540x336' "$work/render.log")" == 4 ]] ||
+      [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=540x336' "$work/render.log")" == "$(if [[ "$repeat_scale" == yes ]]; then echo 3; else echo 4; fi)" ]] ||
         fail packaged_mixed_scale_restoration_not_verified
       if [[ "$scale_decision" == revert ]]; then
         grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REVERT_ACCEPTED generation=9223372036854775810' "$work/render.log" &&
@@ -394,7 +397,7 @@ if [[ "$expected_outputs" == 2 ]]; then
             grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_ACCEPTED generation=9223372036854775810 remaining_ms=[1-9][0-9]*$' "$work/client.log";
           fi; } &&
         grep -Fxq 'MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_SETTLED=true' "$work/client.log" &&
-        awk '/^MELANIA_NATIVE_INSTALLED_SCALE_REVERTED elapsed_ms=[0-9]+$/ {sub(/^.*=/,""); elapsed=$0+0; if (elapsed>0 && elapsed<50000) good++} END {exit !(good==1)}' "$work/render.log" ||
+        awk -v repeats="$repeat_scale" '/^MELANIA_NATIVE_INSTALLED_SCALE_REVERTED elapsed_ms=[0-9]+$/ {sub(/^.*=/,""); elapsed=$0+0; if (elapsed>0 && elapsed<50000) good++} END {exit !(good==(repeats=="yes"?2:1))}' "$work/render.log" ||
           fail packaged_mixed_scale_early_revert_not_verified
       else
         awk '/^MELANIA_NATIVE_INSTALLED_SCALE_EXPIRED_RESTORED elapsed_ms=[0-9]+$/ {sub(/^.*=/,""); elapsed=$0+0; if (elapsed>=50000 && elapsed<=65000) good++} END {exit !(good==1)}' "$work/render.log" ||
@@ -404,6 +407,31 @@ if [[ "$expected_outputs" == 2 ]]; then
             fail packaged_gui_expiry_status_not_settled
         fi
       fi
+    fi
+    if [[ "$repeat_scale" == yes ]]; then
+      # The second real transaction must use a later catalog serial and
+      # later actual KMS generations, not replay the first trial receipts.
+      second="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_SCALE_SELECTED //p' "$work/render.log" | tail -1)"
+      [[ "$second" =~ ^revision=[1-9][0-9]*\ connector=[1-9][0-9]*\ scale120=210$ ]] &&
+      [[ "${second%% connector=*}" != "${selected%% connector=*}" ]] &&
+      [[ "$(grep -Fxc "MELANIA_QEMU_PACKAGED_SCALE_SELECTION_ACCEPTED $second" "$work/client.log")" == 1 ]] &&
+      awk '
+        /^MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_KMS generation=922337203685477581[23] connector=[0-9]+ crtc=[0-9]+ fb=[0-9]+$/ {
+          if (++conn[$2 SUBSEP $3]>1 || ++crtc[$2 SUBSEP $4]>1) bad=1; total[$2]++;
+        }
+        END {exit !(total["generation=9223372036854775812"]==2 && total["generation=9223372036854775813"]==2 && !bad)}
+      ' "$work/render.log" &&
+      grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=candidate viewport=1866x800' "$work/render.log" &&
+      grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,210 roles=4' "$work/render.log" &&
+      [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles=4' "$work/render.log")" == 2 ]] &&
+      [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=restored viewport=1963x800' "$work/render.log")" == 2 ]] &&
+      [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=630x392' "$work/render.log")" == 1 ]] &&
+      grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REVERT_ACCEPTED generation=9223372036854775812' "$work/render.log" &&
+      grep -Fxq 'MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,210,180' "$work/client.log" &&
+      grep -Fxq 'MELANIA_QEMU_PACKAGED_SCALE_STALE_PREVIOUS_TRANSACTION_REJECTED=true' "$work/client.log" &&
+      grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_NEXT_GENERATION=9223372036854775814' "$work/render.log" ||
+        fail packaged_repeated_scale_not_verified
+      printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_SCALE_REPEAT_VERIFIED=true' >> "$work/render.log"
     fi
     printf 'MELANIA_QEMU_DM_PACKAGED_SCALE_DECISION_PASS=%s\n' "$scale_decision" >> "$work/render.log"
     printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_MIXED_SCALE_PASS=true' >> "$work/render.log"
