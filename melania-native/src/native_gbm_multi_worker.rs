@@ -2476,18 +2476,23 @@ fn run_active_multi_shm(
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let installed_mixed_scale=installed_scale_requests.is_some();
-    let mut resolution_budget_reject_once=if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_RESOLUTION_REJECT_WITNESS") {
-        use std::{fs,os::unix::fs::MetadataExt,path::PathBuf};
-        let path=PathBuf::from(path);
-        if !installed_mixed_scale || profile!=ActiveScanoutProfile::InstalledSeat ||
-            !installed_preview_uses_vm_counter(&card) || !path.is_absolute() ||
-            !fs::symlink_metadata(&path).is_ok_and(|meta|meta.is_file() && meta.uid()==0 && meta.mode()&0o777==0o444) ||
-            !path.parent().and_then(|parent|fs::symlink_metadata(parent).ok()).is_some_and(|meta|
-                meta.is_dir() && meta.uid()==0 && meta.mode()&0o022==0) ||
-            fs::read_to_string(&path).ok().as_deref()!=Some("mixed-scale-resolution-right-reject-retry\n") {
-            return Err("untrusted isolated resolution-budget witness".into());
-        }
-        true
+    // The packaged login explicitly refuses inherited MELANIA_QEMU_*
+    // variables. Read only the fixed root-owned disposable VM witness
+    // under the package mount; never accept an arbitrary caller path.
+    let mut resolution_budget_reject_once=if installed_mixed_scale &&
+        profile==ActiveScanoutProfile::InstalledSeat && installed_preview_uses_vm_counter(&card) {
+        use std::{fs,os::unix::fs::MetadataExt,path::Path};
+        let path=Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
+        if fs::read_to_string(path).ok().as_deref()==Some("mixed-scale-resolution-right-reject-retry\n") {
+            if !fs::symlink_metadata(path).is_ok_and(|meta|meta.is_file() && meta.uid()==0 && meta.mode()&0o777==0o444) ||
+                !path.parent().and_then(|parent|fs::symlink_metadata(parent).ok()).is_some_and(|meta|
+                    meta.is_dir() && meta.uid()==0 && meta.mode()&0o022==0) ||
+                !fs::symlink_metadata("/run/melania-native-login/DISPOSABLE").is_ok_and(|meta|
+                    meta.is_file() && meta.uid()==0 && meta.mode()&0o022==0) {
+                return Err("untrusted isolated resolution-budget witness".into());
+            }
+            true
+        } else {false}
     } else {false};
     let mut guard=||->Result<(),String>{
         seat_guard()?;

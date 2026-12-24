@@ -129,11 +129,7 @@ record_drm_inventory() {
 record_drm_inventory before > "$work/render.log"
 # Retain the real PAM-provided session ID and owned runtime. There is
 # deliberately no fixture variable, fake HOME, or redirected console input.
-resolution_rejection_environment=()
-if [[ "$resolution_trial" == right-resolution-reject-retry ]]; then
-  resolution_rejection_environment+=("MELANIA_QEMU_PACKAGED_RESOLUTION_REJECT_WITNESS=$payload/packaged-preview-mixed-scale")
-fi
-env -i PATH=/usr/bin:/bin TERM="${TERM:-linux}"   HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME"   XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_ID="$XDG_SESSION_ID"   LIBSEAT_BACKEND=logind "${resolution_rejection_environment[@]}" "$holder" "$packaged_entry" >> "$work/render.log" 2>&1 &
+env -i PATH=/usr/bin:/bin TERM="${TERM:-linux}"   HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME"   XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_ID="$XDG_SESSION_ID"   LIBSEAT_BACKEND=logind "$holder" "$packaged_entry" >> "$work/render.log" 2>&1 &
 child=$!
 end=$((SECONDS+45))
 while ((SECONDS < end)); do
