@@ -1014,10 +1014,11 @@ impl BridgeState {
                     return Err("prioritized reflow lacks the exact fresh acknowledged layer buffer".into());
                 }
                 let (update,flight)=layer.pending.take().expect("checked fresh reflow buffer");
-                self.direct_gpu_pending=Some((layer.slot,update));
+                let slot=layer.slot;
+                self.direct_gpu_pending=Some((slot,update));
                 layer.inflight=Some(flight);
                 self.retained_next_role=(index+1)%self.retained_panel_probe.len();
-                println!("MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_PRIORITY slot={}",layer.slot);
+                println!("MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_PRIORITY slot={slot}");
                 self.multi_scene.note_external_gpu_frame();
                 self.note_scene_change();
                 break;
