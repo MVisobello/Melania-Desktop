@@ -2173,6 +2173,21 @@ impl BridgeState {
         Some((role.surface.wl_surface().clone(),(f64::from(rect.x),f64::from(rect.y)).into()))
     }
 
+    /// The installed mixed workspace is a bounding box, not a screen.
+    /// Preserve valid points and do not deliver motion into the unlit
+    /// strip below a shorter logical monitor.
+    fn clamp_installed_pointer(&self,x:f64,y:f64)->Point<f64,Logical> {
+        let p=self.direct_gpu_layout.viewport().clamp_pointer(x,y);
+        if self.installed_renderer_transport {
+            if let Some(outputs)=self.verified_shm_outputs.as_ref()
+                .filter(|known|known.legacy_physical_scale.is_none()) {
+                return outputs.layout.logical().nearest_drawable_point(p.0,p.1)
+                    .unwrap_or(p).into();
+            }
+        }
+        p.into()
+    }
+
     /// Resolve QEMU physical output coordinates to a retained client surface.
     fn pointer_target(&self,point:Point<f64,Logical>)
         ->Option<(WlSurface,Point<f64,Logical>)>
@@ -7231,7 +7246,7 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             let x=state.pointer_position.x+event.delta_x();
             let y=state.pointer_position.y+event.delta_y();
             let point:Point<f64,Logical>=if state.direct_gpu_sender.is_some() {
-                state.direct_gpu_layout.viewport().clamp_pointer(x,y).into()
+                state.clamp_installed_pointer(x,y)
             } else {
                 let (max_x,max_y)=if state.multi_window_mode {(1279.0,799.0)}else{(639.0,479.0)};
                 (x.clamp(0.0,max_x),y.clamp(0.0,max_y)).into()
@@ -7307,7 +7322,7 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                 state.absolute_output_devices.accepted_motion(None);
                 let viewport=state.direct_gpu_layout.viewport();
                 let point=event.position_transformed(viewport.size().into());
-                viewport.clamp_pointer(point.x,point.y).into()
+                state.clamp_installed_pointer(point.x,point.y)
             } else if state.multi_window_mode || state.gpu_drag_probe() || state.persistent_gpu_resize() {
                 let size=state.output.current_mode().map(|mode|(mode.size.w,mode.size.h))
                     .unwrap_or((1280,800));
@@ -9129,9 +9144,7 @@ fn verify_installed_scale_scene(
             .map_err(|e|format!("bridge scale geometry: {e:?}"))?;
     }
     let heads=layout.logical().outputs();
-    let w=heads.iter().map(|h|i64::from(h.x)+i64::from(h.width)).max().ok_or("empty scale width")?;
-    let h=heads.iter().map(|h|h.height).min().ok_or("empty scale height")?;
-    let viewport=GpuViewport::new(i32::try_from(w)?,i32::try_from(h)?)?;
+    let viewport=GpuViewport::for_installed_horizontal_heads(heads)?;
     if notice.viewport!=viewport {return Err("renderer and bridge scale viewport disagree".into());}
     let next=DirectOutputLayout{layout,legacy_physical_scale:None};
     let staged=if let Some(saved)=pinned.as_ref() {saved.original_scene.clone()} else {
@@ -9227,7 +9240,9 @@ fn verify_installed_scale_scene(
     }
     state.confirmed_multihead_pointer_layout.confirm_mode(staged.clone())?;
     state.absolute_output_devices.accepted_motion(None);
-    state.pointer_position=viewport.clamp_pointer(state.pointer_position.x,state.pointer_position.y).into();
+    let (x,y)=viewport.clamp_pointer(state.pointer_position.x,state.pointer_position.y);
+    state.pointer_position=next.layout.logical().nearest_drawable_point(x,y)
+        .ok_or("scale publication has no drawable pointer position")?.into();
     let before=state.verified_shm_outputs.replace(next).expect("validated old scale layout");
     let before_scene=std::mem::replace(&mut state.direct_gpu_layout,staged.clone());
     for (output,scale) in updates {

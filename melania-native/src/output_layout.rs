@@ -124,6 +124,19 @@ impl OutputLayout {
             true
         } else {false}
     }
+    /// Project a point in an unlit desktop gap to the nearest actual
+    /// output. Keep already-routable fractional coordinates unchanged.
+    /// Empty/inactive topology cannot supply a pointer position.
+    pub fn nearest_drawable_point(&self,x:f64,y:f64)->Option<(f64,f64)> {
+        if !x.is_finite() || !y.is_finite() {return None;}
+        if self.route(x,y).is_some() {return Some((x,y));}
+        self.outputs.iter().map(|r|{
+            let px=x.clamp(f64::from(r.x),f64::from(r.x)+f64::from(r.width)-1.0);
+            let py=y.clamp(f64::from(r.y),f64::from(r.y)+f64::from(r.height)-1.0);
+            ((px-x).hypot(py-y),r.id,(px,py))
+        }).min_by(|a,b|a.0.total_cmp(&b.0).then_with(||a.1.cmp(&b.1))).map(|(_,_,p)|p)
+    }
+
     /// Return real output ID and local physical coordinates.
     pub fn route(&self,x:f64,y:f64)->Option<(u32,f64,f64)> {
         let screen=self.outputs.iter().find(|r|r.contains(x,y))?;

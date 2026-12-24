@@ -36,6 +36,24 @@ impl GpuViewport {
         Self::new(i32::try_from(rect.width).map_err(|_|"invalid projection width")?,
             i32::try_from(rect.height).map_err(|_|"invalid projection height")?)
     }
+    /// Bounding workspace for the verified installed horizontal desktop.
+    /// Its bounding box is not a new output: placement and input must
+    /// separately consult each real logical rectangle. Do not truncate a
+    /// tall primary head just because a neighboring head has higher DPI.
+    pub fn for_installed_horizontal_heads(
+        heads:&[crate::output_layout::DisplayRect],
+    )->Result<Self,&'static str> {
+        let [a,b]=heads else {return Err("installed horizontal desktop requires two heads");};
+        let (left,right)=if a.x<=b.x {(a,b)}else{(b,a)};
+        if !left.valid() || !right.valid() || left.id==right.id ||
+            left.x!=0 || left.y!=0 || right.y!=0 || i64::from(right.x)!=i64::from(left.width) {
+            return Err("invalid installed horizontal desktop topology");
+        }
+        let width=i32::try_from(i64::from(right.x)+i64::from(right.width))
+            .map_err(|_|"desktop width overflow")?;
+        let height=i32::try_from(left.height.max(right.height)).map_err(|_|"desktop height overflow")?;
+        Self::new(width,height)
+    }
     pub fn size(self)->(i32,i32) {(self.width,self.height)}
     pub fn clamp_pointer(self,x:f64,y:f64)->(f64,f64) {
         (x.clamp(0.0,f64::from(self.width-1)),y.clamp(0.0,f64::from(self.height-1)))
@@ -1220,6 +1238,44 @@ mod recoverable_scene_tests {
         // A layer anchored to the changed output needs actual configure.
         scene.upsert_layer(5,GpuRect{x:1280,..panel},pixels(5),43,Top).unwrap();
         assert!(scene.stage_installed_scale_layout(&baseline,&candidate,GpuViewport::new(2100,615).unwrap()).is_err());
+    }
+
+    #[test]
+    fn installed_scale_plan_full_primary_height_and_gap_routing() {
+        use crate::output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput};
+        let left=ScaledOutput{id:36,logical_x:0,logical_y:0,physical_width:1280,physical_height:800,
+            scale:OutputScale120::new(120).unwrap()};
+        let right=ScaledOutput{id:43,logical_x:1280,logical_y:0,physical_width:1024,physical_height:768,
+            scale:OutputScale120::new(180).unwrap()};
+        let mut baseline=ScaledDesktopLayout::default();
+        baseline.reconfigure(vec![left,right]).unwrap();
+        let original=GpuViewport::for_installed_horizontal_heads(baseline.logical().outputs()).unwrap();
+        assert_eq!(original.size(),(1963,800));
+        let mut scene=RetainedGpuLayout::with_viewport(original);
+        let a=scene.place_multihead_buffer(3,360,224,baseline.outputs()).unwrap();
+        let b=scene.place_multihead_buffer(4,360,224,baseline.outputs()).unwrap();
+        let settings=scene.place_multihead_buffer(5,1020,690,baseline.outputs()).unwrap();
+        assert!(settings.x+settings.width<=1280 && settings.y+settings.height<=800);
+        assert!(scene.place_multihead_buffer(6,1020,690,baseline.outputs()).is_err());
+        let mut candidate=ScaledDesktopLayout::default();
+        candidate.reconfigure(vec![left,ScaledOutput{scale:OutputScale120::new(150).unwrap(),..right}]).unwrap();
+        let bounds=GpuViewport::for_installed_horizontal_heads(candidate.logical().outputs()).unwrap();
+        assert_eq!(bounds.size(),(2100,800));
+        let trial=scene.stage_mode_viewport(&baseline,&candidate,bounds).unwrap();
+        assert_eq!(trial.geometry(3),Some(a));
+        assert_eq!(trial.geometry(4),Some(b));
+        assert_eq!(trial.geometry(5),Some(settings));
+        let restored=trial.stage_mode_viewport(&candidate,&baseline,original).unwrap();
+        assert_eq!(restored,scene);
+        let logical=baseline.logical();
+        assert_eq!(logical.nearest_drawable_point(500.25,699.25),Some((500.25,699.25)));
+        assert!(logical.route(1800.0,720.0).is_none());
+        let (x,y)=logical.nearest_drawable_point(1800.0,720.0).unwrap();
+        assert_eq!(logical.route(x,y).map(|p|p.0),Some(43));
+        assert_eq!(y,511.0);
+        let (x,y)=logical.nearest_drawable_point(1281.0,720.0).unwrap();
+        assert_eq!(logical.route(x,y).map(|p|p.0),Some(36));
+        assert!(logical.nearest_drawable_point(f64::NAN,0.0).is_none());
     }
 
     #[test]

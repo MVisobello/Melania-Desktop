@@ -2455,12 +2455,16 @@ fn run_active_multi_shm(
     if logical.iter().any(|head|head.x<0||head.y!=0) {
         return Err("initial native multihead SHM placement requires horizontal coordinates".into());
     }
-    // Existing XDG placement uses one continuous work area. The shorter
-    // output bounds the safe initial height; this never fakes a screen.
-    let width=logical.iter().map(|head|i64::from(head.x)+i64::from(head.width)).max()
-        .ok_or("no desktop extent")?;
-    let height=logical.iter().map(|head|head.height).min().ok_or("no desktop height")?;
-    let viewport=GpuViewport::new(i32::try_from(width)?,i32::try_from(height)?)?;
+    // The installed mixed desktop needs the full primary head's work
+    // area. Other diagnostic lanes keep their original rectangular bounds.
+    let viewport=if installed_mixed_scale {
+        GpuViewport::for_installed_horizontal_heads(&logical)?
+    } else {
+        let width=logical.iter().map(|head|i64::from(head.x)+i64::from(head.width)).max()
+            .ok_or("no desktop extent")?;
+        let height=logical.iter().map(|head|head.height).min().ok_or("no desktop height")?;
+        GpuViewport::new(i32::try_from(width)?,i32::try_from(height)?)?
+    };
     let mut renderer=Some(renderer);
     let mut injected_egl=false;
     let mut rebuilt_egl=false;
@@ -3304,9 +3308,7 @@ fn run_active_multi_shm(
                             projections:shown.projections,routes,timings,receipts:Vec::new()};
                         proof.verify_live_scanout(card.as_fd(),mode_lane.0,flips.scaled_layout().projections())?;
                         let heads=flips.scaled_layout().logical().outputs();
-                        let w=heads.iter().map(|h|i64::from(h.x)+i64::from(h.width)).max().ok_or("empty kept viewport")?;
-                        let h=heads.iter().map(|h|h.height).min().ok_or("empty kept viewport height")?;
-                        let kept_viewport=GpuViewport::new(i32::try_from(w)?,i32::try_from(h)?)?;
+                        let kept_viewport=GpuViewport::for_installed_horizontal_heads(heads)?;
                         let proof=attest_installed_scale_scene(&mode_lane,proof,false,true,kept_viewport,&scene)?;
                         proof.verify_live_scanout(card.as_fd(),mode_lane.0,flips.scaled_layout().projections())?;
                         guard()?;
@@ -3373,10 +3375,7 @@ fn run_active_multi_shm(
                     .map_err(|e|format!("live scale candidate: {e:?}"))?.to_vec())
                     .map_err(|e|format!("live scale geometry: {e:?}"))?;
                 let heads=candidate.logical().outputs();
-                let w=heads.iter().map(|head|i64::from(head.x)+i64::from(head.width)).max()
-                    .ok_or("empty live scale width")?;
-                let h=heads.iter().map(|head|head.height).min().ok_or("empty live scale height")?;
-                let candidate_viewport=GpuViewport::new(i32::try_from(w)?,i32::try_from(h)?)?;
+                let candidate_viewport=GpuViewport::for_installed_horizontal_heads(heads)?;
                 let trial=scene.stage_installed_scale_layout(flips.scaled_layout(),&candidate,candidate_viewport)?;
                 if trial.windows().iter().zip(scene.windows()).any(|(new,old)|
                     new.id!=old.id || new.band()!=old.band() || new.layer_output()!=old.layer_output() ||
