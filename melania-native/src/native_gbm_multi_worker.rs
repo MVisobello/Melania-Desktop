@@ -235,6 +235,7 @@ pub struct InstalledScaleRequest {
     pub last:FrameIdentity,
     pub choice:melania_control::display_catalog::ScaleChoice,
     pub generation:u64,
+    pub layer_reflow:Option<Vec<crate::layer_surface_layout::LayerReflowRole>>,
     pub restored:bool,
     pub kept:bool,
 }
@@ -3276,7 +3277,7 @@ fn run_active_multi_shm(
                 println!("MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_ACCEPTED={} generation={}",
                     request.last.sequence,request.last.generation);
                 use crate::{output_scale::{InstalledScalePlacement,PreparedInstalledScaleLayout,
-                    ScaledDesktopLayout,installed_secondary_scale_placements},retained_gpu_layout::NativeSceneBand};
+                    ScaledDesktopLayout,installed_horizontal_scale_placements},retained_gpu_layout::NativeSceneBand};
                 if let Some((original,original_scene,shown,original_viewport,original_choice))=installed_scale_original.take() {
                     if request.choice!=original_choice || shown.generation!=installed_scale_generations.candidate() {
                         return Err("installed scale decision does not match the live original transaction".into());
@@ -3330,7 +3331,15 @@ fn run_active_multi_shm(
                     let plan=PreparedInstalledScaleLayout::prepare(flips.scaled_layout(),
                         flips.scaled_layout().logical().revision(),&restore)
                         .map_err(|e|format!("live scale restoration: {e:?}"))?;
-                    let restored_scene=scene.restore_mode_geometry(&original_scene)?;
+                    let restored_scene=if let Some(roles)=request.layer_reflow.as_ref() {
+                        let mut target=flips.scaled_layout().clone();
+                        target.reconfigure_projected(plan.candidate_if_current(flips.scaled_layout())
+                            .map_err(|e|format!("restore layer projection: {e:?}"))?.to_vec())
+                            .map_err(|e|format!("restore layer geometry: {e:?}"))?;
+                        let reflow=crate::layer_surface_layout::PreparedLayerReflow::prepare(flips.scaled_layout(),&target,roles)
+                            .map_err(|e|format!("restore layer anchors: {e:?}"))?;
+                        scene.restore_installed_layer_reflow(&original_scene,flips.scaled_layout(),&target,original_viewport,&reflow)?
+                    } else {scene.restore_mode_geometry(&original_scene)?};
                     if restored_scene.windows().iter().zip(scene.windows()).any(|(new,live)|
                         new.id!=live.id || !std::ptr::eq(new.pixels(),live.pixels())) {
                         return Err("scale restoration would overwrite newer client pixels".into());
@@ -3365,7 +3374,7 @@ fn run_active_multi_shm(
                     return Err("installed live scale repaint has an unexpected layer or window cohort".into());
                 }
                 let choice=request.choice;
-                let requested=installed_secondary_scale_placements(flips.scaled_layout(),choice.connector,choice.scale120)
+                let requested=installed_horizontal_scale_placements(flips.scaled_layout(),choice.connector,choice.scale120)
                     .map_err(|e|format!("unsupported or stale selected installed scale head: {e:?}"))?;
                 let plan=PreparedInstalledScaleLayout::prepare(flips.scaled_layout(),
                     flips.scaled_layout().logical().revision(),&requested)
@@ -3376,7 +3385,11 @@ fn run_active_multi_shm(
                     .map_err(|e|format!("live scale geometry: {e:?}"))?;
                 let heads=candidate.logical().outputs();
                 let candidate_viewport=GpuViewport::for_installed_horizontal_heads(heads)?;
-                let trial=scene.stage_installed_scale_layout(flips.scaled_layout(),&candidate,candidate_viewport)?;
+                let trial=if let Some(roles)=request.layer_reflow.as_ref() {
+                    let plan=crate::layer_surface_layout::PreparedLayerReflow::prepare(flips.scaled_layout(),&candidate,roles)
+                        .map_err(|e|format!("live reflow anchors: {e:?}"))?;
+                    scene.stage_installed_layer_reflow(flips.scaled_layout(),&candidate,candidate_viewport,&plan)?
+                } else {scene.stage_installed_scale_layout(flips.scaled_layout(),&candidate,candidate_viewport)?};
                 if trial.windows().iter().zip(scene.windows()).any(|(new,old)|
                     new.id!=old.id || new.band()!=old.band() || new.layer_output()!=old.layer_output() ||
                     !std::ptr::eq(new.pixels(),old.pixels())) {

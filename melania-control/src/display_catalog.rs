@@ -140,7 +140,7 @@ pub fn request(path:&std::path::Path,command:CatalogCommand)->std::io::Result<Ca
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct ScaleChoice {pub revision:u64,pub connector:u32,pub scale120:u32}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum ScaleCommand {Query,Options,Try(ScaleChoice)}
+pub enum ScaleCommand {Query,Options,PrimaryOptions,Try(ScaleChoice)}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum ScaleReply {
     Ready{revision:u64,connector:u32,current120:u32,offered120:u32},
@@ -161,6 +161,7 @@ impl ScaleCommand {
         match fields(line,crate::MAX_COMMAND)?.as_slice(){
             ["SCALE","QUERY"]=>Some(Self::Query),
             ["SCALE","OPTIONS"]=>Some(Self::Options),
+            ["SCALE","PRIMARY"]=>Some(Self::PrimaryOptions),
             ["SCALE","TRY",rev,id,scale]=>Some(Self::Try(ScaleChoice{
                 revision:revision(rev)?,connector:connector(id)?,scale120:scale120(scale)?})),
             _=>None,
@@ -169,6 +170,7 @@ impl ScaleCommand {
     pub fn wire(self)->String {match self {
         Self::Query=>"SCALE QUERY\n".into(),
         Self::Options=>"SCALE OPTIONS\n".into(),
+        Self::PrimaryOptions=>"SCALE PRIMARY\n".into(),
         Self::Try(c)=>format!("SCALE TRY {} {} {}\n",c.revision,c.connector,c.scale120),
     }}
 }
@@ -211,6 +213,7 @@ fn scale_catalog_framing_is_revision_and_connector_qualified(){
     let reply=ScaleReply::Ready{revision:1,connector:43,current120:180,offered120:150};
     assert_eq!(ScaleReply::parse(&reply.wire()),Some(reply));
     assert_eq!(ScaleCommand::parse(&ScaleCommand::Options.wire()),Some(ScaleCommand::Options));
+    assert_eq!(ScaleCommand::parse(&ScaleCommand::PrimaryOptions.wire()),Some(ScaleCommand::PrimaryOptions));
     let options=ScaleReply::Options{revision:1,connector:43,current120:180,mask:3};
     assert_eq!(ScaleReply::parse(&options.wire()),Some(options));
     assert_eq!(scale_options(3).collect::<Vec<_>>(),[120,150]);

@@ -342,6 +342,7 @@ struct Client {
     viewporter:Option<wp_viewporter::WpViewporter>,
     fractions:[u32;2],
     right_scale_history:Vec<u32>,
+    left_scale_history:Vec<u32>,
     fractional_probe:bool,
     verify_output_membership:bool,
     multihead_shm:bool,
@@ -780,6 +781,9 @@ impl Dispatch<fraction::WpFractionalScaleV1,usize> for Client {
              slot:&usize,_:&Connection,_:&QueueHandle<Self>){
         if let fraction::Event::PreferredScale{scale}=event {
             state.fractions[*slot]=scale;
+            if *slot==0 && state.left_scale_history.last()!=Some(&scale) {
+                state.left_scale_history.push(scale);
+            }
             if *slot==1 && state.right_scale_history.last()!=Some(&scale) {
                 state.right_scale_history.push(scale);
             }
@@ -1118,6 +1122,14 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("yes") if repeat_scale &&
             std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_some()=>true,
         _=>return Err("repeat Keep fixture requires the isolated protocol decisions".into()),
+    };
+    let primary_scale=match std::env::var("MELANIA_QEMU_PACKAGED_PRIMARY_SCALE").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("no") if installed_mixed=>false,
+        Ok("yes") if installed_mixed && !repeat_scale && trial_scale==150 &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_some() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
+        _=>return Err("primary scale test requires isolated protocol Revert".into()),
     };
     let mut previous_scale_choice:Option<melania_control::display_catalog::ScaleChoice>=None;
     let gui_decision=std::env::var("MELANIA_QEMU_PACKAGED_GUI_DECISION").ok();
@@ -1632,9 +1644,12 @@ fn main()->Result<(),Box<dyn Error>> {
         let dense_frame=if dense_left {(index>=3 && index%2==1) || index>=11}
             else {state.multihead_mixed_scale && index>=4 && index%2==0 &&
                 (!state.preview_withdrawal || index<=10)};
-        let (client_w,client_h)=if dense_frame {
+        let (client_w,client_h)=if primary_scale && index==3 {
+            if state.fractions!=[150,180] {return Err("primary trial lacks real fractional preference".into());}
+            (W*5/4,H*5/4)
+        } else if dense_frame {
             let slot=if index%2==1 {0}else{1};
-            if installed_mixed && (index==4 || installed_keep || repeat_scale && index==8) {
+            if installed_mixed && !primary_scale && (index==4 || installed_keep || repeat_scale && index==8) {
                 let requested=if repeat_scale && index==8 {210}else{trial_scale};
                 if state.fractions[slot]!=requested {return Err("trial window did not receive selected fractional preference".into());}
                 (W*requested as usize/120,H*requested as usize/120)
@@ -1876,8 +1891,13 @@ fn main()->Result<(),Box<dyn Error>> {
             if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET") {
                 use melania_control::display_mode::{request,ModeCommand,ModeReply};
                 let path=std::path::PathBuf::from(path);
-                let ModeReply::Preview{generation,remaining_ms}=request(&path,ModeCommand::Status)? else {
-                    return Err("Settings endpoint did not expose the active installed scale preview".into());
+                let deadline=Instant::now()+Duration::from_secs(12);
+                let (generation,remaining_ms)=loop {
+                    match request(&path,ModeCommand::Status)? {
+                        ModeReply::Preview{generation,remaining_ms}=>break (generation,remaining_ms),
+                        ModeReply::Pending if primary_scale && Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),
+                        _=>return Err("Settings endpoint did not expose the active installed scale preview".into()),
+                    }
                 };
                 if !(1..=50000).contains(&remaining_ms) ||
                     (repeat_scale && index==8 && (generation!=(1u64<<63)+4 ||
@@ -1974,17 +1994,31 @@ fn main()->Result<(),Box<dyn Error>> {
             use melania_control::display_catalog::{request_scale,ScaleChoice,ScaleCommand,ScaleReply};
             let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
                 .ok_or("missing authenticated installed scale selection endpoint")?);
-            let ScaleReply::Ready{revision,connector,current120,offered120}=request_scale(&path,ScaleCommand::Query)? else {
-                return Err("installed scale catalog did not expose actual adjustable head".into());
-            };
-            let ScaleReply::Options{revision:catalog_revision,connector:catalog_connector,current120:catalog_current,mask}
-                =request_scale(&path,ScaleCommand::Options)? else {
-                return Err("installed scale endpoint lacks the multiple-choice catalog".into());
+            let (revision,connector,current120,offered120,mask)=if primary_scale {
+                let deadline=Instant::now()+Duration::from_secs(8);
+                loop {
+                    match request_scale(&path,ScaleCommand::PrimaryOptions)? {
+                        ScaleReply::Options{revision,connector,current120,mask}=>break (revision,connector,current120,150,mask),
+                        ScaleReply::Rejected if Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),
+                        _=>return Err("primary scale catalog did not expose settled shell geometry".into()),
+                    }
+                }
+            } else {
+                let ScaleReply::Ready{revision,connector,current120,offered120}=request_scale(&path,ScaleCommand::Query)? else {
+                    return Err("installed scale catalog did not expose actual adjustable head".into());
+                };
+                let ScaleReply::Options{revision:catalog_revision,connector:catalog_connector,current120:catalog_current,mask}
+                    =request_scale(&path,ScaleCommand::Options)? else {
+                    return Err("installed scale endpoint lacks the multiple-choice catalog".into());
+                };
+                if (catalog_revision,catalog_connector,catalog_current)!=(revision,connector,current120) {
+                    return Err("installed scale catalog changed during query".into());
+                }
+                (revision,connector,current120,offered120,mask)
             };
             let options=melania_control::display_catalog::scale_options(mask).collect::<Vec<_>>();
-            let expected_current=if repeat_keep && index==6 {150}else{180};
-            if (catalog_revision,catalog_connector,catalog_current)!=(revision,connector,current120) ||
-                current120!=expected_current || !options.contains(&120) ||
+            let expected_current=if primary_scale {120}else if repeat_keep && index==6 {150}else{180};
+            if current120!=expected_current || (!primary_scale && !options.contains(&120)) ||
                 (expected_current!=150 && !options.contains(&150)) ||
                 (expected_current==150 && !options.contains(&180)) || options.contains(&current120) {
                 return Err("installed scale catalog did not offer compatible distinct choices".into());
@@ -2018,11 +2052,15 @@ fn main()->Result<(),Box<dyn Error>> {
             use rustix::event::{poll,PollFd,PollFlags};
             let trial=matches!(index,2|6);
             let requested=if repeat_scale && index>=6 {210}else{trial_scale};
-            let baseline=if repeat_keep && index>=6 {150}else{180};
+            let baseline=if primary_scale {120}else if repeat_keep && index>=6 {150}else{180};
             let deadline=Instant::now()+Duration::from_secs(if trial {if installed_gui {35}else{12}}else{70});
             let observed=|state:&Client| {
-                if trial {state.right_scale_history.windows(2).any(|w|w==[baseline,requested])}
-                else {state.right_scale_history.windows(3).any(|w|w==[baseline,requested,baseline])}
+                let history=if primary_scale {&state.left_scale_history}else{&state.right_scale_history};
+                let wire=if trial {history.windows(2).any(|w|w==[baseline,requested])}
+                    else {history.windows(3).any(|w|w==[baseline,requested,baseline])};
+                wire && (!primary_scale || state.original_membership_outputs[1].as_ref().is_some_and(|right|
+                    state.paired_done.iter().any(|(output,mode,origin,_)|output==right &&
+                        *mode==(1024,768,74993) && *origin==(if trial {1024}else{1280},0))))
             };
             while !observed(&state) {
                 let write_pending=match queue.flush() {
@@ -2057,17 +2095,24 @@ fn main()->Result<(),Box<dyn Error>> {
                     }
                 }
             }
-            if state.fractions!=[120,if trial {requested}else{baseline}] || state.frame_done_count!=index ||
+            let expected=if primary_scale {[if trial {requested}else{baseline},180]}else{[120,if trial {requested}else{baseline}]};
+            if state.fractions!=expected || state.frame_done_count!=index ||
                 state.output_enters!=[1,1] || state.output_enter_error {
                 return Err("scale publication altered original client roles or ordinary callbacks".into());
             }
+            if primary_scale {println!("MELANIA_QEMU_PACKAGED_PRIMARY_SEAM={}",if trial {1024}else{1280});}
             if trial {println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE={baseline},{requested}");}
             else {
                 if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET")
                     .or_else(||std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET")) {
                     use melania_control::display_mode::{request,ModeCommand,ModeReply};
-                    if request(std::path::Path::new(&path),ModeCommand::Status)?!=ModeReply::Idle {
-                        return Err("Settings reported an active preview after real revert publication".into());
+                    let deadline=Instant::now()+Duration::from_secs(12);
+                    loop {
+                        match request(std::path::Path::new(&path),ModeCommand::Status)? {
+                            ModeReply::Idle=>break,
+                            ModeReply::Pending if primary_scale && Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),
+                            _=>return Err("Settings reported an active preview after real revert publication".into()),
+                        }
                     }
                     if installed_gui && gui_decision.as_deref()==Some("expire") {
                         println!("MELANIA_QEMU_PACKAGED_GUI_EXPIRE_SETTLED=true");

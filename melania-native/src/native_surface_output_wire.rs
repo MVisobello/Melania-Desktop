@@ -111,6 +111,26 @@ impl LayerOutputBinding {
         Ok(Self{output:self.output.clone(),projection:self.projection,revision:next.logical().revision()})
     }
 
+    /// Stage the replacement projection only for a server-admitted
+    /// layer covered by the exact complete reflow plan. Same original
+    /// output resource; the caller adopts after verified KMS publication.
+    pub fn stage_reflow_revision(&self,membership:&NativeOutputMembership,
+        live:&ScaledDesktopLayout,next:&ScaledDesktopLayout,
+        plan:&crate::layer_surface_layout::PreparedLayerReflow,slot:u64,
+    )->Result<Self,&'static str>{
+        if !self.still_current(membership,live) ||
+            live.logical().revision().checked_add(1)!=Some(next.logical().revision()) {
+            return Err("retained reflow lost original layer resource");
+        }
+        let geometry=plan.geometry_if_current(live,next).map_err(|_|"stale layer reflow binding plan")?;
+        if !geometry.iter().any(|entry|entry.role.slot==slot && entry.role.connector==self.connector()) {
+            return Err("retained reflow lacks original layer slot");
+        }
+        let projection=next.projections().iter().find(|p|p.native_head().id==self.connector())
+            .copied().ok_or("reflow replaced bound connector")?;
+        Ok(Self{output:self.output.clone(),projection,revision:next.logical().revision()})
+    }
+
     /// Build the producer-side retained job from an actual, owned buffer.
     /// The caller passes only committed buffer state and the last
     /// acknowledged layer size (not a pending/rejected configure).

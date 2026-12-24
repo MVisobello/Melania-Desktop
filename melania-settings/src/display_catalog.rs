@@ -371,7 +371,7 @@ pub fn append_native_scale(page:&GtkBox) {
                     state.offered=None;
                     feedback.set_text("Modifica non accettata. Attendi il nuovo elenco delle scale.");
                 },
-                (ScaleCommand::Query|ScaleCommand::Options,_)=>{
+                (ScaleCommand::Query|ScaleCommand::Options|ScaleCommand::PrimaryOptions,_)=>{
                     state.offered=None;
                     // During a preview the existing confirmation banner is
                     // authoritative. Never leave a stale scale selectable.
