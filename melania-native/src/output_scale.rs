@@ -228,6 +228,163 @@ impl PreparedInstalledScaleLayout {
     pub fn original_projections(&self)->&[ScanoutProjection] {&self.original}
 }
 
+/// Binds a prepared scale-only geometry to exact DRM timings and the
+/// existing native preview confirmation state machine. In particular a
+/// geometry-only change cannot be kept on the strength of a UI request,
+/// partial flip receipts, or a stale Wayland output advertisement.
+/// The owning renderer still performs TEST_ONLY, draws the cohort, and
+/// independently reads back the CRTC and publishes the geometry.
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct InstalledScaleMode<M> {
+    raw_timing:M,
+    projection:ScanoutProjection,
+}
+
+pub struct InstalledScalePreview<M> {
+    layout:PreparedInstalledScaleLayout,
+    candidate:Vec<ScanoutProjection>,
+    candidate_modes:Vec<crate::native_mode_preview::OutputMode<InstalledScaleMode<M>>>,
+    policy:crate::native_mode_preview::NativeModePreview<InstalledScaleMode<M>>,
+}
+
+impl<M:Clone+Eq> InstalledScalePreview<M> {
+    fn combine(
+        modes:Vec<crate::native_mode_preview::OutputMode<M>>,
+        projections:&[ScanoutProjection],
+    )->Result<Vec<crate::native_mode_preview::OutputMode<InstalledScaleMode<M>>>,
+        crate::native_mode_preview::PreviewError> {
+        use crate::native_mode_preview::{OutputMode,PreviewError};
+        if modes.len()!=projections.len() {
+            return Err(PreviewError::UnverifiedReadback);
+        }
+        let mut combined=Vec::with_capacity(modes.len());
+        for mode in modes {
+            let projection=projections.iter().copied()
+                .find(|p|p.native_head().id==mode.connector)
+                .ok_or(PreviewError::UnverifiedReadback)?;
+            if projection.orientation()!=mode.orientation || mode.crtc==0 ||
+                combined.iter().any(|old:&OutputMode<InstalledScaleMode<M>>|
+                    old.connector==mode.connector || old.crtc==mode.crtc) {
+                return Err(PreviewError::UnverifiedReadback);
+            }
+            combined.push(OutputMode{connector:mode.connector,crtc:mode.crtc,
+                orientation:mode.orientation,
+                timing:InstalledScaleMode{raw_timing:mode.timing,projection}});
+        }
+        combined.sort_unstable_by_key(|m|m.connector);
+        Ok(combined)
+    }
+
+    /// The caller supplies the actual acquired mode cohort, not timings
+    /// chosen by a UI. All requests retain the same raw modes and rotation.
+    pub fn prepare(
+        current:&ScaledDesktopLayout,expected_revision:u64,
+        requests:&[InstalledScalePlacement],
+        acquired:Vec<crate::native_mode_preview::OutputMode<M>>,
+        epoch:crate::native_mode_preview::ModePreviewEpoch,generation:u64,
+        now:std::time::Instant,
+    )->Result<Self,crate::native_mode_preview::PreviewError> {
+        use crate::native_mode_preview::{NativeModePreview,PreviewError};
+        let layout=PreparedInstalledScaleLayout::prepare(current,expected_revision,requests)
+            .map_err(|_|PreviewError::InvalidPlan)?;
+        let candidate=layout.candidate_if_current(current)
+            .map_err(|_|PreviewError::StaleRequest)?.to_vec();
+        let before=Self::combine(acquired.clone(),layout.original_projections())
+            .map_err(|_|PreviewError::InvalidPlan)?;
+        let candidate_modes=Self::combine(acquired,&candidate)
+            .map_err(|_|PreviewError::InvalidPlan)?;
+        let policy=NativeModePreview::new(epoch,generation,before,candidate_modes.clone(),now)?;
+        Ok(Self{layout,candidate,candidate_modes,policy})
+    }
+
+    /// Only apply a complete still-current layout during its original
+    /// lease. A hotplug/seat change makes the old plan unusable.
+    pub fn candidate_if_current(
+        &mut self,current:&ScaledDesktopLayout,
+        active:Option<crate::native_mode_preview::ModePreviewEpoch>,now:std::time::Instant,
+    )->Result<&[ScanoutProjection],crate::native_mode_preview::PreviewError> {
+        use crate::native_mode_preview::{PreviewError,PreviewState};
+        if self.policy.tick(active,now)!=PreviewState::Applying {
+            return Err(PreviewError::InvalidState);
+        }
+        self.layout.candidate_if_current(current).map_err(|_|PreviewError::StaleRequest)
+    }
+
+    pub fn observe(
+        &mut self,receipt:&crate::native_output_dispatch::MultiOutputFlipReceipt,
+        active:Option<crate::native_mode_preview::ModePreviewEpoch>,now:std::time::Instant,
+    )->bool {self.policy.observe(receipt,active,now)}
+
+    /// Require both the worker's actual projections and the bridge's
+    /// published cohort to match exactly. Only then can verified CRTC
+    /// events/readback start the shared 50-second confirmation timer.
+    pub fn verify_publication(
+        &mut self,rendered:&ScaledDesktopLayout,published:&ScaledDesktopLayout,
+        readback:Vec<crate::native_mode_preview::OutputMode<M>>,
+        active:Option<crate::native_mode_preview::ModePreviewEpoch>,now:std::time::Instant,
+    )->Result<crate::native_mode_preview::PreviewState,crate::native_mode_preview::PreviewError> {
+        use crate::native_mode_preview::{PreviewError,PreviewState};
+        let expected=match self.policy.tick(active,now) {
+            PreviewState::Applying=>self.candidate.as_slice(),
+            PreviewState::Restoring=>self.layout.original_projections(),
+            _=>return Err(PreviewError::InvalidState),
+        };
+        if rendered.projections()!=expected || published.projections()!=expected {
+            return Err(PreviewError::UnverifiedReadback);
+        }
+        let observed=Self::combine(readback,rendered.projections())?;
+        self.policy.verify_scanout(observed,active,now)
+    }
+
+    /// Keep cannot commit a different set of modes or geometry that
+    /// replaced the published candidate while the dialog was open.
+    pub fn confirm(
+        &mut self,generation:u64,rendered:&ScaledDesktopLayout,published:&ScaledDesktopLayout,
+        readback:Vec<crate::native_mode_preview::OutputMode<M>>,
+        active:Option<crate::native_mode_preview::ModePreviewEpoch>,now:std::time::Instant,
+    )->Result<(),crate::native_mode_preview::PreviewError> {
+        use crate::native_mode_preview::PreviewError;
+        let (waiting,_)=self.policy.confirmation_window(active,now)
+            .ok_or(PreviewError::InvalidState)?;
+        if waiting!=generation {return Err(PreviewError::StaleRequest);}
+        if rendered.projections()!=self.candidate.as_slice() ||
+            published.projections()!=self.candidate.as_slice() ||
+            Self::combine(readback,rendered.projections()).ok().as_ref()!=Some(&self.candidate_modes) {
+            // The caller lost a coherent presentation cohort. Do not
+            // allow Keep or reuse the previous CRTC plan blindly.
+            self.policy.tick(None,now);
+            return Err(PreviewError::UnverifiedReadback);
+        }
+        self.policy.confirm(generation,active,now)
+    }
+
+    pub fn confirmation_window(
+        &mut self,active:Option<crate::native_mode_preview::ModePreviewEpoch>,now:std::time::Instant,
+    )->Option<(u64,std::time::Duration)> {self.policy.confirmation_window(active,now)}
+
+    pub fn tick(
+        &mut self,active:Option<crate::native_mode_preview::ModePreviewEpoch>,now:std::time::Instant,
+    )->crate::native_mode_preview::PreviewState {self.policy.tick(active,now)}
+
+    pub fn request_revert(
+        &mut self,generation:u64,active:Option<crate::native_mode_preview::ModePreviewEpoch>,
+        now:std::time::Instant,
+    )->Result<(),crate::native_mode_preview::PreviewError> {
+        self.policy.request_revert(generation,active,now)
+    }
+
+    /// The original projections remain owned until rollback is verified.
+    /// The backend must repaint under a new generation and call
+    /// verify_publication with real restored CRTC/Wayland receipts.
+    pub fn begin_restore(
+        &mut self,generation:u64,active:Option<crate::native_mode_preview::ModePreviewEpoch>,
+        now:std::time::Instant,
+    )->Result<&[ScanoutProjection],crate::native_mode_preview::PreviewError> {
+        self.policy.begin_restore(generation,active,now)?;
+        Ok(self.layout.original_projections())
+    }
+}
+
 #[cfg(test)]
 mod installed_scale_layout_tests {
     use super::*;
@@ -290,6 +447,113 @@ mod installed_scale_layout_tests {
         assert_eq!(plan.candidate_if_current(&foreign),Err(LayoutError::StaleRevision));
         assert_eq!(layout.logical().revision(),revision);
     }
+
+    fn scale_preview_setup()->(ScaledDesktopLayout,
+        crate::native_mode_preview::ModePreviewEpoch,Vec<crate::native_mode_preview::OutputMode<u32>>) {
+        use crate::{native_mode_preview::{ModePreviewEpoch,OutputMode},
+            native_presentation_guard::NativePresentationGuard};
+        let mut layout=ScaledDesktopLayout::default();
+        layout.reconfigure(vec![head(36,0,1280,800),head(43,1280,1024,768)]).unwrap();
+        let mut owner=NativePresentationGuard::default();
+        owner.arm_initial(true).unwrap();
+        let epoch=ModePreviewEpoch{presentation:owner.ticket(true).unwrap(),routing_revision:1};
+        let modes=vec![
+            OutputMode{connector:36,crtc:35,timing:74994,orientation:OutputOrientation::Normal},
+            OutputMode{connector:43,crtc:42,timing:74993,orientation:OutputOrientation::Normal},
+        ];
+        (layout,epoch,modes)
+    }
+    fn scale_flip(connector:u32,crtc:u32,generation:u64)->crate::native_output_dispatch::MultiOutputFlipReceipt {
+        crate::native_output_dispatch::MultiOutputFlipReceipt{
+            connector:drm::control::from_u32(connector).unwrap(),
+            crtc:drm::control::from_u32(crtc).unwrap(),
+            framebuffer:drm::control::from_u32(52).unwrap(),generation,vblank:1,
+        }
+    }
+
+    #[test]
+    fn installed_scale_plan_live_50_seconds_wait_for_both_crtcs_and_wayland_and_restore() {
+        use crate::native_mode_preview::{MODE_CONFIRMATION_WINDOW,PreviewError,PreviewState};
+        use std::time::{Duration,Instant};
+        let (before,epoch,modes)=scale_preview_setup();
+        let start=Instant::now();
+        let mut p=InstalledScalePreview::prepare(&before,before.logical().revision(),
+            &[choice(36,0,120),choice(43,1280,180)],modes.clone(),epoch,7,start).unwrap();
+        let mut trial=ScaledDesktopLayout::default();
+        trial.reconfigure_projected(p.candidate_if_current(&before,Some(epoch),start).unwrap().to_vec()).unwrap();
+        assert!(!p.observe(&scale_flip(36,35,8),Some(epoch),start));
+        assert!(p.observe(&scale_flip(36,35,7),Some(epoch),start));
+        assert!(!p.observe(&scale_flip(36,35,7),Some(epoch),start));
+        assert_eq!(p.verify_publication(&trial,&trial,modes.clone(),Some(epoch),start),Err(PreviewError::UnverifiedReadback));
+        assert!(p.observe(&scale_flip(43,42,7),Some(epoch),start));
+        assert_eq!(p.verify_publication(&trial,&before,modes.clone(),Some(epoch),start),Err(PreviewError::UnverifiedReadback));
+        assert_eq!(p.confirmation_window(Some(epoch),start),None);
+        let shown=start+Duration::from_secs(3);
+        let deadline=shown+MODE_CONFIRMATION_WINDOW;
+        assert_eq!(p.verify_publication(&trial,&trial,modes.clone(),Some(epoch),shown),
+            Ok(PreviewState::AwaitingConfirmation(deadline)));
+        // A stale dialog cannot keep or revoke the current transaction.
+        assert_eq!(p.confirm(6,&trial,&before,modes.clone(),Some(epoch),shown),Err(PreviewError::StaleRequest));
+        assert_eq!(p.confirmation_window(Some(epoch),deadline-Duration::from_millis(1)),Some((7,Duration::from_millis(1))));
+        assert_eq!(p.confirm(7,&trial,&trial,modes.clone(),Some(epoch),deadline),Err(PreviewError::InvalidState));
+        assert_eq!(p.tick(Some(epoch),deadline),PreviewState::RestoreRequired);
+        assert!(matches!(p.begin_restore(7,Some(epoch),deadline),Err(PreviewError::StaleRequest)));
+        assert_eq!(p.begin_restore(9,Some(epoch),deadline).unwrap(),before.projections());
+        assert!(!p.observe(&scale_flip(36,35,7),Some(epoch),deadline));
+        assert!(p.observe(&scale_flip(36,35,9),Some(epoch),deadline));
+        assert!(p.observe(&scale_flip(43,42,9),Some(epoch),deadline));
+        assert_eq!(p.verify_publication(&before,&trial,modes.clone(),Some(epoch),deadline),Err(PreviewError::UnverifiedReadback));
+        assert_eq!(p.verify_publication(&before,&before,modes,Some(epoch),deadline),Ok(PreviewState::Restored));
+    }
+
+    #[test]
+    fn installed_scale_plan_live_keep_rejects_replaced_geometry_and_revoked_topology() {
+        use crate::native_mode_preview::{PreviewError,PreviewState};
+        let (before,epoch,modes)=scale_preview_setup();
+        let start=std::time::Instant::now();
+        let requests=[choice(36,0,120),choice(43,1280,180)];
+        let mut p=InstalledScalePreview::prepare(&before,before.logical().revision(),&requests,modes.clone(),epoch,7,start).unwrap();
+        let mut trial=ScaledDesktopLayout::default();
+        trial.reconfigure_projected(p.candidate_if_current(&before,Some(epoch),start).unwrap().to_vec()).unwrap();
+        for (c,r) in [(36,35),(43,42)] {assert!(p.observe(&scale_flip(c,r,7),Some(epoch),start));}
+        p.verify_publication(&trial,&trial,modes.clone(),Some(epoch),start).unwrap();
+        assert_eq!(p.confirm(7,&trial,&before,modes.clone(),Some(epoch),start),Err(PreviewError::UnverifiedReadback));
+        assert_eq!(p.tick(Some(epoch),start),PreviewState::ReprobeRequired);
+        assert!(matches!(p.begin_restore(8,Some(epoch),start),Err(PreviewError::InvalidState)));
+
+        let mut p=InstalledScalePreview::prepare(&before,before.logical().revision(),&requests,modes.clone(),epoch,10,start).unwrap();
+        for (c,r) in [(36,35),(43,42)] {assert!(p.observe(&scale_flip(c,r,10),Some(epoch),start));}
+        p.verify_publication(&trial,&trial,modes.clone(),Some(epoch),start).unwrap();
+        let changed=crate::native_mode_preview::ModePreviewEpoch{routing_revision:2,..epoch};
+        assert_eq!(p.confirm(10,&trial,&trial,modes.clone(),Some(changed),start),Err(PreviewError::InvalidState));
+        assert_eq!(p.tick(Some(changed),start),PreviewState::ReprobeRequired);
+
+        let mut p=InstalledScalePreview::prepare(&before,before.logical().revision(),&requests,modes.clone(),epoch,11,start).unwrap();
+        for (c,r) in [(36,35),(43,42)] {assert!(p.observe(&scale_flip(c,r,11),Some(epoch),start));}
+        p.verify_publication(&trial,&trial,modes.clone(),Some(epoch),start).unwrap();
+        p.confirm(11,&trial,&trial,modes,Some(epoch),start).unwrap();
+        assert_eq!(p.tick(Some(epoch),start+crate::native_mode_preview::MODE_CONFIRMATION_WINDOW),PreviewState::Kept);
+    }
+
+    #[test]
+    fn installed_scale_plan_live_rejects_noop_wrong_raw_mode_and_foreign_crtc() {
+        use crate::native_mode_preview::{PreviewError,PreviewState};
+        let (before,epoch,modes)=scale_preview_setup();
+        let start=std::time::Instant::now();
+        assert!(matches!(InstalledScalePreview::prepare(&before,before.logical().revision(),
+            &[choice(36,0,120),choice(43,1280,120)],modes.clone(),epoch,7,start),Err(PreviewError::InvalidPlan)));
+        let requests=[choice(36,0,120),choice(43,1280,180)];
+        let mut p=InstalledScalePreview::prepare(&before,before.logical().revision(),&requests,modes.clone(),epoch,7,start).unwrap();
+        let mut trial=ScaledDesktopLayout::default();
+        trial.reconfigure_projected(p.candidate_if_current(&before,Some(epoch),start).unwrap().to_vec()).unwrap();
+        assert!(!p.observe(&scale_flip(43,35,7),Some(epoch),start));
+        for (c,r) in [(36,35),(43,42)] {assert!(p.observe(&scale_flip(c,r,7),Some(epoch),start));}
+        let mut bad=modes;
+        bad[1].timing=60004;
+        assert_eq!(p.verify_publication(&trial,&trial,bad,Some(epoch),start),Err(PreviewError::UnverifiedReadback));
+        assert_eq!(p.tick(Some(epoch),start),PreviewState::RestoreRequired);
+    }
+
 }
 
 /// A validated, atomically replaceable mixed-scale logical layout. DRM
