@@ -171,11 +171,12 @@ if [[ "$expected_outputs" == 2 ]]; then
       MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU
       MELANIA_QEMU_PACKAGED_APP_MIXED_SCALE=YES_DISPOSABLE_QEMU)
     # Only the root-owned, digest-checked witness chooses the test.
+    scale_socket="$(sed -n 's/^MELANIA_NATIVE_QEMU_MODE_PREVIEW_SOCKET=//p' "$work/render.log")"
+    [[ "$scale_socket" == "$XDG_RUNTIME_DIR/melania-$child-display-preview.sock" &&
+       -S "$scale_socket" && "$(stat -c '%u:%a' "$scale_socket")" == "$EUID:600" ]] ||
+      fail packaged_scale_decision_endpoint_not_authenticated
+    client_fixture+=("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET=$scale_socket")
     if [[ "$scale_decision" != expire ]]; then
-      scale_socket="$(sed -n 's/^MELANIA_NATIVE_QEMU_MODE_PREVIEW_SOCKET=//p' "$work/render.log")"
-      [[ "$scale_socket" == "$XDG_RUNTIME_DIR/melania-$child-display-preview.sock" &&
-         -S "$scale_socket" && "$(stat -c '%u:%a' "$scale_socket")" == "$EUID:600" ]] ||
-        fail packaged_scale_decision_endpoint_not_authenticated
       if [[ "$scale_decision" == revert ]]; then
         client_fixture+=("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET=$scale_socket")
       else
@@ -259,6 +260,9 @@ if [[ "$expected_outputs" == 2 ]]; then
       }
       END {exit !(trial==2 && restored==(decision=="keep"?0:2) && !bad)}
     ' "$work/render.log" || fail packaged_mixed_scale_missing_scene_repaint_receipts
+    selected="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_SCALE_SELECTED //p' "$work/render.log")"
+    [[ "$selected" =~ ^revision=[1-9][0-9]*\ connector=[1-9][0-9]*\ scale120=150$ ]] &&
+    [[ "$(grep -Fxc "MELANIA_QEMU_PACKAGED_SCALE_SELECTION_ACCEPTED $selected" "$work/client.log")" == 1 ]] &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED=candidate roles=4' "$work/render.log" &&
     awk '
       /^MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_REQUESTED=/ {sub(/^.*REQUESTED=/,""); request[++requested]=$0}

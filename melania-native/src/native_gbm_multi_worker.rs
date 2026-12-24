@@ -233,6 +233,7 @@ pub enum QemuLiveModeEvent {
 pub struct InstalledScaleRequest {
     pub lease:crate::native_presentation_guard::PresentationToken,
     pub last:FrameIdentity,
+    pub choice:melania_control::display_catalog::ScaleChoice,
     pub restored:bool,
     pub kept:bool,
 }
@@ -3351,11 +3352,16 @@ fn run_active_multi_shm(
                         role.visible && role.band()==NativeSceneBand::Toplevel && role.layer_output().is_none())) {
                     return Err("installed live scale repaint has an unexpected layer or window cohort".into());
                 }
+                let choice=request.choice;
+                if choice.connector==primary || choice.scale120!=150 ||
+                    !original.iter().any(|p|p.native_head().id==choice.connector && p.native_head().scale.numerator()==180) {
+                    return Err("unsupported or stale selected installed scale head".into());
+                }
                 let requested=original.iter().map(|p|{
                     let h=p.native_head();
                     Ok::<_,Box<dyn Error>>(InstalledScalePlacement{connector:h.id,logical_x:h.logical_x,
-                        logical_y:h.logical_y,scale:if h.scale.numerator()==180 {
-                            OutputScale120::new(150).map_err(|_|"invalid live trial scale")?
+                        logical_y:h.logical_y,scale:if h.id==choice.connector {
+                            OutputScale120::new(choice.scale120).map_err(|_|"invalid live trial scale")?
                         } else {h.scale}})
                 }).collect::<Result<Vec<_>,_>>()?;
                 let plan=PreparedInstalledScaleLayout::prepare(flips.scaled_layout(),

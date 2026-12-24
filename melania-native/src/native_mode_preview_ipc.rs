@@ -2,7 +2,8 @@
 //! transport and checks kernel peer credentials in addition to filesystem
 //! permissions. No production session currently publishes this socket.
 use crate::{control_io::NativeControlPoller,native_mode_preview::{ModePreviewEpoch,NativeModePreview,PreviewState}};
-use melania_control::{display_catalog::{CatalogCommand,CatalogReply},display_mode::{ModeCommand,ModeReply}};
+use melania_control::{display_catalog::{CatalogCommand,CatalogReply,ScaleCommand,ScaleReply},
+    display_mode::{ModeCommand,ModeReply}};
 use std::{io,os::{fd::AsRawFd,unix::{fs::{MetadataExt,PermissionsExt},net::{UnixListener,UnixStream}}},
     path::PathBuf,time::Instant};
 
@@ -17,11 +18,12 @@ pub struct QemuPreviewSocket {
 }
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-enum DisplayRequest { Catalog(CatalogCommand), Mode(ModeCommand) }
+enum DisplayRequest { Catalog(CatalogCommand), Mode(ModeCommand), Scale(ScaleCommand) }
 
 impl DisplayRequest {
     fn parse(line:&str)->Option<Self> {
         if line.starts_with("DISP ") {CatalogCommand::parse(line).map(Self::Catalog)}
+        else if line.starts_with("SCALE ") {ScaleCommand::parse(line).map(Self::Scale)}
         else {ModeCommand::parse(line).map(Self::Mode)}
     }
 }
@@ -74,10 +76,15 @@ impl QemuPreviewSocket {
 
     /// Same-user installed diagnostic decision lane. Catalog requests
     /// remain rejected and the handler owns the actual verified policy.
-    pub fn pump_mode_handler(&mut self,mut handler:impl FnMut(ModeCommand)->ModeReply)->io::Result<()> {
+    pub fn pump_mode_handler(&mut self,handler:impl FnMut(ModeCommand)->ModeReply)->io::Result<()> {
+        self.pump_installed_handlers(handler,|_|ScaleReply::Rejected)
+    }
+    pub fn pump_installed_handlers(&mut self,mut mode:impl FnMut(ModeCommand)->ModeReply,
+        mut scale:impl FnMut(ScaleCommand)->ScaleReply)->io::Result<()> {
         self.pump_display(|request|match request {
-            DisplayRequest::Mode(command)=>handler(command).wire(),
+            DisplayRequest::Mode(command)=>mode(command).wire(),
             DisplayRequest::Catalog(_)=>CatalogReply::Rejected.wire(),
+            DisplayRequest::Scale(command)=>scale(command).wire(),
         })
     }
 
@@ -122,6 +129,7 @@ impl QemuPreviewSocket {
         self.pump_display(|request|match request {
             DisplayRequest::Mode(command)=>owner.request(active,command,Instant::now()).wire(),
             DisplayRequest::Catalog(_)=>CatalogReply::Rejected.wire(),
+            DisplayRequest::Scale(_)=>ScaleReply::Rejected.wire(),
         })
     }
 
@@ -144,6 +152,7 @@ impl QemuPreviewSocket {
                 CatalogReply::Queued.wire()
             },
             DisplayRequest::Catalog(ask)=>catalog.describe(epoch,ask).wire(),
+            DisplayRequest::Scale(_)=>ScaleReply::Rejected.wire(),
         })
     }
 

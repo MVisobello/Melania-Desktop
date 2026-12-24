@@ -135,6 +135,64 @@ pub fn request(path:&std::path::Path,command:CatalogCommand)->std::io::Result<Ca
     CatalogReply::parse(&line).ok_or_else(||std::io::Error::other("invalid display catalog reply"))
 }
 
+/// Scale-only choices are separate from physical timing rows. The
+/// diagnostic endpoint reports the actually acquired adjustable head.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct ScaleChoice {pub revision:u64,pub connector:u32,pub scale120:u32}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum ScaleCommand {Query,Try(ScaleChoice)}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum ScaleReply {
+    Ready{revision:u64,connector:u32,current120:u32,offered120:u32},
+    Queued,Rejected,
+}
+fn scale120(field:&str)->Option<u32> {number(field).filter(|n|(120..=480).contains(n))}
+impl ScaleCommand {
+    pub fn parse(line:&str)->Option<Self> {
+        match fields(line,crate::MAX_COMMAND)?.as_slice(){
+            ["SCALE","QUERY"]=>Some(Self::Query),
+            ["SCALE","TRY",rev,id,scale]=>Some(Self::Try(ScaleChoice{
+                revision:revision(rev)?,connector:connector(id)?,scale120:scale120(scale)?})),
+            _=>None,
+        }
+    }
+    pub fn wire(self)->String {match self {
+        Self::Query=>"SCALE QUERY\n".into(),
+        Self::Try(c)=>format!("SCALE TRY {} {} {}\n",c.revision,c.connector,c.scale120),
+    }}
+}
+impl ScaleReply {
+    pub fn parse(line:&str)->Option<Self> {match fields(line,MAX_CATALOG_REPLY)?.as_slice(){
+        ["SCALE","READY",rev,id,current,offered]=>Some(Self::Ready{revision:revision(rev)?,
+            connector:connector(id)?,current120:scale120(current)?,offered120:scale120(offered)?}),
+        ["SCALE","QUEUED"]=>Some(Self::Queued),
+        ["SCALE","REJECTED"]=>Some(Self::Rejected),
+        _=>None,
+    }}
+    pub fn wire(self)->String {match self{
+        Self::Ready{revision,connector,current120,offered120}=>
+            format!("SCALE READY {revision} {connector} {current120} {offered120}\n"),
+        Self::Queued=>"SCALE QUEUED\n".into(),
+        Self::Rejected=>"SCALE REJECTED\n".into(),
+    }}
+}
+pub fn request_scale(path:&std::path::Path,command:ScaleCommand)->std::io::Result<ScaleReply>{
+    let line=crate::display_mode::request_text(path,&command.wire(),MAX_CATALOG_REPLY)?;
+    ScaleReply::parse(&line).ok_or_else(||std::io::Error::other("invalid display scale reply"))
+}
+#[cfg(test)]
+#[test]
+fn scale_catalog_framing_is_revision_and_connector_qualified(){
+    let choice=ScaleChoice{revision:1,connector:43,scale120:150};
+    assert_eq!(ScaleCommand::parse(&ScaleCommand::Try(choice).wire()),Some(ScaleCommand::Try(choice)));
+    for invalid in ["SCALE TRY 0 43 150\n","SCALE TRY 1 0 150\n","SCALE TRY 1 43 0\n",
+        "SCALE TRY 1 43 481\n","SCALE TRY 1 43 150\nMODE KEEP 1\n","SCALE TRY 1 43 150"] {
+        assert_eq!(ScaleCommand::parse(invalid),None);
+    }
+    let reply=ScaleReply::Ready{revision:1,connector:43,current120:180,offered120:150};
+    assert_eq!(ScaleReply::parse(&reply.wire()),Some(reply));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

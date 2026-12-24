@@ -9069,7 +9069,7 @@ struct PublishedInstalledScaleScene {
 fn verify_installed_scale_scene(
     state:&mut BridgeState,notice:&melania_native::native_gbm_scanout::InstalledScaleSceneNotice,
     owner:&OwnedSeatCard,pinned:&mut Option<PublishedInstalledScaleScene>,
-    restored:&mut bool,
+    restored:&mut bool,choice:melania_control::display_catalog::ScaleChoice,
 )->Result<(),Box<dyn Error>> {
     use melania_native::{output_scale::{InstalledScalePlacement,PreparedInstalledScaleLayout,InstalledScalePreview},
         native_mode_preview::PreviewState,retained_gpu_layout::NativeSceneBand};
@@ -9093,11 +9093,11 @@ fn verify_installed_scale_scene(
     let primary=current.layout.outputs().iter().min_by_key(|head|head.logical_x)
         .ok_or("missing original primary output")?;
     let requests=baseline.layout.outputs().iter().map(|head| {
-        let scale=match (head.scale.numerator(),notice.restored) {
-            (120,_)=>head.scale,
-            (180,true)=>head.scale,
-            (180,false)=>OutputScale120::new(150).map_err(|_|"invalid scale trial")?,
-            _=>return Err("unexpected installed scale baseline"),
+        let scale=if notice.restored || head.id!=choice.connector {head.scale} else {
+            if head.scale.numerator()!=180 || choice.scale120!=150 {
+                return Err("unexpected installed scale baseline or selected candidate");
+            }
+            OutputScale120::new(choice.scale120).map_err(|_|"invalid scale trial")?
         };
         Ok(InstalledScalePlacement{connector:head.id,logical_x:head.logical_x,
             logical_y:head.logical_y,scale})
@@ -11181,6 +11181,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     let mut multi_mode_rx=None;
     let mut installed_scale_requests=None;
     let mut installed_scale_requested=false;
+    let mut installed_scale_choice:Option<melania_control::display_catalog::ScaleChoice>=None;
     let mut installed_scale_restore_requested=false;
     let mut installed_scale_keep:Option<u64>=None;
     let mut installed_scale_keep_sent=false;
@@ -12866,8 +12867,9 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         // admissions before sending the exact last acknowledged frame.
         use melania_native::native_mode_preview::PreviewState;
         if let Some(endpoint)=installed_scale_control.as_mut() {
-            use melania_control::display_mode::{ModeCommand,ModeReply};
-            endpoint.pump_mode_handler(|command|{
+            use melania_control::{display_mode::{ModeCommand,ModeReply},
+                display_catalog::{ScaleChoice,ScaleCommand,ScaleReply}};
+            endpoint.pump_installed_handlers(|command|{
                 let Some(saved)=installed_scale_pinned_roles.as_mut() else {
                     return if command==ModeCommand::Status {ModeReply::Idle} else {ModeReply::Rejected};
                 };
@@ -12902,6 +12904,31 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     },
                     _=>ModeReply::Rejected,
                 }
+            },|command|{
+                if installed_scale_requested || installed_scale_choice.is_some() ||
+                    state.lock_input.input_blocked() ||
+                    state.native_presentation_guard.ticket(state.lifecycle.seat_active()).is_none() {
+                    return ScaleReply::Rejected;
+                }
+                let Some(current)=state.verified_shm_outputs.as_ref() else {return ScaleReply::Rejected;};
+                let heads=current.layout.outputs();
+                let Some(right)=heads.iter().max_by_key(|head|head.logical_x) else {return ScaleReply::Rejected;};
+                if heads.len()!=2 || right.scale.numerator()!=180 ||
+                    state.presented_output_membership.mapped_count()!=4 {
+                    return ScaleReply::Rejected;
+                }
+                let offered=ScaleChoice{revision:current.layout.logical().revision(),connector:right.id,scale120:150};
+                match command {
+                    ScaleCommand::Query=>ScaleReply::Ready{revision:offered.revision,connector:offered.connector,
+                        current120:right.scale.numerator(),offered120:offered.scale120},
+                    ScaleCommand::Try(choice) if choice==offered=>{
+                        installed_scale_choice=Some(choice);
+                        println!("MELANIA_NATIVE_INSTALLED_SCALE_SELECTED revision={} connector={} scale120={}",
+                            choice.revision,choice.connector,choice.scale120);
+                        ScaleReply::Queued
+                    },
+                    _=>ScaleReply::Rejected,
+                }
             })?;
         }
         let restore_due=if let Some(saved)=installed_scale_pinned_roles.as_mut() {
@@ -12917,7 +12944,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         if restore_due && !installed_scale_keep_sent {installed_scale_keep=None;}
         let keep_due=installed_scale_keep.is_some() && !installed_scale_keep_sent && !restore_due;
         if let Some(requests)=installed_scale_requests.as_ref().filter(|_|
-            !installed_scale_requested || (restore_due && !installed_scale_restore_requested && !installed_scale_keep_sent) || keep_due) {
+            (!installed_scale_requested && installed_scale_choice.is_some()) ||
+            (restore_due && !installed_scale_restore_requested && !installed_scale_keep_sent) || keep_due) {
             if state.known_window_surfaces.live_count()==4 &&
                 state.known_window_surfaces.retiring_count()==0 &&
                 state.presented_output_membership.mapped_count()==4 &&
@@ -12938,7 +12966,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     installed_scale_restore_requested=true;
                 } else if keep_due {installed_scale_keep_sent=true;}
                 else {installed_scale_requested=true;}
-                requests.try_send(melania_native::native_gbm_scanout::InstalledScaleRequest{lease,last,restored:restore_due,kept:keep_due})
+                let choice=installed_scale_choice.ok_or("scale boundary lacks an authenticated selected head")?;
+                requests.try_send(melania_native::native_gbm_scanout::InstalledScaleRequest{lease,last,choice,restored:restore_due,kept:keep_due})
                     .map_err(|_|"installed scale boundary request channel unavailable")?;
                 println!("MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_REQUESTED={} generation={}",last.sequence,last.generation);
             }
@@ -12955,8 +12984,9 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     confirm_installed_scale_scene(&state,&notice,owner,saved,generation)?;
                     installed_scale_pinned_roles.take();
                 } else {
+                    let choice=installed_scale_choice.ok_or("scale scene lacks authenticated choice")?;
                     verify_installed_scale_scene(&mut state,&notice,owner,&mut installed_scale_pinned_roles,
-                        &mut installed_scale_restored)?;
+                        &mut installed_scale_restored,choice)?;
                 }
                 display.flush_clients()?;
                 notice.observed.try_send(notice.proof).map_err(|_|"scale scene bridge receipt expired")?;

@@ -1927,6 +1927,23 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_PACKAGED_SCALE_KEEP_PAST_DEADLINE elapsed_ms={}",start.elapsed().as_millis());
             std::io::stdout().flush()?;
         }
+        if installed_mixed && index==2 {
+            use melania_control::display_catalog::{request_scale,ScaleChoice,ScaleCommand,ScaleReply};
+            let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
+                .ok_or("missing authenticated installed scale selection endpoint")?);
+            let ScaleReply::Ready{revision,connector,current120,offered120}=request_scale(&path,ScaleCommand::Query)? else {
+                return Err("installed scale catalog did not expose actual adjustable head".into());
+            };
+            let choice=ScaleChoice{revision,connector,scale120:offered120};
+            if (current120,offered120)!=(180,150) ||
+                request_scale(&path,ScaleCommand::Try(ScaleChoice{revision:revision+1,..choice}))?!=ScaleReply::Rejected ||
+                request_scale(&path,ScaleCommand::Try(ScaleChoice{connector:connector+1,..choice}))?!=ScaleReply::Rejected ||
+                request_scale(&path,ScaleCommand::Try(choice))?!=ScaleReply::Queued ||
+                request_scale(&path,ScaleCommand::Try(choice))?!=ScaleReply::Rejected {
+                return Err("installed scale catalog accepted a stale, foreign or duplicate selection".into());
+            }
+            println!("MELANIA_QEMU_PACKAGED_SCALE_SELECTION_ACCEPTED revision={revision} connector={connector} scale120={offered120}");
+        }
         if installed_mixed && (index==2 || (index==4 && !installed_keep)) {
             // Draw fresh original-role frames 3 and 4 during the actual
             // confirmation interval, then hold the next commit for expiry.
