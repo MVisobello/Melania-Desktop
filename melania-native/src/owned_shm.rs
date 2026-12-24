@@ -76,23 +76,30 @@ pub fn copy_bounded_client_shm(
         return Err(ShmImportError::InvalidPoolRange);
     }
     let mut data=vec![0u8;size];
-    for y in 0..height {
-        let source=start+y*stride;
-        let dest=y*row;
-        for x in 0..width {
-            let input=source+x*4;
-            let output=dest+x*4;
-            // SAFETY: the mapped pool remains accessible for the duration
-            // of the caller's Smithay callback. end<=pool_len, source-row
-            // calculations are checked above, and only byte reads occur.
-            for component in 0..3 {
-                data[output+component]=unsafe {
-                    std::ptr::read_volatile(ptr.add(input+component))
+    for (y,dest) in data.chunks_exact_mut(row).enumerate() {
+        let start=start+y*stride;
+        // SAFETY: this row and every complete pixel are inside the checked
+        // live mapping. Shared-memory accesses remain volatile; never form
+        // a Rust slice over client memory or assume an aligned pool offset.
+        let source=unsafe {ptr.add(start)};
+        if source.cast::<u32>().is_aligned() {
+            for (x,pixel) in dest.chunks_exact_mut(4).enumerate() {
+                let mut bytes=unsafe {
+                    std::ptr::read_volatile(source.cast::<u32>().add(x))
+                }.to_ne_bytes();
+                if alpha==AlphaType::Opaque {bytes[3]=0;}
+                pixel.copy_from_slice(&bytes);
+            }
+        } else {
+            // Odd offsets/strides retain the original byte-wise path.
+            for (x,pixel) in dest.chunks_exact_mut(4).enumerate() {
+                for component in 0..3 {
+                    pixel[component]=unsafe {std::ptr::read_volatile(source.add(x*4+component))};
+                }
+                pixel[3]=if alpha==AlphaType::Opaque {0} else {
+                    unsafe {std::ptr::read_volatile(source.add(x*4+3))}
                 };
             }
-            data[output+3]=if alpha==AlphaType::Opaque {0} else {
-                unsafe {std::ptr::read_volatile(ptr.add(input+3))}
-            };
         }
     }
     Ok(OwnedClientPixels {width,height,alpha,data})
@@ -193,6 +200,30 @@ mod tests {
         assert_eq!(source.dimensions(),(1268,788));
         assert_eq!(source.bytes().len(),MAX_RETAINED_GPU_SHM_BYTES);
         assert!(source.bytes().iter().all(|&b|b==0x80));
+    }
+
+    #[test]
+    fn installed_scale_plan_owned_shm_aligned_and_unaligned_rows_match() {
+        #[repr(align(4))]
+        struct Aligned([u8;64]);
+        let mut pool=Aligned([0xEE;64]);
+        let sample=[1u8,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
+        for (offset,stride) in [(0usize,12usize),(1,12),(0,9),(3,11)] {
+            pool.0.fill(0xEE);
+            pool.0[offset..offset+8].copy_from_slice(&sample[..8]);
+            pool.0[offset+stride..offset+stride+8].copy_from_slice(&sample[8..]);
+            for format in [wl_shm::Format::Argb8888,wl_shm::Format::Xrgb8888] {
+                let mut expected=sample;
+                if format==wl_shm::Format::Xrgb8888 {
+                    for pixel in expected.chunks_exact_mut(4) {pixel[3]=0;}
+                }
+                let result=copy_bounded_client_shm(pool.0.as_ptr(),offset+stride+8,
+                    meta(2,2,stride as i32,offset as i32,format)).unwrap();
+                assert_eq!(result.data,expected.to_vec());
+                assert_eq!(pool.0[offset..offset+8],sample[..8]);
+                assert_eq!(pool.0[offset+stride..offset+stride+8],sample[8..]);
+            }
+        }
     }
 
     #[test]

@@ -12032,6 +12032,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     // Always unwind the integrated renderer before libseat drops its FD.
     // A client error, libseat pause or Wayland dispatch failure must NOT
     // bypass KMS rollback by returning directly from this function.
+    let mut last_portal_tick:Option<Instant>=None;
     while (persistent_kms && !shutdown_flag.load(Ordering::Relaxed)) ||
           (!persistent_kms && Instant::now()<deadline) {
         // Accept the Rust DRM consumer before processing client commits;
@@ -12078,7 +12079,11 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             Duration::from_millis(250)
         } else {Duration::from_millis(12)};
         let edges_before=if idle_wait && copied_scene_wake { Some(readiness.get()[1]) } else {None};
+        let phase_started=Instant::now();
         events.dispatch(Some(wait),&mut state)?;
+        if mixed_scale_preview && phase_started.elapsed()>=Duration::from_millis(250) {
+            println!("MELANIA_NATIVE_INSTALLED_BRIDGE_SLOW_PHASE=event_dispatch elapsed_ms={}",phase_started.elapsed().as_millis());
+        }
         if edges_before.is_some_and(|before| readiness.get()[1]>before) {
             copied_scene_client_wakes=copied_scene_client_wakes.saturating_add(1);
         }
@@ -12836,7 +12841,17 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         // kernel SO_PEERCRED, never an app-supplied name or declared PID.
         if let (Some(portals),Some(package))=(native_portals.as_mut(),package) {
             use native_portal_controller::Progress;
-            match portals.tick(package,&seat_name,socket,Instant::now()) {
+            let portal_now=Instant::now();
+            if mixed_scale_preview {
+                if let Some(last)=last_portal_tick {
+                    let elapsed=portal_now.saturating_duration_since(last);
+                    if elapsed>=Duration::from_millis(250) {
+                        println!("MELANIA_NATIVE_INSTALLED_BRIDGE_PORTAL_GAP_MS={}",elapsed.as_millis());
+                    }
+                }
+                last_portal_tick=Some(portal_now);
+            }
+            match portals.tick(package,&seat_name,socket,portal_now) {
                 Progress::ShellMayStart=>{
                     if native_shell_child.is_some() {
                         return Err("duplicate native shell startup authorization".into());
@@ -12949,7 +12964,11 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 ..BridgeClientState::default()
             }))?;
         }
+        let phase_started=Instant::now();
         display.dispatch_clients(&mut state)?;
+        if mixed_scale_preview && phase_started.elapsed()>=Duration::from_millis(250) {
+            println!("MELANIA_NATIVE_INSTALLED_BRIDGE_SLOW_PHASE=wayland_dispatch elapsed_ms={}",phase_started.elapsed().as_millis());
+        }
         state.replay_native_x11_initial_buffers();
         state.continuous_submission_failure.check()?;
         if state.persistent_stop_pending() {break;}
@@ -13352,8 +13371,12 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     installed_scale_pinned_roles.take();
                 } else {
                     let choice=installed_scale_choice.ok_or("scale scene lacks authenticated choice")?;
+                    let phase_started=Instant::now();
                     verify_installed_scale_scene(&mut state,&notice,owner,&mut installed_scale_pinned_roles,
                         installed_scale_generations,choice)?;
+                    if mixed_scale_preview && phase_started.elapsed()>=Duration::from_millis(250) {
+                        println!("MELANIA_NATIVE_INSTALLED_BRIDGE_SLOW_PHASE=scale_publication elapsed_ms={}",phase_started.elapsed().as_millis());
+                    }
                 }
                 display.flush_clients()?;
                 let settled=notice.kept || notice.restored;
