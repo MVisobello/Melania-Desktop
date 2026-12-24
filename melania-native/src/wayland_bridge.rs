@@ -9074,7 +9074,7 @@ fn verify_installed_scale_scene(
     use melania_native::{output_scale::{InstalledScalePlacement,PreparedInstalledScaleLayout,InstalledScalePreview},
         native_mode_preview::PreviewState,retained_gpu_layout::NativeSceneBand};
     use std::os::fd::AsFd;
-    if !state.installed_scale_frame_fence || *restored || notice.restored!=pinned.is_some() ||
+    if notice.kept || !state.installed_scale_frame_fence || *restored || notice.restored!=pinned.is_some() ||
         notice.generation()!=(1u64<<63)+if notice.restored {3} else {2} ||
         !state.installed_renderer_transport || state.known_window_surfaces.live_count()!=4 ||
         state.continuous_inflight.is_some() || state.direct_gpu_pending.is_some() ||
@@ -9243,6 +9243,57 @@ fn verify_installed_scale_scene(
         if notice.restored {"restored"} else {"candidate"});
     println!("MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED={} viewport={}x{}",
         if notice.restored {"restored"} else {"candidate"},width,height);
+    Ok(())
+}
+
+/// Keep does not replay a mode setting or complete an ordinary frame.
+/// Check the live current fronts, unchanged exact raw timings and every
+/// original role against the same candidate before settling the policy.
+fn confirm_installed_scale_scene(
+    state:&BridgeState,notice:&melania_native::native_gbm_scanout::InstalledScaleSceneNotice,
+    owner:&OwnedSeatCard,saved:&mut PublishedInstalledScaleScene,generation:u64,
+)->Result<(),Box<dyn Error>> {
+    use std::os::fd::AsFd;
+    if !notice.kept || notice.restored || notice.generation()!=generation ||
+        !notice.proof.verified_receipts().is_empty() || !state.installed_scale_frame_fence ||
+        state.continuous_inflight.is_some() || state.direct_gpu_pending.is_some() || !state.direct_gpu_clients.is_idle() ||
+        state.known_window_surfaces.live_count()!=4 || state.known_window_surfaces.retiring_count()!=0 ||
+        state.direct_gpu_layout!=saved.candidate_scene ||
+        state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty() ||
+        notice.viewport!=state.direct_gpu_layout.viewport() {
+        return Err("scale Keep lost its fenced candidate role inventory".into());
+    }
+    let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
+        .ok_or("scale Keep lost the active presentation")?;
+    if notice.proof.preview_epoch()!=saved.epoch || saved.epoch.presentation!=epoch {
+        return Err("scale Keep lost its original acquisition".into());
+    }
+    let current=&state.verified_shm_outputs.as_ref().ok_or("Keep lost published layout")?.layout;
+    let mut rects=Vec::new();
+    for (slot,surface) in &saved.roles {
+        if !surface.is_alive() || state.known_window_surfaces.get(*slot)!=Some(surface) {
+            return Err("scale Keep replaced an original Wayland resource".into());
+        }
+        let rect=if *slot<=2 {
+            let index=state.retained_shell_index(surface).ok_or("Keep lost shell role")?;
+            let role=state.retained_panel_probe[index].as_ref().ok_or("Keep lost shell binding")?;
+            if !role.mapped || role.destroyed || role.slot!=*slot ||
+                !role.binding.still_current(&state.presented_output_membership,current) {
+                return Err("Keep changed the original layer scope".into());
+            }
+            role.pointer_area.ok_or("Keep lost shell geometry")?.rect
+        } else {state.direct_gpu_layout.geometry(*slot).ok_or("Keep lost XDG geometry")?};
+        rects.push((*slot,rect));
+    }
+    if rects!=notice.rects {return Err("Keep failed the complete scene geometry check".into());}
+    let fd=owner.live_fd()?;
+    notice.proof.verify_live_scanout(fd.as_fd(),epoch,current.projections())?;
+    let mut rendered=ScaledDesktopLayout::default();
+    rendered.reconfigure_projected(notice.proof.projections().to_vec())
+        .map_err(|e|format!("Keep rendered geometry: {e:?}"))?;
+    saved.policy.confirm(generation,&rendered,current,notice.proof.readback_modes()?,
+        Some(saved.epoch),Instant::now()).map_err(|e|format!("installed scale Keep: {e:?}"))?;
+    println!("MELANIA_NATIVE_INSTALLED_SCALE_KEEP_SETTLED generation={generation} elapsed_ms={}",saved.published_at.elapsed().as_millis());
     Ok(())
 }
 
@@ -11131,6 +11182,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     let mut installed_scale_requests=None;
     let mut installed_scale_requested=false;
     let mut installed_scale_restore_requested=false;
+    let mut installed_scale_keep:Option<u64>=None;
+    let mut installed_scale_keep_sent=false;
     let mut multi_retire_rx:Option<(QemuSleepRoute,std::sync::mpsc::Receiver<QemuSleepRoute>)>=None;
     let mut multi_mode_bridge=LiveMultiModeBridge::default();
     let mut installed_scale_pinned_roles:Option<PublishedInstalledScaleScene>=None;
@@ -12823,6 +12876,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         presentation,routing_revision:saved.epoch.routing_revision});
                 let now=Instant::now();
                 match command {
+                    ModeCommand::Status if installed_scale_keep.is_some()=>ModeReply::Pending,
                     ModeCommand::Status=>match saved.policy.confirmation_window(active,now) {
                         Some((generation,remaining))=>ModeReply::Preview{generation,
                             remaining_ms:remaining.as_nanos().div_ceil(1_000_000) as u64},
@@ -12831,7 +12885,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     },
                     ModeCommand::Revert(id) if saved.policy.confirmation_window(active,now)
                         .is_some_and(|(generation,_)|generation==id) &&
-                        !state.lock_input.input_blocked() =>
+                        installed_scale_keep.is_none() && !state.lock_input.input_blocked() =>
                     {
                         if saved.policy.request_revert(id,active,now).is_ok() {
                             saved.explicit_revert=true;
@@ -12839,9 +12893,13 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                             ModeReply::Accepted
                         } else {ModeReply::Rejected}
                     },
-                    // Keep additionally needs fresh settled renderer state,
-                    // not the old preview FB_ID. Until that is joined to
-                    // this endpoint, reject rather than report success.
+                    ModeCommand::Keep(id) if installed_scale_keep.is_none() &&
+                        !state.lock_input.input_blocked() && saved.policy.confirmation_window(active,now)
+                            .is_some_and(|(generation,_)|generation==id)=>{
+                        installed_scale_keep=Some(id);
+                        println!("MELANIA_NATIVE_INSTALLED_SCALE_KEEP_ACCEPTED generation={id}");
+                        ModeReply::Accepted
+                    },
                     _=>ModeReply::Rejected,
                 }
             })?;
@@ -12856,8 +12914,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 _=>false,
             }
         } else {false};
+        if restore_due && !installed_scale_keep_sent {installed_scale_keep=None;}
+        let keep_due=installed_scale_keep.is_some() && !installed_scale_keep_sent && !restore_due;
         if let Some(requests)=installed_scale_requests.as_ref().filter(|_|
-            !installed_scale_requested || (restore_due && !installed_scale_restore_requested)) {
+            !installed_scale_requested || (restore_due && !installed_scale_restore_requested && !installed_scale_keep_sent) || keep_due) {
             if state.known_window_surfaces.live_count()==4 &&
                 state.known_window_surfaces.retiring_count()==0 &&
                 state.presented_output_membership.mapped_count()==4 &&
@@ -12876,8 +12936,9 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     saved.policy.begin_restore((1u64<<63)+3,Some(saved.epoch),Instant::now())
                         .map_err(|e|format!("installed scale expiry rollback: {e:?}"))?;
                     installed_scale_restore_requested=true;
-                } else {installed_scale_requested=true;}
-                requests.try_send(melania_native::native_gbm_scanout::InstalledScaleRequest{lease,last,restored:restore_due})
+                } else if keep_due {installed_scale_keep_sent=true;}
+                else {installed_scale_requested=true;}
+                requests.try_send(melania_native::native_gbm_scanout::InstalledScaleRequest{lease,last,restored:restore_due,kept:keep_due})
                     .map_err(|_|"installed scale boundary request channel unavailable")?;
                 println!("MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_REQUESTED={} generation={}",last.sequence,last.generation);
             }
@@ -12888,8 +12949,15 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             state.direct_gpu_clients.is_idle() {
             if let Some(notice)=installed_scale_pending_notice.take() {
                 let owner=integrated_drm.as_ref().ok_or("scale scene lacks original DRM card")?;
-                verify_installed_scale_scene(&mut state,&notice,owner,&mut installed_scale_pinned_roles,
-                    &mut installed_scale_restored)?;
+                if notice.kept {
+                    let generation=installed_scale_keep.take().ok_or("unsolicited installed scale Keep receipt")?;
+                    let saved=installed_scale_pinned_roles.as_mut().ok_or("Keep lost its original transaction")?;
+                    confirm_installed_scale_scene(&state,&notice,owner,saved,generation)?;
+                    installed_scale_pinned_roles.take();
+                } else {
+                    verify_installed_scale_scene(&mut state,&notice,owner,&mut installed_scale_pinned_roles,
+                        &mut installed_scale_restored)?;
+                }
                 display.flush_clients()?;
                 notice.observed.try_send(notice.proof).map_err(|_|"scale scene bridge receipt expired")?;
                 // The trial itself remains fully interactive; only each

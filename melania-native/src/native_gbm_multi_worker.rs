@@ -234,9 +234,11 @@ pub struct InstalledScaleRequest {
     pub lease:crate::native_presentation_guard::PresentationToken,
     pub last:FrameIdentity,
     pub restored:bool,
+    pub kept:bool,
 }
 pub struct InstalledScaleSceneNotice {
     pub restored:bool,
+    pub kept:bool,
     pub proof:InstalledScaleScanoutProof,
     pub viewport:GpuViewport,
     pub rects:Vec<(u64,crate::retained_gpu_layout::GpuRect)>,
@@ -246,7 +248,7 @@ impl InstalledScaleSceneNotice {
     pub fn generation(&self)->u64 {self.proof.generation}
 }
 fn attest_installed_scale_scene(
-    lane:&QemuLiveModeLane,proof:InstalledScaleScanoutProof,restored:bool,
+    lane:&QemuLiveModeLane,proof:InstalledScaleScanoutProof,restored:bool,kept:bool,
     viewport:GpuViewport,scene:&RecoverableLogicalScene,
 )->Result<InstalledScaleScanoutProof,Box<dyn Error>> {
     let (observed,ack)=std::sync::mpsc::sync_channel(1);
@@ -254,7 +256,7 @@ fn attest_installed_scale_scene(
     rects.sort_unstable_by_key(|(slot,_)|*slot);
     let generation=proof.generation;
     lane.1.try_send(QemuLiveModeEvent::InstalledScale(InstalledScaleSceneNotice{
-        restored,proof,viewport,rects,observed})).map_err(|_|"installed scale bridge unavailable")?;
+        restored,kept,proof,viewport,rects,observed})).map_err(|_|"installed scale bridge unavailable")?;
     let proof=ack.recv_timeout(std::time::Duration::from_secs(2))?;
     if proof.lease!=lane.0 || proof.generation!=generation {
         return Err("installed scale bridge returned a stale receipt".into());
@@ -3250,6 +3252,7 @@ fn run_active_multi_shm(
         let mut installed_live_scale_repaint_done=false;
         let mut installed_scale_admitted=None;
         let mut installed_scale_original:Option<(Vec<ScanoutProjection>,RecoverableLogicalScene,InstalledScaleScanoutProof)>=None;
+        let mut active_viewport=viewport;
         'present: loop {
             // A complete four-role picture alone is insufficient: an
             // ordinary shell submission may already be queued on the
@@ -3259,7 +3262,8 @@ fn run_active_multi_shm(
                 let request:InstalledScaleRequest=request;
                 if !installed_mixed_scale || installed_live_scale_repaint_done ||
                     request.lease!=mode_lane.0 || prior!=Some(request.last) || scene.windows().len()!=4 ||
-                    request.restored!=installed_scale_original.is_some() {
+                    (request.restored && request.kept) ||
+                    (request.restored || request.kept)!=installed_scale_original.is_some() {
                     return Err("installed scale request does not match the settled ordinary frame".into());
                 }
                 println!("MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_ACCEPTED={} generation={}",
@@ -3267,6 +3271,48 @@ fn run_active_multi_shm(
                 use crate::{output_scale::{InstalledScalePlacement,OutputScale120,PreparedInstalledScaleLayout,
                     ScaledDesktopLayout},retained_gpu_layout::NativeSceneBand};
                 if let Some((original,original_scene,shown))=installed_scale_original.take() {
+                    if request.kept {
+                        // The candidate may already have redrawn many
+                        // frames. Check its current owned fronts rather
+                        // than treating the old candidate FB_ID as live.
+                        guard()?;
+                        let (epoch,fronts)=flips.checked_current_fronts()?;
+                        if epoch!=shown.epoch || flips.scaled_layout().projections()!=shown.projections.as_slice() ||
+                            !flips.dirty_outputs().is_empty() {
+                            return Err("keep lost the originally verified candidate projection".into());
+                        }
+                        use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,
+                            verify_unchanged_scanout_epoch};
+                        let (mut routes,mut timings)=inspect_stable_active_outputs_with_timings(&card)?;
+                        routes.active.sort_unstable_by_key(|r|u32::from(r.connector));
+                        timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+                        let mut expected=shown.routes.clone();
+                        if routes.active.len()!=fronts.len() || timings!=shown.timings {
+                            return Err("keep changed the acquired raw output cohort".into());
+                        }
+                        for route in &mut expected.active {
+                            let live=routes.active.iter().find(|r|r.connector==route.connector && r.crtc==route.crtc)
+                                .ok_or("keep found a replaced output route")?;
+                            if !fronts.contains(&(u32::from(live.connector),u32::from(live.crtc),u32::from(live.original_fb))) {
+                                return Err("keep found a framebuffer outside the owned current cohort".into());
+                            }
+                            route.original_fb=live.original_fb;
+                        }
+                        verify_unchanged_scanout_epoch(&expected,&shown.timings,&routes,&timings)?;
+                        let proof=InstalledScaleScanoutProof{lease:mode_lane.0,epoch,generation:shown.generation,
+                            projections:shown.projections,routes,timings,receipts:Vec::new()};
+                        proof.verify_live_scanout(card.as_fd(),mode_lane.0,flips.scaled_layout().projections())?;
+                        let heads=flips.scaled_layout().logical().outputs();
+                        let w=heads.iter().map(|h|i64::from(h.x)+i64::from(h.width)).max().ok_or("empty kept viewport")?;
+                        let h=heads.iter().map(|h|h.height).min().ok_or("empty kept viewport height")?;
+                        let kept_viewport=GpuViewport::new(i32::try_from(w)?,i32::try_from(h)?)?;
+                        let proof=attest_installed_scale_scene(&mode_lane,proof,false,true,kept_viewport,&scene)?;
+                        proof.verify_live_scanout(card.as_fd(),mode_lane.0,flips.scaled_layout().projections())?;
+                        guard()?;
+                        installed_live_scale_repaint_done=true;
+                        println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_KEPT=120,150 roles=4");
+                        continue 'present;
+                    }
                     let restore=original.iter().map(|p|{
                         let h=p.native_head();
                         InstalledScalePlacement{connector:h.id,logical_x:h.logical_x,logical_y:h.logical_y,scale:h.scale}
@@ -3286,9 +3332,10 @@ fn run_active_multi_shm(
                         return Err("live scale scene restoration lost its original acquisition".into());
                     }
                     settled.verify_live_scanout(card.as_fd(),mode_lane.0,&original)?;
-                    let settled=attest_installed_scale_scene(&mode_lane,settled,true,viewport,&restored_scene)?;
+                    let settled=attest_installed_scale_scene(&mode_lane,settled,true,false,viewport,&restored_scene)?;
                     settled.verify_live_scanout(card.as_fd(),mode_lane.0,&original)?;
                     scene=restored_scene;
+                    active_viewport=viewport;
                     installed_live_scale_repaint_done=true;
                     println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles=4");
                     continue 'present;
@@ -3332,10 +3379,11 @@ fn run_active_multi_shm(
                 let shown=repaint_installed_scale_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
                     (1u64<<63)+2,|out,fb|draw(&mut renderer,RenderPass::Desktop(&trial,None,false),out,fb),&mut guard)?;
                 shown.verify_live_scanout(card.as_fd(),mode_lane.0,candidate.projections())?;
-                let shown=attest_installed_scale_scene(&mode_lane,shown,false,candidate_viewport,&trial)?;
+                let shown=attest_installed_scale_scene(&mode_lane,shown,false,false,candidate_viewport,&trial)?;
                 shown.verify_live_scanout(card.as_fd(),mode_lane.0,candidate.projections())?;
                 println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=4");
                 let original_scene=std::mem::replace(&mut scene,trial);
+                active_viewport=candidate_viewport;
                 installed_scale_original=Some((original,original_scene,shown));
             }
             let eligible=prior.is_some() && scene.windows().len()==2 &&
@@ -3845,11 +3893,11 @@ fn run_active_multi_shm(
                 let placement=match &job.2 {
                     DirectGpuUpdate::Shm(pixels) if scene.get(job.1).is_none()=>{
                         let (width,height)=pixels.dimensions();
-                        let mut layout=RetainedGpuLayout::with_viewport(viewport);
+                        let mut layout=RetainedGpuLayout::with_viewport(active_viewport);
                         Some(layout.place_multihead_buffer(job.1,width,height,flips.scaled_layout().outputs())?)
                     }
                     DirectGpuUpdate::ShmLogical{rect,initial_output,..} if scene.get(job.1).is_none()=>{
-                        let mut layout=RetainedGpuLayout::with_viewport(viewport);
+                        let mut layout=RetainedGpuLayout::with_viewport(active_viewport);
                         let expected=layout.place_multihead_buffer_on(job.1,rect.width,rect.height,
                             flips.scaled_layout().outputs(),*initial_output)?;
                         if expected!=*rect {return Err("initial logical SHM placement does not match the acquired outputs".into());}

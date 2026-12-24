@@ -1098,6 +1098,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     ["QEMU","Bochs","KVM"].iter().any(|name|value.contains(name))))=>true,
         _=>return Err("installed mixed-scale client requires the isolated packaged guest".into()),
     };
+    let installed_keep=installed_mixed && std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_some();
     let installed_runtime=if installed_mixed {
         use std::os::unix::fs::MetadataExt;
         let dir=std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR")?);
@@ -1607,7 +1608,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 (!state.preview_withdrawal || index<=10)};
         let (client_w,client_h)=if dense_frame {
             let slot=if index%2==1 {0}else{1};
-            if installed_mixed && index==4 {
+            if installed_mixed && (index==4 || installed_keep) {
                 if state.fractions[slot]!=150 {return Err("trial window did not receive 125% preference".into());}
                 (W*5/4,H*5/4)
             } else {
@@ -1861,7 +1862,72 @@ fn main()->Result<(),Box<dyn Error>> {
                 std::io::stdout().flush()?;
             }
         }
-        if installed_mixed && matches!(index,2|4) {
+        if installed_keep && index==4 {
+            use melania_control::display_mode::{request,ModeCommand,ModeReply};
+            let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").unwrap());
+            let ModeReply::Preview{generation,remaining_ms}=request(&path,ModeCommand::Status)? else {
+                return Err("Settings Keep did not find the live preview".into());
+            };
+            if request(&path,ModeCommand::Keep(generation-1))?!=ModeReply::Rejected ||
+                request(&path,ModeCommand::Keep(generation))?!=ModeReply::Accepted ||
+                request(&path,ModeCommand::Keep(generation))?!=ModeReply::Rejected {
+                return Err("Keep admitted stale or duplicated generation".into());
+            }
+            let start=Instant::now();
+            let pending_deadline=start+Duration::from_secs(8);
+            loop {
+                match request(&path,ModeCommand::Status)? {
+                    ModeReply::Idle=>break,
+                    ModeReply::Pending if Instant::now()<pending_deadline=>thread::sleep(Duration::from_millis(50)),
+                    _=>return Err("Keep did not settle on verified current fronts".into()),
+                }
+            }
+            println!("MELANIA_QEMU_PACKAGED_SCALE_IPC_KEEP_SETTLED generation={generation} remaining_ms={remaining_ms}");
+            // Stay connected beyond the original deadline, still at 125%.
+            use rustix::event::{poll,PollFd,PollFlags};
+            while start.elapsed()<Duration::from_millis(52000) {
+                let write_pending=match queue.flush() {
+                    Ok(())=>false,
+                    Err(err) if installed_mixed_would_block(&err)=>true,
+                    Err(err)=>return Err(err.into()),
+                };
+                queue.dispatch_pending(&mut state)?;
+                if state.fractions!=[120,150] || state.frame_done_count!=4 || state.output_enter_error {
+                    return Err("unconfirmed scale change while retained Keep was idle".into());
+                }
+                if let Some(guard)=queue.prepare_read() {
+                    let socket=guard.connection_fd();
+                    let interests=if write_pending {PollFlags::IN|PollFlags::OUT} else {PollFlags::IN};
+                    let mut fds=[PollFd::new(&socket,interests)];
+                    match poll(&mut fds,50) {
+                        Ok(_)=>{},
+                        Err(rustix::io::Errno::INTR)=>continue,
+                        Err(err)=>return Err(err.into()),
+                    }
+                    let flags=fds[0].revents();
+                    if flags.intersects(PollFlags::ERR|PollFlags::HUP|PollFlags::NVAL) {
+                        return Err("kept scale lost the original client".into());
+                    }
+                    if flags.contains(PollFlags::IN) {
+                        match guard.read() {
+                            Ok(_)=>{},
+                            Err(err) if installed_mixed_would_block(&err)=>{},
+                            Err(err)=>return Err(err.into()),
+                        }
+                    }
+                }
+            }
+            queue.dispatch_pending(&mut state)?;
+            if state.fractions!=[120,150] || state.frame_done_count!=4 ||
+                state.output_enters!=[1,1] || state.output_enter_error ||
+                request(&path,ModeCommand::Status)?!=ModeReply::Idle ||
+                request(&path,ModeCommand::Revert(generation))?!=ModeReply::Rejected {
+                return Err("kept scale expired or changed an original client role".into());
+            }
+            println!("MELANIA_QEMU_PACKAGED_SCALE_KEEP_PAST_DEADLINE elapsed_ms={}",start.elapsed().as_millis());
+            std::io::stdout().flush()?;
+        }
+        if installed_mixed && (index==2 || (index==4 && !installed_keep)) {
             // Draw fresh original-role frames 3 and 4 during the actual
             // confirmation interval, then hold the next commit for expiry.
             use rustix::event::{poll,PollFd,PollFlags};
@@ -2375,8 +2441,9 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_TWO_XDG_ROLES=true");
         }
         if state.multihead_mixed_scale {
-            if state.fractions!=[120,180] {return Err("native multihead fractional preferences were not distinct".into());}
-            println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180");
+            let expected_right=if installed_keep {150}else{180};
+            if state.fractions!=[120,expected_right] {return Err("native multihead fractional preferences were not distinct".into());}
+            println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,{expected_right}");
         }
     }
     if state.fractional_probe || state.multihead_pointer_probe || state.bound_absolute_probe {
