@@ -2420,7 +2420,7 @@ fn main()->Result<(),Box<dyn Error>> {
             previous_scale_choice=Some(choice);
             println!("MELANIA_QEMU_PACKAGED_SCALE_SELECTION_ACCEPTED revision={revision} connector={connector} scale120={selected_scale}");
         }
-        if installed_mixed && !installed_orientation && (index==2 || (index==4 && !installed_keep) || repeat_scale && matches!(index,6|8)) {
+        if installed_mixed && !installed_orientation && !installed_refresh && (index==2 || (index==4 && !installed_keep) || repeat_scale && matches!(index,6|8)) {
             // Draw fresh original-role frames 3 and 4 during the actual
             // confirmation interval, then hold the next commit for expiry.
             use rustix::event::{poll,PollFd,PollFlags};
