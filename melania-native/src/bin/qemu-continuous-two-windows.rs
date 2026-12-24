@@ -1102,6 +1102,14 @@ fn main()->Result<(),Box<dyn Error>> {
                     ["QEMU","Bochs","KVM"].iter().any(|name|value.contains(name))))=>true,
         _=>return Err("installed mixed-scale client requires the isolated packaged guest".into()),
     };
+    let generic_display=match std::env::var("MELANIA_QEMU_PACKAGED_GENERIC_DISPLAY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("no") if installed_mixed=>false,
+        Ok("YES_DISPOSABLE_QEMU") if installed_mixed &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_some() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
+        _=>return Err("generic display client requires authenticated installed fixture".into()),
+    };
     let trial_scale=match std::env::var("MELANIA_QEMU_PACKAGED_TRIAL_SCALE").as_deref() {
         Err(std::env::VarError::NotPresent)=>150u32,
         Ok("150") if installed_mixed=>150,
@@ -1722,7 +1730,7 @@ fn main()->Result<(),Box<dyn Error>> {
         // geometry and the CPU compositor clears the old pixels in QMP.
         let dense_frame=if dense_left {(index>=3 && index%2==1) || index>=11}
             else {state.multihead_mixed_scale && index>=4 && index%2==0 &&
-                (!state.preview_withdrawal || index<=10)};
+                (!generic_display || index==4) && (!state.preview_withdrawal || index<=10)};
         let (client_w,client_h)=if primary_scale && (index==3 || installed_keep && index>=5 && index%2==1) {
             if state.fractions!=[150,180] {return Err("primary trial lacks real fractional preference".into());}
             (W*5/4,H*5/4)
@@ -2612,8 +2620,8 @@ fn main()->Result<(),Box<dyn Error>> {
                 (revision,connector,current120,offered120,mask)
             };
             let options=melania_control::display_catalog::scale_options(mask).collect::<Vec<_>>();
-            let expected_current=if primary_scale {120}else if repeat_keep && index==6 {150}else{180};
-            if current120!=expected_current || (!primary_scale && !options.contains(&120)) ||
+            let expected_current=if primary_scale || generic_display {120}else if repeat_keep && index==6 {150}else{180};
+            if current120!=expected_current || (!primary_scale && !generic_display && !options.contains(&120)) ||
                 (expected_current!=150 && !options.contains(&150)) ||
                 (expected_current==150 && !options.contains(&180)) || options.contains(&current120) {
                 return Err("installed scale catalog did not offer compatible distinct choices".into());
@@ -2647,7 +2655,7 @@ fn main()->Result<(),Box<dyn Error>> {
             use rustix::event::{poll,PollFd,PollFlags};
             let trial=matches!(index,2|6);
             let requested=if repeat_scale && index>=6 {210}else{trial_scale};
-            let baseline=if primary_scale {120}else if repeat_keep && index>=6 {150}else{180};
+            let baseline=if primary_scale || generic_display {120}else if repeat_keep && index>=6 {150}else{180};
             let deadline=Instant::now()+Duration::from_secs(if trial {if installed_gui {35}else{12}}else{70});
             let observed=|state:&Client| {
                 let history=if primary_scale {&state.left_scale_history}else{&state.right_scale_history};
@@ -3209,7 +3217,7 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_TWO_XDG_ROLES=true");
         }
         if state.multihead_mixed_scale {
-            let expected=if installed_orientation || installed_refresh || installed_resolution {[120,180]}else if installed_keep && primary_scale {[trial_scale,180]}
+            let expected=if generic_display {[120,120]}else if installed_orientation || installed_refresh || installed_resolution {[120,180]}else if installed_keep && primary_scale {[trial_scale,180]}
                 else {[120,if installed_keep {trial_scale}else{180}]};
             if state.fractions!=expected {return Err("native multihead fractional preferences were not distinct".into());}
             if installed_orientation && installed_keep && !state.original_membership_outputs[1].as_ref().is_some_and(|right|
