@@ -1592,6 +1592,13 @@ fn main() {
             }
         }
         #[cfg(all(feature="installed-session-preview",melania_staged_xwayland))]
+        [flag] if flag=="--packaged-session-generic-display-xwayland-preview"=>{
+            if let Err(error)=run_installed_session_preview(true,true,false) {
+                eprintln!("Melania packaged ordinary display XWayland validation: {error}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(all(feature="installed-session-preview",melania_staged_xwayland))]
         [flag] if flag=="--packaged-session-xwayland-preview"=>{
             if let Err(error)=run_installed_session_preview(true,false,false) {
                 eprintln!("Melania packaged XWayland preview: {error}");
