@@ -244,13 +244,16 @@ if [[ "$expected_outputs" == 2 ]]; then
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED=candidate roles=4' "$work/render.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED=restored roles=4' "$work/render.log" &&
     awk '
-      /^MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_REQUESTED=/ {sub(/^.*REQUESTED=/,""); request=$0; requested++}
-      /^MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_ACCEPTED=/ {sub(/^.*ACCEPTED=/,""); accepted=$0; seen++}
-      END {exit !(requested==1 && seen==1 && request==accepted)}
+      /^MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_REQUESTED=/ {sub(/^.*REQUESTED=/,""); request[++requested]=$0}
+      /^MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_ACCEPTED=/ {sub(/^.*ACCEPTED=/,""); accepted[++seen]=$0}
+      END {exit !(requested==2 && seen==2 && request[1]==accepted[1] && request[2]==accepted[2] && request[1]!=request[2])}
     ' "$work/render.log" &&
     grep -Fq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=candidate viewport=' "$work/render.log" &&
     grep -Fq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=restored viewport=' "$work/render.log" &&
+    grep -Fxq 'MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=180,150' "$work/client.log" &&
     grep -Fxq 'MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,150,180' "$work/client.log" &&
+    grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_CONFIRMATION_STARTED seconds=50' "$work/render.log" &&
+    awk '/^MELANIA_NATIVE_INSTALLED_SCALE_EXPIRED_RESTORED elapsed_ms=/ {sub(/^.*=/,""); if ($0>=50000 && $0<=65000) good++} END {exit !(good==1)}' "$work/render.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=4' "$work/render.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles=4' "$work/render.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_CANDIDATE=120,150 crtcs=2' "$work/render.log" &&
@@ -259,7 +262,8 @@ if [[ "$expected_outputs" == 2 ]]; then
     grep -Fxq 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180' "$work/client.log" &&
     grep -Fxq 'MELANIA_QEMU_DIRECT_SHM_TWO_OUTPUT_ENTERS_BEFORE_CALLBACKS=true' "$work/client.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_CONFIRMED=120,180' "$work/render.log" &&
-    [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=540x336' "$work/render.log")" == 5 ]] &&
+    [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=450x280' "$work/render.log")" == 1 ]] &&
+    [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=540x336' "$work/render.log")" == 4 ]] &&
     grep -Eq '^MELANIA_NATIVE_DIRECT_SHM_OUTPUT_ENTER slot=3 connector=[0-9]+ scale120=120$' "$work/render.log" &&
     grep -Eq '^MELANIA_NATIVE_DIRECT_SHM_OUTPUT_ENTER slot=4 connector=[0-9]+ scale120=180$' "$work/render.log" ||
       fail packaged_mixed_scale_not_verified

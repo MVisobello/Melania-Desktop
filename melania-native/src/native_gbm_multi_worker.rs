@@ -61,8 +61,23 @@ pub struct InstalledScaleScanoutProof {
     projections:Vec<ScanoutProjection>,
     routes:crate::native_output_topology::NativeOutputTopology,
     timings:Vec<crate::native_output_topology::ActiveOutputTiming<control::Mode>>,
+    receipts:Vec<crate::native_output_dispatch::MultiOutputFlipReceipt>,
 }
 impl InstalledScaleScanoutProof {
+    pub fn preview_epoch(&self)->crate::native_mode_preview::ModePreviewEpoch {
+        crate::native_mode_preview::ModePreviewEpoch{presentation:self.lease,
+            routing_revision:self.epoch.generation().get()}
+    }
+    pub fn readback_modes(&self)->Result<Vec<crate::native_mode_preview::OutputMode<(control::Mode,(u32,u32))>>,Box<dyn Error>> {
+        self.routes.active.iter().map(|route|{
+            let timing=self.timings.iter().find(|t|t.crtc==route.crtc)
+                .ok_or("scale proof lacks an acquired raw timing")?;
+            Ok(crate::native_mode_preview::OutputMode{connector:u32::from(route.connector),crtc:u32::from(route.crtc),
+                timing:(timing.mode,timing.position),orientation:OutputOrientation::Normal})
+        }).collect()
+    }
+    pub fn verified_receipts(&self)->&[crate::native_output_dispatch::MultiOutputFlipReceipt] {&self.receipts}
+    pub fn projections(&self)->&[ScanoutProjection] {&self.projections}
     pub fn verify_live_scanout(&self,fd:std::os::fd::BorrowedFd<'_>,
         lease:crate::native_presentation_guard::PresentationToken,
         expected:&[ScanoutProjection])->Result<(),Box<dyn Error>> {
@@ -154,6 +169,7 @@ fn repaint_installed_scale_layout(
         return Err("scale repaint did not submit the whole output cohort".into());
     }
     let mut seen=std::collections::BTreeSet::new();
+    let mut receipts=Vec::new();
     while seen.len()!=targets.len() {
         guard()?;
         flips.check_deadlines(Instant::now())?;
@@ -167,6 +183,7 @@ fn repaint_installed_scale_layout(
             }
             println!("MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_KMS generation={} connector={} crtc={} fb={}",
                 receipt.generation,u32::from(receipt.connector),u32::from(receipt.crtc),u32::from(receipt.framebuffer));
+            receipts.push(receipt);
         }
     }
     guard()?;
@@ -186,7 +203,7 @@ fn repaint_installed_scale_layout(
     live_timings.sort_unstable_by_key(|t|u32::from(t.crtc));
     verify_unchanged_scanout_epoch(&routes,&timings,&live,&live_timings)?;
     guard()?;
-    Ok(InstalledScaleScanoutProof{lease,epoch,generation,projections:candidate,routes,timings})
+    Ok(InstalledScaleScanoutProof{lease,epoch,generation,projections:candidate,routes,timings,receipts})
 }
 
 /// One verified change to the same two Wayland globals. The worker does
@@ -216,6 +233,7 @@ pub enum QemuLiveModeEvent {
 pub struct InstalledScaleRequest {
     pub lease:crate::native_presentation_guard::PresentationToken,
     pub last:FrameIdentity,
+    pub restored:bool,
 }
 pub struct InstalledScaleSceneNotice {
     pub restored:bool,
@@ -3231,6 +3249,7 @@ fn run_active_multi_shm(
         };
         let mut installed_live_scale_repaint_done=false;
         let mut installed_scale_admitted=None;
+        let mut installed_scale_original:Option<(Vec<ScanoutProjection>,RecoverableLogicalScene,InstalledScaleScanoutProof)>=None;
         'present: loop {
             // A complete four-role picture alone is insufficient: an
             // ordinary shell submission may already be queued on the
@@ -3239,13 +3258,41 @@ fn run_active_multi_shm(
             if let Some(request)=installed_scale_admitted.take() {
                 let request:InstalledScaleRequest=request;
                 if !installed_mixed_scale || installed_live_scale_repaint_done ||
-                    request.lease!=mode_lane.0 || prior!=Some(request.last) || scene.windows().len()!=4 {
+                    request.lease!=mode_lane.0 || prior!=Some(request.last) || scene.windows().len()!=4 ||
+                    request.restored!=installed_scale_original.is_some() {
                     return Err("installed scale request does not match the settled ordinary frame".into());
                 }
                 println!("MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_ACCEPTED={} generation={}",
                     request.last.sequence,request.last.generation);
                 use crate::{output_scale::{InstalledScalePlacement,OutputScale120,PreparedInstalledScaleLayout,
                     ScaledDesktopLayout},retained_gpu_layout::NativeSceneBand};
+                if let Some((original,original_scene,shown))=installed_scale_original.take() {
+                    let restore=original.iter().map(|p|{
+                        let h=p.native_head();
+                        InstalledScalePlacement{connector:h.id,logical_x:h.logical_x,logical_y:h.logical_y,scale:h.scale}
+                    }).collect::<Vec<_>>();
+                    let plan=PreparedInstalledScaleLayout::prepare(flips.scaled_layout(),
+                        flips.scaled_layout().logical().revision(),&restore)
+                        .map_err(|e|format!("live scale restoration: {e:?}"))?;
+                    let restored_scene=scene.restore_mode_geometry(&original_scene)?;
+                    if restored_scene.windows().iter().zip(scene.windows()).any(|(new,live)|
+                        new.id!=live.id || !std::ptr::eq(new.pixels(),live.pixels())) {
+                        return Err("scale restoration would overwrite newer client pixels".into());
+                    }
+                    let settled=repaint_installed_scale_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
+                        (1u64<<63)+3,|out,fb|draw(&mut renderer,RenderPass::Desktop(&restored_scene,None,false),out,fb),&mut guard)?;
+                    if settled.epoch!=shown.epoch || settled.generation<=shown.generation ||
+                        settled.projections!=original {
+                        return Err("live scale scene restoration lost its original acquisition".into());
+                    }
+                    settled.verify_live_scanout(card.as_fd(),mode_lane.0,&original)?;
+                    let settled=attest_installed_scale_scene(&mode_lane,settled,true,viewport,&restored_scene)?;
+                    settled.verify_live_scanout(card.as_fd(),mode_lane.0,&original)?;
+                    scene=restored_scene;
+                    installed_live_scale_repaint_done=true;
+                    println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles=4");
+                    continue 'present;
+                }
                 let original=flips.scaled_layout().projections().to_vec();
                 let primary=original.iter().min_by_key(|p|p.native_head().logical_x)
                     .ok_or("scale repaint lacks primary layer output")?.native_head().id;
@@ -3288,25 +3335,8 @@ fn run_active_multi_shm(
                 let shown=attest_installed_scale_scene(&mode_lane,shown,false,candidate_viewport,&trial)?;
                 shown.verify_live_scanout(card.as_fd(),mode_lane.0,candidate.projections())?;
                 println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=4");
-                let restore=original.iter().map(|p|{
-                    let h=p.native_head();
-                    InstalledScalePlacement{connector:h.id,logical_x:h.logical_x,logical_y:h.logical_y,scale:h.scale}
-                }).collect::<Vec<_>>();
-                let plan=PreparedInstalledScaleLayout::prepare(flips.scaled_layout(),
-                    flips.scaled_layout().logical().revision(),&restore)
-                    .map_err(|e|format!("live scale restoration: {e:?}"))?;
-                let settled=repaint_installed_scale_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
-                    (1u64<<63)+3,|out,fb|draw(&mut renderer,RenderPass::Desktop(&scene,None,false),out,fb),&mut guard)?;
-                if settled.epoch!=shown.epoch || settled.generation<=shown.generation ||
-                    settled.projections!=original {
-                    return Err("live scale scene restoration lost its original acquisition".into());
-                }
-                settled.verify_live_scanout(card.as_fd(),mode_lane.0,&original)?;
-                // Use the original worker viewport, not candidate rounding.
-                let settled=attest_installed_scale_scene(&mode_lane,settled,true,viewport,&scene)?;
-                settled.verify_live_scanout(card.as_fd(),mode_lane.0,&original)?;
-                installed_live_scale_repaint_done=true;
-                println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles=4");
+                let original_scene=std::mem::replace(&mut scene,trial);
+                installed_scale_original=Some((original,original_scene,shown));
             }
             let eligible=prior.is_some() && scene.windows().len()==2 &&
                 scene.windows().iter().all(|role|role.visible);
@@ -3364,6 +3394,8 @@ fn run_active_multi_shm(
             let (identity,job,admitted)=match event {
                 ReadEvent::Closed if live_lock.is_some() && !live_lock_completed=>
                     return Err("isolated renderer stopped before verified live lock hold".into()),
+                ReadEvent::Closed if installed_scale_original.is_some()=>
+                    return Err("installed scale renderer stopped before verified restore".into()),
                 ReadEvent::Closed=>break,
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
                 ReadEvent::Control(LiveBoundary::InstalledScale(request))=>{

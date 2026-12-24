@@ -9058,6 +9058,9 @@ struct PublishedInstalledScaleScene {
     original_scene:RetainedGpuLayout,
     candidate_scene:RetainedGpuLayout,
     roles:Vec<(u64,WlSurface)>,
+    policy:melania_native::output_scale::InstalledScalePreview<(drm::control::Mode,(u32,u32))>,
+    epoch:melania_native::native_mode_preview::ModePreviewEpoch,
+    published_at:Instant,
 }
 /// Publish geometry and fractional preferences only after independently
 /// staging the full desktop and reading the original DRM master FD.
@@ -9067,8 +9070,8 @@ fn verify_installed_scale_scene(
     owner:&OwnedSeatCard,pinned:&mut Option<PublishedInstalledScaleScene>,
     restored:&mut bool,
 )->Result<(),Box<dyn Error>> {
-    use melania_native::{output_scale::{InstalledScalePlacement,PreparedInstalledScaleLayout},
-        retained_gpu_layout::NativeSceneBand};
+    use melania_native::{output_scale::{InstalledScalePlacement,PreparedInstalledScaleLayout,InstalledScalePreview},
+        native_mode_preview::PreviewState,retained_gpu_layout::NativeSceneBand};
     use std::os::fd::AsFd;
     if !state.installed_scale_frame_fence || *restored || notice.restored!=pinned.is_some() ||
         notice.generation()!=(1u64<<63)+if notice.restored {3} else {2} ||
@@ -9163,6 +9166,30 @@ fn verify_installed_scale_scene(
     if state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(epoch) {
         return Err("installed scale scene lost its presentation epoch".into());
     }
+    // Tie the confirmation policy to actual complete kernel timings,
+    // the same raw route epoch and the real verified flip receipts.
+    let preview_epoch=notice.proof.preview_epoch();
+    if preview_epoch.presentation!=epoch ||
+        pinned.as_ref().is_some_and(|saved|saved.epoch!=preview_epoch) {
+        return Err("installed scale policy lost its original acquisition epoch".into());
+    }
+    let now=Instant::now();
+    let raw_modes=notice.proof.readback_modes()?;
+    let mut rendered=ScaledDesktopLayout::default();
+    rendered.reconfigure_projected(notice.proof.projections().to_vec())
+        .map_err(|e|format!("verified renderer scale projection: {e:?}"))?;
+    let mut new_policy=if notice.restored {None} else {
+        Some(InstalledScalePreview::prepare(&baseline.layout,baseline.layout.logical().revision(),&requests,
+            raw_modes.clone(),preview_epoch,notice.generation(),now)
+            .map_err(|e|format!("installed scale confirmation plan: {e:?}"))?)
+    };
+    let policy=if let Some(saved)=pinned.as_mut() {&mut saved.policy}
+        else {new_policy.as_mut().expect("new scale policy")};
+    for receipt in notice.proof.verified_receipts() {
+        if !policy.observe(receipt,Some(preview_epoch),now) {
+            return Err("installed scale policy refused a genuine but stale receipt".into());
+        }
+    }
     // Prepare the complete output/event batch before mutating anything.
     let mut updates=Vec::new();
     for head in next.layout.outputs() {
@@ -9186,18 +9213,29 @@ fn verify_installed_scale_scene(
     state.pointer_position=viewport.clamp_pointer(state.pointer_position.x,state.pointer_position.y).into();
     let before=state.verified_shm_outputs.replace(next).expect("validated old scale layout");
     let before_scene=std::mem::replace(&mut state.direct_gpu_layout,staged.clone());
-    if notice.restored {
-        pinned.take();
-        *restored=true;
-    } else {
-        *pinned=Some(PublishedInstalledScaleScene{original:before,original_scene:before_scene,
-            candidate_scene:staged,roles});
-    }
     for (output,scale) in updates {
         output.change_current_state(None,None,Some(scale),None);
     }
     for (surface,assignment) in assignments {
         state.presented_output_membership.publish_confirmed(&surface,assignment)?;
+    }
+    let published_at=Instant::now();
+    let published=&state.verified_shm_outputs.as_ref().expect("published scale geometry").layout;
+    let verified=policy.verify_publication(&rendered,published,raw_modes,Some(preview_epoch),published_at)
+        .map_err(|e|format!("installed scale publication policy: {e:?}"))?;
+    if notice.restored {
+        if verified!=PreviewState::Restored {return Err("scale restoration was not settled by policy".into());}
+        let saved=pinned.take().ok_or("scale restore lost its original policy")?;
+        println!("MELANIA_NATIVE_INSTALLED_SCALE_EXPIRED_RESTORED elapsed_ms={}",saved.published_at.elapsed().as_millis());
+        *restored=true;
+    } else {
+        if !matches!(verified,PreviewState::AwaitingConfirmation(_)) {
+            return Err("scale trial did not begin its confirmation interval".into());
+        }
+        *pinned=Some(PublishedInstalledScaleScene{original:before,original_scene:before_scene,
+            candidate_scene:staged,roles,policy:new_policy.take().expect("verified scale policy"),
+            epoch:preview_epoch,published_at});
+        println!("MELANIA_NATIVE_INSTALLED_SCALE_CONFIRMATION_STARTED seconds=50");
     }
     println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED={} roles=4",
         if notice.restored {"restored"} else {"candidate"});
@@ -11090,6 +11128,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     let mut multi_mode_rx=None;
     let mut installed_scale_requests=None;
     let mut installed_scale_requested=false;
+    let mut installed_scale_restore_requested=false;
     let mut multi_retire_rx:Option<(QemuSleepRoute,std::sync::mpsc::Receiver<QemuSleepRoute>)>=None;
     let mut multi_mode_bridge=LiveMultiModeBridge::default();
     let mut installed_scale_pinned_roles:Option<PublishedInstalledScaleScene>=None;
@@ -12762,7 +12801,19 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         // bridge boundary. A GTK shell redraw may have been submitted
         // after the fourth role appeared; drain it first and fence
         // admissions before sending the exact last acknowledged frame.
-        if let Some(requests)=installed_scale_requests.as_ref().filter(|_|!installed_scale_requested) {
+        use melania_native::native_mode_preview::PreviewState;
+        let restore_due=if let Some(saved)=installed_scale_pinned_roles.as_mut() {
+            let active=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
+                .map(|presentation|melania_native::native_mode_preview::ModePreviewEpoch{
+                    presentation,routing_revision:saved.epoch.routing_revision});
+            match saved.policy.tick(active,Instant::now()) {
+                PreviewState::RestoreRequired=>true,
+                PreviewState::ReprobeRequired=>return Err("installed scale timer lost its presentation epoch".into()),
+                _=>false,
+            }
+        } else {false};
+        if let Some(requests)=installed_scale_requests.as_ref().filter(|_|
+            !installed_scale_requested || (restore_due && !installed_scale_restore_requested)) {
             if state.known_window_surfaces.live_count()==4 &&
                 state.known_window_surfaces.retiring_count()==0 &&
                 state.presented_output_membership.mapped_count()==4 &&
@@ -12776,9 +12827,14 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 let lease=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                     .ok_or("scale request lacks an active presentation")?;
                 state.installed_scale_frame_fence=true;
-                requests.try_send(melania_native::native_gbm_scanout::InstalledScaleRequest{lease,last})
+                if restore_due {
+                    let saved=installed_scale_pinned_roles.as_mut().ok_or("scale expiry lost original plan")?;
+                    saved.policy.begin_restore((1u64<<63)+3,Some(saved.epoch),Instant::now())
+                        .map_err(|e|format!("installed scale expiry rollback: {e:?}"))?;
+                    installed_scale_restore_requested=true;
+                } else {installed_scale_requested=true;}
+                requests.try_send(melania_native::native_gbm_scanout::InstalledScaleRequest{lease,last,restored:restore_due})
                     .map_err(|_|"installed scale boundary request channel unavailable")?;
-                installed_scale_requested=true;
                 println!("MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_REQUESTED={} generation={}",last.sequence,last.generation);
             }
         }
@@ -12792,10 +12848,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     &mut installed_scale_restored)?;
                 display.flush_clients()?;
                 notice.observed.try_send(notice.proof).map_err(|_|"scale scene bridge receipt expired")?;
-                if installed_scale_restored {
-                    state.installed_scale_frame_fence=false;
-                    state.submit_continuous_frame()?;
-                }
+                // The trial itself remains fully interactive; only each
+                // short DRM transition fences normal frame admissions.
+                state.installed_scale_frame_fence=false;
+                state.submit_continuous_frame()?;
             }
         }
         if state.lock_input.input_blocked() {

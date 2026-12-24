@@ -1607,8 +1607,13 @@ fn main()->Result<(),Box<dyn Error>> {
                 (!state.preview_withdrawal || index<=10)};
         let (client_w,client_h)=if dense_frame {
             let slot=if index%2==1 {0}else{1};
-            if state.fractions[slot]!=180 {return Err("XDG role did not receive the verified 150% preference".into());}
-            (W*3/2,H*3/2)
+            if installed_mixed && index==4 {
+                if state.fractions[slot]!=150 {return Err("trial window did not receive 125% preference".into());}
+                (W*5/4,H*5/4)
+            } else {
+                if state.fractions[slot]!=180 {return Err("XDG role did not receive the verified 150% preference".into());}
+                (W*3/2,H*3/2)
+            }
         } else if managed_role_pixels {
             if index%2==1 {state.resize_requested_a.unwrap_or((W,H))}
             else {(W,H)}
@@ -1839,21 +1844,24 @@ fn main()->Result<(),Box<dyn Error>> {
         std::io::stdout().flush()?;
         buffer.destroy();
         pool.destroy();
-        if installed_mixed && index==2 {
-            // Keep the original pair alive and withhold the next ordinary
-            // commit while the compositor publishes its two verified
-            // scale transitions. The preferred_scale history must show
-            // both actual protocol events, not just the final value.
+        if installed_mixed && matches!(index,2|4) {
+            // Draw fresh original-role frames 3 and 4 during the actual
+            // confirmation interval, then hold the next commit for expiry.
             use rustix::event::{poll,PollFd,PollFlags};
-            let deadline=Instant::now()+Duration::from_secs(12);
-            while !state.right_scale_history.windows(3).any(|w|w==[180,150,180]) {
+            let trial=index==2;
+            let deadline=Instant::now()+Duration::from_secs(if trial {12}else{70});
+            let observed=|state:&Client| {
+                if trial {state.right_scale_history.windows(2).any(|w|w==[180,150])}
+                else {state.right_scale_history.windows(3).any(|w|w==[180,150,180])}
+            };
+            while !observed(&state) {
                 let write_pending=match queue.flush() {
                     Ok(())=>false,
                     Err(err) if installed_mixed_would_block(&err)=>true,
                     Err(err)=>return Err(err.into()),
                 };
                 queue.dispatch_pending(&mut state)?;
-                if state.right_scale_history.windows(3).any(|w|w==[180,150,180]) {break;}
+                if observed(&state) {break;}
                 if Instant::now()>=deadline {
                     return Err(format!("installed scale wire events missing: {:?}",state.right_scale_history).into());
                 }
@@ -1879,11 +1887,12 @@ fn main()->Result<(),Box<dyn Error>> {
                     }
                 }
             }
-            if state.fractions!=[120,180] || state.frame_done_count!=2 ||
+            if state.fractions!=[120,if trial {150}else{180}] || state.frame_done_count!=index ||
                 state.output_enters!=[1,1] || state.output_enter_error {
                 return Err("scale publication altered original client roles or ordinary callbacks".into());
             }
-            println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,150,180");
+            if trial {println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=180,150");}
+            else {println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,150,180");}
             std::io::stdout().flush()?;
         }
         if let Some((candidate_pool,candidate_buffer))=live_candidate {
