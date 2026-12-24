@@ -52,9 +52,27 @@ fn accept_gpu_resize_configure<T:PartialEq>(target:Option<&T>,surface:&T,
     if target==Some(surface) {pending.take()} else {None}
 }
 
+// Wayland nonblocking read/flush can legitimately return EAGAIN even
+// after poll readiness. Only this typed transient error may retry.
+fn scaled_wayland_would_block(error:&wayland_client::backend::WaylandError)->bool {
+    matches!(error,wayland_client::backend::WaylandError::Io(e)
+        if e.kind()==std::io::ErrorKind::WouldBlock)
+}
+
 #[cfg(test)]
 mod gpu_fixture_tests {
     use super::{gpu_fixture_frame_count,gpu_fixture_uses_shm,accept_gpu_resize_configure};
+
+    #[test]
+    fn scaled_wayland_event_retry_is_only_would_block() {
+        use std::io::{Error,ErrorKind};
+        use wayland_client::backend::WaylandError;
+        assert!(super::scaled_wayland_would_block(&WaylandError::Io(Error::from(ErrorKind::WouldBlock))));
+        for kind in [ErrorKind::BrokenPipe,ErrorKind::ConnectionReset,ErrorKind::Interrupted,
+            ErrorKind::TimedOut,ErrorKind::PermissionDenied] {
+            assert!(!super::scaled_wayland_would_block(&WaylandError::Io(Error::from(kind))));
+        }
+    }
 
     #[test]
     fn resize_ack_only_consumes_the_target_roles_pending_dimensions() {
@@ -1103,6 +1121,8 @@ fn main()->Result<(),Box<dyn Error>> {
             std::io::stdout().flush()?;
         }
         let deadline=frame_start+Duration::from_secs(if vt_pause_after==Some(2) && index==2 {45} else {10});
+        let mut read_backpressure=0u32;
+        let mut write_backpressure=0u32;
         while !state.buffer_released || state.frame_done_count<index {
             if installed_integer_scale==2 {
                 // A synchronous roundtrip can block behind a GPU fence
@@ -1110,12 +1130,19 @@ fn main()->Result<(),Box<dyn Error>> {
                 // Drive this disposable proof from actual Wayland events.
                 use rustix::event::{poll,PollFd,PollFlags};
                 let step=(||->Result<(),Box<dyn Error>>{
-                    queue.flush()?;
+                    let write_pending=match queue.flush() {
+                        Ok(())=>false,
+                        Err(err) if scaled_wayland_would_block(&err)=>{
+                            write_backpressure=write_backpressure.saturating_add(1);true
+                        },
+                        Err(err)=>return Err(err.into()),
+                    };
                     queue.dispatch_pending(&mut state)?;
                     if state.buffer_released && state.frame_done_count>=index {return Ok(());}
                     if let Some(guard)=queue.prepare_read() {
                         let socket=guard.connection_fd();
-                        let mut fds=[PollFd::new(&socket,PollFlags::IN)];
+                        let interests=if write_pending {PollFlags::IN|PollFlags::OUT} else {PollFlags::IN};
+                        let mut fds=[PollFd::new(&socket,interests)];
                         let remaining=deadline.saturating_duration_since(Instant::now()).as_millis().min(50);
                         match poll(&mut fds,i32::try_from(remaining)?) {
                             Ok(_)=>{},
@@ -1126,7 +1153,17 @@ fn main()->Result<(),Box<dyn Error>> {
                         if flags.intersects(PollFlags::ERR|PollFlags::HUP|PollFlags::NVAL) {
                             return Err("scaled Wayland event source lost".into());
                         }
-                        if flags.contains(PollFlags::IN) {guard.read()?;}
+                        if flags.contains(PollFlags::IN) {
+                            match guard.read() {
+                                Ok(_)=>{},
+                                Err(err) if scaled_wayland_would_block(&err)=>{
+                                    read_backpressure=read_backpressure.saturating_add(1);
+                                },
+                                Err(err)=>return Err(err.into()),
+                            }
+                        }
+                        // A writable event causes the next loop to flush
+                        // again. The original monotonic deadline never resets.
                     }
                     queue.dispatch_pending(&mut state)?;
                     Ok(())
@@ -1150,6 +1187,7 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         if installed_integer_scale==2 {
             println!("MELANIA_QEMU_PACKAGED_APP_INTEGER_WALL_MS={index} elapsed_ms={}",frame_start.elapsed().as_millis());
+            println!("MELANIA_QEMU_PACKAGED_APP_INTEGER_BACKPRESSURE={index} read={read_backpressure} write={write_backpressure}");
         }
         if state.frame_done_count!=index {
             return Err("continuous client received duplicate frame callback".into());
