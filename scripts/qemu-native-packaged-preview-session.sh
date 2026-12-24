@@ -245,7 +245,7 @@ if [[ "$expected_outputs" == 2 ]]; then
       fail packaged_gui_settings_identity_unverified
     wait "$client_pid" || client_status=$?
     client_pid=
-    grep -E '^MELANIA_SETTINGS_PACKAGED_GUI_(SCALE_CLICKED|REVERT_CLICKED|BANNER_CLOSED)=true$|^MELANIA_SETTINGS_PACKAGED_GUI_TIMEOUT phase=[0-9]+$' "$work/settings.log" >> "$work/render.log" || true
+    grep -E '^MELANIA_SETTINGS_PACKAGED_GUI_(ADMITTED|CHOICE_SELECTED|SCALE_CLICKED|REVERT_CLICKED|BANNER_CLOSED)=true$|^MELANIA_SETTINGS_PACKAGED_GUI_TIMEOUT phase=[0-9]+$' "$work/settings.log" >> "$work/render.log" || true
     if ((client_status==0)); then
       for marker in SCALE_CLICKED REVERT_CLICKED BANNER_CLOSED; do
         [[ "$(grep -Fxc "MELANIA_SETTINGS_PACKAGED_GUI_${marker}=true" "$work/settings.log")" == 1 ]] || fail packaged_gui_missing_widget_receipt
@@ -333,7 +333,7 @@ if [[ "$expected_outputs" == 2 ]]; then
       /^MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_ACCEPTED=/ {sub(/^.*ACCEPTED=/,""); accepted[++seen]=$0}
       END {exit !(requested==2 && seen==2 && request[1]==accepted[1] && request[2]==accepted[2] && request[1]!=request[2])}
     ' "$work/render.log" &&
-    grep -Fq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=candidate viewport=' "$work/render.log" &&
+    grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=candidate viewport=2100x800' "$work/render.log" &&
     grep -Fxq 'MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=180,150' "$work/client.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_CONFIRMATION_STARTED seconds=50' "$work/render.log" &&
     grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=$scene_roles" "$work/render.log" &&
@@ -342,6 +342,7 @@ if [[ "$expected_outputs" == 2 ]]; then
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_BRIDGE_VERIFIED=true' "$work/render.log" &&
     grep -Fxq 'MELANIA_QEMU_DIRECT_SHM_TWO_OUTPUT_ENTERS_BEFORE_CALLBACKS=true' "$work/client.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_CONFIRMED=120,180' "$work/render.log" &&
+    grep -Fxq 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_VIEWPORT=1963x800' "$work/render.log" &&
     grep -Eq '^MELANIA_NATIVE_DIRECT_SHM_OUTPUT_ENTER slot=3 connector=[0-9]+ scale120=120$' "$work/render.log" &&
     grep -Eq '^MELANIA_NATIVE_DIRECT_SHM_OUTPUT_ENTER slot=4 connector=[0-9]+ scale120=180$' "$work/render.log" ||
       fail packaged_mixed_scale_not_verified
@@ -358,7 +359,7 @@ if [[ "$expected_outputs" == 2 ]]; then
         fail packaged_mixed_scale_keep_not_verified
     else
       grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED=restored roles=$scene_roles" "$work/render.log" &&
-      grep -Fq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=restored viewport=' "$work/render.log" &&
+      grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=restored viewport=1963x800' "$work/render.log" &&
       grep -Fxq 'MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,150,180' "$work/client.log" &&
       grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles=$scene_roles" "$work/render.log" &&
       grep -Fxq 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180' "$work/client.log" &&

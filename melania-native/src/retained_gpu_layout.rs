@@ -459,11 +459,12 @@ impl RetainedGpuLayout {
             ))
         })();
         let ((left,right),(top,bottom))=placement_bounds.map_err(|error|{
-            if preferred.is_some() {
-                eprintln!("MELANIA_NATIVE_PREFERRED_SHM_PLACEMENT_REJECTED slot={slot} connector={} buffer={width}x{height} head={},{}:{}x{} viewport={}x{} reason={error}",
-                    chosen.id,head.x,head.y,head.width,head.height,
-                    self.viewport.width,self.viewport.height);
-            }
+            // A failed ordinary placement is as important to diagnose as
+            // a pinned launch output. Log geometry only, not client data.
+            let marker=if preferred.is_some() {"MELANIA_NATIVE_PREFERRED_SHM_PLACEMENT_REJECTED"}else{"MELANIA_NATIVE_SHM_PLACEMENT_REJECTED"};
+            eprintln!("{marker} slot={slot} connector={} buffer={width}x{height} head={},{}:{}x{} viewport={}x{} reason={error}",
+                chosen.id,head.x,head.y,head.width,head.height,
+                self.viewport.width,self.viewport.height);
             error
         })?;
         let x=head.x.checked_add(x).ok_or("SHM output x overflow")?.clamp(left,right);

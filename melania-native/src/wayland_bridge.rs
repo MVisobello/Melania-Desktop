@@ -8392,10 +8392,17 @@ fn stage_installed_shm_backend<'a>(
         heads.sort_unstable_by_key(|head|head.logical_x);
         if mixed_scale_preview {
             let [left,right]=heads.as_slice() else {return Err("mixed-scale receipt lacks two acquired outputs".into());};
+            // Recompute the workspace from the worker-reported real
+            // projections, independently of its claimed viewport. The
+            // full-height primary remains drawable at mixed densities.
+            let logical=heads.iter().map(|head|head.logical_rect().ok_or("invalid mixed-scale boot rectangle"))
+                .collect::<Result<Vec<_>,_>>()?;
+            let expected_viewport=GpuViewport::for_installed_horizontal_heads(&logical)?;
             if (left.logical_x,left.logical_y,left.physical_width,left.physical_height,left.scale.numerator())
                 !=(0,0,1280,800,120) ||
                 (right.logical_x,right.logical_y,right.physical_width,right.physical_height,right.scale.numerator())
-                !=(1280,0,1024,768,180) || ready.viewport.size()!=(1963,512) ||
+                !=(1280,0,1024,768,180) || expected_viewport.size()!=(1963,800) ||
+                ready.viewport!=expected_viewport ||
                 ready.projections.iter().any(|p|p.orientation()!=
                     melania_native::native_mode_preview::OutputOrientation::Normal) {
                 return Err("mixed-scale receipt did not match the typed boot cohort".into());
@@ -8408,6 +8415,7 @@ fn stage_installed_shm_backend<'a>(
             package.check_renderer_seat(seat_name)?;
             println!("MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_BRIDGE_VERIFIED=true");
             println!("MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_CONFIRMED=120,180");
+            println!("MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_VIEWPORT={}x{}",expected_viewport.size().0,expected_viewport.size().1);
         } else if ready.installed_scale_roundtrip.is_some() ||
             heads.iter().any(|head|head.scale.numerator()!=120) {
             return Err("ordinary packaged startup cannot silently adopt a test scale".into());

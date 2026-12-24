@@ -674,6 +674,7 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
     }
     let root=window.clone().upcast::<gtk::Widget>();
     stack.set_visible_child_name("display");
+    eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_ADMITTED=true");
     let started=Instant::now();
     let mut phase=0;
     gtk::glib::timeout_add_local(Duration::from_millis(100),move ||{
@@ -694,6 +695,7 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
                         if offered.as_ref().is_some_and(|m|m.n_items()==2&&m.string(0).as_deref()==Some("150% (attuale)")&&m.string(1).as_deref()==Some("125%")) {
                             if phase==0 && select.is_sensitive() {
                                 select.set_selected(1);
+                                eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_CHOICE_SELECTED=true");
                                 phase=1;
                             } else if phase==1 && select.selected()==1 && apply.is_sensitive() {
                                 apply.emit_clicked();
