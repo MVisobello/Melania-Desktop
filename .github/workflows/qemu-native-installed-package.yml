@@ -238,6 +238,9 @@ jobs:
             --binary "$RUNNER_TEMP/previous-native/target/debug/melania-native" \
             --commit "$prior" --version 0.1~vm1 --output reports/native-diagnostic-deb
       - name: Exercise actual packaged runtime in a fresh QEMU guest
+        # The isolated dea5 lane is a compile-and-unit-test preflight only;
+        # dea4 on this exact same source performs the full real guest run.
+        if: ${{ !startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5') }}
         shell: bash
         env:
           PROBE_VARIANT: ${{ steps.variant.outputs.name }}
