@@ -268,9 +268,134 @@ pub fn append_native_modes(page:&GtkBox) {
     });
 }
 
+/// Scale-only row sharing the verified mode preview banner. The UI never
+/// guesses an endpoint, writes a host preference, or starts the timer.
+fn scale_label(units:u32)->String {
+    format!("{:.1}%",f64::from(units)*100.0/120.0).replace(".0%","%").replace('.',",")
+}
+
+pub fn append_native_scale(page:&GtkBox) {
+    use melania_control::display_catalog::{ScaleChoice,ScaleCommand,ScaleReply};
+    let Some(path)=std::env::var_os(MODE_SOCKET_ENV).map(PathBuf::from) else {return;};
+    if !path.is_absolute() {return;}
+    let card=GtkBox::new(GtkOrientation::Vertical,8);
+    card.set_widget_name("melania-native-scale-selector");
+    card.add_css_class("settings-card");
+    card.set_visible(false);
+    let title=Label::new(Some("Scala del monitor"));
+    title.set_xalign(0.0);
+    title.add_css_class("settings-section-heading");
+    let status=Label::new(None);
+    status.set_wrap(true);
+    status.set_xalign(0.0);
+    let selector=DropDown::from_strings(&[]);
+    selector.set_tooltip_text(Some("Scala del monitor nativo"));
+    selector.set_sensitive(false);
+    let apply=Button::with_label("Prova scala per 50 secondi");
+    apply.add_css_class("suggested-action");
+    apply.set_sensitive(false);
+    let feedback=Label::new(None);
+    feedback.set_wrap(true);
+    feedback.set_xalign(0.0);
+    for widget in [title.upcast_ref::<gtk::Widget>(),status.upcast_ref(),selector.upcast_ref(),
+        apply.upcast_ref(),feedback.upcast_ref()] {card.append(widget);}
+    page.append(&card);
+
+    // One bounded worker and one outstanding request for the entire row.
+    // Merely opening Schermo sends QUERY; only a deliberate click sends TRY.
+    let (tx,rx)=mpsc::sync_channel::<ScaleCommand>(1);
+    let (answer_tx,answer_rx)=mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        while let Ok(command)=rx.recv() {
+            if answer_tx.send((command,display_catalog::request_scale(&path,command).ok())).is_err() {break;}
+        }
+    });
+    #[derive(Default)]
+    struct ScaleState {
+        offered:Option<(ScaleChoice,u32)>,
+        busy:bool,
+        applied:bool,
+        next:Option<std::time::Instant>,
+    }
+    let state=Rc::new(RefCell::new(ScaleState::default()));
+    {
+        let state=state.clone();
+        let tx=tx.clone();
+        let selector=selector.downgrade();
+        let feedback=feedback.downgrade();
+        apply.connect_clicked(move |button|{
+            let (Some(selector),Some(feedback))=(selector.upgrade(),feedback.upgrade()) else {return;};
+            let mut state=state.borrow_mut();
+            if state.busy || state.applied || selector.selected()!=1 {return;}
+            let Some((choice,_))=state.offered else {return;};
+            if tx.try_send(ScaleCommand::Try(choice)).is_ok() {
+                state.busy=true;
+                button.set_sensitive(false);
+                feedback.set_text("Richiesta al compositore in corso…");
+            }
+        });
+    }
+    let (card,status,selector,apply,feedback)=(card.downgrade(),status.downgrade(),
+        selector.downgrade(),apply.downgrade(),feedback.downgrade());
+    glib::timeout_add_local(Duration::from_millis(100),move ||{
+        let (Some(card),Some(status),Some(selector),Some(apply),Some(feedback))=
+            (card.upgrade(),status.upgrade(),selector.upgrade(),apply.upgrade(),feedback.upgrade())
+            else {return glib::ControlFlow::Break;};
+        let now=std::time::Instant::now();
+        let mut state=state.borrow_mut();
+        if let Ok((command,answer))=answer_rx.try_recv() {
+            state.busy=false;
+            state.next=Some(now+Duration::from_secs(1));
+            match (command,answer) {
+                (ScaleCommand::Query,Some(ScaleReply::Ready{revision,connector,current120,offered120}))
+                    if current120!=offered120=>{
+                    let choice=ScaleChoice{revision,connector,scale120:offered120};
+                    if state.offered!=Some((choice,current120)) {
+                        status.set_text(&format!("Connettore {connector} · scala attuale {}",scale_label(current120)));
+                        replace_labels(&selector,vec![format!("{} (attuale)",scale_label(current120)),scale_label(offered120)]);
+                        selector.set_selected(0);
+                    }
+                    state.offered=Some((choice,current120));
+                    state.applied=false;
+                    card.set_visible(true);
+                },
+                (ScaleCommand::Try(_),Some(ScaleReply::Queued))=>{
+                    state.applied=true;
+                    feedback.set_text("Richiesta inviata. Attendi la conferma sullo schermo.");
+                },
+                (ScaleCommand::Try(_),_)=>{
+                    state.offered=None;
+                    feedback.set_text("Modifica non accettata. Attendi il nuovo elenco delle scale.");
+                },
+                (ScaleCommand::Query,_)=>{
+                    state.offered=None;
+                    // During a preview the existing confirmation banner is
+                    // authoritative. Never leave a stale scale selectable.
+                    card.set_visible(false);
+                },
+            }
+        }
+        if !state.busy && state.next.is_none_or(|next|now>=next) && tx.try_send(ScaleCommand::Query).is_ok() {
+            state.busy=true;
+        }
+        let usable=state.offered.is_some() && !state.applied;
+        selector.set_sensitive(usable);
+        apply.set_sensitive(usable && !state.busy && selector.selected()==1);
+        glib::ControlFlow::Continue
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scale_labels_preserve_fractional_display_values() {
+        assert_eq!(scale_label(120),"100%");
+        assert_eq!(scale_label(150),"125%");
+        assert_eq!(scale_label(180),"150%");
+        assert_eq!(scale_label(175),"145,8%");
+    }
+
     #[test]
     fn rotated_capable_head_carries_its_current_orientation_and_allows_orientation_only() {
         let request=|command|match command {

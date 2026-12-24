@@ -8353,7 +8353,19 @@ fn stage_installed_shm_backend<'a>(
         result.map_err(EmbeddedKmsFailure::from_error)
     })?;
     let ready=(||->Result<_,Box<dyn Error>>{
-        let ready=ready_rx.recv_timeout(Duration::from_secs(8))?;
+        // The isolated mixed VM first performs two complete real
+        // four-CRTC-event repaint cohorts in addition to normal startup.
+        // On concurrent TCG runners the original eight-second aggregate
+        // mailbox expired after those verified flips but before Ready.
+        // Keep ordinary login at 8s and all individual flip deadlines,
+        // seat checks and independent readback unchanged.
+        let startup_budget=Duration::from_secs(if mixed_scale_preview {16}else{8});
+        let started=Instant::now();
+        let ready=ready_rx.recv_timeout(startup_budget)?;
+        if mixed_scale_preview {
+            println!("MELANIA_NATIVE_INSTALLED_MIXED_SCALE_STARTUP_READY elapsed_ms={} budget_ms={}",
+                started.elapsed().as_millis(),startup_budget.as_millis());
+        }
         package.check_renderer_seat(seat_name)?;
         // No fixture preview, even if a future worker erroneously reports
         // one. No shell is admitted against invalid or empty geometry.
