@@ -155,7 +155,7 @@ fn portal_name(role: NativePortalRole) -> PortalName {
 /// another query on timeout; instead it must retire the owned children and
 /// report failure. This avoids blocking the rendering/event-loop thread.
 pub(super) struct PortalBusQuery<T> {
-    rx: std::sync::mpsc::Receiver<Option<T>>,
+    rx: std::sync::mpsc::Receiver<(std::time::Instant,Option<T>)>,
     generation: u64,
     expires: std::time::Instant,
 }
@@ -166,7 +166,10 @@ impl<T: Send + 'static> PortalBusQuery<T> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let expires = std::time::Instant::now() + std::time::Duration::from_secs(2);
         std::thread::Builder::new().name("melania-portal-observation".into())
-            .spawn(move || { let _ = tx.try_send(query()); })?;
+            .spawn(move || {
+                let result=query();
+                let _ = tx.try_send((std::time::Instant::now(),result));
+            })?;
         Ok(Self { rx, generation, expires })
     }
 
@@ -175,12 +178,28 @@ impl<T: Send + 'static> PortalBusQuery<T> {
     pub(super) fn poll(&self, generation: u64, now: std::time::Instant)
         -> Result<Option<T>, Box<dyn Error>>
     {
-        if generation != self.generation || now >= self.expires {
+        if generation != self.generation {
+            return Err("expired native portal observation".into());
+        }
+        if now >= self.expires {
+            // Terminal diagnostics only. A timely worker result cannot
+            // authorize a stale event-loop observation after the deadline.
+            let detail=match self.rx.try_recv() {
+                Ok((finished,_)) if finished<self.expires=>"worker_finished_poll_late",
+                Ok(_)=>"worker_finished_late",
+                Err(std::sync::mpsc::TryRecvError::Empty)=>"worker_pending",
+                Err(std::sync::mpsc::TryRecvError::Disconnected)=>"worker_disconnected",
+            };
+            println!("MELANIA_NATIVE_PORTAL_OBSERVATION_DEADLINE={detail}");
             return Err("expired native portal observation".into());
         }
         match self.rx.try_recv() {
-            Ok(Some(value)) => Ok(Some(value)),
-            Ok(None) => Err("native portal ownership could not be verified".into()),
+            Ok((finished,_)) if finished>=self.expires => {
+                println!("MELANIA_NATIVE_PORTAL_OBSERVATION_DEADLINE=worker_finished_late");
+                Err("expired native portal observation".into())
+            },
+            Ok((_,Some(value))) => Ok(Some(value)),
+            Ok((_,None)) => Err("native portal ownership could not be verified".into()),
             Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
             Err(std::sync::mpsc::TryRecvError::Disconnected) =>
                 Err("native portal observation worker disconnected".into()),
@@ -538,10 +557,15 @@ mod tests {
         let q = PortalBusQuery { rx, generation: 7,
             expires: now + std::time::Duration::from_secs(2) };
         assert_eq!(q.poll(7, now).unwrap(), None);
-        tx.try_send(Some(true)).unwrap();
+        tx.try_send((now,Some(true))).unwrap();
         assert!(q.poll(8, now).is_err());
-        assert!(q.poll(7, q.expires).is_err());
         assert_eq!(q.poll(7, now).unwrap(), Some(true));
+        // A result completed on time is still unusable if the controller
+        // does not consume it within the original monotonic deadline.
+        tx.try_send((now,Some(true))).unwrap();
+        assert!(q.poll(7, q.expires).is_err());
+        tx.try_send((q.expires,Some(true))).unwrap();
+        assert!(q.poll(7, now).is_err());
     }
 
     #[test]

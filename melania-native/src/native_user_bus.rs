@@ -263,9 +263,29 @@ async fn observe_portal_owner_on(connection: &Connection, name: NativePortalName
 }
 
 async fn retained_portal_healthy_on(connection:&Connection,witness:&NativePortalOwner) -> Result<bool> {
-    Ok(matches!(observe_portal_owner_on(connection,witness.name,witness.pid,witness.uid,
-        &witness.broker_guid).await?, NativePortalObservation::Owned(current)
-        if witness.same_connection(&current)))
+    // Unique names are connection-specific on this already pinned broker.
+    // Read credentials of exactly the witnessed unique connection in
+    // parallel with the initial well-known owner lookup; then independently
+    // repeat the well-known owner. Never accept fresh replacement credentials.
+    let proxy=Proxy::new(connection,"org.freedesktop.DBus","/org/freedesktop/DBus",
+        "org.freedesktop.DBus").await?;
+    let owner=async {
+        let occupied:bool=proxy.call("NameHasOwner",&(witness.name.bus_name(),)).await?;
+        if !occupied {return Ok::<_,Box<dyn std::error::Error+Send+Sync>>(None);}
+        let unique:String=proxy.call("GetNameOwner",&(witness.name.bus_name(),)).await?;
+        if !valid_unique_name(&unique) {return Err("native portal unique owner is invalid".into());}
+        Ok(Some(unique))
+    };
+    let unique_arg=(&witness.unique,);
+    let credentials=futures_lite::future::zip(
+        proxy.call("GetConnectionUnixProcessID",&unique_arg),
+        proxy.call("GetConnectionUnixUser",&unique_arg));
+    let (observed,(pid,uid))=futures_lite::future::zip(owner,credentials).await;
+    if observed?.as_deref()!=Some(witness.unique.as_str()) {return Ok(false);}
+    let pid:u32=pid?;
+    let uid:u32=uid?;
+    let repeat:String=proxy.call("GetNameOwner",&(witness.name.bus_name(),)).await?;
+    Ok(repeat==witness.unique && pid==witness.pid && uid==witness.uid)
 }
 
 async fn portal_owner_released_on(connection: &Connection, witness: &NativePortalOwner) -> Result<bool> {

@@ -63,7 +63,30 @@ impl NativeLoginSnapshot {
     /// be online but not foreground during a VT transition or protected
     /// resume. This must NEVER authorize a launch, unlock, input or DRM.
     pub async fn check_existing_portal_scope(&self) -> Result<()> {
-        self.check_mode(LoginCheck::ExistingPortal).await
+        // This is an already witnessed login, never a new launch admission.
+        // Query the current PID mapping and the exact pinned session in
+        // parallel, with the original provider bracket intact. Both must
+        // still describe the original unprivileged local session.
+        if logind_owner(&self.bus).await? != self.provider {
+            return Err("system logind owner changed during retained session observation".into());
+        }
+        let uid=current_uid()?;
+        let mapping=async {
+            let manager=Proxy::new(&self.bus,self.provider.as_str(),PATH,MANAGER).await?;
+            let path:OwnedObjectPath=manager.call("GetSessionByPID",&std::process::id()).await?;
+            Ok::<_,Box<dyn std::error::Error+Send+Sync>>(path)
+        };
+        let properties=async {
+            let proxy=Proxy::new(&self.bus,self.provider.as_str(),self.path.as_str(),PROPERTIES).await?;
+            let values:HashMap<String,OwnedValue>=proxy.call("GetAll",&(SESSION,)).await?;
+            decode_mode(values,uid,LoginCheck::ExistingPortal)
+        };
+        let (path,identity)=futures_lite::future::zip(mapping,properties).await;
+        if path? != self.path || identity? != self.identity ||
+            logind_owner(&self.bus).await? != self.provider {
+            return Err("local login identity changed during retained session observation".into());
+        }
+        Ok(())
     }
 
     async fn check_mode(&self, mode: LoginCheck) -> Result<()> {
