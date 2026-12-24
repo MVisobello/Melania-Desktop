@@ -276,7 +276,7 @@ if [[ "$expected_outputs" == 2 ]]; then
       fail packaged_gui_settings_identity_unverified
     wait "$client_pid" || client_status=$?
     client_pid=
-    grep -E '^MELANIA_SETTINGS_PACKAGED_GUI_(ADMITTED|CHOICE_SELECTED|SCALE_CLICKED|BANNER_VISIBLE|COUNTDOWN_TICKED|REVERT_CLICKED|KEEP_CLICKED|BANNER_CLOSED)=true$|^MELANIA_SETTINGS_PACKAGED_GUI_TIMEOUT phase=[0-9]+$' "$work/settings.log" >> "$work/render.log" || true
+    grep -E '^MELANIA_SETTINGS_PACKAGED_GUI_(ADMITTED|CHOICE_SELECTED|SCALE_CLICKED|BANNER_VISIBLE|COUNTDOWN_TICKED|REVERT_CLICKED|KEEP_CLICKED|BANNER_CLOSED)=true$|^MELANIA_SETTINGS_PACKAGED_GUI_RETRY_CLICKED count=[23]$|^MELANIA_SETTINGS_PACKAGED_GUI_TIMEOUT phase=[0-9]+$' "$work/settings.log" >> "$work/render.log" || true
     if ((client_status==0)); then
       gui_markers=(ADMITTED CHOICE_SELECTED SCALE_CLICKED BANNER_VISIBLE BANNER_CLOSED)
       case "$gui_decision" in

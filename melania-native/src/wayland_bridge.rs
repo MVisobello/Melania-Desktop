@@ -9142,7 +9142,7 @@ fn installed_layer_reflow_pending(state:&BridgeState)->bool {
 /// Collect only the already mapped, compositor-admitted primary top and
 /// background roles. A changed anchor or stale configure is not a valid
 /// candidate. Do not copy pending or in-flight client buffers.
-fn installed_scale_layer_roles(state:&BridgeState,connector:u32)
+fn installed_scale_layer_roles(state:&BridgeState,connector:u32,require_quiescent:bool)
     ->Result<Vec<melania_native::layer_surface_layout::LayerReflowRole>,Box<dyn Error>> {
     use melania_native::layer_surface_layout::LayerReflowRole;
     let live=&state.verified_shm_outputs.as_ref().ok_or("missing reflow output layout")?.layout;
@@ -9150,11 +9150,23 @@ fn installed_scale_layer_roles(state:&BridgeState,connector:u32)
     for role in state.retained_panel_probe.iter().flatten() {
         if role.slot>2 || !role.mapped || role.destroyed || role.binding.connector()!=connector ||
             role.above_panel.is_some() || !role.binding.still_current(&state.presented_output_membership,live) ||
-            role.pending.is_some() || role.inflight.is_some() || role.deferred.is_some() ||
-            role.reflow_pending.is_some() || state.known_window_surfaces.get(role.slot)!=Some(role.surface.wl_surface()) {
+            role.deferred.is_some() || role.reflow_pending.is_some() ||
+            state.known_window_surfaces.get(role.slot)!=Some(role.surface.wl_surface()) {
             return Err("scale reflow requires the unchanged settled shell cohort".into());
         }
-        let rect=role.pointer_area.ok_or("scale reflow lacks confirmed shell rectangle")?.rect;
+        let area=role.pointer_area.ok_or("scale reflow lacks confirmed shell rectangle")?;
+        let rect=area.rect;
+        // A catalog read may coexist with a pixel-only redraw of this
+        // exact confirmed layer. The accepted worker boundary still
+        // requires complete quiescence. Removal or different geometry
+        // must never be treated as an ordinary redraw.
+        let same_pixels=|flight:&RetainedPanelFlight| matches!(flight,
+            RetainedPanelFlight::Pixels(source,_,next) if source.is_alive() &&
+                next.rect==area.rect && next.clipped==area.clipped);
+        if role.pending.as_ref().is_some_and(|(_,flight)|require_quiescent || !same_pixels(flight)) ||
+            role.inflight.as_ref().is_some_and(|flight|require_quiescent || !same_pixels(flight)) {
+            return Err("scale catalog has a changed or unsettled shell geometry".into());
+        }
         if role.configure.is_none_or(|(_,extent)|extent!=(rect.width,rect.height)) ||
             role.acknowledged!=Some((rect.width,rect.height)) {
             return Err("scale reflow requires an acknowledged original layer extent".into());
@@ -9193,7 +9205,7 @@ fn installed_scale_candidate_supported(
             .map_err(|e|format!("scale catalog revision: {e:?}"))?.to_vec())
             .map_err(|e|format!("scale catalog geometry: {e:?}"))?;
         if current.layout.outputs().iter().min_by_key(|head|head.logical_x).is_some_and(|head|head.id==choice.connector) {
-            let roles=installed_scale_layer_roles(state,choice.connector)?;
+            let roles=installed_scale_layer_roles(state,choice.connector,false)?;
             melania_native::layer_surface_layout::PreparedLayerReflow::prepare(&current.layout,&layout,&roles)
                 .map_err(|e|format!("scale catalog layer reflow: {e:?}"))?;
         }
@@ -9282,7 +9294,7 @@ fn verify_installed_scale_scene(
     if notice.viewport!=viewport {return Err("renderer and bridge scale viewport disagree".into());}
     let next=DirectOutputLayout{layout,legacy_physical_scale:None};
     let reflow=if primary.id==choice.connector {
-        let roles=installed_scale_layer_roles(state,primary.id)?;
+        let roles=installed_scale_layer_roles(state,primary.id,true)?;
         Some(melania_native::layer_surface_layout::PreparedLayerReflow::prepare(&current.layout,&next.layout,&roles)
             .map_err(|e|format!("independent scale layer reflow: {e:?}"))?)
     } else {None};
@@ -13125,6 +13137,9 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 if installed_scale_requested || installed_scale_choice.is_some() ||
                     state.installed_scale_last_frame.is_none() || installed_layer_reflow_pending(&state) || state.lock_input.input_blocked() ||
                     state.native_presentation_guard.ticket(state.lifecycle.seat_active()).is_none() {
+                    if matches!(command,ScaleCommand::Try(_)) {
+                        println!("MELANIA_NATIVE_INSTALLED_SCALE_SELECTION_REJECTED=busy_or_unverified");
+                    }
                     return ScaleReply::Rejected;
                 }
                 let Some(current)=state.verified_shm_outputs.as_ref() else {return ScaleReply::Rejected;};
@@ -13142,6 +13157,20 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 };
                 let Some(selected)=heads.iter().find(|head|head.id==connector) else {return ScaleReply::Rejected;};
                 let current120=selected.scale.numerator();
+                // TRY already includes the exact catalog revision and
+                // connector. Recheck that one choice, not every possible
+                // scale; admission is still fenced on settled geometry.
+                if let ScaleCommand::Try(choice)=command {
+                    if choice.revision==revision && choice.connector==connector &&
+                        installed_scale_candidate_supported(&state,choice) {
+                        installed_scale_choice=Some(choice);
+                        println!("MELANIA_NATIVE_INSTALLED_SCALE_SELECTED revision={} connector={} scale120={}",
+                            choice.revision,choice.connector,choice.scale120);
+                        return ScaleReply::Queued;
+                    }
+                    println!("MELANIA_NATIVE_INSTALLED_SCALE_SELECTION_REJECTED=unsupported_or_stale");
+                    return ScaleReply::Rejected;
+                }
                 let choices=melania_control::display_catalog::SCALE_OPTIONS;
                 let mask=choices.into_iter().enumerate().fold(0u16,|mask,(i,scale120)| {
                     if installed_scale_candidate_supported(&state,ScaleChoice{revision,connector,scale120}) {
@@ -13153,13 +13182,6 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     ScaleCommand::Query if mask!=0=>ScaleReply::Ready{revision,connector,current120,
                         offered120:options.find(|s|*s==150).or_else(||melania_control::display_catalog::scale_options(mask).next()).expect("nonempty catalog")},
                     ScaleCommand::Options|ScaleCommand::PrimaryOptions if mask!=0=>ScaleReply::Options{revision,connector,current120,mask},
-                    ScaleCommand::Try(choice) if choice.revision==revision && choice.connector==connector &&
-                        melania_control::display_catalog::scale_options(mask).any(|s|s==choice.scale120)=>{
-                        installed_scale_choice=Some(choice);
-                        println!("MELANIA_NATIVE_INSTALLED_SCALE_SELECTED revision={} connector={} scale120={}",
-                            choice.revision,choice.connector,choice.scale120);
-                        ScaleReply::Queued
-                    },
                     _=>ScaleReply::Rejected,
                 }
             })?;
@@ -13220,7 +13242,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 let primary=state.verified_shm_outputs.as_ref().and_then(|current|
                     current.layout.outputs().iter().min_by_key(|head|head.logical_x)).map(|head|head.id);
                 let layer_reflow=if primary==Some(choice.connector) && !keep_due {
-                    Some(installed_scale_layer_roles(&state,choice.connector)?)
+                    Some(installed_scale_layer_roles(&state,choice.connector,true)?)
                 } else {None};
                 let generation=if restore_due {installed_scale_generations.restoration()} else {installed_scale_generations.candidate()};
                 requests.try_send(melania_native::native_gbm_scanout::InstalledScaleRequest{lease,last,choice,generation,layer_reflow,restored:restore_due,kept:keep_due})

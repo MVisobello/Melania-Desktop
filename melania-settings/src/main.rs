@@ -695,6 +695,7 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
     let mut first_countdown=None;
     let mut banner_seen=false;
     let mut ticked=false;
+    let mut clicks=0u32;
     gtk::glib::timeout_add_local(Duration::from_millis(100),move ||{
         if started.elapsed()>Duration::from_secs(90) {
             eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_TIMEOUT phase={phase}");
@@ -715,18 +716,33 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
                             .and_then(|m|(1..m.n_items()).find(|&index|m.string(index).as_deref()==Some(trial_label))) {
                             if phase==0 && select.is_sensitive() {
                                 select.set_selected(selected);
-                                eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_CHOICE_SELECTED=true");
+                                if clicks==0 {eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_CHOICE_SELECTED=true");}
                                 phase=1;
                             } else if phase==1 && select.selected()==selected && apply.is_sensitive() {
                                 apply.emit_clicked();
-                                eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_SCALE_CLICKED=true");
+                                clicks+=1;
+                                if clicks==1 {eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_SCALE_CLICKED=true");}
+                                else {eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_RETRY_CLICKED count={clicks}");}
                                 phase=2;
+                            } else if phase==1 && select.selected()!=selected && select.is_sensitive() {
+                                // The catalog refreshed while the user was
+                                // selecting. Re-select only a current entry.
+                                phase=0;
                             }
                         }
                     }
                 }
             },
             2=>{
+                // Only an explicit rejected response permits a repeated
+                // human-equivalent click. Never retry an unknown transport
+                // result or any already-published candidate.
+                if clicks<3 && !banner_seen && card.as_ref().is_some_and(|card|
+                    card.is_mapped() && find(card,&|w|w.widget_name()=="melania-native-scale-feedback" &&
+                        w.downcast_ref::<Label>().is_some_and(|label|label.text().starts_with("Modifica non accettata."))).is_some()) {
+                    phase=0;
+                    return gtk::glib::ControlFlow::Continue;
+                }
                 let client=fs::read_to_string(&log).unwrap_or_default();
                 let callback4=client.lines().any(|l|l=="MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=4 window=B");
                 if callback4 {

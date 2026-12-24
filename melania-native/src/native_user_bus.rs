@@ -182,11 +182,19 @@ impl NativeUserBus {
             !valid_unique_name(&witness.unique) {
             return Err("retained portal witness is not this login's exact child".into());
         }
-        login.check_existing_portal_scope().await?;
-        self.check_broker_current().await?;
+        // The system logind and pinned user broker are independent
+        // connections. Complete BOTH fresh checks before observing the
+        // owner and BOTH again afterwards; overlap only the independent
+        // reads, never the before/after identity brackets.
+        let (login_before,broker_before)=futures_lite::future::zip(
+            login.check_existing_portal_scope(),self.check_broker_current()).await;
+        login_before?;
+        broker_before?;
         let healthy=retained_portal_healthy_on(&self.connection,witness).await?;
-        self.check_broker_current().await?;
-        login.check_existing_portal_scope().await?;
+        let (login_after,broker_after)=futures_lite::future::zip(
+            login.check_existing_portal_scope(),self.check_broker_current()).await;
+        login_after?;
+        broker_after?;
         Ok(healthy)
     }
 
@@ -237,8 +245,11 @@ async fn observe_portal_owner_on(connection: &Connection, name: NativePortalName
         if !valid_unique_name(&unique) {
             return Err("native portal unique owner is invalid".into());
         }
-        let pid: u32 = proxy.call("GetConnectionUnixProcessID", &(&unique,)).await?;
-        let observed_uid: u32 = proxy.call("GetConnectionUnixUser", &(&unique,)).await?;
+        let (pid,observed_uid) = futures_lite::future::zip(
+            proxy.call("GetConnectionUnixProcessID", &(&unique,)),
+            proxy.call("GetConnectionUnixUser", &(&unique,))).await;
+        let pid:u32=pid?;
+        let observed_uid:u32=observed_uid?;
         let repeat: String = proxy.call("GetNameOwner", &(name.bus_name(),)).await?;
         if repeat != unique {
             return Err("native portal owner changed during observation".into());

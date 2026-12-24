@@ -289,7 +289,18 @@ impl PortalController {
                         }
                     }
                     Ok(Some(false))=>{println!("MELANIA_NATIVE_PORTAL_DIAGNOSTIC=retained_owner_changed");self.request_stop(now);return Progress::Waiting;}
-                    Err(_)=>return self.fail_at(now,"retained_health_query_failed"),
+                    Err(error)=>{
+                        // Fixed categories only; no broker address, raw
+                        // connection details, or private login metadata.
+                        let detail=match error.to_string().as_str() {
+                            "expired native portal observation"=>"deadline",
+                            "native portal ownership could not be verified"=>"unverified",
+                            "native portal observation worker disconnected"=>"disconnected",
+                            _=>"other",
+                        };
+                        println!("MELANIA_NATIVE_PORTAL_HEALTH_FAILURE_DETAIL={detail}");
+                        return self.fail_at(now,"retained_health_query_failed");
+                    },
                 },
                 Query::Release(role,q) => match q.poll(self.generation,now) {
                     Ok(None) => { self.query=Some(Query::Release(role,q));return Progress::Waiting; }

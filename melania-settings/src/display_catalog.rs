@@ -306,6 +306,7 @@ fn append_native_scale_row(page:&GtkBox,query:melania_control::display_catalog::
     apply.add_css_class("suggested-action");
     apply.set_sensitive(false);
     let feedback=Label::new(None);
+    feedback.set_widget_name("melania-native-scale-feedback");
     feedback.set_wrap(true);
     feedback.set_xalign(0.0);
     for widget in [title.upcast_ref::<gtk::Widget>(),status.upcast_ref(),selector.upcast_ref(),
@@ -378,9 +379,14 @@ fn append_native_scale_row(page:&GtkBox,query:melania_control::display_catalog::
                     state.applied=true;
                     feedback.set_text("Richiesta inviata. Attendi la conferma sullo schermo.");
                 },
-                (ScaleCommand::Try(_),_)=>{
+                (ScaleCommand::Try(_),Some(ScaleReply::Rejected))=>{
                     state.offered=None;
                     feedback.set_text("Modifica non accettata. Attendi il nuovo elenco delle scale.");
+                },
+                (ScaleCommand::Try(_),_)=>{
+                    state.offered=None;
+                    state.applied=true;
+                    feedback.set_text("Risposta non disponibile. Attendi lo stato aggiornato del compositore.");
                 },
                 (ScaleCommand::Query|ScaleCommand::Options|ScaleCommand::PrimaryOptions,_)=>{
                     state.offered=None;
