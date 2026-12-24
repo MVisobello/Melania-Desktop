@@ -223,6 +223,18 @@ if [[ "$expected_outputs" == 2 ]]; then
       [[ "$(grep -Ec "^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=[0-9]+ size=$mode$" "$work/render.log")" == 1 ]] ||
         fail packaged_mixed_scale_inconsistent_mode
     done
+    awk '
+      /^MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_KMS generation=922337203685477580[89] connector=[0-9]+ crtc=[0-9]+ fb=[0-9]+$/ {
+        generation=$2; connector=$3; crtc=$4;
+        if (++counts[generation SUBSEP connector]>1 || ++crtcs[generation SUBSEP crtc]>1) bad=1;
+        if (generation=="generation=9223372036854775808") trial++;
+        else restored++;
+      }
+      END {exit !(trial==2 && restored==2 && !bad)}
+    ' "$work/render.log" || fail packaged_mixed_scale_missing_repaint_receipts
+    grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_CANDIDATE=120,150 crtcs=2' "$work/render.log" &&
+    grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_RESTORED=120,180 crtcs=2' "$work/render.log" &&
+    grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_BRIDGE_VERIFIED=true' "$work/render.log" &&
     grep -Fxq 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180' "$work/client.log" &&
     grep -Fxq 'MELANIA_QEMU_DIRECT_SHM_TWO_OUTPUT_ENTERS_BEFORE_CALLBACKS=true' "$work/client.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_CONFIRMED=120,180' "$work/render.log" &&

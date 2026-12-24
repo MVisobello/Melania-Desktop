@@ -50,6 +50,143 @@ pub struct QemuMultiShmReady {
     pub live_half_turn_connector:Option<u32>,
     pub live_portrait_connector:Option<u32>,
     pub isolated_refresh_routing:Option<u64>,
+    pub installed_scale_roundtrip:Option<InstalledScaleScanoutProof>,
+}
+
+/// Verified scale repaint, not a Wayland frame ACK or new seat authority.
+pub struct InstalledScaleScanoutProof {
+    lease:crate::native_presentation_guard::PresentationToken,
+    epoch:crate::native_output_dispatch::MultiOutputScanoutEpoch,
+    generation:u64,
+    projections:Vec<ScanoutProjection>,
+    routes:crate::native_output_topology::NativeOutputTopology,
+    timings:Vec<crate::native_output_topology::ActiveOutputTiming<control::Mode>>,
+}
+impl InstalledScaleScanoutProof {
+    pub fn verify_live_scanout(&self,fd:std::os::fd::BorrowedFd<'_>,
+        lease:crate::native_presentation_guard::PresentationToken,
+        expected:&[ScanoutProjection])->Result<(),Box<dyn Error>> {
+        use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,
+            verify_unchanged_scanout_epoch};
+        if self.lease!=lease || self.projections!=expected || self.generation==0 {
+            return Err("installed scale receipt belongs to a different presentation".into());
+        }
+        let card=BorrowedPreviewCard(fd);
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (mut routes,mut timings)=inspect_stable_active_outputs_with_timings(&card)?;
+        routes.active.sort_unstable_by_key(|r|u32::from(r.connector));
+        timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+        verify_unchanged_scanout_epoch(&self.routes,&self.timings,&routes,&timings)?;
+        for route in &routes.active {
+            if crate::native_atomic_output_test::read_orientation(&card,*route)?!=OutputOrientation::Normal {
+                return Err("unrotated scale repaint no longer matches the original plane".into());
+            }
+        }
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        Ok(())
+    }
+}
+
+/// Scale-only transition with real complete-cohort TEST_ONLY, repaint,
+/// event matching and live front readback. Caller stages the scene.
+fn repaint_installed_scale_layout(
+    card:&DrmDeviceFd,flips:&mut NativeMultiOutputFlips<'_,DrmDeviceFd>,
+    swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
+    plan:&crate::output_scale::PreparedInstalledScaleLayout,
+    lease:crate::native_presentation_guard::PresentationToken,generation:u64,
+    mut draw:impl FnMut(ScanoutProjection,framebuffer::Handle)->Result<(),String>,
+    guard:&mut dyn FnMut()->Result<(),String>,
+)->Result<InstalledScaleScanoutProof,Box<dyn Error>> {
+    use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,
+        verify_unchanged_scanout_epoch};
+    use crate::native_atomic_output_test::{ActiveTarget,test_active_targets};
+    guard()?;
+    let (epoch,fronts)=flips.checked_current_fronts()?;
+    if generation==0 || !flips.dirty_outputs().is_empty() {
+        return Err("scale repaint requires a settled original scene".into());
+    }
+    let previous=flips.scaled_layout().projections().to_vec();
+    let candidate=plan.candidate_if_current(flips.scaled_layout())
+        .map_err(|e|format!("scale repaint plan is stale: {e:?}"))?.to_vec();
+    if candidate==previous || previous.iter().chain(candidate.iter())
+        .any(|p|p.orientation()!=OutputOrientation::Normal) {
+        return Err("scale repaint requires a changed, unrotated scale-only projection".into());
+    }
+    let (mut routes,mut timings)=inspect_stable_active_outputs_with_timings(card)?;
+    routes.active.sort_unstable_by_key(|r|u32::from(r.connector));
+    timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+    let mut targets=Vec::new();
+    for route in &routes.active {
+        let id=u32::from(route.connector);
+        if crate::native_atomic_output_test::read_orientation(card,*route)?!=OutputOrientation::Normal {
+            return Err("unrotated scale repaint cannot change the hardware plane".into());
+        }
+        if !fronts.contains(&(id,u32::from(route.crtc),u32::from(route.original_fb))) {
+            return Err("scale repaint lost its settled original front".into());
+        }
+        let pair=swapchains.iter().find(|(connector,_)|*connector==route.connector)
+            .ok_or("scale repaint has no original swapchain")?.1;
+        if pair[0]==pair[1] || !pair.contains(&route.original_fb) {
+            return Err("scale repaint front is not in the original swapchain".into());
+        }
+        let back=pair.into_iter().find(|fb|*fb!=route.original_fb)
+            .ok_or("scale repaint has no inactive owned framebuffer")?;
+        targets.push(ActiveTarget{route:*route,owned_framebuffer:back});
+    }
+    if targets.len()!=candidate.len() || targets.len()!=fronts.len() {
+        return Err("scale repaint does not cover the acquired CRTC set".into());
+    }
+    test_active_targets(card,&targets,&mut *guard)?;
+    guard()?;
+    if !flips.reconfigure_projected_layout(candidate.clone())? {
+        return Err("prepared scale mapping was not adopted by the renderer".into());
+    }
+    if flips.render_projected_dirty_outputs(generation,Duration::from_secs(3),|out,fb,_|{
+        guard()?;
+        let id=out.native_head().id;
+        if !targets.iter().any(|target|u32::from(target.route.connector)==id &&
+            target.owned_framebuffer==fb) {
+            return Err("scale repaint selected an untested back buffer".into());
+        }
+        draw(out,fb)?;
+        guard()
+    })?!=targets.len() {
+        return Err("scale repaint did not submit the whole output cohort".into());
+    }
+    let mut seen=std::collections::BTreeSet::new();
+    while seen.len()!=targets.len() {
+        guard()?;
+        flips.check_deadlines(Instant::now())?;
+        if !drm_readable(card)? {continue;}
+        for receipt in flips.receive_ready()? {
+            if receipt.generation!=generation ||
+                !targets.iter().any(|target|target.route.connector==receipt.connector &&
+                    target.route.crtc==receipt.crtc && target.owned_framebuffer==receipt.framebuffer) ||
+                !seen.insert(u32::from(receipt.connector)) {
+                return Err("scale repaint received a foreign or duplicate KMS event".into());
+            }
+            println!("MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_KMS generation={} connector={} crtc={} fb={}",
+                receipt.generation,u32::from(receipt.connector),u32::from(receipt.crtc),u32::from(receipt.framebuffer));
+        }
+    }
+    guard()?;
+    let (after_epoch,after_fronts)=flips.checked_current_fronts()?;
+    if after_epoch!=epoch || !flips.dirty_outputs().is_empty() ||
+        flips.scaled_layout().projections()!=candidate.as_slice() ||
+        after_fronts.len()!=targets.len() || targets.iter().any(|target|!after_fronts.contains(&(
+            u32::from(target.route.connector),u32::from(target.route.crtc),u32::from(target.owned_framebuffer)))) {
+        return Err("scale repaint did not settle to its verified cohort".into());
+    }
+    for route in &mut routes.active {
+        route.original_fb=targets.iter().find(|target|target.route.connector==route.connector)
+            .ok_or("scale repaint target disappeared")?.owned_framebuffer;
+    }
+    let (mut live,mut live_timings)=inspect_stable_active_outputs_with_timings(card)?;
+    live.active.sort_unstable_by_key(|r|u32::from(r.connector));
+    live_timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+    verify_unchanged_scanout_epoch(&routes,&timings,&live,&live_timings)?;
+    guard()?;
+    Ok(InstalledScaleScanoutProof{lease,epoch,generation,projections:candidate,routes,timings})
 }
 
 /// One verified change to the same two Wayland globals. The worker does
@@ -2580,6 +2717,47 @@ fn run_active_multi_shm(
         } else {
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
         }
+        // Only the explicit installed mixed-density VM proof exercises
+        // a real scale-only repaint round trip before publishing globals.
+        // This is renderer/readback verification, not the live dialog.
+        let installed_scale_roundtrip=if installed_mixed_scale {
+            use crate::output_scale::{InstalledScalePlacement,OutputScale120,PreparedInstalledScaleLayout};
+            let original=flips.scaled_layout().projections().to_vec();
+            let desired=original.iter().map(|p|{
+                let h=p.native_head();
+                Ok::<_,Box<dyn Error>>(InstalledScalePlacement{connector:h.id,logical_x:h.logical_x,
+                    logical_y:h.logical_y,scale:if h.scale.numerator()==180 {
+                        OutputScale120::new(150).map_err(|_|"invalid trial scale")?
+                    } else {h.scale}})
+            }).collect::<Result<Vec<_>,_>>()?;
+            let plan=PreparedInstalledScaleLayout::prepare(flips.scaled_layout(),
+                flips.scaled_layout().logical().revision(),&desired)
+                .map_err(|e|format!("scale roundtrip trial: {e:?}"))?;
+            // Reserved diagnostic repaint generation, never a stream ACK.
+            let shown=repaint_installed_scale_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
+                1u64<<63,|out,fb|draw(&mut renderer,RenderPass::Desktop(&scene,None,false),out,fb),&mut guard)?;
+            shown.verify_live_scanout(card.as_fd(),mode_lane.0,flips.scaled_layout().projections())?;
+            if !shown.projections.iter().any(|p|p.native_head().scale.numerator()==150) {
+                return Err("scale repaint did not present 125% on the selected head".into());
+            }
+            println!("MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_CANDIDATE=120,150 crtcs=2");
+            let restore=original.iter().map(|p|{
+                let h=p.native_head();
+                InstalledScalePlacement{connector:h.id,logical_x:h.logical_x,logical_y:h.logical_y,scale:h.scale}
+            }).collect::<Vec<_>>();
+            let plan=PreparedInstalledScaleLayout::prepare(flips.scaled_layout(),
+                flips.scaled_layout().logical().revision(),&restore)
+                .map_err(|e|format!("scale roundtrip restore: {e:?}"))?;
+            let settled=repaint_installed_scale_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
+                (1u64<<63)+1,|out,fb|draw(&mut renderer,RenderPass::Desktop(&scene,None,false),out,fb),&mut guard)?;
+            if settled.epoch!=shown.epoch || settled.generation<=shown.generation ||
+                settled.projections!=original {
+                return Err("scale repaint restoration lost its original acquisition".into());
+            }
+            settled.verify_live_scanout(card.as_fd(),mode_lane.0,&original)?;
+            println!("MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_RESTORED=120,180 crtcs=2");
+            Some(settled)
+        } else {None};
         if let Some(clock)=startup_clock {
             println!("MELANIA_NATIVE_QEMU_STARTUP_BOOT_PROOFS_MS={}",clock.elapsed().as_millis());
         }
@@ -2717,7 +2895,7 @@ fn run_active_multi_shm(
             Some(proof)
         } else {None};
         ready.send(QemuMultiShmReady{projections:flips.scaled_layout().projections().to_vec(),
-            absolute_output_names,modes,viewport,
+            absolute_output_names,modes,viewport,installed_scale_roundtrip,
             isolated_refresh_routing:refresh.as_ref().map(|lane|lane.epoch.routing_revision),
             live_half_turn_connector:half.map(|head|u32::from(head.connector)),
             live_portrait_connector:half.filter(|head|matches!(head.rendered,RenderedOrientation::PortraitCapable{..}))

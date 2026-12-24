@@ -8364,8 +8364,16 @@ fn stage_installed_shm_backend<'a>(
                     melania_native::native_mode_preview::OutputOrientation::Normal) {
                 return Err("mixed-scale receipt did not match the typed boot cohort".into());
             }
+            use std::os::fd::AsFd;
+            let proof=ready.installed_scale_roundtrip.as_ref()
+                .ok_or("installed scale startup omitted the real repaint proof")?;
+            let fd=owner.live_fd()?;
+            proof.verify_live_scanout(fd.as_fd(),epoch,&ready.projections)?;
+            package.check_renderer_seat(seat_name)?;
+            println!("MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_BRIDGE_VERIFIED=true");
             println!("MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_CONFIRMED=120,180");
-        } else if heads.iter().any(|head|head.scale.numerator()!=120) {
+        } else if ready.installed_scale_roundtrip.is_some() ||
+            heads.iter().any(|head|head.scale.numerator()!=120) {
             return Err("ordinary packaged startup cannot silently adopt a test scale".into());
         }
         Ok(ready)
