@@ -9430,18 +9430,17 @@ fn verify_installed_scale_scene(
         }
     }
     // Prepare the complete output/event batch before mutating anything.
+    // The renderer and bridge share only the pure geometry verifier;
+    // each independently stages its scene and verifies real KMS ownership.
+    use melania_native::output_scale::{installed_same_mode_updates,InstalledSameModeChange};
     let mut updates=Vec::new();
-    for head in next.layout.outputs() {
-        let old=current.layout.outputs().iter().find(|old|old.id==head.id)
-            .ok_or("scale publication replaced a connector")?;
-        let changed_scale=(old.scale!=head.scale).then(||Scale::Fractional(f64::from(head.scale.numerator())/120.0));
-        let changed_origin=((old.logical_x,old.logical_y)!=(head.logical_x,head.logical_y))
-            .then_some((head.logical_x,head.logical_y));
-        if changed_scale.is_some() || changed_origin.is_some() {
-            let output=state.presented_output_membership.registered_output(head.id)
-                .ok_or("scale publication lost its original wl_output")?;
-            updates.push((output,changed_scale,changed_origin));
-        }
+    for change in installed_same_mode_updates(current.layout.projections(),next.layout.projections(),
+        choice.connector,InstalledSameModeChange::Scale)
+        .map_err(|e|format!("scale publication invalid selected change: {e:?}"))? {
+        let output=state.presented_output_membership.registered_output(change.connector)
+            .ok_or("scale publication lost its original wl_output")?;
+        let scale=change.scale.map(|scale|Scale::Fractional(f64::from(scale.numerator())/120.0));
+        updates.push((output,scale,change.origin));
     }
     let expected_updates=if reflow.is_some(){2}else{1};
     let expected_assignments=notice.rects.len()-(if reflow.is_some(){0}else{2});

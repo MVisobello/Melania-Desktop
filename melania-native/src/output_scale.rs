@@ -296,6 +296,71 @@ pub fn installed_horizontal_scale_placements(
     }).collect())
 }
 
+/// One selected same-raw-mode change. All render and publication code
+/// must agree on this exact delta; raw timings remain separately checked
+/// by the DRM owner. A rotation must not masquerade as a scale change.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum InstalledSameModeChange { Scale, Orientation }
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct InstalledSameModeUpdate {
+    pub connector:u32,
+    pub scale:Option<OutputScale120>,
+    pub orientation:Option<crate::native_mode_preview::OutputOrientation>,
+    pub origin:Option<(i32,i32)>,
+}
+
+/// Derive the outgoing wl_output batch independently of the renderer.
+/// Validate the full horizontal two-head cohort, including the unchanged
+/// spectator and the exact seam. Neither this batch nor the layout grants
+/// permission to publish: verify DRM ownership/readback and scene first.
+pub fn installed_same_mode_updates(
+    before:&[ScanoutProjection],after:&[ScanoutProjection],selected:u32,
+    kind:InstalledSameModeChange,
+)->Result<Vec<InstalledSameModeUpdate>,crate::output_layout::LayoutError> {
+    use crate::{output_layout::LayoutError,native_mode_preview::OutputOrientation};
+    let order=|projections:&[ScanoutProjection]|->Result<[ScanoutProjection;2],LayoutError> {
+        let [a,b]=projections else {return Err(LayoutError::InvalidOutput);};
+        let heads=if a.native_head().logical_x<b.native_head().logical_x {[*a,*b]} else {[*b,*a]};
+        let l=heads[0].desktop_head().logical_rect().ok_or(LayoutError::InvalidOutput)?;
+        let r=heads[1].desktop_head().logical_rect().ok_or(LayoutError::InvalidOutput)?;
+        if l.id==r.id || (l.x,l.y,r.y)!=(0,0,0) || i64::from(r.x)!=i64::from(l.width) {
+            return Err(LayoutError::InvalidOutput);
+        }
+        Ok(heads)
+    };
+    let before=order(before)?;
+    let after=order(after)?;
+    let mut updates=Vec::new();
+    let mut found=false;
+    for (old,new) in before.into_iter().zip(after) {
+        let a=old.native_head();let b=new.native_head();
+        if (a.id,a.physical_width,a.physical_height)!=(b.id,b.physical_width,b.physical_height) {
+            return Err(LayoutError::InvalidOutput);
+        }
+        let scale=(a.scale!=b.scale).then_some(b.scale);
+        let orientation=(old.orientation()!=new.orientation()).then_some(new.orientation());
+        let origin=((a.logical_x,a.logical_y)!=(b.logical_x,b.logical_y)).then_some((b.logical_x,b.logical_y));
+        if kind==InstalledSameModeChange::Scale &&
+            (old.orientation()!=OutputOrientation::Normal || new.orientation()!=OutputOrientation::Normal) {
+            return Err(LayoutError::InvalidOutput);
+        }
+        if a.id==selected {
+            found=true;
+            match kind {
+                InstalledSameModeChange::Scale if scale.is_some() && orientation.is_none()=>{},
+                InstalledSameModeChange::Orientation if scale.is_none() && orientation.is_some()=>{},
+                _=>return Err(LayoutError::InvalidOutput),
+            }
+        } else if scale.is_some() || orientation.is_some() {return Err(LayoutError::InvalidOutput);}
+        if scale.is_some() || orientation.is_some() || origin.is_some() {
+            updates.push(InstalledSameModeUpdate{connector:a.id,scale,orientation,origin});
+        }
+    }
+    if !found {return Err(LayoutError::InvalidOutput);}
+    Ok(updates)
+}
+
 /// Prepared candidate is only CPU-side. It is not presentation authority:
 /// the live dispatcher must recheck the seat/CRTC epoch, paint the trial
 /// projections, verify every KMS receipt and publish Wayland geometry
@@ -342,6 +407,37 @@ impl PreparedInstalledScaleLayout {
         let mut checked=ScaledDesktopLayout::default();
         checked.reconfigure_projected(candidate)?;
         Ok(Self{revision:expected_revision,original,candidate:checked.projections().to_vec()})
+    }
+
+    /// CPU-side same-raw-mode orientation candidate. The selected raw
+    /// timing is immutable here; the catalog and actual DRM cohort must
+    /// independently establish this before any frame is submitted.
+    pub fn prepare_orientation(
+        current:&ScaledDesktopLayout,expected_revision:u64,connector:u32,
+        orientation:crate::native_mode_preview::OutputOrientation,
+    )->Result<Self,crate::output_layout::LayoutError> {
+        use crate::output_layout::LayoutError;
+        if expected_revision!=current.logical().revision() {return Err(LayoutError::StaleRevision);}
+        let original=current.projections().to_vec();
+        let mut ordered=original.clone();
+        ordered.sort_unstable_by_key(|head|head.native_head().logical_x);
+        let mut edge=0i32;
+        let mut candidate=Vec::new();
+        for old in ordered {
+            let raw=old.native_head();
+            let rotated=if raw.id==connector {orientation}else{old.orientation()};
+            let next=ScanoutProjection::new(ScaledOutput{logical_x:edge,logical_y:0,..raw},rotated)
+                .ok_or(LayoutError::InvalidOutput)?;
+            let rect=next.desktop_head().logical_rect().ok_or(LayoutError::InvalidOutput)?;
+            edge=edge.checked_add(i32::try_from(rect.width).map_err(|_|LayoutError::InvalidOutput)?)
+                .ok_or(LayoutError::InvalidOutput)?;
+            candidate.push(next);
+        }
+        let mut checked=ScaledDesktopLayout::default();
+        checked.reconfigure_projected(candidate)?;
+        let candidate=checked.projections().to_vec();
+        installed_same_mode_updates(&original,&candidate,connector,InstalledSameModeChange::Orientation)?;
+        Ok(Self{revision:expected_revision,original,candidate})
     }
 
     /// Reject obsolete/foreign requests even if the caller accidentally
@@ -755,6 +851,42 @@ mod installed_scale_layout_tests {
             crtc:drm::control::from_u32(crtc).unwrap(),
             framebuffer:drm::control::from_u32(52).unwrap(),generation,vblank:1,
         }
+    }
+
+    #[test]
+    fn installed_scale_plan_same_mode_publication_matches_selected_rotation_and_exact_seam() {
+        use crate::native_mode_preview::OutputOrientation::*;
+        let (original,_,_)=scale_preview_setup();
+        let revision=original.logical().revision();
+        let plan=PreparedInstalledScaleLayout::prepare_orientation(&original,revision,36,Degrees90).unwrap();
+        let candidate=plan.candidate_if_current(&original).unwrap();
+        let updates=installed_same_mode_updates(original.projections(),candidate,36,InstalledSameModeChange::Orientation).unwrap();
+        assert_eq!(updates,vec![
+            InstalledSameModeUpdate{connector:36,orientation:Some(Degrees90),scale:None,origin:None},
+            InstalledSameModeUpdate{connector:43,orientation:None,scale:None,origin:Some((800,0))},
+        ]);
+        let mut trial=original.clone();
+        trial.reconfigure_projected(candidate.to_vec()).unwrap();
+        assert_eq!(trial.logical().get(36).unwrap().height,1280);
+        let restore=PreparedInstalledScaleLayout::prepare_orientation(&trial,trial.logical().revision(),36,Normal).unwrap();
+        assert_eq!(restore.candidate_if_current(&trial).unwrap(),original.projections());
+        assert_eq!(installed_same_mode_updates(candidate,original.projections(),36,InstalledSameModeChange::Orientation).unwrap()[1].origin,Some((1280,0)));
+        let half=PreparedInstalledScaleLayout::prepare_orientation(&original,revision,36,Degrees180).unwrap();
+        assert_eq!(installed_same_mode_updates(original.projections(),half.candidate_if_current(&original).unwrap(),36,
+            InstalledSameModeChange::Orientation).unwrap().len(),1);
+        let right=PreparedInstalledScaleLayout::prepare_orientation(&original,revision,43,Degrees270).unwrap();
+        assert_eq!(installed_same_mode_updates(original.projections(),right.candidate_if_current(&original).unwrap(),43,
+            InstalledSameModeChange::Orientation).unwrap(),vec![InstalledSameModeUpdate{
+                connector:43,orientation:Some(Degrees270),scale:None,origin:None}]);
+        for (connector,orientation,rev) in [(36,Normal,revision),(99,Degrees90,revision),(36,Degrees90,revision+1)] {
+            assert!(PreparedInstalledScaleLayout::prepare_orientation(&original,rev,connector,orientation).is_err());
+        }
+        assert!(installed_same_mode_updates(original.projections(),candidate,43,InstalledSameModeChange::Orientation).is_err());
+        assert!(installed_same_mode_updates(original.projections(),candidate,36,InstalledSameModeChange::Scale).is_err());
+        let mut wrong=candidate.to_vec();
+        let head=wrong.iter_mut().find(|head|head.native_head().id==43).unwrap();
+        *head=ScanoutProjection::new(ScaledOutput{logical_x:801,..head.native_head()},head.orientation()).unwrap();
+        assert!(installed_same_mode_updates(original.projections(),&wrong,36,InstalledSameModeChange::Orientation).is_err());
     }
 
     #[test]

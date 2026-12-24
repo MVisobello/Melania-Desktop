@@ -134,49 +134,22 @@ enum InstalledSameModeChange { ScaleOnly, SoftwareOrientation }
 /// cohort reflowed at its exact fractional extent.
 fn validate_installed_same_mode_change(before:&[ScanoutProjection],after:&[ScanoutProjection],
     kind:InstalledSameModeChange)->bool {
-    if before.len()!=2 || after.len()!=2 {return false;}
-    let horizontal=|projections:&[ScanoutProjection]| {
-        let mut sorted=projections.to_vec();
-        sorted.sort_unstable_by_key(|p|p.native_head().logical_x);
-        let mut edge=0i32;
-        for projection in sorted {
-            let Some(rect)=projection.desktop_head().logical_rect() else {return false;};
-            if (rect.x,rect.y)!=(edge,0) {return false;}
-            let Ok(width)=i32::try_from(rect.width) else {return false;};
-            let Some(next)=edge.checked_add(width) else {return false;};
-            edge=next;
-        }
-        true
-    };
-    if !horizontal(before) || !horizontal(after) ||
-        before[0].native_head().id==before[1].native_head().id ||
-        after[0].native_head().id==after[1].native_head().id {
-        return false;
-    }
-    let mut scales=0;
-    let mut rotations=0;
-    for old in before {
+    use crate::output_scale::{installed_same_mode_updates,InstalledSameModeChange as PublicationChange};
+    let selected=before.iter().find_map(|old|{
         let a=old.native_head();
-        let Some(new)=after.iter().find(|p|p.native_head().id==a.id) else {return false;};
-        let b=new.native_head();
-        if (a.physical_width,a.physical_height)!=(b.physical_width,b.physical_height) {
-            return false;
-        }
-        if a.scale!=b.scale {scales+=1;}
-        if old.orientation()!=new.orientation() {rotations+=1;}
-        if kind==InstalledSameModeChange::ScaleOnly &&
-            (old.orientation()!=OutputOrientation::Normal || new.orientation()!=OutputOrientation::Normal) {
-            return false;
-        }
-    }
-    // Preserve the left/right role ordering independently of the slice's
-    // canonical sort by ID. The selected change may shift the seam only.
-    let left=|projections:&[ScanoutProjection]|projections.iter()
-        .min_by_key(|p|p.native_head().logical_x).map(|p|p.native_head().id);
-    left(before)==left(after) && match kind {
-        InstalledSameModeChange::ScaleOnly=>scales==1 && rotations==0,
-        InstalledSameModeChange::SoftwareOrientation=>scales==0 && rotations==1,
-    }
+        let new=after.iter().find(|p|p.native_head().id==a.id)?;
+        let changed=match kind {
+            InstalledSameModeChange::ScaleOnly=>a.scale!=new.native_head().scale,
+            InstalledSameModeChange::SoftwareOrientation=>old.orientation()!=new.orientation(),
+        };
+        changed.then_some(a.id)
+    });
+    let Some(selected)=selected else {return false;};
+    let publication=match kind {
+        InstalledSameModeChange::ScaleOnly=>PublicationChange::Scale,
+        InstalledSameModeChange::SoftwareOrientation=>PublicationChange::Orientation,
+    };
+    installed_same_mode_updates(before,after,selected,publication).is_ok()
 }
 
 #[cfg(test)]
