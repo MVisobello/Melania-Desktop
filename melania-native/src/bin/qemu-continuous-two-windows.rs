@@ -25,6 +25,30 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
 const W:usize=360;
 const H:usize=224;
 
+// The packaged Ubuntu VM acquires the native 75 Hz mode on both heads.
+// Keep the longstanding direct-QEMU 60 Hz right-head fixture strict.
+fn initial_multihead_modes(installed_mixed:bool)->[(i32,i32,i32);2] {
+    [(1280,800,74994),(1024,768,if installed_mixed {74993} else {60004})]
+}
+
+fn installed_mixed_would_block(error:&wayland_client::backend::WaylandError)->bool {
+    matches!(error,wayland_client::backend::WaylandError::Io(e)
+        if e.kind()==std::io::ErrorKind::WouldBlock)
+}
+
+#[test]
+fn installed_mixed_fixture_modes_and_transient_errors() {
+    assert_eq!(initial_multihead_modes(true),[(1280,800,74994),(1024,768,74993)]);
+    assert_eq!(initial_multihead_modes(false),[(1280,800,74994),(1024,768,60004)]);
+    use std::io::{Error,ErrorKind};
+    use wayland_client::backend::WaylandError;
+    assert!(installed_mixed_would_block(&WaylandError::Io(Error::from(ErrorKind::WouldBlock))));
+    for kind in [ErrorKind::BrokenPipe,ErrorKind::ConnectionReset,ErrorKind::Interrupted,
+        ErrorKind::TimedOut,ErrorKind::PermissionDenied] {
+        assert!(!installed_mixed_would_block(&WaylandError::Io(Error::from(kind))));
+    }
+}
+
 /// Optional capture for the translated pre-detach fixture. No entry point
 /// enables it yet. wl_output.Done is the commit boundary for all four fields.
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
@@ -1053,6 +1077,30 @@ fn main()->Result<(),Box<dyn Error>> {
         println!("MELANIA_QEMU_DIRECT_SHM_CURRENT_REFRESH_MILLIHZ={}",
             state.current_refresh_millihz.ok_or("SHM-only client never received current wl_output mode")?);
     }
+    let installed_mixed=match std::env::var("MELANIA_QEMU_PACKAGED_APP_MIXED_SCALE").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if state.multihead_mixed_scale && direct_shm_only &&
+            !state.preview_withdrawal && !state.fractional_probe && !state.wake_input_probe &&
+            !state.multihead_pointer_probe && !state.bound_absolute_probe &&
+            !state.live_mode_client_shm &&
+            std::env::var_os("MELANIA_QEMU_LATE_PREVIEW").is_none() &&
+            std::env::var_os("MELANIA_QEMU_PACED_LIVE_MODE_PREVIEW").is_none() &&
+            std::env::var_os("MELANIA_QEMU_CONTINUOUS_DYNAMIC_CLIENT").is_none() &&
+            std::env::var_os("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT").is_none() &&
+            ["sys_vendor","product_name"].iter().any(|field|
+                std::fs::read_to_string(format!("/sys/class/dmi/id/{field}")).is_ok_and(|value|
+                    ["QEMU","Bochs","KVM"].iter().any(|name|value.contains(name))))=>true,
+        _=>return Err("installed mixed-scale client requires the isolated packaged guest".into()),
+    };
+    let installed_runtime=if installed_mixed {
+        use std::os::unix::fs::MetadataExt;
+        let dir=std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR")?);
+        let meta=std::fs::symlink_metadata(&dir)?;
+        if !dir.is_absolute() || !meta.is_dir() || meta.mode()&0o777!=0o700 {
+            return Err("installed mixed-scale SHM requires a private runtime directory".into());
+        }
+        Some(dir)
+    } else {None};
     let rotated_fixture=match std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT").as_deref() {
         Err(std::env::VarError::NotPresent)=>None,
         Ok("YES_DISPOSABLE_QEMU") if state.multihead_shm=>Some((180,wl_output::Transform::_180)),
@@ -1065,7 +1113,7 @@ fn main()->Result<(),Box<dyn Error>> {
             !state.multi_modes.iter().any(|(_,mode)|(mode.0,mode.1)==(1024,768)) {
             return Err("ordinary XDG client did not see two independent current modes".into());
         }
-        for (index,expected) in [(1280,800,74994),(1024,768,60004)].into_iter().enumerate() {
+        for (index,expected) in initial_multihead_modes(installed_mixed).into_iter().enumerate() {
             let origin=if index==0 {left_origin} else {original_seam};
             // Mixed scaling can differ in physical layout but the original
             // first head still starts at zero and the second at its right edge.
@@ -1594,7 +1642,10 @@ fn main()->Result<(),Box<dyn Error>> {
         // The same disposable VM runs Stage48 before Stage49. Use a distinct
         // source filename in the reopen scenario: create_new must not
         // overwrite earlier client-owned wl_shm fixtures.
-        let path=if vt_hold || direct_shm_only {
+        let path=if let Some(dir)=installed_runtime.as_ref() {
+            dir.join(format!("melania-packaged-mixed-client-{}-{index}.bgra",std::process::id()))
+                .into_os_string().into_string().map_err(|_|"invalid private runtime directory")?
+        } else if vt_hold || direct_shm_only {
             format!("/run/melania-native-qemu/dual-vt-client-{}-{index}.bgra",std::process::id())
         } else if state.combined_probe {
             format!("/run/melania-native-qemu/combined-tab-client-{index}.bgra")
@@ -1654,11 +1705,54 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         surface.attach(Some(&buffer),0,0);
         surface.damage_buffer(0,0,client_w as i32,client_h as i32);
+        let frame_start=Instant::now();
         surface.commit();
-        let deadline=Instant::now()+Duration::from_secs(10);
+        let deadline=frame_start+Duration::from_secs(10);
+        let mut read_backpressure=0u32;
+        let mut write_backpressure=0u32;
         while !state.buffer_released || state.frame_done_count<index ||
             (live_candidate.is_some() && !state.live_mode_buffer_released) {
-            queue.roundtrip(&mut state)?;
+            if installed_mixed {
+                // In the installed VM the GPU fence can outlive a synchronous
+                // roundtrip; use the same bounded event path as integer HiDPI.
+                use rustix::event::{poll,PollFd,PollFlags};
+                let write_pending=match queue.flush() {
+                    Ok(())=>false,
+                    Err(err) if installed_mixed_would_block(&err)=>{
+                        write_backpressure=write_backpressure.saturating_add(1);true
+                    },
+                    Err(err)=>return Err(err.into()),
+                };
+                queue.dispatch_pending(&mut state)?;
+                if state.buffer_released && state.frame_done_count>=index {break;}
+                if let Some(guard)=queue.prepare_read() {
+                    let socket=guard.connection_fd();
+                    let interests=if write_pending {PollFlags::IN|PollFlags::OUT} else {PollFlags::IN};
+                    let mut fds=[PollFd::new(&socket,interests)];
+                    let remaining=deadline.saturating_duration_since(Instant::now()).as_millis().min(50);
+                    match poll(&mut fds,i32::try_from(remaining)?) {
+                        Ok(_)=>{},
+                        Err(rustix::io::Errno::INTR)=>continue,
+                        Err(err)=>return Err(err.into()),
+                    }
+                    let flags=fds[0].revents();
+                    if flags.intersects(PollFlags::ERR|PollFlags::HUP|PollFlags::NVAL) {
+                        return Err("mixed Wayland event source lost".into());
+                    }
+                    if flags.contains(PollFlags::IN) {
+                        match guard.read() {
+                            Ok(_)=>{},
+                            Err(err) if installed_mixed_would_block(&err)=>{
+                                read_backpressure=read_backpressure.saturating_add(1);
+                            },
+                            Err(err)=>return Err(err.into()),
+                        }
+                    }
+                }
+                queue.dispatch_pending(&mut state)?;
+            } else {
+                queue.roundtrip(&mut state)?;
+            }
             if let Some((_,candidate_buffer))=live_candidate.as_ref() {
                 if !candidate_sent && state.live_mode_phase==1 {
                     if state.frame_done_count>=index {
@@ -1677,7 +1771,14 @@ fn main()->Result<(),Box<dyn Error>> {
             if Instant::now()>=deadline {
                 return Err(format!("two-window continuous real KMS frame {index} timed out").into());
             }
-            thread::sleep(Duration::from_millis(12));
+            if !installed_mixed {thread::sleep(Duration::from_millis(12));}
+        }
+        if installed_mixed {
+            if Instant::now()>=deadline {
+                return Err(format!("installed mixed-density frame {index} exceeded deadline").into());
+            }
+            println!("MELANIA_QEMU_PACKAGED_APP_MIXED_WALL_MS={index} elapsed_ms={}",frame_start.elapsed().as_millis());
+            println!("MELANIA_QEMU_PACKAGED_APP_MIXED_BACKPRESSURE={index} read={read_backpressure} write={write_backpressure}");
         }
         if state.frame_done_count!=index {
             return Err("duplicate or premature Wayland callback in two-window mode".into());

@@ -162,7 +162,8 @@ if [[ "$expected_outputs" == 2 ]]; then
     client_fixture=(MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM
       MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM
       MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU
-      MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU)
+      MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU
+      MELANIA_QEMU_PACKAGED_APP_MIXED_SCALE=YES_DISPOSABLE_QEMU)
   elif [[ "$continuity" != YES_DISPOSABLE_QEMU ]]; then
     client_fixture=(MELANIA_QEMU_PACKAGED_APP_INTEGER_SCALE=2)
   fi
@@ -210,6 +211,18 @@ if [[ "$expected_outputs" == 2 ]]; then
       }
       END {exit !(seen==12 && !bad)}
     ' "$work/client.log" || fail packaged_mixed_scale_missing_ordered_callbacks
+    awk '
+      /^MELANIA_QEMU_PACKAGED_APP_MIXED_WALL_MS=[1-9][0-9]* elapsed_ms=[0-9]+$/ {
+        split($1,index_parts,"="); split($2,ms,"="); seen++;
+        if (index_parts[2]!=seen || ms[2]>=10000) bad=1
+      }
+      END {exit !(seen==12 && !bad)}
+    ' "$work/client.log" || fail packaged_mixed_scale_missing_wall_receipts
+    for mode in '1280x800 refresh_millihz=74994' '1024x768 refresh_millihz=74993'; do
+      [[ "$(grep -Fxc "MELANIA_QEMU_XDG_SHM_MULTIHEAD_CLIENT_MODE size=$mode" "$work/client.log")" == 1 ]] &&
+      [[ "$(grep -Ec "^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=[0-9]+ size=$mode$" "$work/render.log")" == 1 ]] ||
+        fail packaged_mixed_scale_inconsistent_mode
+    done
     grep -Fxq 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180' "$work/client.log" &&
     grep -Fxq 'MELANIA_QEMU_DIRECT_SHM_TWO_OUTPUT_ENTERS_BEFORE_CALLBACKS=true' "$work/client.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_CONFIRMED=120,180' "$work/render.log" &&
