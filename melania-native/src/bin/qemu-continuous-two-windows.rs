@@ -1177,8 +1177,10 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("no") if installed_mixed=>false,
         Ok("right-resolution-revert") if installed_mixed && !installed_orientation && !installed_refresh &&
             !primary_scale && !repeat_scale &&
-            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_some() &&
-            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
+            (std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_some() &&
+             std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none() ||
+             std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_some() &&
+             std::env::var("MELANIA_QEMU_PACKAGED_GUI_DECISION").as_deref()==Ok("revert"))=>true,
         Ok("right-resolution-keep") if installed_mixed && !installed_orientation && !installed_refresh &&
             !primary_scale && !repeat_scale &&
             std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_some() &&
@@ -2248,11 +2250,12 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         if installed_resolution && index==2 {
             use melania_control::display_catalog::{request,CatalogCommand,CatalogReply,DisplayChoice,Orientation};
-            let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
+            let path=std::path::PathBuf::from(std::env::var_os(if installed_gui {"MELANIA_QEMU_PACKAGED_GUI_SOCKET"}else{"MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET"})
                 .ok_or("missing authenticated resolution endpoint")?);
             let right=state.original_membership_outputs[1].as_ref().ok_or("missing original resolution output")?;
             resolution_done=state.paired_done.iter().find(|(output,_,_,_)|output==right)
                 .ok_or("missing original resolution done receipt")?.3;
+            if !installed_gui {
             let deadline=Instant::now()+Duration::from_secs(8);
             let revision=loop {
                 match request(&path,CatalogCommand::List)? {
@@ -2310,6 +2313,7 @@ fn main()->Result<(),Box<dyn Error>> {
             }
             resolution_key=key;
             println!("MELANIA_QEMU_PACKAGED_RESOLUTION_SELECTION_ACCEPTED revision={revision} connector={} mode={} width={} height={} refresh_millihz={}",choice.connector,choice.mode,key.0,key.1,key.2);
+            }
         }
         if installed_resolution && (index==2 || index==4 && !installed_keep) {
             use rustix::event::{poll,PollFd,PollFlags};
@@ -2317,10 +2321,11 @@ fn main()->Result<(),Box<dyn Error>> {
             let right=state.original_membership_outputs[1].clone().ok_or("missing original resolution output")?;
             let left=state.original_membership_outputs[0].clone().ok_or("missing original resolution spectator")?;
             let wire=if trial {(i32::try_from(resolution_key.0)?,i32::try_from(resolution_key.1)?,i32::try_from(resolution_key.2)?)}else{(1024,768,74993)};
-            let deadline=Instant::now()+Duration::from_secs(if !trial && resolution_expiry {75}else{30});
+            let deadline=Instant::now()+Duration::from_secs(if !trial && resolution_expiry {75}else if installed_gui {40}else{30});
             let observed=|state:&Client| {
                 state.paired_done.iter().any(|(output,mode,origin,done)|output==&right &&
-                    *mode==wire && *origin==(1280,0) && *done>resolution_done) &&
+                    (if trial && installed_gui {(mode.0,mode.1)!=(1024,768) && mode.0>=600 && mode.1>=400 && mode.2>0}else{*mode==wire}) &&
+                    *origin==(1280,0) && *done>resolution_done) &&
                 state.paired_done.iter().any(|(output,mode,origin,_)|output==&left &&
                     *mode==(1280,800,74994) && *origin==(0,0)) &&
                 [&left,&right].into_iter().all(|head|state.paired_transforms.iter().any(|(output,angle)|
@@ -2355,10 +2360,14 @@ fn main()->Result<(),Box<dyn Error>> {
                     }
                 }
             }
-            resolution_done=state.paired_done.iter().find(|(output,_,_,_)|output==&right)
-                .ok_or("missing resolution done")?.3;
+            let (_,actual,_,done)=state.paired_done.iter().find(|(output,_,_,_)|output==&right)
+                .ok_or("missing resolution done")?;
+            resolution_done=*done;
+            if trial && installed_gui {
+                resolution_key=(u16::try_from(actual.0)?,u16::try_from(actual.1)?,u32::try_from(actual.2)?);
+            }
             use melania_control::display_mode::{request,ModeCommand,ModeReply};
-            let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
+            let path=std::path::PathBuf::from(std::env::var_os(if installed_gui {"MELANIA_QEMU_PACKAGED_GUI_SOCKET"}else{"MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET"})
                 .ok_or("missing resolution confirmation endpoint")?);
             let deadline=Instant::now()+Duration::from_secs(16);
             loop {

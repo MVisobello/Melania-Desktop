@@ -665,7 +665,9 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
     let trial_scale=std::env::var("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_SCALE").unwrap_or_else(|_|"150".into());
     let primary=std::env::var("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_PRIMARY").as_deref()==Ok("yes");
     let orientation_gui=std::env::var("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_ORIENTATION").as_deref()==Ok("right90-revert");
-    if orientation_gui && (primary || decision!="revert") {return;}
+    let resolution_gui=std::env::var("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_RESOLUTION").as_deref()==Ok("right-resolution-revert");
+    let mode_gui=orientation_gui || resolution_gui;
+    if mode_gui && (primary || decision!="revert" || orientation_gui && resolution_gui) {return;}
     let (trial_label,witness_suffix)=match (trial_scale.as_str(),decision.as_str(),primary) {
         ("150",_,true)=>("125%","-primary"),
         ("150",_,false)=>("125%",""),
@@ -679,7 +681,9 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
     let Some(log)=std::env::var_os("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_LOG").map(PathBuf::from) else {return;};
     if !witness.is_absolute() || !log.is_absolute() ||
        !fs::symlink_metadata(&witness).is_ok_and(|m|m.is_file()&&m.uid()==0&&m.mode()&0o777==0o444) ||
-       fs::read_to_string(&witness).ok().as_deref()!=Some(if orientation_gui {"mixed-scale-orientation-gui-right90-revert\n".to_string()}else{format!("mixed-scale-gui-{decision}{witness_suffix}\n")}.as_str()) {return;}
+       fs::read_to_string(&witness).ok().as_deref()!=Some(if orientation_gui {"mixed-scale-orientation-gui-right90-revert\n".to_string()}
+           else if resolution_gui {"mixed-scale-resolution-gui-right-revert\n".to_string()}
+           else{format!("mixed-scale-gui-{decision}{witness_suffix}\n")}.as_str()) {return;}
     fn find(root:&gtk::Widget,pred:&dyn Fn(&gtk::Widget)->bool)->Option<gtk::Widget> {
         if pred(root) {return Some(root.clone());}
         let mut next=root.first_child();
@@ -703,12 +707,12 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
             eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_TIMEOUT phase={phase}");
             return gtk::glib::ControlFlow::Break;
         }
-        let card=find(&root,&|w|w.widget_name()==if orientation_gui {"melania-native-mode-selector"}else if primary {"melania-native-primary-scale-selector"}else{"melania-native-scale-selector"});
+        let card=find(&root,&|w|w.widget_name()==if mode_gui {"melania-native-mode-selector"}else if primary {"melania-native-primary-scale-selector"}else{"melania-native-scale-selector"});
         let banner=find(&root,&|w|w.widget_name()=="melania-display-preview");
         match phase {
             0|1=>{
                 if let Some(card)=card.filter(|w|w.is_mapped()) {
-                    if orientation_gui {
+                    if mode_gui {
                         let select_by_tooltip=|name:&str|find(&card,&|w|
                             w.is::<gtk::DropDown>() && w.tooltip_text().as_deref()==Some(name))
                             .and_then(|w|w.downcast::<gtk::DropDown>().ok());
@@ -725,6 +729,49 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
                         let mode_ok=mode.model().and_then(|model|model.downcast::<gtk::StringList>().ok())
                             .is_some_and(|model|mode.selected()<model.n_items() &&
                                 model.string(mode.selected()).is_some_and(|label|label.starts_with("1024 × 768") && label.ends_with("(attuale)")));
+                        if resolution_gui {
+                            // Parse the actual displayed row, preserving exact
+                            // millihertz rather than converting it to a float.
+                            let timing=|label:&str|->Option<(u16,u16,u32)>{
+                                let (size,rate)=label.strip_suffix(" Hz")?.split_once(" · ")?;
+                                let (width,height)=size.split_once(" × ")?;
+                                let (whole,fraction)=rate.split_once(',').unwrap_or((rate,""));
+                                if fraction.len()>3 {return None;}
+                                let whole=whole.parse::<u32>().ok()?;
+                                let milli=format!("{fraction:0<3}").parse::<u32>().ok()?;
+                                Some((width.parse().ok()?,height.parse().ok()?,whole.checked_mul(1000)?.checked_add(milli)?))
+                            };
+                            let selected=mode.model().and_then(|model|model.downcast::<gtk::StringList>().ok())
+                                .and_then(|model|{
+                                    let mut selected=None;
+                                    for index in 0..model.n_items() {
+                                        let Some(key)=model.string(index).as_deref().and_then(timing) else {continue;};
+                                        if (key.0,key.1)==(1024,768) || key.0<600 || key.1<400 {continue;}
+                                        if selected.is_none() || key==(800,600,60317) {selected=Some((index,key));}
+                                    }
+                                    selected
+                                });
+                            let normal=rotation.model().and_then(|model|model.downcast::<gtk::StringList>().ok())
+                                .and_then(|model|model.string(rotation.selected())).as_deref()==Some("Normale");
+                            let apply=find(&card,&|w|w.downcast_ref::<Button>().and_then(|b|b.label()).as_deref()==Some("Prova per 50 secondi"))
+                                .and_then(|w|w.downcast::<Button>().ok());
+                            if let (Some((selected,key)),Some(apply))=(selected,apply) {
+                                if phase==0 && mode_ok && normal && mode.is_mapped() && mode.is_sensitive() {
+                                    mode.set_selected(selected);
+                                    if clicks==0 {eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_CHOICE_SELECTED=true");}
+                                    phase=1;
+                                } else if phase==1 && normal && mode.selected()==selected && apply.is_sensitive() {
+                                    apply.emit_clicked();
+                                    clicks+=1;
+                                    if clicks==1 {
+                                        eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_RESOLUTION_CLICKED=true");
+                                    } else {eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_RETRY_CLICKED count={clicks}");}
+                                    eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_RESOLUTION_CHOICE={}x{}@{}",key.0,key.1,key.2);
+                                    phase=2;
+                                } else if phase==1 && mode.selected()!=selected && mode.is_sensitive() {phase=0;}
+                            }
+                            return gtk::glib::ControlFlow::Continue;
+                        }
                         let selected=rotation.model().and_then(|model|model.downcast::<gtk::StringList>().ok())
                             .and_then(|model|(0..model.n_items()).find(|&index|model.string(index).as_deref()==Some("90°")));
                         let apply=find(&card,&|w|w.downcast_ref::<Button>().and_then(|b|b.label()).as_deref()==Some("Prova per 50 secondi"))
@@ -778,7 +825,7 @@ fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
                 // human-equivalent click. Never retry an unknown transport
                 // result or any already-published candidate.
                 if clicks<3 && !banner_seen && card.as_ref().is_some_and(|card|
-                    card.is_mapped() && find(card,&|w|w.widget_name()==if orientation_gui {"melania-native-mode-feedback"}else{"melania-native-scale-feedback"} &&
+                    card.is_mapped() && find(card,&|w|w.widget_name()==if mode_gui {"melania-native-mode-feedback"}else{"melania-native-scale-feedback"} &&
                         w.downcast_ref::<Label>().is_some_and(|label|label.text().starts_with("Modifica non accettata."))).is_some()) {
                     phase=0;
                     return gtk::glib::ControlFlow::Continue;

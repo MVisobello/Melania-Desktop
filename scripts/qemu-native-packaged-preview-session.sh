@@ -64,6 +64,7 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-resolution-right-revert) scale_decision=revert; resolution_trial=right-resolution-revert; scene_roles=4 ;;
     mixed-scale-resolution-right-keep) scale_decision=keep; resolution_trial=right-resolution-keep; scene_roles=4 ;;
     mixed-scale-resolution-right-expire) scale_decision=expire; resolution_trial=right-resolution-expire; scene_roles=4 ;;
+    mixed-scale-resolution-gui-right-revert) scale_decision=revert; resolution_trial=right-resolution-revert; gui_decision=revert; scene_roles=5 ;;
     *) fail untrusted_packaged_scale_decision ;;
   esac
   [[ "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]] ||
@@ -282,6 +283,7 @@ if [[ "$expected_outputs" == 2 ]]; then
       MELANIA_QEMU_PACKAGED_SETTINGS_GUI_SCALE="$trial_scale" \
       MELANIA_QEMU_PACKAGED_SETTINGS_GUI_PRIMARY="$primary_scale" \
       MELANIA_QEMU_PACKAGED_SETTINGS_GUI_ORIENTATION="$orientation_trial" \
+      MELANIA_QEMU_PACKAGED_SETTINGS_GUI_RESOLUTION="$resolution_trial" \
       MELANIA_QEMU_PACKAGED_SETTINGS_GUI_WITNESS="$payload/packaged-preview-mixed-scale" \
       MELANIA_QEMU_PACKAGED_SETTINGS_GUI_LOG="$work/client.log" \
       "$shell_root/melania-settings" display > "$work/settings.log" 2>&1 &
@@ -292,10 +294,11 @@ if [[ "$expected_outputs" == 2 ]]; then
       fail packaged_gui_settings_identity_unverified
     wait "$client_pid" || client_status=$?
     client_pid=
-    grep -E '^MELANIA_SETTINGS_PACKAGED_GUI_(ADMITTED|CHOICE_SELECTED|SCALE_CLICKED|ORIENTATION_CLICKED|BANNER_VISIBLE|COUNTDOWN_TICKED|REVERT_CLICKED|KEEP_CLICKED|BANNER_CLOSED)=true$|^MELANIA_SETTINGS_PACKAGED_GUI_RETRY_CLICKED count=[23]$|^MELANIA_SETTINGS_PACKAGED_GUI_TIMEOUT phase=[0-9]+$' "$work/settings.log" >> "$work/render.log" || true
+    grep -E '^MELANIA_SETTINGS_PACKAGED_GUI_(ADMITTED|CHOICE_SELECTED|SCALE_CLICKED|ORIENTATION_CLICKED|RESOLUTION_CLICKED|BANNER_VISIBLE|COUNTDOWN_TICKED|REVERT_CLICKED|KEEP_CLICKED|BANNER_CLOSED)=true$|^MELANIA_SETTINGS_PACKAGED_GUI_RETRY_CLICKED count=[23]$|^MELANIA_SETTINGS_PACKAGED_GUI_TIMEOUT phase=[0-9]+$' "$work/settings.log" >> "$work/render.log" || true
     if ((client_status==0)); then
       gui_markers=(ADMITTED CHOICE_SELECTED BANNER_VISIBLE BANNER_CLOSED)
-      if [[ "$orientation_trial" == no ]]; then gui_markers+=(SCALE_CLICKED); else gui_markers+=(ORIENTATION_CLICKED); fi
+      if [[ "$resolution_trial" != no ]]; then gui_markers+=(RESOLUTION_CLICKED)
+      elif [[ "$orientation_trial" == no ]]; then gui_markers+=(SCALE_CLICKED); else gui_markers+=(ORIENTATION_CLICKED); fi
       case "$gui_decision" in
         revert) gui_markers+=(REVERT_CLICKED) ;;
         keep) gui_markers+=(KEEP_CLICKED) ;;
@@ -507,7 +510,13 @@ if [[ "$expected_outputs" == 2 ]]; then
       selected="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_RESOLUTION_SELECTED //p' "$work/render.log")"
       target_connector="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=\([0-9][0-9]*\) size=1024x768 refresh_millihz=74993$/\1/p' "$work/render.log")"
       target_crtc="$(sed -n "s/^MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_KMS generation=9223372036854775808 connector=$target_connector crtc=\([0-9][0-9]*\) fb=[0-9][0-9]*$/\1/p" "$work/render.log")"
+      if [[ "$gui_decision" != no ]]; then
+        grep -Fxq 'MELANIA_QEMU_DM_PACKAGED_GUI_WIDGETS_VERIFIED=true' "$work/render.log" ||
+          fail packaged_resolution_gui_widget_receipt_missing
+        chosen="$(sed -n 's/^MELANIA_SETTINGS_PACKAGED_GUI_RESOLUTION_CHOICE=\([0-9][0-9]*\)x\([0-9][0-9]*\)@\([0-9][0-9]*\)$/\1 \2 \3/p' "$work/settings.log" | tail -n 1)"
+      else
       chosen="$(sed -n "s/^MELANIA_QEMU_PACKAGED_RESOLUTION_SELECTION_ACCEPTED $selected width=\([0-9][0-9]*\) height=\([0-9][0-9]*\) refresh_millihz=\([0-9][0-9]*\)$/\1 \2 \3/p" "$work/client.log")"
+      fi
       read -r raw_w raw_h raw_rate <<< "$chosen"
       [[ "$target_connector" =~ ^[1-9][0-9]*$ && "$target_crtc" =~ ^[1-9][0-9]*$ &&
          "$selected" =~ ^revision=[1-9][0-9]*\ connector=$target_connector\ mode=[0-9]+$ &&
@@ -567,7 +576,12 @@ if [[ "$expected_outputs" == 2 ]]; then
         grep -Fxq "MELANIA_QEMU_PACKAGED_RESOLUTION_WIRE_ROUNDTRIP=1024x768@74993,${raw_w}x${raw_h}@${raw_rate},1024x768@74993 scale120=180" "$work/client.log" ||
           fail packaged_resolution_restoration_not_verified
         if [[ "$scale_decision" == revert ]]; then
-          grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_ACCEPTED generation=9223372036854775810 remaining_ms=[1-9][0-9]*$' "$work/client.log" &&
+          { if [[ "$gui_decision" != no ]]; then
+            grep -Fxq 'MELANIA_SETTINGS_PACKAGED_GUI_REVERT_CLICKED=true' "$work/render.log" &&
+            ! grep -q '^MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_ACCEPTED ' "$work/client.log";
+          else
+            grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_ACCEPTED generation=9223372036854775810 remaining_ms=[1-9][0-9]*$' "$work/client.log";
+          fi; } &&
           awk '/^MELANIA_NATIVE_INSTALLED_SCALE_REVERTED elapsed_ms=[0-9]+$/ {sub(/^.*=/,""); if ($0+0>0 && $0+0<50000) good++} END {exit !(good==1)}' "$work/render.log" ||
             fail packaged_resolution_manual_revert_not_verified
         else
