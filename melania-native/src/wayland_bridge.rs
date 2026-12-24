@@ -555,6 +555,8 @@ struct BridgeState {
     // real SIGINT/SIGTERM, then drain ACKs and restore the owned CRTC.
     persistent_kms_mode:bool,
     installed_renderer_transport:bool,
+    installed_scale_frame_fence:bool,
+    installed_scale_last_frame:Option<melania_native::native_frame_order::FrameIdentity>,
     persistent_shutdown_requested:bool,
     persistent_shutdown_signal:Arc<AtomicBool>,
     continuous_worker:Option<ContinuousKmsWorker>,
@@ -885,7 +887,7 @@ impl BridgeState {
 
     fn try_submit_continuous_frame(&mut self)->Result<(),Box<dyn Error>> {
         if !self.continuous_kms_mode || self.continuous_inflight.is_some()
-            || self.persistent_stop_pending() {
+            || self.installed_scale_frame_fence || self.persistent_stop_pending() {
             return Ok(());
         }
         // Preserve the actual KMS retirement of existing work, but admit no
@@ -1226,6 +1228,10 @@ impl BridgeState {
         }
         self.continuous_frame_count=self.continuous_frame_count.saturating_add(1);
         self.presented_layout_generation=planned.generation;
+        if self.installed_renderer_transport {
+            self.installed_scale_last_frame=Some(melania_native::native_frame_order::FrameIdentity::new(
+                planned.ticket.epoch,planned.ticket.sequence,planned.generation));
+        }
         self.confirm_retained_panel(planned)?;
         if let Some(trace)=self.copied_ack_trace.as_mut() {
             // Read only after acceptance of the real KMS receipt. This is
@@ -8305,7 +8311,8 @@ fn stage_installed_shm_backend<'a>(
     mixed_scale_preview:bool,
 )->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,
     native_shell_child::ShellSource<'a>,Option<(melania_native::session_lock::InstalledSessionLockController,String)>,
-    Option<std::sync::mpsc::Receiver<LiveMultiModeEvent>>),Box<dyn Error>> {
+    Option<std::sync::mpsc::Receiver<LiveMultiModeEvent>>,
+    Option<std::sync::mpsc::SyncSender<melania_native::native_gbm_scanout::InstalledScaleRequest>>),Box<dyn Error>> {
     package.check_renderer_seat(seat_name)?;
     let presenter_fd=owner.duplicate_live_fd()?;
     let identity_fd=owner.duplicate_live_fd()?;
@@ -8317,6 +8324,7 @@ fn stage_installed_shm_backend<'a>(
     let (gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
     let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(1);
     let (mode_tx,mode_rx)=std::sync::mpsc::sync_channel(1);
+    let (scale_tx,scale_rx)=std::sync::mpsc::sync_channel(1);
     let lock_layout=installed_lock_supported_layout();
     if mixed_scale_preview && lock_layout.is_some() {
         return Err("isolated mixed-scale proof does not admit the untested protected wake path".into());
@@ -8335,7 +8343,7 @@ fn stage_installed_shm_backend<'a>(
         let guard=||melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
             &path,&identity_fd,Some(identity)).map(|_|());
         let result=if mixed_scale_preview {
-            run_verified_installed_mixed_scale_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),guard)
+            run_verified_installed_mixed_scale_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),scale_rx,guard)
         } else if let Some(endpoint)=endpoint {
             run_verified_installed_shm_with_lock_endpoint(
                 receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),endpoint,guard)
@@ -8381,7 +8389,8 @@ fn stage_installed_shm_backend<'a>(
     })();
     match ready {
         Ok(ready)=>Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx),live_lock:None},
-            ready,native_shell_child::ShellSource::VerifiedPackage(package),controller,mixed_scale_preview.then_some(mode_rx))),
+            ready,native_shell_child::ShellSource::VerifiedPackage(package),controller,mixed_scale_preview.then_some(mode_rx),
+            mixed_scale_preview.then_some(scale_tx))),
         Err(error)=>{
             drop(gpu_tx);
             drop(worker);
@@ -9061,7 +9070,7 @@ fn verify_installed_scale_scene(
     use melania_native::{output_scale::{InstalledScalePlacement,PreparedInstalledScaleLayout},
         retained_gpu_layout::NativeSceneBand};
     use std::os::fd::AsFd;
-    if *restored || notice.restored!=pinned.is_some() ||
+    if !state.installed_scale_frame_fence || *restored || notice.restored!=pinned.is_some() ||
         notice.generation()!=(1u64<<63)+if notice.restored {3} else {2} ||
         !state.installed_renderer_transport || state.known_window_surfaces.live_count()!=4 ||
         state.continuous_inflight.is_some() || state.direct_gpu_pending.is_some() ||
@@ -10129,6 +10138,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         persistent_kms_mode:installed_renderer || std::env::var("MELANIA_NATIVE_PERSISTENT_KMS")
             .as_deref()==Ok("YES_DISPOSABLE_QEMU"),
         installed_renderer_transport:installed_renderer,
+        installed_scale_frame_fence:false,installed_scale_last_frame:None,
         persistent_shutdown_requested:false,
         persistent_shutdown_signal:Arc::clone(&shutdown_flag),
         continuous_worker:None,continuous_inflight:None,
@@ -11078,6 +11088,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     let mut installed_shell_source=None;
     let mut multi_head_ready=None;
     let mut multi_mode_rx=None;
+    let mut installed_scale_requests=None;
+    let mut installed_scale_requested=false;
     let mut multi_retire_rx:Option<(QemuSleepRoute,std::sync::mpsc::Receiver<QemuSleepRoute>)>=None;
     let mut multi_mode_bridge=LiveMultiModeBridge::default();
     let mut installed_scale_pinned_roles:Option<PublishedInstalledScaleScene>=None;
@@ -11175,8 +11187,9 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             installed_wake_baseline=Some((owner.identity(),read_seat_route(owner)?));
             let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                 .ok_or("no current Wayland presentation epoch for installed worker")?;
-            let (staged,ready,source,lock,modes)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package,mixed_scale_preview)?;
+            let (staged,ready,source,lock,modes,scale_requests)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package,mixed_scale_preview)?;
             multi_mode_rx=modes;
+            installed_scale_requests=scale_requests;
             if let Some((controller,layout))=lock {
                 state.installed_lock_primary=ready.projections.iter()
                     .min_by_key(|projection|projection.native_head().logical_x)
@@ -12745,9 +12758,32 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         if state.continuous_kms_mode && state.continuous_worker.is_some() && !waiting_for_mode_restore {
             state.poll_continuous_kms()?;
         }
-        // A true ordinary frame receipt can arrive on the separate
-        // stream just before the scale notice. Finish it first; the
-        // fixture client holds its next commit until both wire events.
+        // The mixed-scale worker may start ONLY from this settled
+        // bridge boundary. A GTK shell redraw may have been submitted
+        // after the fourth role appeared; drain it first and fence
+        // admissions before sending the exact last acknowledged frame.
+        if let Some(requests)=installed_scale_requests.as_ref().filter(|_|!installed_scale_requested) {
+            if state.known_window_surfaces.live_count()==4 &&
+                state.known_window_surfaces.retiring_count()==0 &&
+                state.presented_output_membership.mapped_count()==4 &&
+                state.continuous_inflight.is_none() && state.continuous_pending.is_none() &&
+                state.direct_gpu_pending.is_none() && state.direct_gpu_clients.is_idle() &&
+                state.direct_gpu_shm_waiting.is_empty() && state.direct_gpu_shm_inflight.is_none() &&
+                state.direct_gpu_removal_queue.is_empty() && state.direct_gpu_removal_inflight.is_none() &&
+                state.continuous_client_ledger.waiting_len()==0 &&
+                state.window_interaction.active_key().is_none() && state.pointer_buttons_held.is_empty() {
+                let last=state.installed_scale_last_frame.ok_or("scale request lacks a confirmed ordinary frame")?;
+                let lease=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
+                    .ok_or("scale request lacks an active presentation")?;
+                state.installed_scale_frame_fence=true;
+                requests.try_send(melania_native::native_gbm_scanout::InstalledScaleRequest{lease,last})
+                    .map_err(|_|"installed scale boundary request channel unavailable")?;
+                installed_scale_requested=true;
+                println!("MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_REQUESTED={} generation={}",last.sequence,last.generation);
+            }
+        }
+        // The client holds the next ordinary commit until both actual
+        // wire events have arrived. Pending shell repaint stays queued.
         if state.continuous_inflight.is_none() && state.direct_gpu_pending.is_none() &&
             state.direct_gpu_clients.is_idle() {
             if let Some(notice)=installed_scale_pending_notice.take() {
@@ -12756,6 +12792,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     &mut installed_scale_restored)?;
                 display.flush_clients()?;
                 notice.observed.try_send(notice.proof).map_err(|_|"scale scene bridge receipt expired")?;
+                if installed_scale_restored {
+                    state.installed_scale_frame_fence=false;
+                    state.submit_continuous_frame()?;
+                }
             }
         }
         if state.lock_input.input_blocked() {

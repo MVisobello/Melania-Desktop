@@ -211,6 +211,12 @@ pub enum QemuLiveModeEvent {
 /// In-process witness for a settled retained-scene repaint. The receiver
 /// independently checks the original seat FD and staged role geometry.
 /// This handshake is not permission to submit or complete a client frame.
+/// Only a bridge that has finished the exact ordinary KMS receipt and
+/// fenced new submissions can initiate the trial at a stream boundary.
+pub struct InstalledScaleRequest {
+    pub lease:crate::native_presentation_guard::PresentationToken,
+    pub last:FrameIdentity,
+}
 pub struct InstalledScaleSceneNotice {
     pub restored:bool,
     pub proof:InstalledScaleScanoutProof,
@@ -895,6 +901,7 @@ enum LiveBoundary {
     Geometry(ModeChoice), RefreshBegin(ModeChoice), RefreshDecide,
     Protect(crate::session_lock::QemuLockReviewRequest),
     Installed(crate::session_lock::InstalledRendererRequest),
+    InstalledScale(InstalledScaleRequest),
 }
 
 impl LiveRefresh {
@@ -1881,10 +1888,10 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
     }
     match bootstrap.as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,None,ActiveScanoutProfile::DisposableQemu,false,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,None,ActiveScanoutProfile::DisposableQemu,None,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{
             crate::native_atomic_output_test::with_qemu_secondary_output(
-                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,None,ActiveScanoutProfile::DisposableQemu,false,guard))?;
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,None,ActiveScanoutProfile::DisposableQemu,None,guard))?;
             if let Some(retirement)=retirement {
                 // Both the inner renderer and the outer secondary plane
                 // have restored their own baselines. Prove the original
@@ -2002,7 +2009,7 @@ pub(crate) fn run_installed_shm_with_lock(
     // No synthetic output bootstrap, privileged fixture lock channel,
     // disposable display previews or QEMU wake transactions.
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,installed_lock,None,
-        ActiveScanoutProfile::InstalledSeat,false,seat_guard)
+        ActiveScanoutProfile::InstalledSeat,None,seat_guard)
 }
 
 /// Explicit, VM-only typed boot-scale proof. This does not expose a
@@ -2013,6 +2020,7 @@ pub fn run_verified_installed_mixed_scale_worker(
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
     ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
     mode_lane:QemuLiveModeLane,
+    requests:std::sync::mpsc::Receiver<InstalledScaleRequest>,
     seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
@@ -2021,7 +2029,7 @@ pub fn run_verified_installed_mixed_scale_worker(
         return Err("installed mixed-scale proof requires the isolated QEMU kernel renderer".into());
     }
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,None,None,
-        ActiveScanoutProfile::InstalledSeat,true,seat_guard)
+        ActiveScanoutProfile::InstalledSeat,Some(requests),seat_guard)
 }
 
 type InstalledWakeRoute=(
@@ -2049,7 +2057,7 @@ pub fn run_installed_protected_wake(
         return Err("installed protected wake requires an isolated protected epoch".into());
     }
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,Some(endpoint.0),Some(expected),
-        ActiveScanoutProfile::InstalledSeat,false,seat_guard)
+        ActiveScanoutProfile::InstalledSeat,None,seat_guard)
 }
 
 // Do not mistake unrelated device/allocator failures for lost EGL state.
@@ -2106,9 +2114,10 @@ fn run_active_multi_shm(
     installed_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::InstalledRendererRequest>>,
     wake_route:Option<InstalledWakeRoute>,
     profile:ActiveScanoutProfile,
-    installed_mixed_scale:bool,
+    installed_scale_requests:Option<std::sync::mpsc::Receiver<InstalledScaleRequest>>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
+    let installed_mixed_scale=installed_scale_requests.is_some();
     let mut guard=||->Result<(),String>{
         seat_guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd()).map_err(|error|error.to_string())
@@ -3221,15 +3230,20 @@ fn run_active_multi_shm(
             Ok(())
         };
         let mut installed_live_scale_repaint_done=false;
+        let mut installed_scale_admitted=None;
         'present: loop {
-            // In the explicit mixed VM lane, wait for the real installed
-            // panel, desktop and both ordinary XDG windows. At this
-            // settled frame boundary repaint all their retained pixels
-            // at a trial scale and restore before admitting the next
-            // ordinary stream frame. No trial Wayland publication or
-            // confirmation timer is claimed by this renderer-only test.
-            if installed_mixed_scale && !installed_live_scale_repaint_done &&
-                prior.is_some() && scene.windows().len()==4 {
+            // A complete four-role picture alone is insufficient: an
+            // ordinary shell submission may already be queued on the
+            // bridge. Enter only after the bridge fences that stream and
+            // names its exact last accepted ordinary receipt.
+            if let Some(request)=installed_scale_admitted.take() {
+                let request:InstalledScaleRequest=request;
+                if !installed_mixed_scale || installed_live_scale_repaint_done ||
+                    request.lease!=mode_lane.0 || prior!=Some(request.last) || scene.windows().len()!=4 {
+                    return Err("installed scale request does not match the settled ordinary frame".into());
+                }
+                println!("MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_ACCEPTED={} generation={}",
+                    request.last.sequence,request.last.generation);
                 use crate::{output_scale::{InstalledScalePlacement,OutputScale120,PreparedInstalledScaleLayout,
                     ScaledDesktopLayout},retained_gpu_layout::NativeSceneBand};
                 let original=flips.scaled_layout().projections().to_vec();
@@ -3333,6 +3347,14 @@ fn run_active_multi_shm(
                         Err(TryRecvError::Disconnected)=>return Err(io::Error::other("live lock request channel lost")),
                     }
                 }
+                if let Some(requests)=installed_scale_requests.as_ref().filter(|_|!installed_live_scale_repaint_done) {
+                    use std::sync::mpsc::TryRecvError;
+                    match requests.try_recv() {
+                        Ok(request)=>return Ok(Some(LiveBoundary::InstalledScale(request))),
+                        Err(TryRecvError::Empty)=>{},
+                        Err(TryRecvError::Disconnected)=>return Err(io::Error::other("installed scale request channel closed")),
+                    }
+                }
                 if let Some(lane)=refresh.as_mut() {return lane.poll(eligible);}
                 match admission.as_mut() {
                     Some(endpoint)=>endpoint.poll(eligible).map(|choice|choice.map(LiveBoundary::Geometry)),
@@ -3344,6 +3366,10 @@ fn run_active_multi_shm(
                     return Err("isolated renderer stopped before verified live lock hold".into()),
                 ReadEvent::Closed=>break,
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
+                ReadEvent::Control(LiveBoundary::InstalledScale(request))=>{
+                    installed_scale_admitted=Some(request);
+                    continue 'present;
+                },
                 ReadEvent::Control(LiveBoundary::Installed(
                     crate::session_lock::InstalledRendererRequest::RetireAwake{lease,primary,snapshot}
                 ))=>{
