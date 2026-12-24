@@ -65,6 +65,24 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 preview_shell_deb="${MELANIA_QEMU_PACKAGED_PREVIEW_SHELL_DEB:-}"
 preview_outputs="${MELANIA_QEMU_PACKAGED_PREVIEW_OUTPUTS:-}"
 preview_mixed_scale="${MELANIA_QEMU_PACKAGED_PREVIEW_MIXED_SCALE:-no}"
+# Run all three decision gates from one source checkout. The installed
+# probe workflow accepts only hex branch suffixes: dec1, dec2 and dec3
+# designate expiry, early Revert and Keep, respectively. Local runners
+# can set the same explicit typed selector without GitHub branch names.
+preview_scale_decision="${MELANIA_QEMU_PACKAGED_SCALE_DECISION:-}"
+if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
+      "${GITHUB_REF_NAME:-}" =~ ^probe/packaging/native-greetd-packaged-preview-mixed-scale/dec([123])[0-9a-f]{7,36}$ ]]; then
+  case "${BASH_REMATCH[1]}" in
+    1) preview_scale_decision=expire ;;
+    2) preview_scale_decision=revert ;;
+    3) preview_scale_decision=keep ;;
+  esac
+fi
+preview_scale_decision="${preview_scale_decision:-expire}"
+case "$preview_scale_decision:$preview_mixed_scale" in
+  expire:no|expire:YES_DISPOSABLE_QEMU|revert:YES_DISPOSABLE_QEMU|keep:YES_DISPOSABLE_QEMU) ;;
+  *) die 'Invalid packaged scale decision or non-mixed decision scope' ;;
+esac
 case "$preview_mixed_scale" in
   no) ;;
   YES_DISPOSABLE_QEMU)
@@ -235,7 +253,7 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     printf '%s\n' "$preview_outputs" > payload/packaged-preview-outputs
     files+=(login-workload login-packaged-preview-session.sh packaged-preview-shell.deb packaged-preview-outputs)
     if [[ "$preview_mixed_scale" == YES_DISPOSABLE_QEMU ]]; then
-      printf '%s\n' mixed-scale > payload/packaged-preview-mixed-scale
+      printf '%s\n' "mixed-scale-$preview_scale_decision" > payload/packaged-preview-mixed-scale
       chmod 0444 payload/packaged-preview-mixed-scale
       files+=(packaged-preview-mixed-scale)
     fi
