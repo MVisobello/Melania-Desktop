@@ -133,6 +133,23 @@ impl<M:Eq> NativeModePreview<M> {
         true
     }
 
+    /// Validate the complete receipt and mode cohort before a bridge
+    /// mutates any Wayland global. This check grants no confirmation
+    /// deadline; that begins only after the actual publication.
+    pub(crate) fn check_scanout(&mut self,mut readback:Vec<OutputMode<M>>,
+        active:Option<ModePreviewEpoch>,now:Instant)->Result<(),PreviewError> {
+        let expected=match self.tick(active,now) {
+            PreviewState::Applying=>&self.proposed,
+            PreviewState::Restoring=>&self.before,
+            _=>return Err(PreviewError::InvalidState),
+        };
+        readback.sort_unstable_by_key(|out|out.connector);
+        if self.seen.len()!=expected.len() || &readback!=expected {
+            return Err(PreviewError::UnverifiedReadback);
+        }
+        Ok(())
+    }
+
     /// Read all modes and plane orientations back from the same live epoch.
     /// No dialog is shown for a partial receipt set or mismatched timing.
     pub fn verify_scanout(&mut self,mut readback:Vec<OutputMode<M>>,

@@ -356,7 +356,7 @@ fn repaint_installed_resolution_layout(
         let next=pair(next_pairs)?;
         if !old.contains(&route.original_fb) ||
             !fronts.contains(&(id,u32::from(route.crtc),u32::from(route.original_fb))) ||
-            next.iter().any(|fb|!inventory.insert(*fb)) ||
+            next.iter().any(|fb|!inventory.insert(u32::from(*fb))) ||
             (if id==prepared.connector {
                 next.iter().any(|fb|old.contains(fb) || old_pairs.iter().any(|(_,pair)|pair.contains(fb)))
             } else {next!=old}) {
@@ -486,16 +486,21 @@ pub enum InstalledGeometrySelection {
         choice:melania_control::display_catalog::DisplayChoice,
         catalog:std::sync::Arc<crate::InstalledOrientationCatalog>,
     },
+    Resolution {
+        choice:melania_control::display_catalog::DisplayChoice,
+        catalog:std::sync::Arc<crate::InstalledOrientationCatalog>,
+    },
 }
 impl InstalledGeometrySelection {
     pub fn connector(&self)->u32 {
-        match self {Self::Scale(choice)=>choice.connector,Self::Orientation{choice,..}|Self::Refresh{choice,..}=>choice.connector}
+        match self {Self::Scale(choice)=>choice.connector,Self::Orientation{choice,..}|Self::Refresh{choice,..}|Self::Resolution{choice,..}=>choice.connector}
     }
     fn same_transaction(&self,other:&Self)->bool {
         match (self,other) {
             (Self::Scale(a),Self::Scale(b))=>a==b,
             (Self::Orientation{choice:a,catalog:before},Self::Orientation{choice:b,catalog:after})|
-            (Self::Refresh{choice:a,catalog:before},Self::Refresh{choice:b,catalog:after})=>
+            (Self::Refresh{choice:a,catalog:before},Self::Refresh{choice:b,catalog:after})|
+            (Self::Resolution{choice:a,catalog:before},Self::Resolution{choice:b,catalog:after})=>
                 a==b && std::sync::Arc::ptr_eq(before,after),
             _=>false,
         }
@@ -504,7 +509,7 @@ impl InstalledGeometrySelection {
         match self {
             Self::Scale(_)=>Ok(InstalledSameModeChange::ScaleOnly),
             Self::Orientation{..}=>Ok(InstalledSameModeChange::SoftwareOrientation),
-            Self::Refresh{..}=>Err("raw refresh cannot enter a geometry repaint".into()),
+            Self::Refresh{..}|Self::Resolution{..}=>Err("raw timing cannot enter a same-mode geometry repaint".into()),
         }
     }
 }
@@ -2582,7 +2587,7 @@ fn run_active_multi_shm(
     if let Some(clock)=startup_clock {
         println!("MELANIA_NATIVE_QEMU_STARTUP_BUFFERS_ALLOCATED_MS={}",clock.elapsed().as_millis());
     }
-    let display=unsafe {EGLDisplay::new(gbm)}?;
+    let display=unsafe {EGLDisplay::new(gbm.clone())}?;
     let context=EGLContext::new(&display)?;
     let mut renderer=unsafe {GlesRenderer::new(context)}?;
     if let Some(clock)=startup_clock {
@@ -2787,6 +2792,7 @@ fn run_active_multi_shm(
     // renderer-owned refresh Keep. The immutable console baseline is
     // still restored on native logout, including a sequence of Keeps.
     let mut installed_adopted_refresh=std::collections::BTreeMap::<u32,crtc::Info>::new();
+    let resolution_uncertain=std::sync::atomic::AtomicBool::new(false);
     let work=(||->Result<(),Box<dyn Error>>{
         // Scope mutable access to the actual render pass. A raw-size
         // transaction can stage additional BOs between draws without
@@ -2794,6 +2800,7 @@ fn run_active_multi_shm(
         // The owning vectors still outlive work and console cleanup.
         let buffers=std::cell::RefCell::new(&mut buffers);
         let rollback=std::cell::RefCell::new(&mut rollback);
+        let staged_resolution_pair=std::cell::Cell::new(None::<(u32,[framebuffer::Handle;2])>);
         let mut scene=RecoverableLogicalScene::default();
         let mut textures=PreviewTextureCache::empty();
         // Correlate bounded render stages with the exact installed SHM job.
@@ -2977,8 +2984,12 @@ fn run_active_multi_shm(
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PIXELS sequence={sequence} connector={} fb={}",
                         output.id,u32::from(fb));
                 }
-                rollback.borrow_mut().iter_mut().find(|item|item.owned_fbs.contains(&fb))
-                    .ok_or("missing multihead rollback owner")?.submitted=true;
+                let mut owners=rollback.borrow_mut();
+                if let Some(owner)=owners.iter_mut().find(|item|item.owned_fbs.contains(&fb)) {
+                    owner.submitted=true;
+                } else if !staged_resolution_pair.get().is_some_and(|(id,pair)|id==output.id && pair.contains(&fb)) {
+                    return Err("missing multihead rollback owner or exact staged resolution pair".into());
+                }
                 Ok(())
             })();
             match result {
@@ -3581,6 +3592,8 @@ fn run_active_multi_shm(
         let mut installed_scale_generations=crate::output_scale::InstalledScaleGenerations::default();
         let mut installed_scale_admitted=None;
         let mut installed_scale_original:Option<(Vec<ScanoutProjection>,RecoverableLogicalScene,InstalledScaleScanoutProof,GpuViewport,InstalledGeometrySelection)>=None;
+        let mut installed_resolution_original:Option<(crate::PreparedInstalledResolution,crate::output_scale::ScaledDesktopLayout,
+            Vec<(connector::Handle,[framebuffer::Handle;2])>)>=None;
         let mut installed_refresh_original:Option<(InstalledGeometrySelection,
             crate::native_output_dispatch::PreparedSelectedRefresh,std::sync::Arc<crate::InstalledRefreshControl>,Instant)>=None;
         let mut active_viewport=viewport;
@@ -3738,6 +3751,29 @@ fn run_active_multi_shm(
                         let proof=attest_installed_scale_scene(&mode_lane,proof,false,true,kept_viewport,&scene)?;
                         proof.verify_live_scanout(card.as_fd(),mode_lane.0,flips.scaled_layout().projections())?;
                         guard()?;
+                        if let Some((prepared,_,old_pairs))=installed_resolution_original.take() {
+                            if !matches!(&original_choice,InstalledGeometrySelection::Resolution{..}) {
+                                return Err("resolution Keep has a foreign transaction".into());
+                            }
+                            let route=proof.routes.active.iter().find(|r|u32::from(r.connector)==prepared.connector)
+                                .ok_or("resolution Keep lost selected CRTC")?;
+                            let live=card.get_crtc(route.crtc)?;
+                            let current_pair=swapchains.iter().find(|(connector,_)|*connector==route.connector)
+                                .ok_or("resolution Keep lost adopted owned pair")?.1;
+                            let old_pair=old_pairs.iter().find(|(connector,_)|*connector==route.connector)
+                                .ok_or("resolution Keep lost previous owned pair")?.1;
+                            if live.mode()!=Some(prepared.candidate.0) || live.position()!=prepared.candidate.1 ||
+                                live.framebuffer()!=Some(route.original_fb) || !current_pair.contains(&route.original_fb) ||
+                                current_pair.iter().any(|fb|old_pair.contains(fb)) ||
+                                !crate::native_kms_scanout::verify_rollback_route(&card,&live,route.connector,route.original_encoder,&current_pair)? {
+                                return Err("resolution Keep lacks exact adopted live console witness".into());
+                            }
+                            installed_adopted_refresh.insert(prepared.connector,live);
+                            buffers.borrow_mut().retain(|(fb,_,_)|!old_pair.contains(fb));
+                            resolution_uncertain.store(false,std::sync::atomic::Ordering::Release);
+                            println!("MELANIA_NATIVE_INSTALLED_RESOLUTION_KEPT connector={} width={} height={}",
+                                prepared.connector,prepared.candidate.0.size().0,prepared.candidate.0.size().1);
+                        }
                         installed_scale_generations.advance().ok_or("installed scale generation exhausted")?;
                         println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_KEPT={} roles={}",
                             flips.scaled_layout().outputs().iter().map(|h|h.scale.numerator().to_string()).collect::<Vec<_>>().join(","),
@@ -3758,6 +3794,17 @@ fn run_active_multi_shm(
                             let old=original.iter().find(|p|p.native_head().id==choice.connector)
                                 .ok_or("restore lost the original orientation connector")?;
                             PreparedInstalledScaleLayout::prepare_orientation(current,layout_revision,choice.connector,old.orientation())
+                        },
+                        InstalledGeometrySelection::Resolution{..}=>{
+                            let (prepared,_,_)=installed_resolution_original.as_ref().ok_or("resolution restore lost original retained pair")?;
+                            let source=prepared.proposed.iter().find(|mode|mode.connector==prepared.connector)
+                                .ok_or("resolution restore lost selected live mode")?;
+                            let target=prepared.acquired.iter().find(|mode|mode.connector==prepared.connector)
+                                .ok_or("resolution restore lost selected baseline")?;
+                            if source.timing.0.size()==target.timing.0.size() {return Err("resolution restore lost raw extent change".into());}
+                            PreparedInstalledScaleLayout::prepare_display(current,layout_revision,&prepared.proposed,target,
+                                |raw|crate::outputs::exact_mode_key(&raw.0))
+                                .map(|(layout,_)|layout).map_err(|_|crate::output_layout::LayoutError::InvalidOutput)
                         },
                         InstalledGeometrySelection::Refresh{..}=>return Err("refresh cannot restore through geometry path".into()),
                     }.map_err(|e|format!("live display restoration: {e:?}"))?;
@@ -3782,9 +3829,36 @@ fn run_active_multi_shm(
                         new.id!=live.id || !std::ptr::eq(new.pixels(),live.pixels())) {
                         return Err("scale restoration would overwrite newer client pixels".into());
                     }
-                    let settled=repaint_installed_same_mode_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
-                        request.generation,original_choice.renderer_change()?,
-                        |out,fb|draw(&mut renderer,RenderPass::Desktop(&restored_scene,None,false),out,fb),&mut guard)?;
+                    let mut retired_resolution_pair=None;
+                    let settled=if let Some((prepared,baseline,old_pairs))=installed_resolution_original.take() {
+                        if !matches!(&original_choice,InstalledGeometrySelection::Resolution{..}) {
+                            return Err("resolution restoration has a foreign transaction".into());
+                        }
+                        let id=prepared.connector;
+                        let connector=drm::control::from_u32(id).ok_or("invalid original resolution connector")?;
+                        let retained=old_pairs.iter().find(|(head,_)|*head==connector)
+                            .ok_or("resolution restoration lost retained original pair")?.1;
+                        let retired=swapchains.iter().find(|(head,_)|*head==connector)
+                            .ok_or("resolution restoration lost trial pair")?.1;
+                        staged_resolution_pair.set(Some((id,retained)));
+                        let settled=repaint_installed_resolution_layout(&card,&mut flips,&swapchains,&old_pairs,&prepared,
+                            &baseline,&baseline,mode_lane.0,request.generation,true,&resolution_uncertain,
+                            |out,fb|draw(&mut renderer,RenderPass::Desktop(&restored_scene,None,false),out,fb),||{
+                                let mut owners=rollback.borrow_mut();
+                                let owner=owners.iter_mut().find(|entry|entry.connector==connector)
+                                    .ok_or("missing original resolution console owner")?;
+                                owner.owned_fbs=retained;owner.submitted=true;
+                                staged_resolution_pair.set(None);
+                                Ok(())
+                            },&mut guard)?;
+                        swapchains=old_pairs;
+                        retired_resolution_pair=Some(retired);
+                        settled
+                    } else {
+                        repaint_installed_same_mode_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
+                            request.generation,original_choice.renderer_change()?,
+                            |out,fb|draw(&mut renderer,RenderPass::Desktop(&restored_scene,None,false),out,fb),&mut guard)?
+                    };
                     if settled.epoch!=shown.epoch || settled.generation<=shown.generation ||
                         settled.projections!=original {
                         return Err("live scale scene restoration lost its original acquisition".into());
@@ -3792,6 +3866,16 @@ fn run_active_multi_shm(
                     settled.verify_live_scanout(card.as_fd(),mode_lane.0,&original)?;
                     let settled=attest_installed_scale_scene(&mode_lane,settled,true,false,original_viewport,&restored_scene)?;
                     settled.verify_live_scanout(card.as_fd(),mode_lane.0,&original)?;
+                    if let Some(retired)=retired_resolution_pair {
+                        guard()?;
+                        let (_,fronts)=flips.checked_current_fronts()?;
+                        if fronts.iter().any(|(_,_,fb)|retired.iter().any(|id|u32::from(*id)==*fb)) ||
+                            swapchains.iter().any(|(_,pair)|pair.iter().any(|fb|retired.contains(fb))) {
+                            return Err("resolution restoration cannot retire a live framebuffer".into());
+                        }
+                        buffers.borrow_mut().retain(|(fb,_,_)|!retired.contains(fb));
+                        resolution_uncertain.store(false,std::sync::atomic::Ordering::Release);
+                    }
                     scene=restored_scene;
                     active_viewport=original_viewport;
                     installed_scale_generations.advance().ok_or("installed scale generation exhausted")?;
@@ -3816,6 +3900,8 @@ fn run_active_multi_shm(
                 if request.layer_reflow.is_some()!=(choice.connector()==primary) {
                     return Err("selected display change lost the exact primary layer reflow".into());
                 }
+                let resolution_layout=flips.scaled_layout().clone();
+                let mut prepared_resolution=None;
                 let plan=match &choice {
                     InstalledGeometrySelection::Scale(choice)=>{
                         let current=flips.scaled_layout();
@@ -3835,6 +3921,16 @@ fn run_active_multi_shm(
                         catalog.prepare_renderer(card.as_fd(),Some(active),current,*choice,request.generation,Instant::now(),
                             &mut guard)?.layout
                     },
+                    InstalledGeometrySelection::Resolution{choice,catalog}=>{
+                        let (epoch,_)=flips.checked_current_fronts()?;
+                        let active=crate::native_mode_preview::ModePreviewEpoch{presentation:mode_lane.0,
+                            routing_revision:epoch.generation().get()};
+                        let prepared=catalog.prepare_renderer_resolution(card.as_fd(),Some(active),&resolution_layout,
+                            *choice,request.generation,Instant::now(),&mut guard)?;
+                        let plan=prepared.layout.clone();
+                        prepared_resolution=Some(prepared);
+                        plan
+                    },
                     InstalledGeometrySelection::Refresh{..}=>return Err("refresh cannot enter geometry path".into()),
                 };
                 let mut candidate=ScaledDesktopLayout::default();
@@ -3853,9 +3949,57 @@ fn run_active_multi_shm(
                     !std::ptr::eq(new.pixels(),old.pixels())) {
                     return Err("live scale repaint staged a different retained scene".into());
                 }
-                let shown=repaint_installed_same_mode_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
+                let shown=if let Some(prepared)=prepared_resolution {
+                    use smithay::backend::allocator::Buffer as _;
+                    let id=prepared.connector;
+                    let raw=candidate.projections().iter().find(|p|p.native_head().id==id)
+                        .ok_or("resolution allocation lost selected head")?.native_head();
+                    let connector=drm::control::from_u32(id).ok_or("invalid resolution connector")?;
+                    let bytes=buffers.borrow().iter().try_fold(0u64,|sum,(_,buffer,_)|{
+                        let size=buffer.size();
+                        sum.checked_add(u64::try_from(size.w).ok()?.checked_mul(u64::try_from(size.h).ok()?)?.checked_mul(4)?)
+                    }).ok_or("resolution allocation inventory overflow")?;
+                    let extra=u64::from(raw.physical_width).checked_mul(u64::from(raw.physical_height))
+                        .and_then(|pixels|pixels.checked_mul(8)).ok_or("resolution allocation overflow")?;
+                    if bytes.checked_add(extra).is_none_or(|total|total>profile.max_buffer_bytes() as u64) {
+                        return Err("resolution retained and trial swapchains exceed allocation budget".into());
+                    }
+                    let mut staged=Vec::new();
+                    for _ in 0..2 {
+                        guard()?;
+                        let buffer=allocator.create_buffer(raw.physical_width,raw.physical_height,
+                            Fourcc::Argb8888,&[Modifier::Linear])?;
+                        let fb=framebuffer_from_dmabuf(&card,&gbm,&buffer,true,true)?;
+                        staged.push((*fb.as_ref(),buffer,fb));
+                    }
+                    let pair=[staged[0].0,staged[1].0];
+                    let mut next=swapchains.clone();
+                    let old=next.iter_mut().find(|(head,_)|*head==connector)
+                        .ok_or("selected resolution has no original owned swapchain")?;
+                    if pair[0]==pair[1] || buffers.borrow().iter().any(|(fb,_,_)|pair.contains(fb)) {
+                        return Err("selected resolution allocated a duplicate framebuffer".into());
+                    }
+                    old.1=pair;
+                    buffers.borrow_mut().extend(staged);
+                    staged_resolution_pair.set(Some((id,pair)));
+                    let shown=repaint_installed_resolution_layout(&card,&mut flips,&swapchains,&next,&prepared,
+                        &resolution_layout,&candidate,mode_lane.0,request.generation,false,&resolution_uncertain,
+                        |out,fb|draw(&mut renderer,RenderPass::Desktop(&trial,None,false),out,fb),||{
+                            let mut owners=rollback.borrow_mut();
+                            let owner=owners.iter_mut().find(|entry|entry.connector==connector)
+                                .ok_or("missing selected resolution console owner")?;
+                            owner.owned_fbs=pair;owner.submitted=true;
+                            staged_resolution_pair.set(None);
+                            Ok(())
+                        },&mut guard)?;
+                    let old=std::mem::replace(&mut swapchains,next);
+                    installed_resolution_original=Some((prepared,resolution_layout,old));
+                    shown
+                } else {
+                    repaint_installed_same_mode_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
                     request.generation,choice.renderer_change()?,
-                    |out,fb|draw(&mut renderer,RenderPass::Desktop(&trial,None,false),out,fb),&mut guard)?;
+                    |out,fb|draw(&mut renderer,RenderPass::Desktop(&trial,None,false),out,fb),&mut guard)?
+                };
                 shown.verify_live_scanout(card.as_fd(),mode_lane.0,candidate.projections())?;
                 let shown=attest_installed_scale_scene(&mode_lane,shown,false,false,candidate_viewport,&trial)?;
                 shown.verify_live_scanout(card.as_fd(),mode_lane.0,candidate.projections())?;
@@ -4651,12 +4795,12 @@ fn run_active_multi_shm(
     }
     if !atomic && !withdrawn {
         if (selected_refresh || installed_mixed_scale) && (refresh_attempted.load(std::sync::atomic::Ordering::Acquire) ||
-            refresh_uncertain.load(std::sync::atomic::Ordering::Acquire)) {
+            refresh_uncertain.load(std::sync::atomic::Ordering::Acquire) || resolution_uncertain.load(std::sync::atomic::Ordering::Acquire)) {
             // An unproved modeset/lease must not fall through to a legacy
             // write based on pre-preview output IDs.
             for entry in &mut rollback {entry.ownership_lost=true;}
             retain_owned_buffers=true;
-            cleanup=Some("selected refresh left an uncertain scanout; lease must retire".into());
+            cleanup=Some("selected display left an uncertain scanout; lease must retire".into());
         }
         if let Err(error)=guard() {
             for entry in &mut rollback {entry.ownership_lost=true;}
@@ -4667,7 +4811,7 @@ fn run_active_multi_shm(
         for entry in &mut rollback {
             if entry.ownership_lost {continue;}
             let restored=match installed_adopted_refresh.get(&u32::from(entry.connector)) {
-                Some(expected)=>entry.restore_adopted_refresh(*expected),
+                Some(expected)=>entry.restore_adopted_mode(*expected),
                 None=>entry.restore(),
             };
             if let Err(error)=restored {

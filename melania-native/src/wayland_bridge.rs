@@ -9294,6 +9294,24 @@ fn installed_orientation_candidate_supported(state:&BridgeState,connector:u32,or
     installed_display_candidate_supported(state,connector,&plan)
 }
 
+fn installed_resolution_candidate_supported(
+    state:&BridgeState,connector:u32,plan:&melania_native::output_scale::PreparedInstalledScaleLayout,
+)->bool {
+    let Some(current)=state.verified_shm_outputs.as_ref() else {return false;};
+    let Ok(candidate)=plan.candidate_if_current(&current.layout) else {return false;};
+    let Some(head)=candidate.iter().find(|p|p.native_head().id==connector) else {return false;};
+    let bytes=|p:&melania_native::output_scale::ScanoutProjection| {
+        let raw=p.native_head();
+        u64::from(raw.physical_width).checked_mul(u64::from(raw.physical_height))?.checked_mul(8)
+    };
+    let Some(retained)=current.layout.projections().iter().try_fold(0u64,|sum,p|sum.checked_add(bytes(p)?)) else {return false;};
+    if bytes(head).and_then(|extra|retained.checked_add(extra)).is_none_or(|total|
+        total>melania_native::native_output_probe_plan::MAX_TOTAL_PROBE_BYTES as u64) {
+        return false;
+    }
+    installed_display_candidate_supported(state,connector,plan)
+}
+
 fn installed_display_candidate_supported(
     state:&BridgeState,connector:u32,plan:&melania_native::output_scale::PreparedInstalledScaleLayout,
 )->bool {
@@ -9391,7 +9409,7 @@ fn verify_installed_scale_scene(
                 scale_requests=Some(requests);
                 plan.candidate_if_current(&current.layout).map_err(|e|format!("bridge scale plan: {e:?}"))?.to_vec()
             },
-            InstalledGeometrySelection::Orientation{..}=>{
+            InstalledGeometrySelection::Orientation{..}|InstalledGeometrySelection::Resolution{..}=>{
                 let prepared=prepared_orientation.as_ref().ok_or("orientation notice lacks authenticated original plan")?;
                 prepared.layout.candidate_if_current(&current.layout)
                     .map_err(|e|format!("bridge orientation plan: {e:?}"))?.to_vec()
@@ -9492,7 +9510,7 @@ fn verify_installed_scale_scene(
                 baseline.layout.logical().revision(),&scale_requests.ok_or("scale notice lost its plan")?,
                 raw_modes.clone(),preview_epoch,notice.generation(),now)
                 .map_err(|e|format!("installed scale confirmation plan: {e:?}"))?),
-            InstalledGeometrySelection::Orientation{..}=>Some(prepared_orientation.take()
+            InstalledGeometrySelection::Orientation{..}|InstalledGeometrySelection::Resolution{..}=>Some(prepared_orientation.take()
                 .ok_or("orientation notice lost its original confirmation policy")?.preview),
             InstalledGeometrySelection::Refresh{..}=>return Err("refresh reached geometry confirmation".into()),
         }
@@ -9507,28 +9525,69 @@ fn verify_installed_scale_scene(
     // Prepare the complete output/event batch before mutating anything.
     // The renderer and bridge share only the pure geometry verifier;
     // each independently stages its scene and verifies real KMS ownership.
-    use melania_native::output_scale::{installed_same_mode_updates,InstalledSameModeChange};
+    policy.check_readback_before_publication(&rendered,raw_modes.clone(),Some(preview_epoch),now)
+        .map_err(|e|format!("installed display prepublication raw mode check: {e:?}"))?;
+    use melania_native::output_scale::{installed_same_mode_updates,installed_resolution_updates,InstalledSameModeChange};
     let mut updates=Vec::new();
-    let kind=match choice {
-        InstalledGeometrySelection::Scale(_)=>InstalledSameModeChange::Scale,
-        InstalledGeometrySelection::Orientation{..}=>InstalledSameModeChange::Orientation,
-        InstalledGeometrySelection::Refresh{..}=>return Err("refresh reached geometry output batch".into()),
-    };
-    for change in installed_same_mode_updates(current.layout.projections(),next.layout.projections(),
-        choice.connector(),kind)
-        .map_err(|e|format!("scale publication invalid selected change: {e:?}"))? {
-        let output=state.presented_output_membership.registered_output(change.connector)
-            .ok_or("scale publication lost its original wl_output")?;
-        let scale=change.scale.map(|scale|Scale::Fractional(f64::from(scale.numerator())/120.0));
-        updates.push((output,scale,change.orientation.map(projection_output_transform),change.origin));
+    if matches!(choice,InstalledGeometrySelection::Resolution{..}) {
+        // Only the original selected wl_output may receive a new raw
+        // Mode; its spectator can change origin but not mode or scale.
+        for change in installed_resolution_updates(current.layout.projections(),next.layout.projections(),choice.connector())
+            .map_err(|e|format!("resolution publication invalid selected change: {e:?}"))? {
+            let output=state.presented_output_membership.registered_output(change.connector)
+                .ok_or("resolution publication lost original wl_output")?;
+            let old=current.layout.projections().iter().find(|p|p.native_head().id==change.connector)
+                .ok_or("resolution publication lost original projection")?.native_head();
+            let live=output.current_mode().ok_or("resolution publication lost original Wayland mode")?;
+            if (live.size.w,live.size.h)!=(i32::try_from(old.physical_width)?,i32::try_from(old.physical_height)?) {
+                return Err("resolution publication original Wayland raw extent differs".into());
+            }
+            let mode=raw_modes.iter().find(|mode|mode.connector==change.connector)
+                .ok_or("resolution publication lacks selected kernel timing")?;
+            let key=melania_native::outputs::exact_mode_key(&mode.timing.0)
+                .ok_or("invalid verified resolution mode key")?;
+            let mode=Mode{size:(i32::from(key.width),i32::from(key.height)).into(),
+                refresh:i32::try_from(key.refresh_millihz)?};
+            if change.raw_extent.is_some_and(|extent|extent!=(u32::from(key.width),u32::from(key.height))) ||
+                (change.raw_extent.is_none() && live!=mode) {
+                return Err("resolution publication differs from actual complete raw timing cohort".into());
+            }
+            updates.push((output,change.raw_extent.map(|_|mode),None,None,change.origin));
+        }
+        for mode in raw_modes.iter().filter(|mode|mode.connector!=choice.connector()) {
+            let key=melania_native::outputs::exact_mode_key(&mode.timing.0).ok_or("invalid verified spectator mode")?;
+            let live=state.presented_output_membership.registered_output(mode.connector)
+                .and_then(|output|output.current_mode());
+            if live!=Some(Mode{size:(i32::from(key.width),i32::from(key.height)).into(),
+                refresh:i32::try_from(key.refresh_millihz)?}) {
+                return Err("resolution publication spectator Wayland timing changed".into());
+            }
+        }
+        if updates.iter().filter(|(_,mode,_,_,_)|mode.is_some()).count()!=1 {
+            return Err("resolution publication lacks exactly one verified raw mode".into());
+        }
+    } else {
+        let kind=match choice {
+            InstalledGeometrySelection::Scale(_)=>InstalledSameModeChange::Scale,
+            InstalledGeometrySelection::Orientation{..}=>InstalledSameModeChange::Orientation,
+            _=>return Err("raw timing reached same-mode geometry output batch".into()),
+        };
+        for change in installed_same_mode_updates(current.layout.projections(),next.layout.projections(),
+            choice.connector(),kind)
+            .map_err(|e|format!("scale publication invalid selected change: {e:?}"))? {
+            let output=state.presented_output_membership.registered_output(change.connector)
+                .ok_or("scale publication lost its original wl_output")?;
+            let scale=change.scale.map(|scale|Scale::Fractional(f64::from(scale.numerator())/120.0));
+            updates.push((output,None,scale,change.orientation.map(projection_output_transform),change.origin));
+        }
+        if kind==InstalledSameModeChange::Orientation &&
+            updates.iter().filter(|(_,_,_,transform,_)|transform.is_some()).count()!=1 {
+            return Err("orientation publication lacks the exact selected transform".into());
+        }
     }
     let expected_updates=1+usize::from(next.layout.outputs().iter().any(|head|
         head.id!=choice.connector() && current.layout.outputs().iter().any(|old|old.id==head.id &&
             (old.logical_x,old.logical_y)!=(head.logical_x,head.logical_y))));
-    if kind==InstalledSameModeChange::Orientation &&
-        updates.iter().filter(|(_,_,transform,_)|transform.is_some()).count()!=1 {
-        return Err("orientation publication lacks the exact selected transform".into());
-    }
     let expected_assignments=notice.rects.len()-(if reflow.is_some(){0}else{2});
     if updates.len()!=expected_updates || assignments.len()!=expected_assignments {
         return Err("scale publication did not modify exactly the intended head".into());
@@ -9570,8 +9629,11 @@ fn verify_installed_scale_scene(
         }
     }
     let before_scene=std::mem::replace(&mut state.direct_gpu_layout,staged.clone());
-    for (output,scale,transform,origin) in updates {
-        output.change_current_state(None,transform,scale,origin.map(Into::into));
+    for (output,mode,scale,transform,origin) in updates {
+        output.change_current_state(mode,transform,scale,origin.map(Into::into));
+        if mode.is_some() && output.current_mode()!=mode {
+            return Err("original wl_output did not adopt verified raw resolution".into());
+        }
     }
     for (surface,assignment) in assignments {
         state.presented_output_membership.publish_confirmed(&surface,assignment)?;
@@ -13538,7 +13600,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     }).collect::<Vec<_>>();
                     let Some(owner)=integrated_drm.as_ref() else {return CatalogReply::Rejected;};
                     let Ok(fd)=owner.live_fd() else {return CatalogReply::Rejected;};
-                    match melania_native::InstalledOrientationCatalog::inspect_with_refresh(fd.as_fd(),epoch,&current.layout,&masks,||{
+                    match melania_native::InstalledOrientationCatalog::inspect_with_resolution(fd.as_fd(),epoch,&current.layout,&masks,
+                        |connector,plan|installed_resolution_candidate_supported(&state,connector,plan),||{
                         if state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(epoch.presentation) {
                             return Err("display catalog lost original seat".into());
                         }
@@ -13556,6 +13619,12 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                             choice,catalog:Arc::clone(catalog)});
                         println!("MELANIA_NATIVE_INSTALLED_ORIENTATION_SELECTED revision={} connector={} degrees={}",
                             choice.revision,choice.connector,choice.orientation.degrees());
+                        return CatalogReply::Queued;
+                    }
+                    if catalog.admits_resolution(Some(epoch),&current.layout,choice) {
+                        installed_scale_choice=Some(InstalledGeometrySelection::Resolution{choice,catalog:Arc::clone(catalog)});
+                        println!("MELANIA_NATIVE_INSTALLED_RESOLUTION_SELECTED revision={} connector={} mode={}",
+                            choice.revision,choice.connector,choice.mode);
                         return CatalogReply::Queued;
                     }
                     if catalog.admits_refresh(Some(epoch),&current.layout,choice) && installed_refresh_roles(&state).is_ok() {
@@ -13618,6 +13687,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                                 catalog.admits(installed_orientation_epoch,&current.layout,*choice)) &&
                                 installed_orientation_candidate_supported(&state,choice.connector,choice.orientation)
                         },
+                        InstalledGeometrySelection::Resolution{choice,catalog}=>{
+                            state.verified_shm_outputs.as_ref().is_some_and(|current|
+                                catalog.admits_resolution(installed_orientation_epoch,&current.layout,*choice))
+                        },
                         InstalledGeometrySelection::Refresh{choice,catalog}=>{
                             state.verified_shm_outputs.as_ref().is_some_and(|current|
                                 catalog.admits_refresh(installed_orientation_epoch,&current.layout,*choice)) &&
@@ -13651,6 +13724,37 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 } else {None};
                 let generation=if restore_due {installed_scale_generations.restoration()} else {installed_scale_generations.candidate()};
                 if !restore_due && !keep_due {
+                    if let InstalledGeometrySelection::Resolution{choice,catalog}=&choice {
+                        use std::os::fd::AsFd;
+                        let preparation=(||->Result<melania_native::PreparedInstalledOrientation,Box<dyn Error>>{
+                            let owner=integrated_drm.as_ref().ok_or("resolution lost original DRM owner")?;
+                            let fd=owner.live_fd()?;
+                            let current=state.verified_shm_outputs.as_ref().ok_or("resolution lost original layout")?;
+                            let epoch=installed_orientation_epoch.filter(|epoch|epoch.presentation==lease)
+                                .ok_or("resolution lost initial acquisition")?;
+                            let prepared=catalog.prepare_resolution(fd.as_fd(),Some(epoch),&current.layout,*choice,generation,Instant::now(),||{
+                                if state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) {
+                                    return Err("resolution lost original seat".into());
+                                }
+                                owner.live_fd().map(|_|()).map_err(|error|error.to_string())
+                            })?;
+                            if !installed_resolution_candidate_supported(&state,choice.connector,&prepared.layout) {
+                                return Err("resolution selection lost its supported complete scene".into());
+                            }
+                            Ok(melania_native::PreparedInstalledOrientation{layout:prepared.layout,preview:prepared.preview})
+                        })();
+                        match preparation {
+                            Ok(prepared)=>installed_orientation_prepared=Some(prepared),
+                            Err(_)=>{
+                                state.installed_scale_frame_fence=false;
+                                installed_scale_requested=false;
+                                installed_scale_choice=None;
+                                installed_orientation_catalog=None;
+                                println!("MELANIA_NATIVE_INSTALLED_RESOLUTION_SELECTION_INVALIDATED=true");
+                                continue;
+                            },
+                        }
+                    }
                     if let InstalledGeometrySelection::Orientation{choice,catalog}=&choice {
                         use std::os::fd::AsFd;
                         let preparation=(||->Result<melania_native::PreparedInstalledOrientation,Box<dyn Error>>{

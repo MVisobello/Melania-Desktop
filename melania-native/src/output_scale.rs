@@ -361,11 +361,80 @@ pub fn installed_same_mode_updates(
     Ok(updates)
 }
 
+/// Resolution changes differ from scale and orientation: publish an exact
+/// raw mode for the selected original wl_output, and move only the head
+/// whose logical origin consequently follows the primary's new seam.
+/// Full timing identity (including refresh) must independently come from
+/// the verified KMS receipt; the extent alone is not a mode selection.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct InstalledResolutionUpdate {
+    pub connector:u32,
+    pub raw_extent:Option<(u32,u32)>,
+    pub origin:Option<(i32,i32)>,
+}
+pub fn installed_resolution_updates(
+    before:&[ScanoutProjection],after:&[ScanoutProjection],selected:u32,
+)->Result<Vec<InstalledResolutionUpdate>,crate::output_layout::LayoutError> {
+    use crate::output_layout::LayoutError;
+    let order=|projections:&[ScanoutProjection]|->Result<[ScanoutProjection;2],LayoutError>{
+        let [a,b]=projections else {return Err(LayoutError::InvalidOutput);};
+        let heads=if a.native_head().logical_x<b.native_head().logical_x {[*a,*b]} else {[*b,*a]};
+        let l=heads[0].desktop_head().logical_rect().ok_or(LayoutError::InvalidOutput)?;
+        let r=heads[1].desktop_head().logical_rect().ok_or(LayoutError::InvalidOutput)?;
+        if l.id==r.id || (l.x,l.y,r.y)!=(0,0,0) || i64::from(r.x)!=i64::from(l.width) {
+            return Err(LayoutError::InvalidOutput);
+        }
+        Ok(heads)
+    };
+    let mut updates=Vec::new();
+    let mut found=false;
+    for (old,new) in order(before)?.into_iter().zip(order(after)?) {
+        let a=old.native_head();let b=new.native_head();
+        if (a.id,a.scale,old.orientation())!=(b.id,b.scale,new.orientation()) {
+            return Err(LayoutError::InvalidOutput);
+        }
+        let extent=((a.physical_width,a.physical_height)!=(b.physical_width,b.physical_height))
+            .then_some((b.physical_width,b.physical_height));
+        let origin=((a.logical_x,a.logical_y)!=(b.logical_x,b.logical_y)).then_some((b.logical_x,b.logical_y));
+        if a.id==selected {
+            if extent.is_none() {return Err(LayoutError::InvalidOutput);}
+            found=true;
+        } else if extent.is_some() {return Err(LayoutError::InvalidOutput);}
+        if extent.is_some() || origin.is_some() {
+            updates.push(InstalledResolutionUpdate{connector:a.id,raw_extent:extent,origin});
+        }
+    }
+    if !found {return Err(LayoutError::InvalidOutput);}
+    Ok(updates)
+}
+
+#[cfg(test)]
+#[test]
+fn installed_scale_plan_resolution_wire_updates_only_selected_raw_size_and_primary_seam() {
+    use crate::native_mode_preview::OutputOrientation::Normal;
+    let projection=|id,x,w,h,scale|ScanoutProjection::new(ScaledOutput{
+        id,logical_x:x,logical_y:0,physical_width:w,physical_height:h,
+        scale:OutputScale120::new(scale).unwrap()},Normal).unwrap();
+    let old=[projection(1,0,1280,800,120),projection(2,1280,1024,768,180)];
+    let primary=[projection(1,0,1024,768,120),projection(2,1024,1024,768,180)];
+    let secondary=[old[0],projection(2,1280,800,600,180)];
+    assert_eq!(installed_resolution_updates(&old,&primary,1).unwrap(),vec![
+        InstalledResolutionUpdate{connector:1,raw_extent:Some((1024,768)),origin:None},
+        InstalledResolutionUpdate{connector:2,raw_extent:None,origin:Some((1024,0))}]);
+    assert_eq!(installed_resolution_updates(&old,&secondary,2).unwrap(),vec![
+        InstalledResolutionUpdate{connector:2,raw_extent:Some((800,600)),origin:None}]);
+    assert_eq!(installed_resolution_updates(&primary,&old,1).unwrap()[1].origin,Some((1280,0)));
+    assert!(installed_resolution_updates(&old,&primary,2).is_err());
+    assert!(installed_resolution_updates(&old,&old,1).is_err());
+    assert!(installed_resolution_updates(&old,&[old[0],projection(2,1280,800,600,120)],2).is_err());
+    assert!(installed_resolution_updates(&old,&[primary[0],projection(2,1024,800,600,180)],1).is_err());
+}
+
 /// Prepared candidate is only CPU-side. It is not presentation authority:
 /// the live dispatcher must recheck the seat/CRTC epoch, paint the trial
 /// projections, verify every KMS receipt and publish Wayland geometry
 /// together. Retain the old projections for the bounded preview rollback.
-#[derive(Debug)]
+#[derive(Debug,Clone)]
 pub struct PreparedInstalledScaleLayout {
     revision:u64,
     original:Vec<ScanoutProjection>,
@@ -632,6 +701,22 @@ impl<M:Clone+Eq> InstalledScalePreview<M> {
         &mut self,receipt:&crate::native_output_dispatch::MultiOutputFlipReceipt,
         active:Option<crate::native_mode_preview::ModePreviewEpoch>,now:std::time::Instant,
     )->bool {self.policy.observe(receipt,active,now)}
+
+    /// Independently reject incorrect raw timings before any output mode
+    /// events are sent. The confirmation window is not yet started.
+    pub fn check_readback_before_publication(
+        &mut self,rendered:&ScaledDesktopLayout,readback:Vec<crate::native_mode_preview::OutputMode<M>>,
+        active:Option<crate::native_mode_preview::ModePreviewEpoch>,now:std::time::Instant,
+    )->Result<(),crate::native_mode_preview::PreviewError> {
+        use crate::native_mode_preview::{PreviewError,PreviewState};
+        let expected=match self.policy.tick(active,now) {
+            PreviewState::Applying=>self.candidate.as_slice(),
+            PreviewState::Restoring=>self.layout.original_projections(),
+            _=>return Err(PreviewError::InvalidState),
+        };
+        if rendered.projections()!=expected {return Err(PreviewError::UnverifiedReadback);}
+        self.policy.check_scanout(Self::combine(readback,rendered.projections())?,active,now)
+    }
 
     /// Require both the worker's actual projections and the bridge's
     /// published cohort to match exactly. Only then can verified CRTC

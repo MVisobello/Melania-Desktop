@@ -300,13 +300,13 @@ impl Restore<'_> {
     /// must occur. The new witness must name this exact CRTC, original
     /// position and one of this acquisition's still-owned scanout fronts;
     /// never infer it from whatever happens to be displayed during cleanup.
-    fn restore_adopted_refresh(&mut self,expected:crtc::Info)->Result<(),Box<dyn Error>> {
+    fn restore_adopted_mode(&mut self,expected:crtc::Info)->Result<(),Box<dyn Error>> {
         if expected.handle()!=self.original.handle() ||
             expected.position()!=self.original.position() ||
-            expected.mode().zip(self.original.mode()).is_none_or(|(live,old)|live.size()!=old.size()) ||
+            expected.mode().is_none() ||
             expected.framebuffer().is_none_or(|fb|!self.owned_fbs.contains(&fb)) {
             self.ownership_lost=true;
-            return Err("retained refresh console rollback witness is not on the original owned route".into());
+            return Err("retained display console rollback witness is not on the original owned route".into());
         }
         self.restore_from_verified_live(expected)
     }
