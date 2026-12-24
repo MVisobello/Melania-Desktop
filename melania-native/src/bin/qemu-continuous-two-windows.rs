@@ -1161,8 +1161,18 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("right-refresh-revert") if installed_mixed && !installed_orientation && !primary_scale && !repeat_scale &&
             std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_some() &&
             std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
+        Ok("right-refresh-keep") if installed_mixed && !installed_orientation && !primary_scale && !repeat_scale &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_some() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_none() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
+        Ok("right-refresh-expire") if installed_mixed && !installed_orientation && !primary_scale && !repeat_scale &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET").is_some() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_none() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_none() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
         _=>return Err("refresh fixture requires isolated installed two-head guest".into()),
     };
+    let refresh_expiry=installed_refresh && std::env::var("MELANIA_QEMU_PACKAGED_REFRESH").as_deref()==Ok("right-refresh-expire");
     let mut installed_refresh_rate=0u32;
     let mut installed_refresh_done=0u32;
     let orientation_primary=installed_orientation && std::env::var("MELANIA_QEMU_PACKAGED_ORIENTATION").as_deref()==Ok("primary90-revert");
@@ -1963,11 +1973,20 @@ fn main()->Result<(),Box<dyn Error>> {
                     _=>return Err("Settings Keep did not find the live preview".into()),
                 }
             };
-            let expected_kept=if installed_orientation {[120,180]}else if primary_scale {[trial_scale,180]}else{[120,trial_scale]};
+            let expected_kept=if installed_orientation || installed_refresh {[120,180]}else if primary_scale {[trial_scale,180]}else{[120,trial_scale]};
             let orientation_kept=|state:&Client| {
                 !installed_orientation || state.original_membership_outputs[1].as_ref().is_some_and(|right|
                     state.paired_transforms.iter().any(|(output,angle)|output==right && *angle==wl_output::Transform::_270) &&
                     state.paired_done.iter().any(|(output,mode,origin,_)|output==right && *mode==(1024,768,74993) && *origin==(1280,0))) &&
+                    state.original_membership_outputs[0].as_ref().is_some_and(|left|
+                        state.paired_transforms.iter().any(|(output,angle)|output==left && *angle==wl_output::Transform::Normal) &&
+                        state.paired_done.iter().any(|(output,mode,origin,_)|output==left && *mode==(1280,800,74994) && *origin==(0,0)))
+            };
+            let refresh_kept=|state:&Client| {
+                !installed_refresh || state.original_membership_outputs[1].as_ref().is_some_and(|right|
+                    state.paired_transforms.iter().any(|(output,angle)|output==right && *angle==wl_output::Transform::Normal) &&
+                    state.paired_done.iter().any(|(output,mode,origin,_)|output==right &&
+                        (mode.0,mode.1)==(1024,768) && u32::try_from(mode.2).ok()==Some(installed_refresh_rate) && *origin==(1280,0))) &&
                     state.original_membership_outputs[0].as_ref().is_some_and(|left|
                         state.paired_transforms.iter().any(|(output,angle)|output==left && *angle==wl_output::Transform::Normal) &&
                         state.paired_done.iter().any(|(output,mode,origin,_)|output==left && *mode==(1280,800,74994) && *origin==(0,0)))
@@ -2003,7 +2022,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     Err(err)=>return Err(err.into()),
                 };
                 queue.dispatch_pending(&mut state)?;
-                if state.fractions!=expected_kept || state.frame_done_count!=4 || state.output_enter_error || !orientation_kept(&state) {
+                if state.fractions!=expected_kept || state.frame_done_count!=4 || state.output_enter_error || !orientation_kept(&state) || !refresh_kept(&state) {
                     return Err("unconfirmed scale change while retained Keep was idle".into());
                 }
                 if let Some(guard)=queue.prepare_read() {
@@ -2029,7 +2048,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 }
             }
             queue.dispatch_pending(&mut state)?;
-            if state.fractions!=expected_kept || state.frame_done_count!=4 || !orientation_kept(&state) ||
+            if state.fractions!=expected_kept || state.frame_done_count!=4 || !orientation_kept(&state) || !refresh_kept(&state) ||
                 state.output_enters!=[1,1] || state.output_enter_error ||
                 request(&path,ModeCommand::Status)?!=ModeReply::Idle ||
                 (!gui_keep && request(&path,ModeCommand::Revert(generation))?!=ModeReply::Rejected) {
@@ -2046,6 +2065,9 @@ fn main()->Result<(),Box<dyn Error>> {
             }
             if installed_orientation {
                 println!("MELANIA_QEMU_PACKAGED_ORIENTATION_KEEP_PAST_DEADLINE=270 raw=1024x768 scale120=180 elapsed_ms={}",start.elapsed().as_millis());
+            }
+            if installed_refresh {
+                println!("MELANIA_QEMU_PACKAGED_REFRESH_KEEP_PAST_DEADLINE={} raw=1024x768 scale120=180 elapsed_ms={}",installed_refresh_rate,start.elapsed().as_millis());
             }
             println!("MELANIA_QEMU_PACKAGED_SCALE_KEEP_PAST_DEADLINE elapsed_ms={}",start.elapsed().as_millis());
             std::io::stdout().flush()?;
@@ -2115,13 +2137,13 @@ fn main()->Result<(),Box<dyn Error>> {
             installed_refresh_rate=rate;
             println!("MELANIA_QEMU_PACKAGED_REFRESH_SELECTION_ACCEPTED revision={revision} connector={} mode={} refresh_millihz={rate}",choice.connector,choice.mode);
         }
-        if installed_refresh && matches!(index,2|4) {
+        if installed_refresh && (index==2 || index==4 && !installed_keep) {
             use rustix::event::{poll,PollFd,PollFlags};
             let trial=index==2;
             let right=state.original_membership_outputs[1].clone().ok_or("missing original refresh output")?;
             let left=state.original_membership_outputs[0].clone().ok_or("missing original refresh spectator")?;
             let rate=if trial {i32::try_from(installed_refresh_rate)?}else{74993};
-            let deadline=Instant::now()+Duration::from_secs(20);
+            let deadline=Instant::now()+Duration::from_secs(if !trial && refresh_expiry {70}else{20});
             let observed=|state:&Client| {
                 state.paired_done.iter().any(|(output,mode,origin,done)|output==&right &&
                     *mode==(1024,768,rate) && *origin==(1280,0) && *done>installed_refresh_done) &&
@@ -2966,12 +2988,17 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_TWO_XDG_ROLES=true");
         }
         if state.multihead_mixed_scale {
-            let expected=if installed_orientation {[120,180]}else if installed_keep && primary_scale {[trial_scale,180]}
+            let expected=if installed_orientation || installed_refresh {[120,180]}else if installed_keep && primary_scale {[trial_scale,180]}
                 else {[120,if installed_keep {trial_scale}else{180}]};
             if state.fractions!=expected {return Err("native multihead fractional preferences were not distinct".into());}
             if installed_orientation && installed_keep && !state.original_membership_outputs[1].as_ref().is_some_and(|right|
                 state.paired_transforms.iter().any(|(output,angle)|output==right && *angle==wl_output::Transform::_270)) {
                 return Err("retained orientation changed during later ordinary callbacks".into());
+            }
+            if installed_refresh && installed_keep && !state.original_membership_outputs[1].as_ref().is_some_and(|right|
+                state.paired_done.iter().any(|(output,mode,origin,_)|output==right && (mode.0,mode.1)==(1024,768) &&
+                    u32::try_from(mode.2).ok()==Some(installed_refresh_rate) && *origin==(1280,0))) {
+                return Err("retained refresh changed during later ordinary callbacks".into());
             }
             println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES={},{}",expected[0],expected[1]);
         }

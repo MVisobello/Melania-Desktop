@@ -291,6 +291,27 @@ impl Restore<'_> {
     }
 
     fn restore(&mut self) -> Result<(),Box<dyn Error>> {
+        let expected=self.original;
+        self.restore_from_verified_live(expected)
+    }
+
+    /// The console snapshot is immutable. A genuinely kept, independently
+    /// verified modeset may change the live mode from which console rollback
+    /// must occur. The new witness must name this exact CRTC, original
+    /// position and one of this acquisition's still-owned scanout fronts;
+    /// never infer it from whatever happens to be displayed during cleanup.
+    fn restore_adopted_refresh(&mut self,expected:crtc::Info)->Result<(),Box<dyn Error>> {
+        if expected.handle()!=self.original.handle() ||
+            expected.position()!=self.original.position() ||
+            expected.mode().zip(self.original.mode()).is_none_or(|(live,old)|live.size()!=old.size()) ||
+            expected.framebuffer().is_none_or(|fb|!self.owned_fbs.contains(&fb)) {
+            self.ownership_lost=true;
+            return Err("retained refresh console rollback witness is not on the original owned route".into());
+        }
+        self.restore_from_verified_live(expected)
+    }
+
+    fn restore_from_verified_live(&mut self,expected:crtc::Info) -> Result<(),Box<dyn Error>> {
         if self.ownership_lost {
             return Err("DRM ownership lost: refusing stale CRTC rollback".into());
         }
@@ -306,7 +327,7 @@ impl Restore<'_> {
         // Refuse rollback if connector, original encoder, full mode, CRTC
         // position or owned FB_ID changed, even when the CRTC ID is unchanged.
         let safe=crate::native_kms_scanout::verify_rollback_route(
-            self.card,&old,self.connector,self.original_encoder,&self.owned_fbs,
+            self.card,&expected,self.connector,self.original_encoder,&self.owned_fbs,
         ).map_err(|error|{
             self.ownership_lost=true;
             error

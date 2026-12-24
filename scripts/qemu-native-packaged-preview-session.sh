@@ -58,6 +58,8 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-orientation-right90-keep) scale_decision=keep; orientation_trial=right90-keep; scene_roles=4 ;;
     mixed-scale-orientation-right90-expire) scale_decision=expire; orientation_trial=right90-expire; scene_roles=4 ;;
     mixed-scale-refresh-right-revert) scale_decision=revert; refresh_trial=right-refresh-revert; scene_roles=4 ;;
+    mixed-scale-refresh-right-keep) scale_decision=keep; refresh_trial=right-refresh-keep; scene_roles=4 ;;
+    mixed-scale-refresh-right-expire) scale_decision=expire; refresh_trial=right-refresh-expire; scene_roles=4 ;;
     *) fail untrusted_packaged_scale_decision ;;
   esac
   [[ "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]] ||
@@ -506,22 +508,18 @@ if [[ "$expected_outputs" == 2 ]]; then
          "$selected" =~ ^revision=[1-9][0-9]*\ connector=$target_connector\ mode=[0-9]+$ &&
          "$selected_rate" =~ ^[1-9][0-9]*$ && "$selected_rate" != 74993 &&
          "$(grep -c '^MELANIA_NATIVE_INSTALLED_REFRESH_SELECTED ' "$work/render.log")" == 1 ]] &&
-      awk -v crtc="crtc=$target_crtc" '
+      awk -v crtc="crtc=$target_crtc" -v decision="$scale_decision" '
         /^MELANIA_NATIVE_INSTALLED_REFRESH_KMS generation=/ {
           if ($4!=crtc || cookies[$5]++ || $6 !~ /^sequence=[0-9]+$/) bad=1;
           if($2=="generation=9223372036854775810" && $3=="restored=false") a++;
           else if($2=="generation=9223372036854775811" && $3=="restored=true") b++;
           else bad=1;
         }
-        END {exit !(a==1 && b==1 && !bad)}
+        END {exit !(a==1 && b==(decision=="keep"?0:1) && !bad)}
       ' "$work/render.log" &&
       grep -Fxq "MELANIA_NATIVE_INSTALLED_REFRESH_WAYLAND_PUBLISHED generation=9223372036854775810 restored=false connector=$target_connector refresh_millihz=$selected_rate" "$work/render.log" &&
-      grep -Fxq "MELANIA_NATIVE_INSTALLED_REFRESH_WAYLAND_PUBLISHED generation=9223372036854775811 restored=true connector=$target_connector refresh_millihz=74993" "$work/render.log" &&
       grep -Fxq "MELANIA_NATIVE_INSTALLED_REFRESH_READY generation=9223372036854775810 connector=$target_connector" "$work/render.log" &&
-      grep -Fxq 'MELANIA_NATIVE_INSTALLED_REFRESH_SETTLED generation=9223372036854775811 restored=true' "$work/render.log" &&
       grep -Fxq "MELANIA_QEMU_PACKAGED_REFRESH_WIRE_CANDIDATE=74993,$selected_rate raw=1024x768 scale120=180" "$work/client.log" &&
-      grep -Fxq "MELANIA_QEMU_PACKAGED_REFRESH_WIRE_ROUNDTRIP=74993,$selected_rate,74993 raw=1024x768 scale120=180" "$work/client.log" &&
-      grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_ACCEPTED generation=9223372036854775810 remaining_ms=[1-9][0-9]*$' "$work/client.log" &&
       ! grep -Eq '^MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_KMS generation=922337203685477581[01] ' "$work/render.log" &&
       ! grep -q '^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_CONFIGURE generation=' "$work/render.log" &&
       awk '
@@ -529,7 +527,7 @@ if [[ "$expected_outputs" == 2 ]]; then
         /^MELANIA_QEMU_PACKAGED_REFRESH_WIRE_CANDIDATE=/ {b=NR}
         /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=3 / {c=NR}
         /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=4 / {d=NR}
-        /^MELANIA_QEMU_PACKAGED_REFRESH_WIRE_ROUNDTRIP=/ {e=NR}
+        /^MELANIA_QEMU_PACKAGED_REFRESH_WIRE_ROUNDTRIP=/ || /^MELANIA_QEMU_PACKAGED_REFRESH_KEEP_PAST_DEADLINE=/ {e=NR}
         /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=5 / {f=NR}
         END {exit !(a&&a<b&&b<c&&c<d&&d<e&&e<f)}
       ' "$work/client.log" &&
@@ -542,6 +540,31 @@ if [[ "$expected_outputs" == 2 ]]; then
       grep -Eq '^MELANIA_NATIVE_DIRECT_SHM_OUTPUT_ENTER slot=3 connector=[0-9]+ scale120=120$' "$work/render.log" &&
       grep -Eq '^MELANIA_NATIVE_DIRECT_SHM_OUTPUT_ENTER slot=4 connector=[0-9]+ scale120=180$' "$work/render.log" ||
         fail packaged_installed_refresh_not_verified
+      if [[ "$scale_decision" == keep ]]; then
+        grep -Fxq 'MELANIA_NATIVE_INSTALLED_REFRESH_SETTLED generation=9223372036854775810 restored=false' "$work/render.log" &&
+        grep -Fxq "MELANIA_NATIVE_INSTALLED_REFRESH_CONSOLE_WITNESS connector=$target_connector" "$work/render.log" &&
+        awk '/^MELANIA_NATIVE_INSTALLED_REFRESH_SETTLEMENT_MS generation=9223372036854775810 restored=false elapsed_ms=[0-9]+$/ {sub(/^.*=/,""); if ($0+0>0 && $0+0<50000) good++} END {exit !(good==1)}' "$work/render.log" &&
+        grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_IPC_KEEP_SETTLED generation=9223372036854775810 remaining_ms=[1-9][0-9]*$' "$work/client.log" &&
+        awk -v wanted="MELANIA_QEMU_PACKAGED_REFRESH_KEEP_PAST_DEADLINE=$selected_rate raw=1024x768 scale120=180 elapsed_ms=" '
+           index($0,wanted)==1 {sub(/^.*=/,""); if ($0+0>=52000) good++} END {exit !(good==1)}
+        ' "$work/client.log" &&
+        ! grep -q '^MELANIA_QEMU_PACKAGED_REFRESH_WIRE_ROUNDTRIP=' "$work/client.log" ||
+          fail packaged_refresh_keep_not_verified
+      else
+        grep -Fxq "MELANIA_NATIVE_INSTALLED_REFRESH_WAYLAND_PUBLISHED generation=9223372036854775811 restored=true connector=$target_connector refresh_millihz=74993" "$work/render.log" &&
+        grep -Fxq 'MELANIA_NATIVE_INSTALLED_REFRESH_SETTLED generation=9223372036854775811 restored=true' "$work/render.log" &&
+        grep -Fxq "MELANIA_QEMU_PACKAGED_REFRESH_WIRE_ROUNDTRIP=74993,$selected_rate,74993 raw=1024x768 scale120=180" "$work/client.log" ||
+          fail packaged_refresh_restoration_not_verified
+        if [[ "$scale_decision" == revert ]]; then
+          grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_ACCEPTED generation=9223372036854775810 remaining_ms=[1-9][0-9]*$' "$work/client.log" &&
+          awk '/^MELANIA_NATIVE_INSTALLED_REFRESH_SETTLEMENT_MS generation=9223372036854775811 restored=true elapsed_ms=[0-9]+$/ {sub(/^.*=/,""); if ($0+0>0 && $0+0<50000) good++} END {exit !(good==1)}' "$work/render.log" ||
+            fail packaged_refresh_manual_revert_not_verified
+        else
+          ! grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_IPC_(REVERT_ACCEPTED|KEEP_SETTLED)' "$work/client.log" &&
+          awk '/^MELANIA_NATIVE_INSTALLED_REFRESH_SETTLEMENT_MS generation=9223372036854775811 restored=true elapsed_ms=[0-9]+$/ {sub(/^.*=/,""); if ($0+0>=50000 && $0+0<=65000) good++} END {exit !(good==1)}' "$work/render.log" ||
+            fail packaged_refresh_expiry_not_verified
+        fi
+      fi
       printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_INSTALLED_REFRESH_PASS=true' >> "$work/render.log"
     else
     selected="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_SCALE_SELECTED //p' "$work/render.log" | sed -n '1p')"

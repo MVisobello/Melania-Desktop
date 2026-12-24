@@ -2642,6 +2642,10 @@ fn run_active_multi_shm(
     let egl_retry_head=std::cell::Cell::new(None::<u32>);
     let mut adopted_session=None;
     let mut withdrawn_session=None;
+    // Keep an exact adopted timing witness ONLY after a successful
+    // renderer-owned refresh Keep. The immutable console baseline is
+    // still restored on native logout, including a sequence of Keeps.
+    let mut installed_adopted_refresh=std::collections::BTreeMap::<u32,crtc::Info>::new();
     let work=(||->Result<(),Box<dyn Error>>{
         let mut scene=RecoverableLogicalScene::default();
         let mut textures=PreviewTextureCache::empty();
@@ -3429,7 +3433,7 @@ fn run_active_multi_shm(
         let mut installed_scale_admitted=None;
         let mut installed_scale_original:Option<(Vec<ScanoutProjection>,RecoverableLogicalScene,InstalledScaleScanoutProof,GpuViewport,InstalledGeometrySelection)>=None;
         let mut installed_refresh_original:Option<(InstalledGeometrySelection,
-            crate::native_output_dispatch::PreparedSelectedRefresh,std::sync::Arc<crate::InstalledRefreshControl>)>=None;
+            crate::native_output_dispatch::PreparedSelectedRefresh,std::sync::Arc<crate::InstalledRefreshControl>,Instant)>=None;
         let mut active_viewport=viewport;
         'present: loop {
             // A complete four-role picture alone is insufficient: an
@@ -3456,7 +3460,7 @@ fn run_active_multi_shm(
                     let (scanout,_)=flips.checked_current_fronts()?;
                     let epoch=crate::native_mode_preview::ModePreviewEpoch{presentation:mode_lane.0,
                         routing_revision:scanout.generation().get()};
-                    if let Some((original,plan,control))=installed_refresh_original.take() {
+                    if let Some((original,plan,control,started))=installed_refresh_original.take() {
                         if !request.choice.same_transaction(&original) {
                             return Err("installed refresh decision belongs to a different catalog".into());
                         }
@@ -3466,7 +3470,30 @@ fn run_active_multi_shm(
                                 Instant::now(),||{guard()?;Ok(Some(epoch))})?
                         };
                         match settlement {
-                            SelectedRefreshSettlement::Kept if request.kept=>{},
+                            SelectedRefreshSettlement::Kept if request.kept=>{
+                                let selected=catalog.renderer_refresh_catalog(Some(epoch),flips.scaled_layout(),*choice)
+                                    .and_then(|catalog|catalog.select_rendered(Some(epoch),*choice))
+                                    .ok_or("kept refresh lost exact selected mode")?;
+                                let (live_epoch,fronts)=flips.checked_current_fronts()?;
+                                if live_epoch!=scanout {return Err("kept refresh changed its scanout acquisition".into());}
+                                let route=topology.active.iter().find(|route|route.connector==selected.connector)
+                                    .ok_or("kept refresh replaced original console connector")?;
+                                let original=timings.iter().find(|mode|mode.crtc==route.crtc)
+                                    .ok_or("kept refresh lost original console timing")?;
+                                let expected=card.get_crtc(route.crtc)?;
+                                let pair=swapchains.iter().find(|(connector,_)|*connector==route.connector)
+                                    .ok_or("kept refresh lost owned swapchain")?.1;
+                                if expected.mode()!=Some(selected.timing) ||
+                                    expected.position()!=original.position ||
+                                    expected.framebuffer().is_none_or(|fb|!pair.contains(&fb) ||
+                                        !fronts.contains(&(u32::from(route.connector),u32::from(route.crtc),u32::from(fb)))) ||
+                                    !crate::native_kms_scanout::verify_rollback_route(&card,&expected,
+                                        route.connector,route.original_encoder,&pair)? {
+                                    return Err("kept refresh cannot pin verified live console rollback witness".into());
+                                }
+                                installed_adopted_refresh.insert(u32::from(route.connector),expected);
+                                println!("MELANIA_NATIVE_INSTALLED_REFRESH_CONSOLE_WITNESS connector={}",u32::from(route.connector));
+                            },
                             SelectedRefreshSettlement::Restored(receipt) if request.restored=>{
                                 let notice={
                                     let txn=control.renderer_confirmation()?;
@@ -3489,6 +3516,7 @@ fn run_active_multi_shm(
                         }).map_err(|_|"installed refresh bridge lost settlement")?;
                         installed_scale_generations.advance().ok_or("installed refresh generation exhausted")?;
                         println!("MELANIA_NATIVE_INSTALLED_REFRESH_SETTLED generation={} restored={}",request.generation,request.restored);
+                        println!("MELANIA_NATIVE_INSTALLED_REFRESH_SETTLEMENT_MS generation={} restored={} elapsed_ms={}",request.generation,request.restored,started.elapsed().as_millis());
                     } else {
                         if request.restored || request.kept {return Err("installed refresh lacks original transaction".into());}
                         let qualified=catalog.renderer_refresh_catalog(Some(epoch),flips.scaled_layout(),*choice)
@@ -3514,7 +3542,7 @@ fn run_active_multi_shm(
                             control:std::sync::Arc::clone(&control),generation:request.generation,
                         }).map_err(|_|"installed refresh bridge unavailable after publication")?;
                         println!("MELANIA_NATIVE_INSTALLED_REFRESH_READY generation={} connector={}",request.generation,choice.connector);
-                        installed_refresh_original=Some((request.choice,plan,control));
+                        installed_refresh_original=Some((request.choice,plan,control,Instant::now()));
                     }
                     continue 'present;
                 }
@@ -4489,7 +4517,11 @@ fn run_active_multi_shm(
         // and position; never issue a restore on a foreign route.
         for entry in &mut rollback {
             if entry.ownership_lost {continue;}
-            if let Err(error)=entry.restore() {
+            let restored=match installed_adopted_refresh.get(&u32::from(entry.connector)) {
+                Some(expected)=>entry.restore_adopted_refresh(*expected),
+                None=>entry.restore(),
+            };
+            if let Err(error)=restored {
                 if cleanup.is_none() {cleanup=Some(error);}
             }
         }
