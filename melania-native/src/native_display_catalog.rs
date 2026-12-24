@@ -98,11 +98,11 @@ impl RenderedOrientation {
     }
 
     pub(crate) fn mask(self) -> u8 {
-        if let Self::Installed {orientations,..}=self {return orientations;}
-        Orientation::Normal.bit() | match self {
-            Self::UnrotatedOnly=>0,
-            Self::HalfTurnCapable{..}=>Orientation::Degrees180.bit(),
-            Self::PortraitCapable{..}=>Orientation::Degrees90.bit()|Orientation::Degrees270.bit(),
+        match self {
+            Self::UnrotatedOnly=>Orientation::Normal.bit(),
+            Self::HalfTurnCapable{..}=>Orientation::Normal.bit()|Orientation::Degrees180.bit(),
+            Self::PortraitCapable{..}=>Orientation::Normal.bit()|Orientation::Degrees90.bit()|Orientation::Degrees270.bit(),
+            Self::Installed{orientations,..}=>orientations,
         }
     }
 

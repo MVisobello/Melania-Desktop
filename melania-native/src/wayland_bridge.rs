@@ -9228,26 +9228,51 @@ fn installed_scale_layer_roles(state:&BridgeState,connector:u32,check:ScaleLayer
 /// A query advertises only options the current retained scene can stage
 /// without changing a layer output or moving a mapped app to another
 /// connector. Selection is rechecked at the fenced frame boundary.
+use melania_native::native_gbm_scanout::InstalledGeometrySelection;
+use melania_control::display_catalog::Orientation;
 fn installed_scale_candidate_supported(
     state:&BridgeState,choice:melania_control::display_catalog::ScaleChoice,
 )->bool {
     use melania_native::output_scale::{PreparedInstalledScaleLayout,installed_horizontal_scale_placements};
+    let Some(current)=state.verified_shm_outputs.as_ref() else {return false;};
+    if choice.revision!=current.layout.logical().revision() ||
+        current.layout.projections().iter().any(|head|head.orientation()!=DisplayOrientation::Normal) {return false;}
+    let Ok(requests)=installed_horizontal_scale_placements(&current.layout,choice.connector,choice.scale120) else {return false;};
+    let Ok(plan)=PreparedInstalledScaleLayout::prepare(&current.layout,choice.revision,&requests) else {return false;};
+    installed_display_candidate_supported(state,choice.connector,&plan)
+}
+
+fn installed_display_orientation(orientation:Orientation)->DisplayOrientation {
+    match orientation {
+        Orientation::Normal=>DisplayOrientation::Normal,
+        Orientation::Degrees90=>DisplayOrientation::Degrees90,
+        Orientation::Degrees180=>DisplayOrientation::Degrees180,
+        Orientation::Degrees270=>DisplayOrientation::Degrees270,
+    }
+}
+
+fn installed_orientation_candidate_supported(state:&BridgeState,connector:u32,orientation:Orientation)->bool {
+    use melania_native::output_scale::PreparedInstalledScaleLayout;
+    let Some(current)=state.verified_shm_outputs.as_ref() else {return false;};
+    let Ok(plan)=PreparedInstalledScaleLayout::prepare_orientation(&current.layout,current.layout.logical().revision(),
+        connector,installed_display_orientation(orientation)) else {return false;};
+    installed_display_candidate_supported(state,connector,&plan)
+}
+
+fn installed_display_candidate_supported(
+    state:&BridgeState,connector:u32,plan:&melania_native::output_scale::PreparedInstalledScaleLayout,
+)->bool {
     let check=||->Result<(),Box<dyn Error>> {
-        let current=state.verified_shm_outputs.as_ref().ok_or("missing scale catalog outputs")?;
-        if choice.revision!=current.layout.logical().revision() || current.legacy_physical_scale.is_some() ||
-            state.known_window_surfaces.retiring_count()!=0 {
-            return Err("stale scale catalog".into());
+        let current=state.verified_shm_outputs.as_ref().ok_or("missing display catalog outputs")?;
+        if current.legacy_physical_scale.is_some() || state.known_window_surfaces.retiring_count()!=0 {
+            return Err("stale display catalog".into());
         }
-        let requests=installed_horizontal_scale_placements(&current.layout,choice.connector,choice.scale120)
-            .map_err(|e|format!("scale catalog placement: {e:?}"))?;
-        let plan=PreparedInstalledScaleLayout::prepare(&current.layout,choice.revision,&requests)
-            .map_err(|e|format!("scale catalog plan: {e:?}"))?;
         let mut layout=ScaledDesktopLayout::default();
         layout.reconfigure_projected(plan.candidate_if_current(&current.layout)
             .map_err(|e|format!("scale catalog revision: {e:?}"))?.to_vec())
             .map_err(|e|format!("scale catalog geometry: {e:?}"))?;
-        if current.layout.outputs().iter().min_by_key(|head|head.logical_x).is_some_and(|head|head.id==choice.connector) {
-            let roles=installed_scale_layer_roles(state,choice.connector,ScaleLayerCheck::Catalog)?;
+        if current.layout.outputs().iter().min_by_key(|head|head.logical_x).is_some_and(|head|head.id==connector) {
+            let roles=installed_scale_layer_roles(state,connector,ScaleLayerCheck::Catalog)?;
             melania_native::layer_surface_layout::PreparedLayerReflow::prepare(&current.layout,&layout,&roles)
                 .map_err(|e|format!("scale catalog layer reflow: {e:?}"))?;
         }
@@ -9283,9 +9308,10 @@ fn installed_scale_candidate_supported(
 fn verify_installed_scale_scene(
     state:&mut BridgeState,notice:&melania_native::native_gbm_scanout::InstalledScaleSceneNotice,
     owner:&OwnedSeatCard,pinned:&mut Option<PublishedInstalledScaleScene>,
-    generations:melania_native::output_scale::InstalledScaleGenerations,choice:melania_control::display_catalog::ScaleChoice,
+    generations:melania_native::output_scale::InstalledScaleGenerations,choice:&InstalledGeometrySelection,
+    prepared_orientation:&mut Option<melania_native::PreparedInstalledOrientation>,
 )->Result<(),Box<dyn Error>> {
-    use melania_native::{output_scale::{InstalledScalePlacement,PreparedInstalledScaleLayout,InstalledScalePreview},
+    use melania_native::{output_scale::{PreparedInstalledScaleLayout,InstalledScalePreview},
         native_mode_preview::PreviewState,retained_gpu_layout::NativeSceneBand};
     use std::os::fd::AsFd;
     if notice.kept || !state.installed_scale_frame_fence || notice.restored!=pinned.is_some() ||
@@ -9308,34 +9334,41 @@ fn verify_installed_scale_scene(
     }
     let primary=current.layout.outputs().iter().min_by_key(|head|head.logical_x)
         .ok_or("missing original primary output")?;
-    let requests=if notice.restored {
-        baseline.layout.outputs().iter().map(|head|InstalledScalePlacement{connector:head.id,
-            logical_x:head.logical_x,logical_y:head.logical_y,scale:head.scale}).collect::<Vec<_>>()
-    } else {
-        if choice.revision!=baseline.layout.logical().revision() {
-            return Err("stale installed scale catalog revision".into());
-        }
-        melania_native::output_scale::installed_horizontal_scale_placements(&baseline.layout,choice.connector,choice.scale120)
-            .map_err(|e|format!("unexpected installed scale selection: {e:?}"))?
-    };
+    let mut scale_requests=None;
     // Retain the current publication serial even when restoring identical
     // old pixels. A cached pre-preview catalog must never become valid again.
     let mut layout=current.layout.clone();
     if notice.restored {
+        if prepared_orientation.is_some() {return Err("restore unexpectedly has a new orientation plan".into());}
         layout.reconfigure_projected(baseline.layout.projections().to_vec())
-            .map_err(|e|format!("restored scale staging: {e:?}"))?;
+            .map_err(|e|format!("restored display staging: {e:?}"))?;
     } else {
-        let plan=PreparedInstalledScaleLayout::prepare(&current.layout,
-            current.layout.logical().revision(),&requests).map_err(|e|format!("bridge scale staging: {e:?}"))?;
-        layout.reconfigure_projected(plan.candidate_if_current(&current.layout)
-            .map_err(|e|format!("bridge scale plan: {e:?}"))?.to_vec())
-            .map_err(|e|format!("bridge scale geometry: {e:?}"))?;
+        let candidate=match choice {
+            InstalledGeometrySelection::Scale(choice)=>{
+                if prepared_orientation.is_some() || choice.revision!=baseline.layout.logical().revision() {
+                    return Err("stale installed scale catalog revision".into());
+                }
+                let requests=melania_native::output_scale::installed_horizontal_scale_placements(
+                    &baseline.layout,choice.connector,choice.scale120)
+                    .map_err(|e|format!("unexpected installed scale selection: {e:?}"))?;
+                let plan=PreparedInstalledScaleLayout::prepare(&current.layout,current.layout.logical().revision(),&requests)
+                    .map_err(|e|format!("bridge scale staging: {e:?}"))?;
+                scale_requests=Some(requests);
+                plan.candidate_if_current(&current.layout).map_err(|e|format!("bridge scale plan: {e:?}"))?.to_vec()
+            },
+            InstalledGeometrySelection::Orientation{..}=>{
+                let prepared=prepared_orientation.as_ref().ok_or("orientation notice lacks authenticated original plan")?;
+                prepared.layout.candidate_if_current(&current.layout)
+                    .map_err(|e|format!("bridge orientation plan: {e:?}"))?.to_vec()
+            },
+        };
+        layout.reconfigure_projected(candidate).map_err(|e|format!("bridge display geometry: {e:?}"))?;
     }
     let heads=layout.logical().outputs();
     let viewport=GpuViewport::for_installed_horizontal_heads(heads)?;
     if notice.viewport!=viewport {return Err("renderer and bridge scale viewport disagree".into());}
     let next=DirectOutputLayout{layout,legacy_physical_scale:None};
-    let reflow=if primary.id==choice.connector {
+    let reflow=if primary.id==choice.connector() {
         let roles=installed_scale_layer_roles(state,primary.id,ScaleLayerCheck::Publication)?;
         Some(melania_native::layer_surface_layout::PreparedLayerReflow::prepare(&current.layout,&next.layout,&roles)
             .map_err(|e|format!("independent scale layer reflow: {e:?}"))?)
@@ -9418,9 +9451,14 @@ fn verify_installed_scale_scene(
     rendered.reconfigure_projected(notice.proof.projections().to_vec())
         .map_err(|e|format!("verified renderer scale projection: {e:?}"))?;
     let mut new_policy=if notice.restored {None} else {
-        Some(InstalledScalePreview::prepare(&baseline.layout,baseline.layout.logical().revision(),&requests,
-            raw_modes.clone(),preview_epoch,notice.generation(),now)
-            .map_err(|e|format!("installed scale confirmation plan: {e:?}"))?)
+        match choice {
+            InstalledGeometrySelection::Scale(_)=>Some(InstalledScalePreview::prepare(&baseline.layout,
+                baseline.layout.logical().revision(),&scale_requests.ok_or("scale notice lost its plan")?,
+                raw_modes.clone(),preview_epoch,notice.generation(),now)
+                .map_err(|e|format!("installed scale confirmation plan: {e:?}"))?),
+            InstalledGeometrySelection::Orientation{..}=>Some(prepared_orientation.take()
+                .ok_or("orientation notice lost its original confirmation policy")?.preview),
+        }
     };
     let policy=if let Some(saved)=pinned.as_mut() {&mut saved.policy}
         else {new_policy.as_mut().expect("new scale policy")};
@@ -9434,15 +9472,25 @@ fn verify_installed_scale_scene(
     // each independently stages its scene and verifies real KMS ownership.
     use melania_native::output_scale::{installed_same_mode_updates,InstalledSameModeChange};
     let mut updates=Vec::new();
+    let kind=match choice {
+        InstalledGeometrySelection::Scale(_)=>InstalledSameModeChange::Scale,
+        InstalledGeometrySelection::Orientation{..}=>InstalledSameModeChange::Orientation,
+    };
     for change in installed_same_mode_updates(current.layout.projections(),next.layout.projections(),
-        choice.connector,InstalledSameModeChange::Scale)
+        choice.connector(),kind)
         .map_err(|e|format!("scale publication invalid selected change: {e:?}"))? {
         let output=state.presented_output_membership.registered_output(change.connector)
             .ok_or("scale publication lost its original wl_output")?;
         let scale=change.scale.map(|scale|Scale::Fractional(f64::from(scale.numerator())/120.0));
-        updates.push((output,scale,change.origin));
+        updates.push((output,scale,change.orientation.map(projection_output_transform),change.origin));
     }
-    let expected_updates=if reflow.is_some(){2}else{1};
+    let expected_updates=1+usize::from(next.layout.outputs().iter().any(|head|
+        head.id!=choice.connector() && current.layout.outputs().iter().any(|old|old.id==head.id &&
+            (old.logical_x,old.logical_y)!=(head.logical_x,head.logical_y))));
+    if kind==InstalledSameModeChange::Orientation &&
+        updates.iter().filter(|(_,_,transform,_)|transform.is_some()).count()!=1 {
+        return Err("orientation publication lacks the exact selected transform".into());
+    }
     let expected_assignments=notice.rects.len()-(if reflow.is_some(){0}else{2});
     if updates.len()!=expected_updates || assignments.len()!=expected_assignments {
         return Err("scale publication did not modify exactly the intended head".into());
@@ -9484,8 +9532,8 @@ fn verify_installed_scale_scene(
         }
     }
     let before_scene=std::mem::replace(&mut state.direct_gpu_layout,staged.clone());
-    for (output,scale,origin) in updates {
-        output.change_current_state(None,None,scale,origin.map(Into::into));
+    for (output,scale,transform,origin) in updates {
+        output.change_current_state(None,transform,scale,origin.map(Into::into));
     }
     for (surface,assignment) in assignments {
         state.presented_output_membership.publish_confirmed(&surface,assignment)?;
@@ -11487,7 +11535,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     let mut multi_mode_rx=None;
     let mut installed_scale_requests=None;
     let mut installed_scale_requested=false;
-    let mut installed_scale_choice:Option<melania_control::display_catalog::ScaleChoice>=None;
+    let mut installed_scale_choice:Option<InstalledGeometrySelection>=None;
+    let mut installed_orientation_epoch:Option<melania_native::native_mode_preview::ModePreviewEpoch>=None;
+    let mut installed_orientation_catalog:Option<Arc<melania_native::InstalledOrientationCatalog>>=None;
+    let mut installed_orientation_prepared:Option<melania_native::PreparedInstalledOrientation>=None;
     let mut installed_scale_restore_requested=false;
     let mut installed_scale_keep:Option<u64>=None;
     let mut installed_scale_keep_sent=false;
@@ -11650,6 +11701,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     // Create the global only after its current/preferred mode is known.
     // In particular no stale synthetic 60 Hz mode leaks onto the GPU wire.
     if let Some(ready)=multi_head_ready {
+        installed_orientation_epoch=ready.installed_scale_roundtrip.as_ref().map(|proof|proof.preview_epoch());
         multi_mode_bridge.isolated_refresh_routing=ready.isolated_refresh_routing;
         multi_mode_bridge.half_turn_connector=ready.live_half_turn_connector;
         multi_mode_bridge.portrait_connector=ready.live_portrait_connector;
@@ -13195,7 +13247,9 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         if let Some(endpoint)=installed_scale_control.as_mut() {
             use melania_control::{display_mode::{ModeCommand,ModeReply},
                 display_catalog::{ScaleChoice,ScaleCommand,ScaleReply}};
-            endpoint.pump_installed_handlers(|command|{
+            use melania_native::native_mode_preview_ipc::{DisplayRequest,InstalledDisplayReply};
+            endpoint.pump_installed_request(|request|match request {
+                DisplayRequest::Mode(command)=>InstalledDisplayReply::Mode((||{
                 if installed_layer_reflow_pending(&state) {
                     return if command==ModeCommand::Status {ModeReply::Pending} else {ModeReply::Rejected};
                 }
@@ -13233,7 +13287,9 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     },
                     _=>ModeReply::Rejected,
                 }
-            },|command|{
+
+                })()),
+                DisplayRequest::Scale(command)=>InstalledDisplayReply::Scale((||{
                 if installed_scale_requested || installed_scale_choice.is_some() ||
                     state.installed_scale_last_frame.is_none() || installed_layer_reflow_pending(&state) || state.lock_input.input_blocked() ||
                     state.native_presentation_guard.ticket(state.lifecycle.seat_active()).is_none() {
@@ -13263,7 +13319,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 if let ScaleCommand::Try(choice)=command {
                     if choice.revision==revision && choice.connector==connector &&
                         installed_scale_candidate_supported(&state,choice) {
-                        installed_scale_choice=Some(choice);
+                        installed_scale_choice=Some(InstalledGeometrySelection::Scale(choice));
                         println!("MELANIA_NATIVE_INSTALLED_SCALE_SELECTED revision={} connector={} scale120={}",
                             choice.revision,choice.connector,choice.scale120);
                         return ScaleReply::Queued;
@@ -13284,6 +13340,78 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     ScaleCommand::Options|ScaleCommand::PrimaryOptions if mask!=0=>ScaleReply::Options{revision,connector,current120,mask},
                     _=>ScaleReply::Rejected,
                 }
+
+                })()),
+                DisplayRequest::Catalog(command)=>InstalledDisplayReply::Catalog((||{
+                use std::os::fd::AsFd;
+                use melania_control::display_catalog::{CatalogCommand,CatalogReply};
+                if installed_scale_requested || installed_scale_choice.is_some() ||
+                    state.installed_scale_last_frame.is_none() || installed_layer_reflow_pending(&state) ||
+                    state.lock_input.input_blocked() ||
+                    state.known_window_surfaces.live_count()<3 ||
+                    state.known_window_surfaces.retiring_count()!=0 ||
+                    state.presented_output_membership.mapped_count()!=state.known_window_surfaces.live_count() {
+                    return CatalogReply::Rejected;
+                }
+                let Some(epoch)=installed_orientation_epoch.filter(|epoch|
+                    state.native_presentation_guard.ticket(state.lifecycle.seat_active())==Some(epoch.presentation))
+                    else {return CatalogReply::Rejected;};
+                let Some(current)=state.verified_shm_outputs.as_ref() else {return CatalogReply::Rejected;};
+                if installed_orientation_catalog.as_ref().is_some_and(|catalog|
+                    catalog.describe(Some(epoch),&current.layout,CatalogCommand::List)==CatalogReply::Rejected) {
+                    installed_orientation_catalog=None;
+                }
+                // Cache only an exact catalog built at a genuine quiescent
+                // ordinary boundary. Never while a KMS flip may change FB_ID.
+                if installed_orientation_catalog.is_none() {
+                    if command!=CatalogCommand::List || state.continuous_inflight.is_some() ||
+                        state.continuous_pending.is_some() || state.direct_gpu_pending.is_some() ||
+                        !state.direct_gpu_clients.is_idle() || !state.direct_gpu_shm_waiting.is_empty() ||
+                        state.direct_gpu_shm_inflight.is_some() ||
+                        !state.direct_gpu_removal_queue.is_empty() || state.direct_gpu_removal_inflight.is_some() ||
+                        state.continuous_client_ledger.waiting_len()!=0 ||
+                        state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty() {
+                        return CatalogReply::Rejected;
+                    }
+                    let masks=current.layout.projections().iter().map(|head|{
+                        let id=head.native_head().id;
+                        let current=match head.orientation() {
+                            DisplayOrientation::Normal=>Orientation::Normal,
+                            DisplayOrientation::Degrees90=>Orientation::Degrees90,
+                            DisplayOrientation::Degrees180=>Orientation::Degrees180,
+                            DisplayOrientation::Degrees270=>Orientation::Degrees270,
+                        };
+                        let mask=Orientation::ALL.into_iter().fold(current.bit(),|mask,orientation|
+                            if installed_orientation_candidate_supported(&state,id,orientation) {mask|orientation.bit()} else {mask});
+                        (id,mask)
+                    }).collect::<Vec<_>>();
+                    let Some(owner)=integrated_drm.as_ref() else {return CatalogReply::Rejected;};
+                    let Ok(fd)=owner.live_fd() else {return CatalogReply::Rejected;};
+                    match melania_native::InstalledOrientationCatalog::inspect(fd.as_fd(),epoch,&current.layout,&masks,||{
+                        if state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(epoch.presentation) {
+                            return Err("display catalog lost original seat".into());
+                        }
+                        owner.live_fd().map(|_|()).map_err(|error|error.to_string())
+                    }) {
+                        Ok(catalog)=>installed_orientation_catalog=Some(Arc::new(catalog)),
+                        Err(_)=>return CatalogReply::Rejected,
+                    }
+                }
+                let Some(catalog)=installed_orientation_catalog.as_ref() else {return CatalogReply::Rejected;};
+                if let CatalogCommand::Try(choice)=command {
+                    if catalog.admits(Some(epoch),&current.layout,choice) &&
+                        installed_orientation_candidate_supported(&state,choice.connector,choice.orientation) {
+                        installed_scale_choice=Some(InstalledGeometrySelection::Orientation{
+                            choice,catalog:Arc::clone(catalog)});
+                        println!("MELANIA_NATIVE_INSTALLED_ORIENTATION_SELECTED revision={} connector={} degrees={}",
+                            choice.revision,choice.connector,choice.orientation.degrees());
+                        return CatalogReply::Queued;
+                    }
+                    return CatalogReply::Rejected;
+                }
+                catalog.describe(Some(epoch),&current.layout,command)
+
+                })()),
             })?;
         }
         let restore_due=if let Some(saved)=installed_scale_pinned_roles.as_mut() {
@@ -13305,9 +13433,9 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         if let Some(requests)=installed_scale_requests.as_ref().filter(|_|
             (!installed_scale_requested && installed_scale_choice.is_some()) ||
             (restore_due && !installed_scale_restore_requested && !installed_scale_keep_sent) || keep_due) {
-            let primary_change=installed_scale_choice.is_some_and(|choice|state.verified_shm_outputs.as_ref()
+            let primary_change=installed_scale_choice.as_ref().is_some_and(|choice|state.verified_shm_outputs.as_ref()
                 .and_then(|current|current.layout.outputs().iter().min_by_key(|head|head.logical_x))
-                .is_some_and(|primary|primary.id==choice.connector));
+                .is_some_and(|primary|primary.id==choice.connector()));
             let layers_settled=!primary_change || state.retained_panel_probe.iter().flatten()
                 .all(|role|role.pending.is_none() && role.inflight.is_none() && role.deferred.is_none() && role.reflow_pending.is_none());
             if layers_settled && state.known_window_surfaces.live_count()>=3 &&
@@ -13319,8 +13447,15 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 state.direct_gpu_removal_queue.is_empty() && state.direct_gpu_removal_inflight.is_none() &&
                 state.continuous_client_ledger.waiting_len()==0 &&
                 state.window_interaction.active_key().is_none() && state.pointer_buttons_held.is_empty() {
-                if !restore_due && !keep_due && installed_scale_choice.is_some_and(|choice|
-                    !installed_scale_candidate_supported(&state,choice)) {
+                if !restore_due && !keep_due && installed_scale_choice.as_ref().is_some_and(|choice|
+                    !match choice {
+                        InstalledGeometrySelection::Scale(choice)=>installed_scale_candidate_supported(&state,*choice),
+                        InstalledGeometrySelection::Orientation{choice,catalog}=>{
+                            state.verified_shm_outputs.as_ref().is_some_and(|current|
+                                catalog.admits(installed_orientation_epoch,&current.layout,*choice)) &&
+                                installed_orientation_candidate_supported(&state,choice.connector,choice.orientation)
+                        },
+                    }) {
                     // Scene changed between selection and the confirmed ordinary
                     // boundary. Do not send an unsupported request to KMS.
                     installed_scale_choice=None;
@@ -13338,14 +13473,43 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     installed_scale_restore_requested=true;
                 } else if keep_due {installed_scale_keep_sent=true;}
                 else {installed_scale_requested=true;}
-                let choice=installed_scale_choice.ok_or("scale boundary lacks an authenticated selected head")?;
+                let choice=installed_scale_choice.as_ref().cloned().ok_or("display boundary lacks an authenticated selected head")?;
                 let primary=state.verified_shm_outputs.as_ref().and_then(|current|
                     current.layout.outputs().iter().min_by_key(|head|head.logical_x)).map(|head|head.id);
-                let layer_reflow=if primary==Some(choice.connector) && !keep_due {
-                    Some(installed_scale_layer_roles(&state,choice.connector,ScaleLayerCheck::Boundary)?)
+                let layer_reflow=if primary==Some(choice.connector()) && !keep_due {
+                    Some(installed_scale_layer_roles(&state,choice.connector(),ScaleLayerCheck::Boundary)?)
                 } else {None};
                 let generation=if restore_due {installed_scale_generations.restoration()} else {installed_scale_generations.candidate()};
-                requests.try_send(melania_native::native_gbm_scanout::InstalledScaleRequest{lease,last,choice:melania_native::native_gbm_scanout::InstalledGeometrySelection::Scale(choice),generation,layer_reflow,restored:restore_due,kept:keep_due})
+                if !restore_due && !keep_due {
+                    if let InstalledGeometrySelection::Orientation{choice,catalog}=&choice {
+                        use std::os::fd::AsFd;
+                        let preparation=(||->Result<melania_native::PreparedInstalledOrientation,Box<dyn Error>>{
+                            let owner=integrated_drm.as_ref().ok_or("orientation lost original DRM owner")?;
+                            let fd=owner.live_fd()?;
+                            let current=state.verified_shm_outputs.as_ref().ok_or("orientation lost original layout")?;
+                            let epoch=installed_orientation_epoch.filter(|epoch|epoch.presentation==lease)
+                                .ok_or("orientation lost initial acquisition")?;
+                            catalog.prepare(fd.as_fd(),Some(epoch),&current.layout,*choice,generation,Instant::now(),||{
+                                if state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) {
+                                    return Err("orientation lost original seat".into());
+                                }
+                                owner.live_fd().map(|_|()).map_err(|error|error.to_string())
+                            })
+                        })();
+                        match preparation {
+                            Ok(prepared)=>installed_orientation_prepared=Some(prepared),
+                            Err(_)=>{
+                                state.installed_scale_frame_fence=false;
+                                installed_scale_requested=false;
+                                installed_scale_choice=None;
+                                installed_orientation_catalog=None;
+                                println!("MELANIA_NATIVE_INSTALLED_ORIENTATION_SELECTION_INVALIDATED=true");
+                                continue;
+                            },
+                        }
+                    }
+                }
+                requests.try_send(melania_native::native_gbm_scanout::InstalledScaleRequest{lease,last,choice,generation,layer_reflow,restored:restore_due,kept:keep_due})
                     .map_err(|_|"installed scale boundary request channel unavailable")?;
                 println!("MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_REQUESTED={} generation={}",last.sequence,last.generation);
             }
@@ -13369,10 +13533,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     confirm_installed_scale_scene(&state,&notice,owner,saved,generation)?;
                     installed_scale_pinned_roles.take();
                 } else {
-                    let choice=installed_scale_choice.ok_or("scale scene lacks authenticated choice")?;
+                    let choice=installed_scale_choice.as_ref().ok_or("display scene lacks authenticated choice")?;
                     let phase_started=Instant::now();
                     verify_installed_scale_scene(&mut state,&notice,owner,&mut installed_scale_pinned_roles,
-                        installed_scale_generations,choice)?;
+                        installed_scale_generations,choice,&mut installed_orientation_prepared)?;
                     if mixed_scale_preview && phase_started.elapsed()>=Duration::from_millis(250) {
                         println!("MELANIA_NATIVE_INSTALLED_BRIDGE_SLOW_PHASE=scale_publication elapsed_ms={}",phase_started.elapsed().as_millis());
                     }
@@ -13387,6 +13551,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     installed_scale_restore_requested=false;
                     installed_scale_keep_sent=false;
                     installed_scale_choice=None;
+                    installed_orientation_catalog=None;
+                    installed_orientation_prepared=None;
                     installed_scale_keep=None;
                     // A second transaction must start after a new ordinary
                     // frame in the newly published layout, not the old ACK.

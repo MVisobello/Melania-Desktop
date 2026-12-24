@@ -1134,6 +1134,15 @@ fn main()->Result<(),Box<dyn Error>> {
              std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_none())=>true,
         _=>return Err("primary scale test requires isolated registered decision".into()),
     };
+    let installed_orientation=match std::env::var("MELANIA_QEMU_PACKAGED_ORIENTATION").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("no") if installed_mixed=>false,
+        Ok("right90-revert") if installed_mixed && !repeat_scale && !primary_scale &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_some() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
+        _=>return Err("orientation trial requires the isolated packaged guest".into()),
+    };
+    let mut installed_orientation_done=0u32;
     let mut previous_scale_choice:Option<melania_control::display_catalog::ScaleChoice>=None;
     let gui_decision=std::env::var("MELANIA_QEMU_PACKAGED_GUI_DECISION").ok();
     let installed_gui=installed_mixed && std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_some() &&
@@ -1652,7 +1661,7 @@ fn main()->Result<(),Box<dyn Error>> {
             (W*5/4,H*5/4)
         } else if dense_frame {
             let slot=if index%2==1 {0}else{1};
-            if installed_mixed && !primary_scale && (index==4 || installed_keep || repeat_scale && index==8) {
+            if installed_mixed && !installed_orientation && !primary_scale && (index==4 || installed_keep || repeat_scale && index==8) {
                 let requested=if repeat_scale && index==8 {210}else{trial_scale};
                 if state.fractions[slot]!=requested {return Err("trial window did not receive selected fractional preference".into());}
                 (W*requested as usize/120,H*requested as usize/120)
@@ -2008,7 +2017,124 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_PACKAGED_GUI_WAITING=true");
             std::io::stdout().flush()?;
         }
-        if installed_mixed && (index==2 || repeat_scale && index==6) && !installed_gui {
+        if installed_orientation && index==2 {
+            use melania_control::display_catalog::{request,CatalogCommand,CatalogReply,DisplayChoice,Orientation};
+            let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
+                .ok_or("missing authenticated orientation endpoint")?);
+            let right=state.original_membership_outputs[1].as_ref().ok_or("missing original right output")?;
+            installed_orientation_done=state.paired_done.iter().find(|(output,_,_,_)|output==right)
+                .ok_or("original right output has no done receipt")?.3;
+            let deadline=Instant::now()+Duration::from_secs(8);
+            let revision=loop {
+                match request(&path,CatalogCommand::List)? {
+                    CatalogReply::Catalog{revision,heads:2}=>break revision,
+                    CatalogReply::Rejected if Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),
+                    _=>return Err("installed orientation catalog is not verified for both heads".into()),
+                }
+            };
+            let mut selected=None;
+            for head in 0..2u8 {
+                let CatalogReply::Head{revision:returned,connector,current,modes:1,orientations}
+                    =request(&path,CatalogCommand::Head{revision,index:head})? else {
+                    return Err("orientation catalog exposed unqualified raw modes".into());
+                };
+                if returned!=revision || current!=0 {return Err("stale orientation catalog head".into());}
+                let CatalogReply::Mode{revision:r,connector:id,index,width,height,refresh_millihz}
+                    =request(&path,CatalogCommand::Mode{revision,connector,index:current})? else {
+                    return Err("orientation catalog lost original raw timing".into());
+                };
+                if (r,id,index)!=(revision,connector,current) {
+                    return Err("orientation catalog returned a replaced mode".into());
+                }
+                if (width,height,refresh_millihz)==(1024,768,74993) &&
+                    orientations&Orientation::Degrees90.bit()!=0 {
+                    if selected.replace(DisplayChoice{revision,connector,mode:current,orientation:Orientation::Degrees90}).is_some() {
+                        return Err("orientation catalog offered duplicate right head".into());
+                    }
+                }
+            }
+            let choice=selected.ok_or("no verified right-head portrait orientation")?;
+            if request(&path,CatalogCommand::CurrentOrientation{revision,connector:choice.connector})?!=
+                (CatalogReply::CurrentOrientation{revision,connector:choice.connector,orientation:Orientation::Normal}) ||
+                request(&path,CatalogCommand::Try(DisplayChoice{revision:revision+1,..choice}))?!=CatalogReply::Rejected ||
+                request(&path,CatalogCommand::Try(DisplayChoice{connector:choice.connector+100,..choice}))?!=CatalogReply::Rejected ||
+                request(&path,CatalogCommand::Try(DisplayChoice{mode:1,..choice}))?!=CatalogReply::Rejected ||
+                request(&path,CatalogCommand::Try(DisplayChoice{orientation:Orientation::Normal,..choice}))?!=CatalogReply::Rejected ||
+                request(&path,CatalogCommand::Try(choice))?!=CatalogReply::Queued ||
+                request(&path,CatalogCommand::Try(choice))?!=CatalogReply::Rejected {
+                return Err("orientation catalog accepted stale, foreign, no-op, raw timing or duplicate choice".into());
+            }
+            println!("MELANIA_QEMU_PACKAGED_ORIENTATION_SELECTION_ACCEPTED revision={revision} connector={} degrees=90",choice.connector);
+        }
+        if installed_orientation && matches!(index,2|4) {
+            use rustix::event::{poll,PollFd,PollFlags};
+            let trial=index==2;
+            let right=state.original_membership_outputs[1].clone().ok_or("missing right output")?;
+            let left=state.original_membership_outputs[0].clone().ok_or("missing left output")?;
+            let wanted=if trial {wl_output::Transform::_270}else{wl_output::Transform::Normal};
+            let deadline=Instant::now()+Duration::from_secs(if trial {16}else{20});
+            let observed=|state:&Client| {
+                state.paired_done.iter().any(|(output,mode,origin,done)|output==&right &&
+                    *mode==(1024,768,74993) && *origin==(1280,0) && *done>installed_orientation_done) &&
+                state.paired_transforms.iter().any(|(output,angle)|output==&right && *angle==wanted) &&
+                state.paired_transforms.iter().any(|(output,angle)|output==&left && *angle==wl_output::Transform::Normal) &&
+                state.paired_done.iter().any(|(output,mode,origin,_)|output==&left &&
+                    *mode==(1280,800,74994) && *origin==(0,0))
+            };
+            while !observed(&state) {
+                let write_pending=match queue.flush() {
+                    Ok(())=>false,
+                    Err(err) if installed_mixed_would_block(&err)=>true,
+                    Err(err)=>return Err(err.into()),
+                };
+                queue.dispatch_pending(&mut state)?;
+                if observed(&state) {break;}
+                if Instant::now()>=deadline {return Err("installed orientation wire receipt timed out".into());}
+                if let Some(guard)=queue.prepare_read() {
+                    let socket=guard.connection_fd();
+                    let interests=if write_pending {PollFlags::IN|PollFlags::OUT}else{PollFlags::IN};
+                    let mut fds=[PollFd::new(&socket,interests)];
+                    match poll(&mut fds,50) {
+                        Ok(_)=>{},
+                        Err(rustix::io::Errno::INTR)=>continue,
+                        Err(err)=>return Err(err.into()),
+                    }
+                    let flags=fds[0].revents();
+                    if flags.intersects(PollFlags::ERR|PollFlags::HUP|PollFlags::NVAL) {
+                        return Err("orientation publication lost original client".into());
+                    }
+                    if flags.contains(PollFlags::IN) {
+                        match guard.read() {
+                            Ok(_)=>{},
+                            Err(err) if installed_mixed_would_block(&err)=>{},
+                            Err(err)=>return Err(err.into()),
+                        }
+                    }
+                }
+            }
+            installed_orientation_done=state.paired_done.iter().find(|(output,_,_,_)|output==&right)
+                .ok_or("missing orientation done receipt")?.3;
+            if state.fractions!=[120,180] || state.frame_done_count!=index ||
+                state.output_enters!=[1,1] || state.output_enter_error {
+                return Err("orientation changed original role membership, scale or callbacks".into());
+            }
+            use melania_control::display_mode::{request,ModeCommand,ModeReply};
+            let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
+                .ok_or("missing orientation status endpoint")?);
+            let status=request(&path,ModeCommand::Status)?;
+            if trial {
+                if !matches!(status,ModeReply::Preview{generation,remaining_ms}
+                    if generation==(1u64<<63)+2 && (1..=50000).contains(&remaining_ms)) {
+                    return Err("orientation wire lacked its actual confirmation window".into());
+                }
+                println!("MELANIA_QEMU_PACKAGED_ORIENTATION_WIRE_CANDIDATE=normal,270 raw=1024x768 scale120=180");
+            } else {
+                if status!=ModeReply::Idle {return Err("orientation restored but preview remained active".into());}
+                println!("MELANIA_QEMU_PACKAGED_ORIENTATION_WIRE_ROUNDTRIP=normal,270,normal raw=1024x768 scale120=180");
+            }
+            std::io::stdout().flush()?;
+        }
+        if installed_mixed && !installed_orientation && (index==2 || repeat_scale && index==6) && !installed_gui {
             use melania_control::display_catalog::{request_scale,ScaleChoice,ScaleCommand,ScaleReply};
             let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
                 .ok_or("missing authenticated installed scale selection endpoint")?);
@@ -2064,7 +2190,7 @@ fn main()->Result<(),Box<dyn Error>> {
             previous_scale_choice=Some(choice);
             println!("MELANIA_QEMU_PACKAGED_SCALE_SELECTION_ACCEPTED revision={revision} connector={connector} scale120={selected_scale}");
         }
-        if installed_mixed && (index==2 || (index==4 && !installed_keep) || repeat_scale && matches!(index,6|8)) {
+        if installed_mixed && !installed_orientation && (index==2 || (index==4 && !installed_keep) || repeat_scale && matches!(index,6|8)) {
             // Draw fresh original-role frames 3 and 4 during the actual
             // confirmation interval, then hold the next commit for expiry.
             use rustix::event::{poll,PollFd,PollFlags};
