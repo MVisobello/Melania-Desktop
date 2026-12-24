@@ -2476,6 +2476,19 @@ fn run_active_multi_shm(
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let installed_mixed_scale=installed_scale_requests.is_some();
+    let mut resolution_budget_reject_once=if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_RESOLUTION_REJECT_WITNESS") {
+        use std::{fs,os::unix::fs::MetadataExt,path::PathBuf};
+        let path=PathBuf::from(path);
+        if !installed_mixed_scale || profile!=ActiveScanoutProfile::InstalledSeat ||
+            !installed_preview_uses_vm_counter(&card) || !path.is_absolute() ||
+            !fs::symlink_metadata(&path).is_ok_and(|meta|meta.is_file() && meta.uid()==0 && meta.mode()&0o777==0o444) ||
+            !path.parent().and_then(|parent|fs::symlink_metadata(parent).ok()).is_some_and(|meta|
+                meta.is_dir() && meta.uid()==0 && meta.mode()&0o022==0) ||
+            fs::read_to_string(&path).ok().as_deref()!=Some("mixed-scale-resolution-right-reject-retry\n") {
+            return Err("untrusted isolated resolution-budget witness".into());
+        }
+        true
+    } else {false};
     let mut guard=||->Result<(),String>{
         seat_guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd()).map_err(|error|error.to_string())
@@ -3989,7 +4002,8 @@ fn run_active_multi_shm(
                     }).ok_or("resolution allocation inventory overflow")?;
                     let extra=u64::from(raw.physical_width).checked_mul(u64::from(raw.physical_height))
                         .and_then(|pixels|pixels.checked_mul(8)).ok_or("resolution allocation overflow")?;
-                    if bytes.checked_add(extra).is_none_or(|total|total>profile.max_buffer_bytes() as u64) {
+                    let budget=if std::mem::take(&mut resolution_budget_reject_once) {0}else{profile.max_buffer_bytes() as u64};
+                    if bytes.checked_add(extra).is_none_or(|total|total>budget) {
                         return Err("resolution retained and trial swapchains exceed allocation budget".into());
                     }
                     let mut staged=Vec::new();

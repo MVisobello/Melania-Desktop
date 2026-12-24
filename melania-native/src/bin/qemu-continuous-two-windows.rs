@@ -1172,6 +1172,7 @@ fn main()->Result<(),Box<dyn Error>> {
             std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
         _=>return Err("refresh fixture requires isolated installed two-head guest".into()),
     };
+    let resolution_reject_retry=std::env::var("MELANIA_QEMU_PACKAGED_RESOLUTION").as_deref()==Ok("right-resolution-reject-retry");
     let installed_resolution=match std::env::var("MELANIA_QEMU_PACKAGED_RESOLUTION").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("no") if installed_mixed=>false,
@@ -1181,6 +1182,10 @@ fn main()->Result<(),Box<dyn Error>> {
              std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none() ||
              std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_some() &&
              std::env::var("MELANIA_QEMU_PACKAGED_GUI_DECISION").as_deref()==Ok("revert"))=>true,
+        Ok("right-resolution-reject-retry") if installed_mixed && !installed_orientation && !installed_refresh &&
+            !primary_scale && !repeat_scale &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_some() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
         Ok("right-resolution-keep") if installed_mixed && !installed_orientation && !installed_refresh &&
             !primary_scale && !repeat_scale &&
             std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_some() &&
@@ -1197,6 +1202,7 @@ fn main()->Result<(),Box<dyn Error>> {
     let resolution_expiry=installed_resolution && std::env::var("MELANIA_QEMU_PACKAGED_RESOLUTION").as_deref()==Ok("right-resolution-expire");
     let mut resolution_key=(0u16,0u16,0u32);
     let mut resolution_done=0u32;
+    let mut resolution_previous:Option<melania_control::display_catalog::DisplayChoice>=None;
     let refresh_expiry=installed_refresh && std::env::var("MELANIA_QEMU_PACKAGED_REFRESH").as_deref()==Ok("right-refresh-expire");
     let mut installed_refresh_rate=0u32;
     let mut installed_refresh_done=0u32;
@@ -1960,7 +1966,7 @@ fn main()->Result<(),Box<dyn Error>> {
         std::io::stdout().flush()?;
         buffer.destroy();
         pool.destroy();
-        if installed_mixed && (index==4 && !repeat_keep || repeat_scale && index==8) {
+        if installed_mixed && (index==4 && !repeat_keep && !resolution_reject_retry || (repeat_scale || resolution_reject_retry) && index==8) {
             if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET") {
                 use melania_control::display_mode::{request,ModeCommand,ModeReply};
                 let path=std::path::PathBuf::from(path);
@@ -1973,7 +1979,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     }
                 };
                 if !(1..=50000).contains(&remaining_ms) ||
-                    (repeat_scale && index==8 && (generation!=(1u64<<63)+4 ||
+                    ((repeat_scale || resolution_reject_retry) && index==8 && (generation!=(1u64<<63)+4 ||
                         request(&path,ModeCommand::Keep((1u64<<63)+2))?!=ModeReply::Rejected ||
                         request(&path,ModeCommand::Revert((1u64<<63)+2))?!=ModeReply::Rejected)) ||
                     request(&path,ModeCommand::Revert(generation-1))?!=ModeReply::Rejected ||
@@ -2248,7 +2254,7 @@ fn main()->Result<(),Box<dyn Error>> {
             else {println!("MELANIA_QEMU_PACKAGED_REFRESH_WIRE_ROUNDTRIP=74993,{},74993 raw=1024x768 scale120=180",installed_refresh_rate);}
             std::io::stdout().flush()?;
         }
-        if installed_resolution && index==2 {
+        if installed_resolution && (index==2 || resolution_reject_retry && index==6) {
             use melania_control::display_catalog::{request,CatalogCommand,CatalogReply,DisplayChoice,Orientation};
             let path=std::path::PathBuf::from(std::env::var_os(if installed_gui {"MELANIA_QEMU_PACKAGED_GUI_SOCKET"}else{"MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET"})
                 .ok_or("missing authenticated resolution endpoint")?);
@@ -2303,6 +2309,13 @@ fn main()->Result<(),Box<dyn Error>> {
                 }
             }
             let (choice,current,key)=selected.ok_or("missing right-hand original resolution selection")?;
+            if resolution_reject_retry && index==6 {
+                let previous=resolution_previous.ok_or("rejected resolution lost original typed choice")?;
+                if choice.revision<=previous.revision || choice.connector!=previous.connector ||
+                    key!=resolution_key || request(&path,CatalogCommand::Try(previous))?!=CatalogReply::Rejected {
+                    return Err("resolution rejection accepted stale catalog or replaced original timing".into());
+                }
+            }
             if request(&path,CatalogCommand::Try(DisplayChoice{revision:revision+1,..choice}))?!=CatalogReply::Rejected ||
                 request(&path,CatalogCommand::Try(DisplayChoice{connector:choice.connector+100,..choice}))?!=CatalogReply::Rejected ||
                 request(&path,CatalogCommand::Try(DisplayChoice{mode:current,..choice}))?!=CatalogReply::Rejected ||
@@ -2312,12 +2325,37 @@ fn main()->Result<(),Box<dyn Error>> {
                 return Err("installed resolution admitted stale, foreign, no-op, combined or duplicate choice".into());
             }
             resolution_key=key;
+            if resolution_reject_retry && index==2 {
+                resolution_previous=Some(choice);
+                println!("MELANIA_QEMU_PACKAGED_RESOLUTION_REJECTION_SELECTED revision={revision} connector={} mode={}",choice.connector,choice.mode);
+            } else {
             println!("MELANIA_QEMU_PACKAGED_RESOLUTION_SELECTION_ACCEPTED revision={revision} connector={} mode={} width={} height={} refresh_millihz={}",choice.connector,choice.mode,key.0,key.1,key.2);
             }
+            }
         }
-        if installed_resolution && (index==2 || index==4 && !installed_keep) {
+        if resolution_reject_retry && index==2 {
+            use melania_control::display_mode::{request,ModeCommand,ModeReply};
+            let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
+                .ok_or("missing resolution rejection endpoint")?);
+            let deadline=Instant::now()+Duration::from_secs(20);
+            loop {
+                match request(&path,ModeCommand::Status)? {
+                    ModeReply::Idle=>break,
+                    ModeReply::Pending if Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),
+                    _=>return Err("allocation-budget refusal did not retire pending transaction".into()),
+                }
+            }
+            queue.dispatch_pending(&mut state)?;
+            let right=state.original_membership_outputs[1].as_ref().ok_or("rejected resolution lost original right output")?;
+            if !state.paired_done.iter().any(|(output,mode,origin,_)|output==right && *mode==(1024,768,74993) && *origin==(1280,0)) ||
+                state.fractions!=[120,180] || state.frame_done_count!=2 || state.output_enters!=[1,1] || state.output_enter_error {
+                return Err("allocation-budget refusal altered original mode or role".into());
+            }
+            println!("MELANIA_QEMU_PACKAGED_RESOLUTION_REJECTION_WIRE_UNCHANGED=1024x768@74993");
+        }
+        if installed_resolution && (if resolution_reject_retry {matches!(index,6|8)}else{index==2 || index==4 && !installed_keep}) {
             use rustix::event::{poll,PollFd,PollFlags};
-            let trial=index==2;
+            let trial=if resolution_reject_retry {index==6}else{index==2};
             let right=state.original_membership_outputs[1].clone().ok_or("missing original resolution output")?;
             let left=state.original_membership_outputs[0].clone().ok_or("missing original resolution spectator")?;
             let wire=if trial {(i32::try_from(resolution_key.0)?,i32::try_from(resolution_key.1)?,i32::try_from(resolution_key.2)?)}else{(1024,768,74993)};
@@ -2372,7 +2410,7 @@ fn main()->Result<(),Box<dyn Error>> {
             let deadline=Instant::now()+Duration::from_secs(16);
             loop {
                 match request(&path,ModeCommand::Status)? {
-                    ModeReply::Preview{generation,remaining_ms} if trial && generation==(1u64<<63)+2 &&
+                    ModeReply::Preview{generation,remaining_ms} if trial && generation==(1u64<<63)+(if resolution_reject_retry {4}else{2}) &&
                         (1..=50000).contains(&remaining_ms)=>break,
                     ModeReply::Idle if !trial=>break,
                     ModeReply::Pending if Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),

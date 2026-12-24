@@ -65,6 +65,7 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-resolution-right-keep) scale_decision=keep; resolution_trial=right-resolution-keep; scene_roles=4 ;;
     mixed-scale-resolution-right-expire) scale_decision=expire; resolution_trial=right-resolution-expire; scene_roles=4 ;;
     mixed-scale-resolution-gui-right-revert) scale_decision=revert; resolution_trial=right-resolution-revert; gui_decision=revert; scene_roles=5 ;;
+    mixed-scale-resolution-right-reject-retry) scale_decision=revert; resolution_trial=right-resolution-reject-retry; scene_roles=4 ;;
     *) fail untrusted_packaged_scale_decision ;;
   esac
   [[ "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]] ||
@@ -128,7 +129,11 @@ record_drm_inventory() {
 record_drm_inventory before > "$work/render.log"
 # Retain the real PAM-provided session ID and owned runtime. There is
 # deliberately no fixture variable, fake HOME, or redirected console input.
-env -i PATH=/usr/bin:/bin TERM="${TERM:-linux}"   HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME"   XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_ID="$XDG_SESSION_ID"   LIBSEAT_BACKEND=logind "$holder" "$packaged_entry" >> "$work/render.log" 2>&1 &
+resolution_rejection_environment=()
+if [[ "$resolution_trial" == right-resolution-reject-retry ]]; then
+  resolution_rejection_environment+=("MELANIA_QEMU_PACKAGED_RESOLUTION_REJECT_WITNESS=$payload/packaged-preview-mixed-scale")
+fi
+env -i PATH=/usr/bin:/bin TERM="${TERM:-linux}"   HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME"   XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_ID="$XDG_SESSION_ID"   LIBSEAT_BACKEND=logind "${resolution_rejection_environment[@]}" "$holder" "$packaged_entry" >> "$work/render.log" 2>&1 &
 child=$!
 end=$((SECONDS+45))
 while ((SECONDS < end)); do
@@ -506,6 +511,50 @@ if [[ "$expected_outputs" == 2 ]]; then
           fail packaged_secondary_orientation_changed_primary_layer
       fi
       printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_INSTALLED_ORIENTATION_PASS=true' >> "$work/render.log"
+    elif [[ "$resolution_trial" == right-resolution-reject-retry ]]; then
+      first="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_RESOLUTION_SELECTED //p' "$work/render.log" | sed -n '1p')"
+      second="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_RESOLUTION_SELECTED //p' "$work/render.log" | sed -n '2p')"
+      target_connector="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=\([0-9][0-9]*\) size=1024x768 refresh_millihz=74993$/\1/p' "$work/render.log")"
+      chosen="$(sed -n "s/^MELANIA_QEMU_PACKAGED_RESOLUTION_SELECTION_ACCEPTED $second width=\([0-9][0-9]*\) height=\([0-9][0-9]*\) refresh_millihz=\([0-9][0-9]*\)$/\1 \2 \3/p" "$work/client.log")"
+      read -r raw_w raw_h raw_rate <<< "$chosen"
+      [[ "$target_connector" =~ ^[1-9][0-9]*$ &&
+         "$first" =~ ^revision=[1-9][0-9]*\ connector=$target_connector\ mode=[0-9]+$ &&
+         "$second" =~ ^revision=[1-9][0-9]*\ connector=$target_connector\ mode=[0-9]+$ &&
+         "$raw_w" =~ ^[1-9][0-9]*$ && "$raw_h" =~ ^[1-9][0-9]*$ && "$raw_rate" =~ ^[1-9][0-9]*$ &&
+         "$raw_w"x"$raw_h" != 1024x768 &&
+         "$(grep -c '^MELANIA_NATIVE_INSTALLED_RESOLUTION_SELECTED ' "$work/render.log")" == 2 ]] &&
+      grep -Fxq "MELANIA_QEMU_PACKAGED_RESOLUTION_REJECTION_SELECTED $first" "$work/client.log" &&
+      grep -Fxq 'MELANIA_NATIVE_INSTALLED_RESOLUTION_REJECTED_BEFORE_WRITE generation=9223372036854775810 reason=resolution retained and trial swapchains exceed allocation budget' "$work/render.log" &&
+      grep -Fxq 'MELANIA_NATIVE_INSTALLED_RESOLUTION_REJECTION_VERIFIED=true' "$work/render.log" &&
+      grep -Fxq 'MELANIA_QEMU_PACKAGED_RESOLUTION_REJECTION_WIRE_UNCHANGED=1024x768@74993' "$work/client.log" &&
+      ! grep -Eq '^MELANIA_NATIVE_INSTALLED_RESOLUTION_(KMS|REPAINT_KMS|DISPATCH_ADOPTED) generation=922337203685477581[01] ' "$work/render.log" &&
+      awk '
+        /^MELANIA_NATIVE_INSTALLED_RESOLUTION_KMS generation=/ {if (++m[$2 SUBSEP $4]>1) bad=1; n[$2]++}
+        /^MELANIA_NATIVE_INSTALLED_RESOLUTION_REPAINT_KMS generation=/ {
+          if (!m[$2 SUBSEP $4] || ++f[$2 SUBSEP $4]>1) bad=1;
+          p[$2]++;
+        }
+        END {exit !(n["generation=9223372036854775812"]==2 && n["generation=9223372036854775813"]==2 &&
+          p["generation=9223372036854775812"]==2 && p["generation=9223372036854775813"]==2 && !bad)}
+      ' "$work/render.log" &&
+      grep -Fxq "MELANIA_QEMU_PACKAGED_RESOLUTION_WIRE_CANDIDATE=${raw_w}x${raw_h}@${raw_rate} scale120=180" "$work/client.log" &&
+      grep -Fxq "MELANIA_QEMU_PACKAGED_RESOLUTION_WIRE_ROUNDTRIP=1024x768@74993,${raw_w}x${raw_h}@${raw_rate},1024x768@74993 scale120=180" "$work/client.log" &&
+      grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_ACCEPTED generation=9223372036854775812 remaining_ms=[1-9][0-9]*$' "$work/client.log" &&
+      awk '
+        /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=2 / {a=NR}
+        /^MELANIA_QEMU_PACKAGED_RESOLUTION_REJECTION_WIRE_UNCHANGED=/ {b=NR}
+        /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=3 / {c=NR}
+        /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=6 / {d=NR}
+        /^MELANIA_QEMU_PACKAGED_RESOLUTION_WIRE_CANDIDATE=/ {e=NR}
+        /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=7 / {f=NR}
+        /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=8 / {g=NR}
+        /^MELANIA_QEMU_PACKAGED_RESOLUTION_WIRE_ROUNDTRIP=/ {h=NR}
+        /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=9 / {i=NR}
+        END {exit !(a&&a<b&&b<c&&c<d&&d<e&&e<f&&f<g&&g<h&&h<i)}
+      ' "$work/client.log" &&
+      grep -Fxq 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180' "$work/client.log" ||
+        fail packaged_resolution_rejection_retry_not_verified
+      printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_RESOLUTION_REJECTION_RETRY_PASS=true' >> "$work/render.log"
     elif [[ "$resolution_trial" != no ]]; then
       selected="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_RESOLUTION_SELECTED //p' "$work/render.log")"
       target_connector="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=\([0-9][0-9]*\) size=1024x768 refresh_millihz=74993$/\1/p' "$work/render.log")"
