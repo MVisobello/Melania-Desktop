@@ -28,10 +28,29 @@ pub enum GpuSelectionError {
     UntrustedPath,
 }
 
+/// Same-card change is a pending re-probe, not a presentation permit.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ConnectorReprobe {
+    card:u64,
+    sequence:u64,
+}
+impl ConnectorReprobe {
+    pub fn card(self)->u64 {self.card}
+    pub fn sequence(self)->u64 {self.sequence}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ConnectorChangeDecision {
+    Deferred(ConnectorReprobe),
+    Revoked(GpuRevocationReason),
+    Ignored,
+}
+
 #[derive(Debug,Default)]
 pub struct NativeGpuWatch {
     cards:BTreeMap<u64,PathBuf>,
     reason:Option<GpuRevocationReason>,
+    pending_connector:Option<ConnectorReprobe>,
+    connector_sequence:u64,
 }
 impl NativeGpuWatch {
     /// Snapshot the real devices observed before the bridge opens the KMS
@@ -82,6 +101,55 @@ impl NativeGpuWatch {
     pub fn revoked(&self)->bool {self.reason.is_some()}
     pub fn reason(&self)->Option<GpuRevocationReason> {self.reason}
 
+    pub fn connector_reprobe_pending(&self)->Option<ConnectorReprobe> {self.pending_connector}
+
+    /// The installed controller must immediately fence ordinary work.
+    /// Strict callers retain observe()'s existing irreversible behavior.
+    /// Only Changed on the already owned sole primary card may be a
+    /// connector notification; additions/removals/foreign nodes cannot.
+    pub fn observe_connector_candidate(&mut self,event:&DeviceChange)->ConnectorChangeDecision {
+        if self.revoked() {return ConnectorChangeDecision::Ignored;}
+        if let DeviceChange::Changed{id}=event {
+            let primary=self.single_primary_card().ok().map(Path::to_path_buf);
+            if primary.as_ref().is_some_and(|path|self.cards.get(id)==Some(path)) {
+                let Some(sequence)=self.connector_sequence.checked_add(1) else {
+                    self.reason=Some(GpuRevocationReason::Changed);
+                    self.pending_connector=None;
+                    return ConnectorChangeDecision::Revoked(GpuRevocationReason::Changed);
+                };
+                self.connector_sequence=sequence;
+                let pending=ConnectorReprobe{card:*id,sequence};
+                self.pending_connector=Some(pending);
+                return ConnectorChangeDecision::Deferred(pending);
+            }
+        }
+        match self.observe(event) {
+            Some(reason)=>ConnectorChangeDecision::Revoked(reason),
+            None=>ConnectorChangeDecision::Ignored,
+        }
+    }
+
+    /// Clear only the most recent pending notification AFTER independent
+    /// same-owned-node identity, complete actual KMS and new routing
+    /// publication checks. Clearing is not a new presentation permit.
+    pub fn finish_connector_reprobe(&mut self,token:ConnectorReprobe,confirmed_path:&Path)->bool {
+        if self.revoked() || self.pending_connector!=Some(token) ||
+            self.cards.get(&token.card).map(PathBuf::as_path)!=Some(confirmed_path) ||
+            self.single_primary_card().ok()!=Some(confirmed_path) {
+            return false;
+        }
+        self.pending_connector=None;
+        true
+    }
+
+    /// Any failed or uncertain re-probe irreversibly revokes the GPU.
+    pub fn fail_connector_reprobe(&mut self,token:ConnectorReprobe)->bool {
+        if self.revoked() || self.pending_connector!=Some(token) {return false;}
+        self.pending_connector=None;
+        self.reason=Some(GpuRevocationReason::Changed);
+        true
+    }
+
     /// Must be invoked from the SAME calloop dispatch as libseat and the
     /// Wayland compositor, before processing another frame or client ACK.
     /// Once revoked, no later Added event can restore this epoch.
@@ -100,6 +168,7 @@ impl NativeGpuWatch {
         };
         if let Some(reason)=reason {
             self.reason=Some(reason);
+            self.pending_connector=None;
             Some(reason)
         } else {None}
     }
@@ -121,6 +190,36 @@ mod tests {
         assert_eq!(watch.observe(&DeviceChange::Added{
             id:11,path:"/dev/dri/card0".into()}),None);
         assert!(!watch.revoked());
+    }
+    #[test]
+    fn installed_scale_plan_same_card_udev_change_requires_fresh_routing_proof() {
+        let mut watch=baseline();
+        let ConnectorChangeDecision::Deferred(first)=watch.observe_connector_candidate(&DeviceChange::Changed{id:11}) else {panic!("expected same-card pending");};
+        assert_eq!(watch.connector_reprobe_pending(),Some(first));
+        assert!(!watch.revoked());
+        let ConnectorChangeDecision::Deferred(second)=watch.observe_connector_candidate(&DeviceChange::Changed{id:11}) else {panic!("expected newer same-card pending");};
+        assert!(second.sequence()>first.sequence());
+        assert!(!watch.finish_connector_reprobe(first,Path::new("/dev/dri/card0")));
+        assert!(!watch.finish_connector_reprobe(second,Path::new("/dev/dri/card9")));
+        assert_eq!(watch.connector_reprobe_pending(),Some(second));
+        assert!(watch.finish_connector_reprobe(second,Path::new("/dev/dri/card0")));
+        assert_eq!(watch.connector_reprobe_pending(),None);
+        assert!(!watch.finish_connector_reprobe(second,Path::new("/dev/dri/card0")));
+    }
+    #[test]
+    fn installed_scale_plan_connector_reprobe_cannot_override_gpu_identity_loss() {
+        let mut watch=baseline();
+        let ConnectorChangeDecision::Deferred(pending)=watch.observe_connector_candidate(&DeviceChange::Changed{id:11}) else {panic!("expected pending");};
+        assert_eq!(watch.observe_connector_candidate(&DeviceChange::Removed{id:11}),
+            ConnectorChangeDecision::Revoked(GpuRevocationReason::Removed));
+        assert!(watch.revoked());
+        assert_eq!(watch.connector_reprobe_pending(),None);
+        assert!(!watch.finish_connector_reprobe(pending,Path::new("/dev/dri/card0")));
+        let mut watch=baseline();
+        let ConnectorChangeDecision::Deferred(pending)=watch.observe_connector_candidate(&DeviceChange::Changed{id:11}) else {panic!("expected pending");};
+        assert!(watch.fail_connector_reprobe(pending));
+        assert!(watch.revoked());
+        assert_eq!(watch.observe_connector_candidate(&DeviceChange::Changed{id:11}),ConnectorChangeDecision::Ignored);
     }
     #[test]
     fn any_changed_or_removed_gpu_poisoned_epoch_is_irreversible(){
