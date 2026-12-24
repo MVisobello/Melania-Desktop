@@ -8394,7 +8394,7 @@ fn installed_lock_supported_layout()->Option<String>{
 fn stage_installed_shm_backend<'a>(
     owner:&OwnedSeatCard, card_path:&Path, seat_name:&str, epoch:PresentationToken,
     package:&'a native_shell_child::PackagedShell,
-    mixed_scale_preview:bool,
+    display_preview:bool,mixed_scale_fixture:bool,
 )->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,
     native_shell_child::ShellSource<'a>,Option<(melania_native::session_lock::InstalledSessionLockController,String)>,
     Option<std::sync::mpsc::Receiver<LiveMultiModeEvent>>,
@@ -8412,7 +8412,7 @@ fn stage_installed_shm_backend<'a>(
     let (mode_tx,mode_rx)=std::sync::mpsc::sync_channel(1);
     let (scale_tx,scale_rx)=std::sync::mpsc::sync_channel(1);
     let lock_layout=installed_lock_supported_layout();
-    if mixed_scale_preview && lock_layout.is_some() {
+    if display_preview && lock_layout.is_some() {
         return Err("isolated mixed-scale proof does not admit the untested protected wake path".into());
     }
     let (controller,endpoint)=if let Some(layout)=lock_layout {
@@ -8423,13 +8423,15 @@ fn stage_installed_shm_backend<'a>(
     let presenter=std::thread::Builder::new().name("melania-installed-kms".into()).spawn(move || {
         use melania_native::native_gbm_scanout::{
             run_verified_installed_shm_worker,run_verified_installed_shm_with_lock_endpoint,
-            run_verified_installed_mixed_scale_worker,
+            run_verified_installed_mixed_scale_worker,run_verified_installed_generic_display_worker,
         };
         let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
         let guard=||melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
             &path,&identity_fd,Some(identity)).map(|_|());
-        let result=if mixed_scale_preview {
+        let result=if mixed_scale_fixture {
             run_verified_installed_mixed_scale_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),scale_rx,guard)
+        } else if display_preview {
+            run_verified_installed_generic_display_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),scale_rx,guard)
         } else if let Some(endpoint)=endpoint {
             run_verified_installed_shm_with_lock_endpoint(
                 receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),endpoint,guard)
@@ -8445,10 +8447,10 @@ fn stage_installed_shm_backend<'a>(
         // mailbox expired after those verified flips but before Ready.
         // Keep ordinary login at 8s and all individual flip deadlines,
         // seat checks and independent readback unchanged.
-        let startup_budget=Duration::from_secs(if mixed_scale_preview {16}else{8});
+        let startup_budget=Duration::from_secs(if mixed_scale_fixture {16}else{8});
         let started=Instant::now();
         let ready=ready_rx.recv_timeout(startup_budget)?;
-        if mixed_scale_preview {
+        if mixed_scale_fixture {
             println!("MELANIA_NATIVE_INSTALLED_MIXED_SCALE_STARTUP_READY elapsed_ms={} budget_ms={}",
                 started.elapsed().as_millis(),startup_budget.as_millis());
         }
@@ -8461,7 +8463,7 @@ fn stage_installed_shm_backend<'a>(
         }
         let mut heads=ready.projections.iter().map(|p|p.desktop_head()).collect::<Vec<_>>();
         heads.sort_unstable_by_key(|head|head.logical_x);
-        if mixed_scale_preview {
+        if mixed_scale_fixture {
             let [left,right]=heads.as_slice() else {return Err("mixed-scale receipt lacks two acquired outputs".into());};
             // Recompute the workspace from the worker-reported real
             // projections, independently of its claimed viewport. The
@@ -8487,6 +8489,24 @@ fn stage_installed_shm_backend<'a>(
             println!("MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_BRIDGE_VERIFIED=true");
             println!("MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_CONFIRMED=120,180");
             println!("MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_VIEWPORT={}x{}",expected_viewport.size().0,expected_viewport.size().1);
+        } else if display_preview {
+            let [left,right]=heads.as_slice() else {return Err("generic installed display has no original two-head cohort".into());};
+            let logical=heads.iter().map(|head|head.logical_rect().ok_or("invalid ordinary display rectangle"))
+                .collect::<Result<Vec<_>,_>>()?;
+            let viewport=GpuViewport::for_installed_horizontal_heads(&logical)?;
+            if left.logical_x!=0 || left.logical_y!=0 || right.logical_y!=0 ||
+                i64::from(right.logical_x)!=i64::from(left.logical_rect().ok_or("invalid primary extent")?.width) ||
+                heads.iter().any(|head|head.scale.numerator()!=120) || viewport!=ready.viewport ||
+                ready.projections.iter().any(|p|p.orientation()!=melania_native::native_mode_preview::OutputOrientation::Normal) {
+                return Err("generic installed display lost its actual ordinary startup geometry".into());
+            }
+            use std::os::fd::AsFd;
+            let proof=ready.installed_scale_roundtrip.as_ref().ok_or("missing actual ordinary boot scanout proof")?;
+            if proof.verified_receipts().len()!=2 {return Err("ordinary display control omitted original KMS receipts".into());}
+            let fd=owner.live_fd()?;
+            proof.verify_live_scanout(fd.as_fd(),epoch,&ready.projections)?;
+            package.check_renderer_seat(seat_name)?;
+            println!("MELANIA_NATIVE_INSTALLED_GENERIC_DISPLAY_BRIDGE_VERIFIED=true");
         } else if ready.installed_scale_roundtrip.is_some() ||
             heads.iter().any(|head|head.scale.numerator()!=120) {
             return Err("ordinary packaged startup cannot silently adopt a test scale".into());
@@ -8495,8 +8515,8 @@ fn stage_installed_shm_backend<'a>(
     })();
     match ready {
         Ok(ready)=>Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx),live_lock:None},
-            ready,native_shell_child::ShellSource::VerifiedPackage(package),controller,mixed_scale_preview.then_some(mode_rx),
-            mixed_scale_preview.then_some(scale_tx))),
+            ready,native_shell_child::ShellSource::VerifiedPackage(package),controller,display_preview.then_some(mode_rx),
+            display_preview.then_some(scale_tx))),
         Err(error)=>{
             drop(gpu_tx);
             drop(worker);
@@ -10579,7 +10599,7 @@ pub fn run_for_installed_login(check:&InstalledLoginCheck<'_>) -> Result<(),Box<
 }
 
 fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<(),Box<dyn Error>> {
-    run_with_profile(installed_login,None,false,false)
+    run_with_profile(installed_login,None,false,false,false)
 }
 
 /// Validate this same authenticated seat and the root-owned shell assets.
@@ -10589,18 +10609,18 @@ pub(crate) fn run_for_verified_package(
     check:&InstalledLoginCheck<'_>,
     login:Arc<melania_native::native_logind_session::NativeLoginSnapshot>,
     xwayland:bool,
-    mixed_scale_preview:bool,
+    display_preview:bool,mixed_scale_fixture:bool,
 )->Result<(),Box<dyn Error>> {
     let package=native_shell_child::PackagedShell::observe(login)?;
-    run_with_profile(Some(check),Some(&package),xwayland,mixed_scale_preview)
+    run_with_profile(Some(check),Some(&package),xwayland,display_preview,mixed_scale_fixture)
 }
 
 fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     package:Option<&native_shell_child::PackagedShell>,
     xwayland:bool,
-    mixed_scale_preview:bool,
+    display_preview:bool,mixed_scale_fixture:bool,
 )->Result<(),Box<dyn Error>> {
-    if mixed_scale_preview && (package.is_none() || xwayland) {
+    if mixed_scale_fixture && !display_preview || display_preview && (package.is_none() || xwayland) {
         return Err("typed mixed-scale preview requires its own authenticated VM session".into());
     }
     if xwayland && (!cfg!(all(feature="installed-session-preview",melania_staged_xwayland)) || package.is_none()) {
@@ -11705,7 +11725,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     // Explicit isolated installed mixed VM only. Reuse the existing
     // Settings MODE protocol and authenticated same-user private socket.
     // Normal packaged sessions do not expose this diagnostic endpoint.
-    let mut installed_scale_control=if mixed_scale_preview {
+    let mut installed_scale_control=if display_preview {
         let endpoint=melania_native::native_mode_preview_ipc::QemuPreviewSocket::open()?;
         endpoint.announce();
         Some(endpoint)
@@ -11805,7 +11825,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             installed_wake_baseline=Some((owner.identity(),read_seat_route(owner)?));
             let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                 .ok_or("no current Wayland presentation epoch for installed worker")?;
-            let (staged,ready,source,lock,modes,scale_requests)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package,mixed_scale_preview)?;
+            let (staged,ready,source,lock,modes,scale_requests)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package,display_preview,mixed_scale_fixture)?;
             multi_mode_rx=modes;
             installed_scale_requests=scale_requests;
             if let Some((controller,layout))=lock {
@@ -12289,7 +12309,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         let edges_before=if idle_wait && copied_scene_wake { Some(readiness.get()[1]) } else {None};
         let phase_started=Instant::now();
         events.dispatch(Some(wait),&mut state)?;
-        if mixed_scale_preview && phase_started.elapsed()>=Duration::from_millis(250) {
+        if display_preview && phase_started.elapsed()>=Duration::from_millis(250) {
             println!("MELANIA_NATIVE_INSTALLED_BRIDGE_SLOW_PHASE=event_dispatch elapsed_ms={}",phase_started.elapsed().as_millis());
         }
         if edges_before.is_some_and(|before| readiness.get()[1]>before) {
@@ -13050,7 +13070,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         if let (Some(portals),Some(package))=(native_portals.as_mut(),package) {
             use native_portal_controller::Progress;
             let portal_now=Instant::now();
-            if mixed_scale_preview {
+            if display_preview {
                 if let Some(last)=last_portal_tick {
                     let elapsed=portal_now.saturating_duration_since(last);
                     if elapsed>=Duration::from_millis(250) {
@@ -13174,7 +13194,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         }
         let phase_started=Instant::now();
         display.dispatch_clients(&mut state)?;
-        if mixed_scale_preview && phase_started.elapsed()>=Duration::from_millis(250) {
+        if display_preview && phase_started.elapsed()>=Duration::from_millis(250) {
             println!("MELANIA_NATIVE_INSTALLED_BRIDGE_SLOW_PHASE=wayland_dispatch elapsed_ms={}",phase_started.elapsed().as_millis());
         }
         state.replay_native_x11_initial_buffers();
@@ -13257,7 +13277,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 Ok(LiveMultiModeEvent::InstalledRefresh(notice))=>{
                     use std::os::fd::AsFd;
                     let expected_generation=if notice.restored {installed_scale_generations.restoration()}else{installed_scale_generations.candidate()};
-                    if !mixed_scale_preview || notice.generation!=expected_generation ||
+                    if !display_preview || notice.generation!=expected_generation ||
                         !state.installed_scale_frame_fence || !installed_scale_requested ||
                         state.continuous_inflight.is_some() || state.direct_gpu_pending.is_some() ||
                         !state.installed_scale_deferred_shm_is_safe() {
@@ -13357,7 +13377,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     state.submit_continuous_frame()?;
                 }
                 Ok(LiveMultiModeEvent::InstalledScale(notice))=>{
-                    if !mixed_scale_preview {
+                    if !display_preview {
                         return Err("installed scale witness on a non-installed preview lane".into());
                     }
                     if installed_scale_pending_notice.replace(notice).is_some() {
@@ -13942,7 +13962,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     let phase_started=Instant::now();
                     verify_installed_scale_scene(&mut state,&notice,owner,&mut installed_scale_pinned_roles,
                         installed_scale_generations,choice,&mut installed_orientation_prepared)?;
-                    if mixed_scale_preview && phase_started.elapsed()>=Duration::from_millis(250) {
+                    if display_preview && phase_started.elapsed()>=Duration::from_millis(250) {
                         println!("MELANIA_NATIVE_INSTALLED_BRIDGE_SLOW_PHASE=scale_publication elapsed_ms={}",phase_started.elapsed().as_millis());
                     }
                 }

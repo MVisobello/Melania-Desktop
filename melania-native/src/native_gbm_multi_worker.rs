@@ -2076,6 +2076,7 @@ fn preflight_qemu_live_scene<'card>(
                         lease()
                     })?!=2 {return Err("keep did not initialize both owned fronts".into());}
                     let mut boot=std::collections::BTreeSet::new();
+        let mut boot_receipts=Vec::new();
                     while boot.len()!=2 {
                         lease()?;
                         adopted.check_deadlines(Instant::now())?;
@@ -2387,7 +2388,31 @@ pub fn run_verified_installed_mixed_scale_worker(
         return Err("installed mixed-scale proof requires the isolated QEMU kernel renderer".into());
     }
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,None,None,
-        ActiveScanoutProfile::InstalledSeat,Some(requests),seat_guard)
+        ActiveScanoutProfile::InstalledSeat,Some((true,requests)),seat_guard)
+}
+
+/// Display-control renderer using the ordinary actual acquired modes and
+/// 100% initial scale. No QEMU-specific mode selection or artificial
+/// startup scale roundtrip is required. The installed bridge must still
+/// verify the original complete boot scanout before publishing globals.
+/// This entry is initially exercised by a separately authenticated VM
+/// package profile; it does not change stock session defaults.
+#[doc(hidden)]
+pub fn run_verified_installed_generic_display_worker(
+    stream:UnixStream,card:DrmDeviceFd,
+    gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
+    ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
+    mode_lane:QemuLiveModeLane,
+    requests:std::sync::mpsc::Receiver<InstalledScaleRequest>,
+    seat_guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
+    if mode_lane.0.normal_generation().is_none() ||
+        !installed_renderer_environment_isolated(names.iter().map(|key|key.as_os_str())) {
+        return Err("installed display controller requires the original authenticated renderer".into());
+    }
+    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,None,None,
+        ActiveScanoutProfile::InstalledSeat,Some((false,requests)),seat_guard)
 }
 
 type InstalledWakeRoute=(
@@ -2472,9 +2497,13 @@ fn run_active_multi_shm(
     installed_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::InstalledRendererRequest>>,
     wake_route:Option<InstalledWakeRoute>,
     profile:ActiveScanoutProfile,
-    installed_scale_requests:Option<std::sync::mpsc::Receiver<InstalledScaleRequest>>,
+    installed_scale_control:Option<(bool,std::sync::mpsc::Receiver<InstalledScaleRequest>)>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
+    let (mixed_scale_fixture,installed_scale_requests)=match installed_scale_control {
+        Some((fixture,requests))=>(fixture,Some(requests)),
+        None=>(false,None),
+    };
     let installed_mixed_scale=installed_scale_requests.is_some();
     // The packaged login explicitly refuses inherited MELANIA_QEMU_*
     // variables. Read only the fixed root-owned disposable VM witness
@@ -2584,6 +2613,11 @@ fn run_active_multi_shm(
     } else {None};
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
     profile.check_route_count(topology.active.len())?;
+    if installed_mixed_scale && !mixed_scale_fixture &&
+        (profile!=ActiveScanoutProfile::InstalledSeat || topology.active.len()!=2 ||
+         installed_lock.is_some() || wake_route.is_some()) {
+        return Err("installed display controller requires an independently acquired unprotected two-head cohort".into());
+    }
     if let Some((expected,expected_timings,_,_,_))=wake_route.as_ref() {
         crate::native_output_topology::verify_unchanged_scanout_epoch(
             expected,expected_timings,&topology,&timings)?;
@@ -2648,7 +2682,7 @@ fn run_active_multi_shm(
     if let Some(clock)=startup_clock {
         println!("MELANIA_NATIVE_QEMU_STARTUP_SWAPCHAINS_READY_MS={}",clock.elapsed().as_millis());
     }
-    if installed_mixed_scale {
+    if mixed_scale_fixture {
         use crate::output_scale::{InstalledScalePlacement,OutputScale120,PreparedInstalledScaleLayout};
         if profile!=ActiveScanoutProfile::InstalledSeat || wake_route.is_some() ||
             installed_lock.is_some() || !installed_preview_uses_vm_counter(&card) {
@@ -3115,6 +3149,7 @@ fn run_active_multi_shm(
                     return Err("unexpected, duplicate or misordered startup CRTC receipt".into());
                 }
                 if let Some((_,proof))=black_fronts.as_mut() {proof.record(receipt)?;}
+                if installed_mixed_scale && !mixed_scale_fixture {boot_receipts.push(receipt);}
             }
         }
         guard()?;
@@ -3157,7 +3192,7 @@ fn run_active_multi_shm(
         // Only the explicit installed mixed-density VM proof exercises
         // a real scale-only repaint round trip before publishing globals.
         // This is renderer/readback verification, not the live dialog.
-        let installed_scale_roundtrip=if installed_mixed_scale {
+        let installed_scale_roundtrip=if mixed_scale_fixture {
             use crate::output_scale::{InstalledScalePlacement,OutputScale120,PreparedInstalledScaleLayout};
             let original=flips.scaled_layout().projections().to_vec();
             let desired=original.iter().map(|p|{
@@ -3194,6 +3229,21 @@ fn run_active_multi_shm(
             settled.verify_live_scanout(card.as_fd(),mode_lane.0,&original)?;
             println!("MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_RESTORED=120,180 crtcs=2");
             Some(settled)
+        } else if installed_mixed_scale {
+            use crate::native_output_topology::inspect_stable_active_outputs_with_timings;
+            let (mut routes,mut timings)=inspect_stable_active_outputs_with_timings(&card)?;
+            routes.active.sort_unstable_by_key(|route|u32::from(route.connector));
+            timings.sort_unstable_by_key(|timing|u32::from(timing.crtc));
+            if boot_receipts.len()!=routes.active.len() || routes.active.iter().any(|route|
+                !boot_receipts.iter().any(|receipt|receipt.connector==route.connector && receipt.crtc==route.crtc &&
+                    receipt.framebuffer==route.original_fb && receipt.generation==boot_generation)) {
+                return Err("installed display control omitted an actual original startup receipt".into());
+            }
+            let proof=InstalledScaleScanoutProof{lease:mode_lane.0,epoch:current,generation:boot_generation,
+                projections:flips.scaled_layout().projections().to_vec(),routes,timings,receipts:boot_receipts};
+            proof.verify_live_scanout(card.as_fd(),mode_lane.0,flips.scaled_layout().projections())?;
+            println!("MELANIA_NATIVE_INSTALLED_GENERIC_DISPLAY_BOOT_VERIFIED=true");
+            Some(proof)
         } else {None};
         if let Some(clock)=startup_clock {
             println!("MELANIA_NATIVE_QEMU_STARTUP_BOOT_PROOFS_MS={}",clock.elapsed().as_millis());

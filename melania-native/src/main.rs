@@ -1487,7 +1487,7 @@ fn verified_installed_seat()->Result<(),Box<dyn std::error::Error>> {
 /// without diagnostic compositor environment, magic console stdin or
 /// a synthetic UID. The stock executable has no such entry.
 #[cfg(feature="installed-session-preview")]
-fn run_installed_session_preview(xwayland:bool,mixed_scale_preview:bool)->Result<(),Box<dyn std::error::Error>> {
+fn run_installed_session_preview(xwayland:bool,display_preview:bool,mixed_scale_fixture:bool)->Result<(),Box<dyn std::error::Error>> {
     let vendor=fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
     let model=fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default();
     if !["QEMU","Bochs","KVM"].iter().any(|name|vendor.contains(name)||model.contains(name)) {
@@ -1514,7 +1514,7 @@ fn run_installed_session_preview(xwayland:bool,mixed_scale_preview:bool)->Result
         Ok(())
     };
     verify(None)?;
-    wayland_bridge::run_for_verified_package(&|seat|verify(Some(seat)),login.clone(),xwayland,mixed_scale_preview)
+    wayland_bridge::run_for_verified_package(&|seat|verify(Some(seat)),login.clone(),xwayland,display_preview,mixed_scale_fixture)
 }
 
 fn main() {
@@ -1572,21 +1572,28 @@ fn main() {
         }
         #[cfg(feature="installed-session-preview")]
         [flag] if flag=="--packaged-session" =>{
-            if let Err(error)=run_installed_session_preview(false,false) {
+            if let Err(error)=run_installed_session_preview(false,false,false) {
                 eprintln!("Melania packaged session validation: {error}");
                 std::process::exit(1);
             }
         }
         #[cfg(feature="installed-session-preview")]
         [flag] if flag=="--packaged-session-mixed-scale-preview"=>{
-            if let Err(error)=run_installed_session_preview(false,true) {
+            if let Err(error)=run_installed_session_preview(false,true,true) {
                 eprintln!("Melania packaged mixed scale validation: {error}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature="installed-session-preview")]
+        [flag] if flag=="--packaged-session-generic-display-preview"=>{
+            if let Err(error)=run_installed_session_preview(false,true,false) {
+                eprintln!("Melania packaged ordinary display validation: {error}");
                 std::process::exit(1);
             }
         }
         #[cfg(all(feature="installed-session-preview",melania_staged_xwayland))]
         [flag] if flag=="--packaged-session-xwayland-preview"=>{
-            if let Err(error)=run_installed_session_preview(true,false) {
+            if let Err(error)=run_installed_session_preview(true,false,false) {
                 eprintln!("Melania packaged XWayland preview: {error}");
                 std::process::exit(1);
             }
