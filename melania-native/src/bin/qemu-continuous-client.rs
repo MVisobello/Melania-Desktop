@@ -1097,10 +1097,24 @@ fn main()->Result<(),Box<dyn Error>> {
         surface.attach(Some(&buffer),0,0);
         surface.damage_buffer(0,0,raster_w as i32,raster_h as i32);
         surface.commit();
+        if installed_integer_scale==2 {
+            println!("MELANIA_QEMU_PACKAGED_APP_INTEGER_COMMITTED={index}");
+            std::io::stdout().flush()?;
+        }
         let deadline=Instant::now()+Duration::from_secs(if vt_pause_after==Some(2) && index==2 {45} else {10});
         while !state.buffer_released || state.frame_done_count<index {
-            queue.roundtrip(&mut state)?;
+            if let Err(error)=queue.roundtrip(&mut state) {
+                if installed_integer_scale==2 {
+                    println!("MELANIA_QEMU_PACKAGED_APP_INTEGER_ROUNDTRIP_FAILED={index} callbacks={} released={}",state.frame_done_count,state.buffer_released);
+                    std::io::stdout().flush()?;
+                }
+                return Err(error.into());
+            }
             if Instant::now()>=deadline {
+                if installed_integer_scale==2 {
+                    println!("MELANIA_QEMU_PACKAGED_APP_INTEGER_DEADLINE={index} callbacks={} released={}",state.frame_done_count,state.buffer_released);
+                    std::io::stdout().flush()?;
+                }
                 return Err(format!("continuous client frame {index} missing KMS callback").into());
             }
             thread::sleep(Duration::from_millis(12));

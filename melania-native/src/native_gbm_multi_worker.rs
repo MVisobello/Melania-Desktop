@@ -3347,6 +3347,12 @@ fn run_active_multi_shm(
                     continue;
                 }
                 let ticket=job.0;
+                let scaled_installed=profile==ActiveScanoutProfile::InstalledSeat &&
+                    matches!(&job.2,DirectGpuUpdate::ShmLogical{source,rect,..}
+                        if source.dimensions()!=(rect.width,rect.height));
+                if scaled_installed {
+                    println!("MELANIA_NATIVE_INSTALLED_SHM_INTEGER_WORKER_RECEIVED={} generation={}",identity.sequence,identity.generation);
+                }
                 let placement=match &job.2 {
                     DirectGpuUpdate::Shm(pixels) if scene.get(job.1).is_none()=>{
                         let (width,height)=pixels.dimensions();
@@ -3389,6 +3395,9 @@ fn run_active_multi_shm(
                 presenter.submit_projected(&mut flips,&scene,job,placement,Duration::from_secs(3),
                     &mut guard,|candidate,out,fb,_|draw(&mut renderer,RenderPass::Desktop(candidate,oracle,false),out,fb))?;
                 egl_retry_head.set(None);
+                if scaled_installed {
+                    println!("MELANIA_NATIVE_INSTALLED_SHM_INTEGER_WORKER_SUBMITTED={} generation={}",identity.sequence,identity.generation);
+                }
                 loop {
                     guard()?;
                     presenter.check_deadline(&mut flips,Instant::now())?;

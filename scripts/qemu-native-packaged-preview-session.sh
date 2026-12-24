@@ -151,11 +151,19 @@ if [[ "$expected_outputs" == 2 ]]; then
       client_fixture+=(MELANIA_QEMU_PACKAGED_APP_WAKE_POINTER=YES_DISPOSABLE_QEMU)
     fi
   fi
-  timeout --signal=TERM --kill-after=3s "$client_budget" \
+  if timeout --signal=TERM --kill-after=3s "$client_budget" \
     env -i PATH=/usr/bin:/bin HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
     WAYLAND_DISPLAY="$socket" MELANIA_QEMU_CONTINUOUS_CLIENT=YES_QEMU_VM \
-    "${client_fixture[@]}" "$payload/client" > "$work/client.log" 2>&1 ||
+    "${client_fixture[@]}" "$payload/client" > "$work/client.log" 2>&1; then
+    :
+  else
+    client_status=$?
+    printf 'MELANIA_QEMU_DM_PACKAGED_APP_EXIT_STATUS=%s\n' "$client_status" >> "$work/render.log"
+    # Preserve bounded, numeric failure evidence only; never export arbitrary
+    # Wayland errors, local paths, or data belonging to other clients.
+    grep -E '^MELANIA_QEMU_PACKAGED_APP_INTEGER_(COMMITTED=[1-9][0-9]*|(ROUNDTRIP_FAILED|DEADLINE)=[1-9][0-9]* callbacks=[0-9]+ released=(true|false))$' "$work/client.log" >> "$work/render.log" || true
     fail packaged_native_app_failed
+  fi
   if [[ "$continuity" == YES_DISPOSABLE_QEMU ]]; then
     wake_pointer=no; [[ ! -f "$payload/packaged-preview-s3" ]] || wake_pointer=yes
     awk -v wake_pointer="$wake_pointer" '
