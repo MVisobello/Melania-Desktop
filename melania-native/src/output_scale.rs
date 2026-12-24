@@ -318,7 +318,7 @@ pub fn installed_same_mode_updates(
     before:&[ScanoutProjection],after:&[ScanoutProjection],selected:u32,
     kind:InstalledSameModeChange,
 )->Result<Vec<InstalledSameModeUpdate>,crate::output_layout::LayoutError> {
-    use crate::{output_layout::LayoutError,native_mode_preview::OutputOrientation};
+    use crate::output_layout::LayoutError;
     let order=|projections:&[ScanoutProjection]|->Result<[ScanoutProjection;2],LayoutError> {
         let [a,b]=projections else {return Err(LayoutError::InvalidOutput);};
         let heads=if a.native_head().logical_x<b.native_head().logical_x {[*a,*b]} else {[*b,*a]};
@@ -341,10 +341,9 @@ pub fn installed_same_mode_updates(
         let scale=(a.scale!=b.scale).then_some(b.scale);
         let orientation=(old.orientation()!=new.orientation()).then_some(new.orientation());
         let origin=((a.logical_x,a.logical_y)!=(b.logical_x,b.logical_y)).then_some((b.logical_x,b.logical_y));
-        if kind==InstalledSameModeChange::Scale &&
-            (old.orientation()!=OutputOrientation::Normal || new.orientation()!=OutputOrientation::Normal) {
-            return Err(LayoutError::InvalidOutput);
-        }
+        // A retained software rotation is part of the current projection.
+        // Scale may change only the selected fraction and exact seam;
+        // the delta checks below still forbid any concurrent rotation.
         if a.id==selected {
             found=true;
             match kind {
@@ -823,6 +822,31 @@ mod installed_scale_layout_tests {
         let mut exhausted=InstalledScaleGenerations(u64::MAX-1);
         assert_eq!(exhausted.advance(),None);
         assert_eq!(exhausted.candidate(),u64::MAX-1);
+    }
+    #[test]
+    fn installed_scale_plan_scale_retains_verified_rotated_baseline() {
+        let rotated=OutputOrientation::Degrees90;
+        let normal=OutputOrientation::Normal;
+        let left=ScanoutProjection::new(head(36,0,1280,800),rotated).unwrap();
+        let right=ScanoutProjection::new(ScaledOutput{scale:OutputScale120::new(180).unwrap(),
+            ..head(43,800,1024,768)},normal).unwrap();
+        let mut current=ScaledDesktopLayout::default();
+        current.reconfigure_projected(vec![left,right]).unwrap();
+        let requests=installed_horizontal_scale_placements(&current,36,150).unwrap();
+        let plan=PreparedInstalledScaleLayout::prepare(&current,current.logical().revision(),&requests).unwrap();
+        let candidate=plan.candidate_if_current(&current).unwrap();
+        assert_eq!(candidate[0].orientation(),rotated);
+        assert_eq!(candidate[0].native_head().physical_width,1280);
+        assert_eq!(candidate[1].native_head().logical_x,640);
+        let updates=installed_same_mode_updates(current.projections(),candidate,36,InstalledSameModeChange::Scale).unwrap();
+        assert_eq!(updates,vec![
+            InstalledSameModeUpdate{connector:36,scale:Some(OutputScale120::new(150).unwrap()),orientation:None,origin:None},
+            InstalledSameModeUpdate{connector:43,scale:None,orientation:None,origin:Some((640,0))}]);
+        let reverse=installed_same_mode_updates(candidate,current.projections(),36,InstalledSameModeChange::Scale).unwrap();
+        assert_eq!(reverse[1].origin,Some((800,0)));
+        let forged=[ScanoutProjection::new(candidate[0].native_head(),normal).unwrap(),
+            ScanoutProjection::new(ScaledOutput{logical_x:1024,..candidate[1].native_head()},normal).unwrap()];
+        assert!(installed_same_mode_updates(current.projections(),&forged,36,InstalledSameModeChange::Scale).is_err());
     }
     #[test]
     fn installed_scale_plan_primary_recalculates_neighbor_seam_without_overlap() {
