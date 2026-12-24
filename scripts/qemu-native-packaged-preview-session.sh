@@ -232,6 +232,17 @@ if [[ "$expected_outputs" == 2 ]]; then
       }
       END {exit !(trial==2 && restored==2 && !bad)}
     ' "$work/render.log" || fail packaged_mixed_scale_missing_repaint_receipts
+    awk '
+      /^MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_KMS generation=922337203685477581[01] connector=[0-9]+ crtc=[0-9]+ fb=[0-9]+$/ {
+        generation=$2; connector=$3; crtc=$4;
+        if (++counts[generation SUBSEP connector]>1 || ++crtcs[generation SUBSEP crtc]>1) bad=1;
+        if (generation=="generation=9223372036854775810") trial++;
+        else restored++;
+      }
+      END {exit !(trial==2 && restored==2 && !bad)}
+    ' "$work/render.log" || fail packaged_mixed_scale_missing_scene_repaint_receipts
+    grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=4' "$work/render.log" &&
+    grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles=4' "$work/render.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_CANDIDATE=120,150 crtcs=2' "$work/render.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_RESTORED=120,180 crtcs=2' "$work/render.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_BRIDGE_VERIFIED=true' "$work/render.log" &&

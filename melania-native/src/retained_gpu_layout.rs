@@ -1037,6 +1037,31 @@ impl RecoverableLogicalScene {
         }
         Ok(next)
     }
+    /// First installed scale-only lane: unchanged output-bound shell
+    /// layers stay exactly anchored, while toplevels stage against the
+    /// new logical desktop. A layer on a changed output requires a real
+    /// layer configure/reflow transaction and is deliberately refused.
+    pub(crate) fn stage_installed_scale_layout(
+        &self,from:&crate::output_scale::ScaledDesktopLayout,
+        to:&crate::output_scale::ScaledDesktopLayout,viewport:GpuViewport,
+    )->Result<Self,&'static str> {
+        let mut next=self.clone();
+        for window in &mut next.windows {
+            if window.band==NativeSceneBand::Toplevel && window.layer_output.is_none() {
+                window.rect=viewport.stage_mode_rect(window.rect,from,to)?;
+                continue;
+            }
+            let connector=window.layer_output.ok_or("scale preview layer lacks output binding")?;
+            let old=from.projections().iter().find(|p|p.native_head().id==connector)
+                .ok_or("scale preview lost the original layer output")?;
+            let new=to.projections().iter().find(|p|p.native_head().id==connector)
+                .ok_or("scale preview removed an anchored layer output")?;
+            if old!=new {
+                return Err("scale preview requires configure and reflow for a changed layer output");
+            }
+        }
+        Ok(next)
+    }
     /// Reposition preview content on the original geometry after expiry.
     /// This first preview path accepts only same-sized redraws of the
     /// existing roles. Carry the confirmed Arc pixels, not old content.
@@ -1158,6 +1183,43 @@ mod recoverable_scene_tests {
         assert_eq!(scene.get(4).unwrap().pixels().data,vec![8;16]);
         assert!(scene.remove(4));
         assert_eq!(scene.used_bytes(),4*16);
+    }
+
+    #[test]
+    fn installed_scale_plan_retains_unchanged_shell_layers_and_toplevel_pixels() {
+        use crate::output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput};
+        use crate::layer_surface_layout::ShellLayer::{Background,Top};
+        let one=OutputScale120::new(120).unwrap();
+        let left=ScaledOutput{id:36,logical_x:0,logical_y:0,physical_width:1280,physical_height:800,scale:one};
+        let right=ScaledOutput{id:43,logical_x:1280,logical_y:0,physical_width:1024,physical_height:768,
+            scale:OutputScale120::new(180).unwrap()};
+        let mut baseline=ScaledDesktopLayout::default();
+        baseline.reconfigure(vec![left,right]).unwrap();
+        let mut candidate=ScaledDesktopLayout::default();
+        candidate.reconfigure(vec![left,ScaledOutput{scale:OutputScale120::new(150).unwrap(),..right}]).unwrap();
+        let mut scene=RecoverableLogicalScene::default();
+        let panel=GpuRect{x:0,y:0,width:1280,height:60};
+        let desktop=GpuRect{x:0,y:0,width:1280,height:800};
+        let a=GpuRect{x:20,y:80,width:360,height:224};
+        let b=GpuRect{x:1300,y:100,width:360,height:224};
+        scene.upsert_layer(1,panel,pixels(1),36,Top).unwrap();
+        scene.upsert_layer(2,desktop,pixels(2),36,Background).unwrap();
+        scene.upsert(3,a,pixels(3)).unwrap();
+        scene.upsert(4,b,pixels(4)).unwrap();
+        let trial=scene.stage_installed_scale_layout(&baseline,&candidate,GpuViewport::new(2100,615).unwrap()).unwrap();
+        for (old,new) in scene.windows().iter().zip(trial.windows()) {
+            assert_eq!(old.id,new.id);
+            assert_eq!(old.band(),new.band());
+            assert_eq!(old.layer_output(),new.layer_output());
+            assert_eq!(old.rect,new.rect);
+            assert!(std::ptr::eq(old.pixels(),new.pixels()));
+        }
+        let restored=trial.restore_mode_geometry(&scene).unwrap();
+        assert_eq!(restored.get(2).unwrap().rect,desktop);
+        assert_eq!(restored.get(4).unwrap().rect,b);
+        // A layer anchored to the changed output needs actual configure.
+        scene.upsert_layer(5,GpuRect{x:1280,..panel},pixels(5),43,Top).unwrap();
+        assert!(scene.stage_installed_scale_layout(&baseline,&candidate,GpuViewport::new(2100,615).unwrap()).is_err());
     }
 
     #[test]

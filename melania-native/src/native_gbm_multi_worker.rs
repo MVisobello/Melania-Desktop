@@ -3190,7 +3190,75 @@ fn run_active_multi_shm(
             }
             Ok(())
         };
+        let mut installed_live_scale_repaint_done=false;
         'present: loop {
+            // In the explicit mixed VM lane, wait for the real installed
+            // panel, desktop and both ordinary XDG windows. At this
+            // settled frame boundary repaint all their retained pixels
+            // at a trial scale and restore before admitting the next
+            // ordinary stream frame. No trial Wayland publication or
+            // confirmation timer is claimed by this renderer-only test.
+            if installed_mixed_scale && !installed_live_scale_repaint_done &&
+                prior.is_some() && scene.windows().len()==4 {
+                use crate::{output_scale::{InstalledScalePlacement,OutputScale120,PreparedInstalledScaleLayout,
+                    ScaledDesktopLayout},retained_gpu_layout::NativeSceneBand};
+                let original=flips.scaled_layout().projections().to_vec();
+                let primary=original.iter().min_by_key(|p|p.native_head().logical_x)
+                    .ok_or("scale repaint lacks primary layer output")?.native_head().id;
+                if !scene.get(1).is_some_and(|role|role.visible && role.band()==NativeSceneBand::Top &&
+                    role.layer_output()==Some(primary)) ||
+                    !scene.get(2).is_some_and(|role|role.visible && role.band()==NativeSceneBand::Background &&
+                    role.layer_output()==Some(primary)) ||
+                    ![3,4].into_iter().all(|slot|scene.get(slot).is_some_and(|role|
+                        role.visible && role.band()==NativeSceneBand::Toplevel && role.layer_output().is_none())) {
+                    return Err("installed live scale repaint has an unexpected layer or window cohort".into());
+                }
+                let requested=original.iter().map(|p|{
+                    let h=p.native_head();
+                    Ok::<_,Box<dyn Error>>(InstalledScalePlacement{connector:h.id,logical_x:h.logical_x,
+                        logical_y:h.logical_y,scale:if h.scale.numerator()==180 {
+                            OutputScale120::new(150).map_err(|_|"invalid live trial scale")?
+                        } else {h.scale}})
+                }).collect::<Result<Vec<_>,_>>()?;
+                let plan=PreparedInstalledScaleLayout::prepare(flips.scaled_layout(),
+                    flips.scaled_layout().logical().revision(),&requested)
+                    .map_err(|e|format!("live scale staging: {e:?}"))?;
+                let mut candidate=ScaledDesktopLayout::default();
+                candidate.reconfigure_projected(plan.candidate_if_current(flips.scaled_layout())
+                    .map_err(|e|format!("live scale candidate: {e:?}"))?.to_vec())
+                    .map_err(|e|format!("live scale geometry: {e:?}"))?;
+                let heads=candidate.logical().outputs();
+                let w=heads.iter().map(|head|i64::from(head.x)+i64::from(head.width)).max()
+                    .ok_or("empty live scale width")?;
+                let h=heads.iter().map(|head|head.height).min().ok_or("empty live scale height")?;
+                let candidate_viewport=GpuViewport::new(i32::try_from(w)?,i32::try_from(h)?)?;
+                let trial=scene.stage_installed_scale_layout(flips.scaled_layout(),&candidate,candidate_viewport)?;
+                if trial.windows().iter().zip(scene.windows()).any(|(new,old)|
+                    new.id!=old.id || new.band()!=old.band() || new.layer_output()!=old.layer_output() ||
+                    !std::ptr::eq(new.pixels(),old.pixels())) {
+                    return Err("live scale repaint staged a different retained scene".into());
+                }
+                let shown=repaint_installed_scale_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
+                    (1u64<<63)+2,|out,fb|draw(&mut renderer,RenderPass::Desktop(&trial,None,false),out,fb),&mut guard)?;
+                shown.verify_live_scanout(card.as_fd(),mode_lane.0,candidate.projections())?;
+                println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=4");
+                let restore=original.iter().map(|p|{
+                    let h=p.native_head();
+                    InstalledScalePlacement{connector:h.id,logical_x:h.logical_x,logical_y:h.logical_y,scale:h.scale}
+                }).collect::<Vec<_>>();
+                let plan=PreparedInstalledScaleLayout::prepare(flips.scaled_layout(),
+                    flips.scaled_layout().logical().revision(),&restore)
+                    .map_err(|e|format!("live scale restoration: {e:?}"))?;
+                let settled=repaint_installed_scale_layout(&card,&mut flips,&swapchains,&plan,mode_lane.0,
+                    (1u64<<63)+3,|out,fb|draw(&mut renderer,RenderPass::Desktop(&scene,None,false),out,fb),&mut guard)?;
+                if settled.epoch!=shown.epoch || settled.generation<=shown.generation ||
+                    settled.projections!=original {
+                    return Err("live scale scene restoration lost its original acquisition".into());
+                }
+                settled.verify_live_scanout(card.as_fd(),mode_lane.0,&original)?;
+                installed_live_scale_repaint_done=true;
+                println!("MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles=4");
+            }
             let eligible=prior.is_some() && scene.windows().len()==2 &&
                 scene.windows().iter().all(|role|role.visible);
             let lock_eligible=if let Some(connector)=primary_panel_connector {
