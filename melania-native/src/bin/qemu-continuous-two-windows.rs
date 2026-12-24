@@ -1099,6 +1099,7 @@ fn main()->Result<(),Box<dyn Error>> {
         _=>return Err("installed mixed-scale client requires the isolated packaged guest".into()),
     };
     let installed_keep=installed_mixed && std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_some();
+    let installed_gui=installed_mixed && std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_REVERT_SOCKET").is_some();
     let installed_runtime=if installed_mixed {
         use std::os::unix::fs::MetadataExt;
         let dir=std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR")?);
@@ -1927,7 +1928,11 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_PACKAGED_SCALE_KEEP_PAST_DEADLINE elapsed_ms={}",start.elapsed().as_millis());
             std::io::stdout().flush()?;
         }
-        if installed_mixed && index==2 {
+        if installed_gui && index==2 {
+            println!("MELANIA_QEMU_PACKAGED_GUI_WAITING=true");
+            std::io::stdout().flush()?;
+        }
+        if installed_mixed && index==2 && !installed_gui {
             use melania_control::display_catalog::{request_scale,ScaleChoice,ScaleCommand,ScaleReply};
             let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
                 .ok_or("missing authenticated installed scale selection endpoint")?);
@@ -1949,7 +1954,7 @@ fn main()->Result<(),Box<dyn Error>> {
             // confirmation interval, then hold the next commit for expiry.
             use rustix::event::{poll,PollFd,PollFlags};
             let trial=index==2;
-            let deadline=Instant::now()+Duration::from_secs(if trial {12}else{70});
+            let deadline=Instant::now()+Duration::from_secs(if trial {if installed_gui {35}else{12}}else{70});
             let observed=|state:&Client| {
                 if trial {state.right_scale_history.windows(2).any(|w|w==[180,150])}
                 else {state.right_scale_history.windows(3).any(|w|w==[180,150,180])}
@@ -1993,7 +1998,8 @@ fn main()->Result<(),Box<dyn Error>> {
             }
             if trial {println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=180,150");}
             else {
-                if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET") {
+                if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET")
+                    .or_else(||std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_REVERT_SOCKET")) {
                     use melania_control::display_mode::{request,ModeCommand,ModeReply};
                     if request(std::path::Path::new(&path),ModeCommand::Status)?!=ModeReply::Idle {
                         return Err("Settings reported an active preview after real revert publication".into());

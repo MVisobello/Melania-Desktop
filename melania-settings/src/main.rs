@@ -584,6 +584,7 @@ fn build_ui(
     root.append(&main_panel);
     window.set_child(Some(&root));
     window.present();
+    packaged_scale_gui_fixture(&window,&stack);
     if std::env::var_os("MELANIA_PROFILE_SETTINGS").is_some() {
         eprintln!("MELANIA_SETTINGS_FIRST_WINDOW_MS={}",first_window_start.elapsed().as_millis());
     }
@@ -646,6 +647,90 @@ fn build_ui(
     }
 }
 
+
+// End-to-end disposable installed-guest fixture: use the real Schermo
+// widgets and their normal click handlers, not a second protocol client.
+// The root-owned payload is checked again here; this is never enabled in
+// an ordinary session, including nested compositor or user host tests.
+fn packaged_scale_gui_fixture(window:&ApplicationWindow,stack:&Stack) {
+    use std::{fs,os::unix::fs::MetadataExt,path::PathBuf};
+    if std::env::var("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_REVERT").as_deref()!=Ok("YES_DISPOSABLE_QEMU") {return;}
+    let vendor=fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
+    let model=fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default();
+    if !["QEMU","Bochs","KVM"].iter().any(|name|vendor.contains(name)||model.contains(name)) {return;}
+    let Some(witness)=std::env::var_os("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_WITNESS").map(PathBuf::from) else {return;};
+    let Some(log)=std::env::var_os("MELANIA_QEMU_PACKAGED_SETTINGS_GUI_LOG").map(PathBuf::from) else {return;};
+    if !witness.is_absolute() || !log.is_absolute() ||
+       !fs::symlink_metadata(&witness).is_ok_and(|m|m.is_file()&&m.uid()==0&&m.mode()&0o777==0o444) ||
+       fs::read_to_string(&witness).ok().as_deref()!=Some("mixed-scale-gui-revert\n") {return;}
+    fn find(root:&gtk::Widget,pred:&dyn Fn(&gtk::Widget)->bool)->Option<gtk::Widget> {
+        if pred(root) {return Some(root.clone());}
+        let mut next=root.first_child();
+        while let Some(child)=next {
+            if let Some(found)=find(&child,pred) {return Some(found);}
+            next=child.next_sibling();
+        }
+        None
+    }
+    let root=window.clone().upcast::<gtk::Widget>();
+    stack.set_visible_child_name("display");
+    let started=Instant::now();
+    let mut phase=0;
+    gtk::glib::timeout_add_local(Duration::from_millis(100),move ||{
+        if started.elapsed()>Duration::from_secs(60) {
+            eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_TIMEOUT phase={phase}");
+            return gtk::glib::ControlFlow::Break;
+        }
+        let card=find(&root,&|w|w.widget_name()=="melania-native-scale-selector");
+        let banner=find(&root,&|w|w.widget_name()=="melania-display-preview");
+        match phase {
+            0|1=>{
+                if let Some(card)=card.filter(|w|w.is_mapped()) {
+                    let select=find(&card,&|w|w.is::<gtk::DropDown>()).and_then(|w|w.downcast::<gtk::DropDown>().ok());
+                    let apply=find(&card,&|w|w.downcast_ref::<Button>().and_then(|b|b.label()).as_deref()==Some("Prova scala per 50 secondi"))
+                        .and_then(|w|w.downcast::<Button>().ok());
+                    if let (Some(select),Some(apply))=(select,apply) {
+                        let offered=select.model().and_then(|m|m.downcast::<gtk::StringList>().ok());
+                        if offered.as_ref().is_some_and(|m|m.n_items()==2&&m.string(0).as_deref()==Some("150% (attuale)")&&m.string(1).as_deref()==Some("125%")) {
+                            if phase==0 && select.is_sensitive() {
+                                select.set_selected(1);
+                                phase=1;
+                            } else if phase==1 && select.selected()==1 && apply.is_sensitive() {
+                                apply.emit_clicked();
+                                eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_SCALE_CLICKED=true");
+                                phase=2;
+                            }
+                        }
+                    }
+                }
+            },
+            2=>{
+                let callback4=fs::read_to_string(&log).is_ok_and(|s|s.lines().any(|l|l=="MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=4 window=B"));
+                if callback4 {
+                    if let Some(banner)=banner.filter(|w|w.is_mapped()) {
+                        let revert=find(&banner,&|w|w.downcast_ref::<Button>().and_then(|b|b.label()).as_deref()==Some("Ripristina"))
+                            .and_then(|w|w.downcast::<Button>().ok());
+                        if let Some(revert)=revert.filter(|b|b.is_mapped()&&b.is_sensitive()) {
+                            revert.emit_clicked();
+                            eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_REVERT_CLICKED=true");
+                            phase=3;
+                        }
+                    }
+                }
+            },
+            3=>{
+                // Independent wire + KMS checks in the client and guest
+                // script establish restoration; the banner alone cannot.
+                if banner.is_some_and(|w|!w.is_mapped()) {
+                    eprintln!("MELANIA_SETTINGS_PACKAGED_GUI_BANNER_CLOSED=true");
+                    return gtk::glib::ControlFlow::Break;
+                }
+            },
+            _=>unreachable!(),
+        }
+        gtk::glib::ControlFlow::Continue
+    });
+}
 
 /// Prefer Melania's freedesktop icon theme inside Melania applications.
 /// During development, assets can be loaded directly from the source tree;

@@ -21,6 +21,8 @@ if [[ -e "$payload/packaged-preview-lock" ]]; then
 fi
 mixed_scale_preview=no
 scale_decision=expire
+gui_revert=no
+scene_roles=4
 packaged_entry=--packaged-session
 if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
   [[ "$expected_outputs" == 2 && "$continuity" == no ]] ||
@@ -33,6 +35,7 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale|mixed-scale-expire) scale_decision=expire ;;
     mixed-scale-revert) scale_decision=revert ;;
     mixed-scale-keep) scale_decision=keep ;;
+    mixed-scale-gui-revert) scale_decision=revert; gui_revert=yes; scene_roles=5 ;;
     *) fail untrusted_packaged_scale_decision ;;
   esac
   [[ "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]] ||
@@ -55,8 +58,12 @@ portal_config=/usr/share/xdg-desktop-portal/melania-native-portals.conf
    "$(dpkg-query -S -- "$portal_config")" == "melania-native-diagnostic: $portal_config" ]] ||
   fail missing_packaged_native_portal_policy
 child=
+settings_pid=
+client_pid=
 shutdown_packaged_child() {
   local code=$?
+  if [[ -n "$settings_pid" ]]; then kill -TERM "$settings_pid" 2>/dev/null || true; wait "$settings_pid" || true; fi
+  if [[ -n "$client_pid" ]]; then kill -TERM "$client_pid" 2>/dev/null || true; wait "$client_pid" || true; fi
   if [[ -n "$child" ]]; then
     kill -TERM "$child" 2>/dev/null || true
     wait "$child" || true
@@ -175,8 +182,12 @@ if [[ "$expected_outputs" == 2 ]]; then
     [[ "$scale_socket" == "$XDG_RUNTIME_DIR/melania-$child-display-preview.sock" &&
        -S "$scale_socket" && "$(stat -c '%u:%a' "$scale_socket")" == "$EUID:600" ]] ||
       fail packaged_scale_decision_endpoint_not_authenticated
-    client_fixture+=("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET=$scale_socket")
-    if [[ "$scale_decision" != expire ]]; then
+    if [[ "$gui_revert" == yes ]]; then
+      client_fixture+=("MELANIA_QEMU_PACKAGED_GUI_REVERT_SOCKET=$scale_socket")
+    else
+      client_fixture+=("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET=$scale_socket")
+    fi
+    if [[ "$scale_decision" != expire && "$gui_revert" != yes ]]; then
       if [[ "$scale_decision" == revert ]]; then
         client_fixture+=("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET=$scale_socket")
       else
@@ -197,13 +208,62 @@ if [[ "$expected_outputs" == 2 ]]; then
       client_fixture+=(MELANIA_QEMU_PACKAGED_APP_WAKE_POINTER=YES_DISPOSABLE_QEMU)
     fi
   fi
-  if timeout --signal=TERM --kill-after=3s "$client_budget" \
-    env -i PATH=/usr/bin:/bin HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-    WAYLAND_DISPLAY="$socket" MELANIA_QEMU_CONTINUOUS_CLIENT=YES_QEMU_VM \
-    "${client_fixture[@]}" "$payload/client" > "$work/client.log" 2>&1; then
+  run_client() {
+    timeout --signal=TERM --kill-after=3s "$client_budget" \
+      env -i PATH=/usr/bin:/bin HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+      WAYLAND_DISPLAY="$socket" MELANIA_QEMU_CONTINUOUS_CLIENT=YES_QEMU_VM \
+      "${client_fixture[@]}" "$payload/client" > "$work/client.log" 2>&1
+  }
+  client_status=0
+  if [[ "$gui_revert" == yes ]]; then
+    [[ -x "$shell_root/melania-settings" &&
+       "$(stat -c '%u:%a:%F' "$shell_root/melania-settings")" == '0:755:regular file' ]] ||
+      fail missing_real_packaged_settings
+    run_client &
+    client_pid=$!
+    end=$((SECONDS+35))
+    while ((SECONDS < end)); do
+      if grep -Fxq 'MELANIA_QEMU_PACKAGED_GUI_WAITING=true' "$work/client.log"; then break; fi
+      kill -0 "$client_pid" || fail packaged_gui_original_clients_exited_early
+      sleep .1
+    done
+    grep -Fxq 'MELANIA_QEMU_PACKAGED_GUI_WAITING=true' "$work/client.log" ||
+      fail packaged_gui_original_clients_not_ready
+    env -i PATH=/usr/bin:/bin HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME" \
+      XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_ID="$XDG_SESSION_ID" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus" \
+      WAYLAND_DISPLAY="$socket" GDK_BACKEND=wayland GSK_RENDERER=cairo \
+      MELANIA_DISPLAY_PREVIEW_SOCKET="$scale_socket" \
+      MELANIA_QEMU_PACKAGED_SETTINGS_GUI_REVERT=YES_DISPOSABLE_QEMU \
+      MELANIA_QEMU_PACKAGED_SETTINGS_GUI_WITNESS="$payload/packaged-preview-mixed-scale" \
+      MELANIA_QEMU_PACKAGED_SETTINGS_GUI_LOG="$work/client.log" \
+      "$shell_root/melania-settings" display > "$work/settings.log" 2>&1 &
+    settings_pid=$!
+    end=$((SECONDS+5))
+    while ((SECONDS < end)) && [[ "$(readlink "/proc/$settings_pid/exe" || true)" != "$shell_root/melania-settings" ]]; do sleep .1; done
+    [[ "$(readlink "/proc/$settings_pid/exe")" == "$shell_root/melania-settings" ]] ||
+      fail packaged_gui_settings_identity_unverified
+    wait "$client_pid" || client_status=$?
+    client_pid=
+    grep -E '^MELANIA_SETTINGS_PACKAGED_GUI_(SCALE_CLICKED|REVERT_CLICKED|BANNER_CLOSED)=true$|^MELANIA_SETTINGS_PACKAGED_GUI_TIMEOUT phase=[0-9]+$' "$work/settings.log" >> "$work/render.log" || true
+    if ((client_status==0)); then
+      for marker in SCALE_CLICKED REVERT_CLICKED BANNER_CLOSED; do
+        [[ "$(grep -Fxc "MELANIA_SETTINGS_PACKAGED_GUI_${marker}=true" "$work/settings.log")" == 1 ]] || fail packaged_gui_missing_widget_receipt
+      done
+      [[ "$(readlink "/proc/$settings_pid/exe")" == "$shell_root/melania-settings" ]] || fail packaged_gui_settings_retired_early
+      grep -Eq '^MELANIA_NATIVE_DIRECT_SHM_OUTPUT_ENTER slot=5 connector=[0-9]+ scale120=[0-9]+$' "$work/render.log" ||
+        fail packaged_gui_settings_missing_real_output_enter
+      printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_GUI_WIDGETS_VERIFIED=true' >> "$work/render.log"
+    fi
+    kill -TERM "$settings_pid" 2>/dev/null || true
+    wait "$settings_pid" || true
+    settings_pid=
+  elif run_client; then
     :
   else
     client_status=$?
+  fi
+  if ((client_status!=0)); then
     printf 'MELANIA_QEMU_DM_PACKAGED_APP_EXIT_STATUS=%s\n' "$client_status" >> "$work/render.log"
     # Preserve bounded, numeric failure evidence only; never export arbitrary
     # Wayland errors, local paths, or data belonging to other clients.
@@ -262,8 +322,12 @@ if [[ "$expected_outputs" == 2 ]]; then
     ' "$work/render.log" || fail packaged_mixed_scale_missing_scene_repaint_receipts
     selected="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_SCALE_SELECTED //p' "$work/render.log")"
     [[ "$selected" =~ ^revision=[1-9][0-9]*\ connector=[1-9][0-9]*\ scale120=150$ ]] &&
-    [[ "$(grep -Fxc "MELANIA_QEMU_PACKAGED_SCALE_SELECTION_ACCEPTED $selected" "$work/client.log")" == 1 ]] &&
-    grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED=candidate roles=4' "$work/render.log" &&
+    { if [[ "$gui_revert" == yes ]]; then
+        grep -Fxq 'MELANIA_QEMU_DM_PACKAGED_GUI_WIDGETS_VERIFIED=true' "$work/render.log";
+      else
+        [[ "$(grep -Fxc "MELANIA_QEMU_PACKAGED_SCALE_SELECTION_ACCEPTED $selected" "$work/client.log")" == 1 ]];
+      fi; } &&
+    grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED=candidate roles=$scene_roles" "$work/render.log" &&
     awk '
       /^MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_REQUESTED=/ {sub(/^.*REQUESTED=/,""); request[++requested]=$0}
       /^MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_ACCEPTED=/ {sub(/^.*ACCEPTED=/,""); accepted[++seen]=$0}
@@ -272,7 +336,7 @@ if [[ "$expected_outputs" == 2 ]]; then
     grep -Fq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=candidate viewport=' "$work/render.log" &&
     grep -Fxq 'MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=180,150' "$work/client.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_CONFIRMATION_STARTED seconds=50' "$work/render.log" &&
-    grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=4' "$work/render.log" &&
+    grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=$scene_roles" "$work/render.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_CANDIDATE=120,150 crtcs=2' "$work/render.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_RESTORED=120,180 crtcs=2' "$work/render.log" &&
     grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_BRIDGE_VERIFIED=true' "$work/render.log" &&
@@ -287,23 +351,27 @@ if [[ "$expected_outputs" == 2 ]]; then
       grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_IPC_KEEP_SETTLED generation=9223372036854775810 remaining_ms=[1-9][0-9]*$' "$work/client.log" &&
       awk '/^MELANIA_QEMU_PACKAGED_SCALE_KEEP_PAST_DEADLINE elapsed_ms=[0-9]+$/ {sub(/^.*=/,""); if ($0+0>=52000) good++} END {exit !(good==1)}' "$work/client.log" &&
       ! grep -Eq 'MELANIA_NATIVE_INSTALLED_SCALE_(EXPIRED_RESTORED|REVERTED) elapsed_ms=' "$work/render.log" &&
-      grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_KEPT=120,150 roles=4' "$work/render.log" &&
+      grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_KEPT=120,150 roles=$scene_roles" "$work/render.log" &&
       grep -Fxq 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,150' "$work/client.log" &&
       [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=450x280' "$work/render.log")" == 5 ]] &&
       ! grep -Fq 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=540x336' "$work/render.log" ||
         fail packaged_mixed_scale_keep_not_verified
     else
-      grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED=restored roles=4' "$work/render.log" &&
+      grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_BRIDGE_VERIFIED=restored roles=$scene_roles" "$work/render.log" &&
       grep -Fq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=restored viewport=' "$work/render.log" &&
       grep -Fxq 'MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP=180,150,180' "$work/client.log" &&
-      grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles=4' "$work/render.log" &&
+      grep -Fxq "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,180 roles=$scene_roles" "$work/render.log" &&
       grep -Fxq 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180' "$work/client.log" &&
       [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=450x280' "$work/render.log")" == 1 ]] &&
       [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=540x336' "$work/render.log")" == 4 ]] ||
         fail packaged_mixed_scale_restoration_not_verified
       if [[ "$scale_decision" == revert ]]; then
         grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_REVERT_ACCEPTED generation=9223372036854775810' "$work/render.log" &&
-        grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_ACCEPTED generation=9223372036854775810 remaining_ms=[1-9][0-9]*$' "$work/client.log" &&
+        { if [[ "$gui_revert" == yes ]]; then
+            grep -Fxq 'MELANIA_QEMU_DM_PACKAGED_GUI_WIDGETS_VERIFIED=true' "$work/render.log";
+          else
+            grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_ACCEPTED generation=9223372036854775810 remaining_ms=[1-9][0-9]*$' "$work/client.log";
+          fi; } &&
         grep -Fxq 'MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_SETTLED=true' "$work/client.log" &&
         awk '/^MELANIA_NATIVE_INSTALLED_SCALE_REVERTED elapsed_ms=[0-9]+$/ {sub(/^.*=/,""); elapsed=$0+0; if (elapsed>0 && elapsed<50000) good++} END {exit !(good==1)}' "$work/render.log" ||
           fail packaged_mixed_scale_early_revert_not_verified
@@ -376,7 +444,7 @@ child=
 record_drm_inventory after >> "$work/render.log"
 [[ ! -e "$XDG_RUNTIME_DIR/$socket" && ! -e "/proc/$panel" && ! -e "/proc/$desktop" ]] ||
   fail packaged_preview_resources_not_retired
-awk -v heads="$expected_outputs" '
+awk -v heads="$expected_outputs" -v gui="$gui_revert" '
   /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=[1-9][0-9]* verified=[1-9][0-9]*$/ {
     split($2,a,"="); split($3,b,"="); if(a[2]==heads && b[2]==heads) boot=NR; boots++
   }
@@ -407,7 +475,7 @@ awk -v heads="$expected_outputs" '
   END {exit !(boots==1 && modes==heads && !duplicates && panels==1 && desktops==1 &&
               boot && boot<panel && panel<desktop && desktop<restore && restore<released &&
               (heads==1 || (starts==1 && finishes==1 && desktop<app && app<appdone &&
-               appdone<restore && appframes==12 && !invalid)))}
+               appdone<restore && (gui=="yes" ? appframes>=13 : appframes==12) && !invalid)))}
 ' "$work/render.log" || fail packaged_preview_missing_ordered_KMS_and_restore
 printf 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_OUTPUTS=%s\n' "$expected_outputs"
 printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_SESSION_PASS=true'
