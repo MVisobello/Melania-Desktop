@@ -1134,6 +1134,7 @@ fn main()->Result<(),Box<dyn Error>> {
              std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_none())=>true,
         _=>return Err("primary scale test requires isolated registered decision".into()),
     };
+    let combined_rotated_scale=std::env::var("MELANIA_QEMU_PACKAGED_ORIENTATION").as_deref()==Ok("right90-keep-scale-revert");
     let installed_orientation=match std::env::var("MELANIA_QEMU_PACKAGED_ORIENTATION").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("no") if installed_mixed=>false,
@@ -1146,6 +1147,10 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("right90-keep") if installed_mixed && !repeat_scale && !primary_scale &&
             std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_some() &&
             std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_none() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
+        Ok("right90-keep-scale-revert") if installed_mixed && !repeat_scale && !primary_scale &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_KEEP_SOCKET").is_some() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET").is_some() &&
             std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
         Ok("right90-expire") if installed_mixed && !repeat_scale && !primary_scale &&
             std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET").is_some() &&
@@ -1708,7 +1713,10 @@ fn main()->Result<(),Box<dyn Error>> {
             (W*5/4,H*5/4)
         } else if dense_frame {
             let slot=if index%2==1 {0}else{1};
-            if installed_mixed && !installed_orientation && !installed_refresh && !installed_resolution && !primary_scale && (index==4 || installed_keep || repeat_scale && index==8) {
+            if combined_rotated_scale && index==8 {
+                if state.fractions[slot]!=150 {return Err("rotated trial lacks actual 125% preference".into());}
+                (W*5/4,H*5/4)
+            } else if installed_mixed && !installed_orientation && !installed_refresh && !installed_resolution && !primary_scale && (index==4 || installed_keep || repeat_scale && index==8) {
                 let requested=if repeat_scale && index==8 {210}else{trial_scale};
                 if state.fractions[slot]!=requested {return Err("trial window did not receive selected fractional preference".into());}
                 (W*requested as usize/120,H*requested as usize/120)
@@ -1946,7 +1954,7 @@ fn main()->Result<(),Box<dyn Error>> {
         std::io::stdout().flush()?;
         buffer.destroy();
         pool.destroy();
-        if installed_mixed && (index==4 && !repeat_keep || repeat_scale && index==8) {
+        if installed_mixed && (index==4 && !repeat_keep && !combined_rotated_scale || (repeat_scale || combined_rotated_scale) && index==8) {
             if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET") {
                 use melania_control::display_mode::{request,ModeCommand,ModeReply};
                 let path=std::path::PathBuf::from(path);
@@ -1959,7 +1967,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     }
                 };
                 if !(1..=50000).contains(&remaining_ms) ||
-                    (repeat_scale && index==8 && (generation!=(1u64<<63)+4 ||
+                    ((repeat_scale || combined_rotated_scale) && index==8 && (generation!=(1u64<<63)+4 ||
                         request(&path,ModeCommand::Keep((1u64<<63)+2))?!=ModeReply::Rejected ||
                         request(&path,ModeCommand::Revert((1u64<<63)+2))?!=ModeReply::Rejected)) ||
                     request(&path,ModeCommand::Revert(generation-1))?!=ModeReply::Rejected ||
@@ -2510,6 +2518,95 @@ fn main()->Result<(),Box<dyn Error>> {
                 state.output_enters!=[1,1] || state.output_enter_error {
                 return Err("orientation shell stage changed original role or ordinary callback".into());
             }
+            std::io::stdout().flush()?;
+        }
+        if combined_rotated_scale && index==6 {
+            use melania_control::display_catalog::{request_scale,ScaleChoice,ScaleCommand,ScaleReply};
+            let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
+                .ok_or("missing rotated-scale catalog endpoint")?);
+            let deadline=Instant::now()+Duration::from_secs(8);
+            let (revision,connector,current120,mask)=loop {
+                match request_scale(&path,ScaleCommand::Options)? {
+                    ScaleReply::Options{revision,connector,current120,mask}=>break(revision,connector,current120,mask),
+                    ScaleReply::Rejected if Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),
+                    _=>return Err("rotated output did not expose a compatible scale catalog".into()),
+                }
+            };
+            let options=melania_control::display_catalog::scale_options(mask).collect::<Vec<_>>();
+            let choice=ScaleChoice{revision,connector,scale120:150};
+            let right=state.original_membership_outputs[1].as_ref().ok_or("rotated-scale lost original output")?;
+            if !state.paired_transforms.iter().any(|(output,angle)|output==right && *angle==wl_output::Transform::_270) ||
+                state.fractions!=[120,180] || revision<=1 || current120!=180 || !options.contains(&150) ||
+                request_scale(&path,ScaleCommand::Try(ScaleChoice{revision:1,..choice}))?!=ScaleReply::Rejected ||
+                request_scale(&path,ScaleCommand::Try(ScaleChoice{connector:connector+100,..choice}))?!=ScaleReply::Rejected ||
+                request_scale(&path,ScaleCommand::Try(choice))?!=ScaleReply::Queued ||
+                request_scale(&path,ScaleCommand::Try(choice))?!=ScaleReply::Rejected {
+                return Err("rotated-scale catalog failed exact stale/foreign/duplicate rejection".into());
+            }
+            println!("MELANIA_QEMU_PACKAGED_ROTATED_SCALE_SELECTED revision={revision} connector={connector} scale120=150");
+        }
+        if combined_rotated_scale && matches!(index,6|8) {
+            use rustix::event::{poll,PollFd,PollFlags};
+            let trial=index==6;
+            let right=state.original_membership_outputs[1].clone().ok_or("rotated-scale lost original right output")?;
+            let left=state.original_membership_outputs[0].clone().ok_or("rotated-scale lost spectator output")?;
+            let deadline=Instant::now()+Duration::from_secs(25);
+            let observed=|state:&Client| {
+                let wire=if trial {state.right_scale_history.windows(2).any(|w|w==[180,150])}
+                    else {state.right_scale_history.windows(3).any(|w|w==[180,150,180])};
+                wire && state.fractions==[120,if trial {150}else{180}] &&
+                state.paired_transforms.iter().any(|(output,angle)|output==&right && *angle==wl_output::Transform::_270) &&
+                state.paired_transforms.iter().any(|(output,angle)|output==&left && *angle==wl_output::Transform::Normal) &&
+                state.paired_done.iter().any(|(output,mode,origin,_)|output==&right && *mode==(1024,768,74993) && *origin==(1280,0)) &&
+                state.paired_done.iter().any(|(output,mode,origin,_)|output==&left && *mode==(1280,800,74994) && *origin==(0,0))
+            };
+            while !observed(&state) {
+                let write_pending=match queue.flush() {
+                    Ok(())=>false,
+                    Err(err) if installed_mixed_would_block(&err)=>true,
+                    Err(err)=>return Err(err.into()),
+                };
+                queue.dispatch_pending(&mut state)?;
+                if observed(&state) {break;}
+                if Instant::now()>=deadline {return Err("rotated-scale lost exact unchanged transform or selected scale".into());}
+                if let Some(guard)=queue.prepare_read() {
+                    let socket=guard.connection_fd();
+                    let interests=if write_pending {PollFlags::IN|PollFlags::OUT}else{PollFlags::IN};
+                    let mut fds=[PollFd::new(&socket,interests)];
+                    match poll(&mut fds,50) {
+                        Ok(_)=>{},
+                        Err(rustix::io::Errno::INTR)=>continue,
+                        Err(err)=>return Err(err.into()),
+                    }
+                    let flags=fds[0].revents();
+                    if flags.intersects(PollFlags::ERR|PollFlags::HUP|PollFlags::NVAL) {return Err("rotated-scale lost original clients".into());}
+                    if flags.contains(PollFlags::IN) {
+                        match guard.read() {
+                            Ok(_)=>{},
+                            Err(err) if installed_mixed_would_block(&err)=>{},
+                            Err(err)=>return Err(err.into()),
+                        }
+                    }
+                }
+            }
+            use melania_control::display_mode::{request,ModeCommand,ModeReply};
+            let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
+                .ok_or("missing rotated-scale preview endpoint")?);
+            let deadline=Instant::now()+Duration::from_secs(12);
+            loop {
+                match request(&path,ModeCommand::Status)? {
+                    ModeReply::Preview{generation,remaining_ms} if trial && generation==(1u64<<63)+4 &&
+                        (1..=50000).contains(&remaining_ms)=>break,
+                    ModeReply::Idle if !trial=>break,
+                    ModeReply::Pending if Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),
+                    _=>return Err("rotated-scale policy not settled after exact wire".into()),
+                }
+            }
+            if state.frame_done_count!=index || state.output_enters!=[1,1] || state.output_enter_error {
+                return Err("rotated-scale altered original role or ordinary callback".into());
+            }
+            println!("MELANIA_QEMU_PACKAGED_ROTATED_SCALE_WIRE_{} transform=270 raw=1024x768@74993",
+                if trial {"CANDIDATE=180,150"}else{"ROUNDTRIP=180,150,180"});
             std::io::stdout().flush()?;
         }
         if installed_mixed && !installed_orientation && !installed_refresh && !installed_resolution && (index==2 || repeat_scale && index==6) && !installed_gui {
