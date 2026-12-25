@@ -94,6 +94,7 @@ def main():
     parser.add_argument("--terminal-disposable-on-failure", action="store_true")
     parser.add_argument("--connect-for-boot", action="store_true")
     parser.add_argument("--withdraw-after-installed-idle", action="store_true")
+    parser.add_argument("--reconnect-after-installed-idle", action="store_true")
     args = parser.parse_args()
     if os.environ.get("MELANIA_QEMU_VIRTUAL_EDID_HOST") != "YES_DISPOSABLE_QEMU":
         parser.error("explicit stock disposable QEMU EDID host scope required")
@@ -106,6 +107,8 @@ def main():
             stat.S_IMODE(directory.st_mode) != 0o700 or not 1 <= args.before <= 2100):
         parser.error("expected a bounded dedicated private VM D-Bus socket in an owned 0700 directory")
     bus = f"unix:path={args.private_socket}"
+    if args.reconnect_after_installed_idle and not args.withdraw_after_installed_idle:
+        parser.error("reconnect requires the actual earlier withdrawal")
     if args.withdraw_after_installed_idle and not args.connect_for_boot:
         parser.error("installed withdrawal requires the independently connected startup head")
     if args.connect_for_boot:
@@ -121,6 +124,10 @@ def main():
             wait_serial(args.serial, "MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_READY=true", 1170)
             set_right(bus, identity, 0, 0)
             print("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_ACK=true", flush=True)
+            if args.reconnect_after_installed_idle:
+                wait_serial(args.serial, "MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_HOST_READY=true", 60)
+                set_right(bus, identity, 1024, 768)
+                print("MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_HOST_ACK=true", flush=True)
         return
     wait_serial(args.serial,"MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RIGHT=true",args.before)
     identity = console_identities(bus)

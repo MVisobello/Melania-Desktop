@@ -575,6 +575,8 @@ fn repaint_installed_reconnect(
                 !expected.iter().any(|(connector,crtc,_,back)|frame.connector==*connector && frame.crtc==*crtc && frame.framebuffer==*back) {
                 return Err("reconnect repaint received duplicate or foreign CRTC receipt".into());
             }
+            println!("MELANIA_NATIVE_INSTALLED_RECONNECT_REPAINT_KMS generation={generation} connector={} crtc={} fb={}",
+                u32::from(frame.connector),u32::from(frame.crtc),u32::from(frame.framebuffer));
             frames.push(frame);
         }
     }
@@ -3166,6 +3168,7 @@ fn run_active_multi_shm(
     let mut installed_withdrawn:Option<crate::native_atomic_output_test::InstalledWithdrawalReceipt>=None;
     let mut installed_returning_projection:Option<ScanoutProjection>=None;
     let installed_reconnect_uncertain=std::sync::atomic::AtomicBool::new(false);
+    let mut installed_reconnect_completed=false;
     let installed_withdrawal_uncertain=std::sync::atomic::AtomicBool::new(false);
     let mut installed_withdrawal_attempted=false;
     let mut installed_withdrawal_published=false;
@@ -4594,6 +4597,7 @@ fn run_active_multi_shm(
                     use crate::layer_surface_layout::PreparedLayerWithdrawal;
                     let original=withdrawal.into_inner().ok_or("withdrawal lost exact idle cohort")?;
                     installed_withdrawal_attempted=true;
+                    installed_reconnect_completed=false;
                     let last=prior.ok_or("withdrawal has no original ordinary frame")?;
                     let discarded_trial=if let Some((before,_,shown,_,choice))=installed_scale_original.as_ref() {
                         let survivor=u32::from(original.survivor);
@@ -4786,6 +4790,7 @@ fn run_active_multi_shm(
                     installed_withdrawn=None;
                     installed_returning_projection=None;
                     installed_withdrawal_attempted=false;
+                    installed_reconnect_completed=true;
                     installed_reconnect_uncertain.store(false,std::sync::atomic::Ordering::Release);
                     mode_lane.0=token;
                     scene=trial;
@@ -5631,6 +5636,15 @@ fn run_active_multi_shm(
                 Ok(())
             })();
             cleanup=settled.err();
+        }
+    }
+    if installed_reconnect_completed && work.is_ok() && cleanup.is_none() {
+        if rollback.len()!=2 || rollback.iter().any(|entry|!entry.restored) ||
+            installed_reconnect_uncertain.load(std::sync::atomic::Ordering::Acquire) {
+            cleanup=Some("reconnected console cohort did not completely restore".into());
+            retain_owned_buffers=true;
+        } else {
+            println!("MELANIA_NATIVE_INSTALLED_RECONNECT_CONSOLE_COHORT_RESTORED=true");
         }
     }
     if retain_owned_buffers {std::mem::forget(buffers);}

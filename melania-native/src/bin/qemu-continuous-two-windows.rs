@@ -359,6 +359,9 @@ struct Client {
     preview_withdrawal:bool,
     installed_withdrawal_fixture:bool,
     installed_withdrawal_active:bool,
+    installed_reconnect_fixture:bool,
+    reconnect_armed:bool,
+    returned_global:Option<(u32,wl_output::WlOutput)>,
     withdrawal_armed:bool,
     withdrawal_wire_failed:bool,
     original_output_names:Vec<(u32,wl_output::WlOutput)>,
@@ -397,6 +400,9 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
                     state.withdrawal_wire_failed=true;
                 }
             }
+            if state.returned_global.as_ref().is_some_and(|(id,_)|*id==name) {
+                state.withdrawal_wire_failed=true;
+            }
             if state.wake_s3_protocol && state.s3_globals.iter().any(|(id,_)|*id==name) {
                 if state.s3_removed.contains(&name) {state.s3_error=true;}
                 else {state.s3_removed.push(name);}
@@ -412,7 +418,12 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
                     let output:wl_output::WlOutput=registry.bind(name,version.min(3),qh,());
                     if let Some(wire)=state.translated_preview.as_mut() {wire.add(name,&output);}
                     if state.preview_withdrawal || state.installed_withdrawal_fixture {
-                        if state.original_output_names.len()>=2 ||
+                        if state.installed_reconnect_fixture && state.reconnect_armed &&
+                            state.withdrawn_global.is_some() && state.original_output_names.len()==2 &&
+                            state.original_output_names.iter().all(|(id,original)|*id!=name && original!=&output) &&
+                            state.returned_global.is_none() {
+                            state.returned_global=Some((name,output.clone()));
+                        } else if state.original_output_names.len()>=2 ||
                             state.original_output_names.iter().any(|(id,_)|*id==name) {
                             state.withdrawal_wire_failed=true;
                         } else {
@@ -1006,14 +1017,16 @@ fn main()->Result<(),Box<dyn Error>> {
     };
     state.installed_withdrawal_fixture=match std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU"|"ACTIVE_PREVIEW_DISPOSABLE_QEMU") if !state.preview_withdrawal && state.multihead_mixed_scale &&
+        Ok("YES_DISPOSABLE_QEMU"|"ACTIVE_PREVIEW_DISPOSABLE_QEMU"|"RECONNECT_DISPOSABLE_QEMU") if !state.preview_withdrawal && state.multihead_mixed_scale &&
             std::env::var("MELANIA_QEMU_PACKAGED_GENERIC_DISPLAY").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             std::env::var("MELANIA_QEMU_PACKAGED_APP_MIXED_SCALE").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
         _=>return Err("withdrawal wire fixture requires the ordinary authenticated generic controller".into()),
     };
     state.installed_withdrawal_active=state.installed_withdrawal_fixture &&
         std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref()==Ok("ACTIVE_PREVIEW_DISPOSABLE_QEMU");
-    let withdraw_at=if state.installed_withdrawal_active {4}else{10};
+    state.installed_reconnect_fixture=state.installed_withdrawal_fixture &&
+        std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref()==Ok("RECONNECT_DISPOSABLE_QEMU");
+    let withdraw_at=if state.installed_withdrawal_active {4}else if state.installed_reconnect_fixture {6}else{10};
     let dense_left=match std::env::var("MELANIA_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if state.preview_withdrawal && state.multihead_mixed_scale=>true,
@@ -1507,6 +1520,35 @@ fn main()->Result<(),Box<dyn Error>> {
                     break;
                 }
                 if Instant::now()>=deadline {return Err("installed withdrawal wire publication expired".into());}
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
+        if state.installed_reconnect_fixture && index==9 {
+            let left=state.original_membership_outputs[0].clone().ok_or("reconnect lost original surviving proxy")?;
+            let old_right=state.original_membership_outputs[1].clone().ok_or("reconnect lost original retired proxy")?;
+            let deadline=Instant::now()+Duration::from_secs(22);
+            loop {
+                queue.roundtrip(&mut state)?;
+                if state.withdrawal_wire_failed || state.frame_done_count!=8 ||
+                    state.first_surface.as_ref()!=Some(&first) || state.second_surface.as_ref()!=Some(&second) ||
+                    !first.is_alive() || !second.is_alive() || state.relocated_membership!=2 ||
+                    state.fractions!=[120,120] {
+                    return Err("reconnect replaced an original role, moved it or generated a false callback".into());
+                }
+                if let Some((name,returning))=state.returned_global.as_ref() {
+                    if returning!=&old_right && returning!=&left &&
+                        Some(*name)!=state.withdrawn_global &&
+                        state.paired_done.iter().any(|(proxy,mode,origin,_)|
+                            proxy==returning && *mode==(1024,768,74993) && *origin==(1280,0)) &&
+                        state.paired_done.iter().any(|(proxy,mode,origin,_)|
+                            proxy==&left && *mode==(1280,800,74994) && *origin==(0,0)) {
+                        println!("MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_FRESH_GLOBAL old={} new={} role_a={} role_b={}",
+                            state.withdrawn_global.unwrap(),name,first.id().protocol_id(),second.id().protocol_id());
+                        std::io::stdout().flush()?;
+                        break;
+                    }
+                }
+                if Instant::now()>=deadline {return Err("reconnect did not advertise a new actual original-size wl_output".into());}
                 thread::sleep(Duration::from_millis(40));
             }
         }
@@ -2046,6 +2088,42 @@ fn main()->Result<(),Box<dyn Error>> {
             }
             if index>withdraw_at {
                 println!("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_FRESH_CALLBACK={index} role={}",surface.id().protocol_id());
+            }
+            if state.installed_reconnect_fixture && index==8 {
+                if state.frame_done_count!=8 || state.relocated_membership!=2 ||
+                    state.withdrawn_global.is_none() || state.returned_global.is_some() {
+                    return Err("reconnect not ready on verified original single-head frames".into());
+                }
+                state.reconnect_armed=true;
+                println!("MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_ARMED=true");
+            }
+            if state.installed_reconnect_fixture && index>=9 {
+                if state.returned_global.is_none() || state.withdrawal_wire_failed ||
+                    state.relocated_membership!=2 || state.fractions!=[120,120] {
+                    return Err("reconnected original roles did not continue on surviving output".into());
+                }
+                println!("MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_FRESH_CALLBACK={index} role={}",surface.id().protocol_id());
+            }
+        }
+        if state.installed_reconnect_fixture && index==10 {
+            use melania_control::display_catalog::{request_scale,ScaleCommand,ScaleReply};
+            let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
+                .ok_or("reconnect lost authenticated display catalog endpoint")?);
+            let old=previous_scale_choice.ok_or("reconnect lost original display catalog revision")?;
+            let deadline=Instant::now()+Duration::from_secs(6);
+            loop {
+                match request_scale(&path,ScaleCommand::Options)? {
+                    ScaleReply::Options{revision,connector,current120,mask} if revision>old.revision &&
+                        connector==old.connector && current120==120 && mask!=0=>{
+                        if request_scale(&path,ScaleCommand::Try(old))?!=ScaleReply::Rejected {
+                            return Err("reconnect admitted old pre-withdrawal display catalog".into());
+                        }
+                        println!("MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_CATALOG_VERIFIED revision={revision} connector={connector}");
+                        break;
+                    },
+                    ScaleReply::Rejected if Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),
+                    _=>return Err("reconnect did not restore a new authenticated display catalog".into()),
+                }
             }
         }
         if managed_role_pixels {

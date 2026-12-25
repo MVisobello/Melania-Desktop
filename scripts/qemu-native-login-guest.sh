@@ -75,9 +75,12 @@ fi
 installed_withdrawal=no
 withdrawal_armed=no
 withdrawal_disconnected=no
+reconnect_armed=no
+reconnect_connected=no
 if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-preview-mixed-scale" &&
       ( "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal ||
-        "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-preview ) ]]; then
+        "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-preview ||
+        "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-reconnect ) ]]; then
   [[ "$(stat -c '%u:%a:%F' "$payload/packaged-preview-mixed-scale")" == '0:444:regular file' &&
      "$(cat "$payload/login-workload")" == packaged-preview &&
      "$(cat "$payload/packaged-preview-outputs")" == 2 &&
@@ -88,6 +91,8 @@ if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-prev
   installed_withdrawal=yes
   if [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-preview ]]; then
     installed_withdrawal=preview
+  elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-reconnect ]]; then
+    installed_withdrawal=reconnect
   fi
 fi
 ordinary_lock=no
@@ -798,6 +803,28 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
         printf '%s\n' 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ROOT_DISCONNECTED=true'
       fi
     fi
+    if [[ "$installed_withdrawal" == reconnect && "$withdrawal_disconnected" == yes &&
+          "$reconnect_armed" == no && -f "$log" && ! -L "$log" && -f "$render" && ! -L "$render" ]] &&
+          grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_ARMED=true' "$log"; then
+      [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_ARMED=true' "$log")" == 1 &&
+         "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_RENDERER_REJOINED survivor=[0-9]+ removed=[0-9]+$' "$render")" == 1 &&
+         "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+         "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled &&
+         "$(cat /sys/class/tty/tty0/active)" == tty1 ]] ||
+        die installed_reconnect_original_real_survivor_not_verified
+      reconnect_armed=yes
+      reconnect_deadline=$((SECONDS+22))
+      printf '%s\n' 'MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_HOST_READY=true'
+    fi
+    if [[ "$reconnect_armed" == yes && "$reconnect_connected" == no ]]; then
+      (( SECONDS < reconnect_deadline )) || die installed_reconnect_root_readback_expired
+      [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled ]] ||
+        die installed_reconnect_surviving_connector_changed
+      if [[ "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == enabled ]]; then
+        reconnect_connected=yes
+        printf '%s\n' 'MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_ROOT_CONNECTED=true'
+      fi
+    fi
   fi
   systemctl is-active --quiet "$session_unit" || die actual_greetd_not_running
   [[ ! -e "$base/greeter/abort" ]] || die fixture_greeter_aborted
@@ -807,9 +834,16 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
   sleep .2
 done
 if [[ "$installed_withdrawal" != no ]]; then
-  [[ "$withdrawal_armed" == yes && "$withdrawal_disconnected" == yes &&
-     "$(cat /sys/class/drm/card0-Virtual-2/status)" == disconnected ]] ||
+  [[ "$withdrawal_armed" == yes && "$withdrawal_disconnected" == yes ]] ||
     die installed_withdrawal_root_disconnect_not_retained
+  if [[ "$installed_withdrawal" == reconnect ]]; then
+    [[ "$reconnect_armed" == yes && "$reconnect_connected" == yes &&
+       "$(cat /sys/class/drm/card0-Virtual-2/status)" == connected ]] ||
+      die installed_reconnect_root_connected_not_retained
+  else
+    [[ "$(cat /sys/class/drm/card0-Virtual-2/status)" == disconnected ]] ||
+      die installed_withdrawal_root_disconnect_not_retained
+  fi
 fi
 native_line="$(grep -Ex 'MELANIA_QEMU_DM_AUTHENTICATED_SESSION=native uid=[0-9]+ id=[A-Za-z0-9]+' "$base/user/native.log")"
 labwc_line="$(grep -Ex 'MELANIA_QEMU_DM_AUTHENTICATED_SESSION=labwc uid=[0-9]+ id=[A-Za-z0-9]+' "$base/user/labwc.log")"

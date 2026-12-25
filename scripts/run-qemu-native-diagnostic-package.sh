@@ -109,13 +109,16 @@ if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
   esac
 fi
 if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
-      "${GITHUB_REF_NAME:-}" =~ ^probe/packaging/native-greetd-packaged-preview-mixed-scale/deb([12])[0-9a-f]{7,36}$ ]]; then
-  if [[ "${BASH_REMATCH[1]}" == 2 ]]; then preview_scale_decision=generic-display-withdrawal-preview;
-  else preview_scale_decision=generic-display-withdrawal; fi
+      "${GITHUB_REF_NAME:-}" =~ ^probe/packaging/native-greetd-packaged-preview-mixed-scale/deb([123])[0-9a-f]{7,36}$ ]]; then
+  case "${BASH_REMATCH[1]}" in
+    1) preview_scale_decision=generic-display-withdrawal ;;
+    2) preview_scale_decision=generic-display-withdrawal-preview ;;
+    3) preview_scale_decision=generic-display-reconnect ;;
+  esac
 fi
 preview_scale_decision="${preview_scale_decision:-expire}"
 case "$preview_scale_decision:$preview_mixed_scale" in
-  expire:no|expire:YES_DISPOSABLE_QEMU|revert:YES_DISPOSABLE_QEMU|keep:YES_DISPOSABLE_QEMU|gui-revert:YES_DISPOSABLE_QEMU|gui-keep:YES_DISPOSABLE_QEMU|gui-expire:YES_DISPOSABLE_QEMU|gui-revert-175:YES_DISPOSABLE_QEMU|revert-175:YES_DISPOSABLE_QEMU|repeat-revert:YES_DISPOSABLE_QEMU|repeat-keep-revert:YES_DISPOSABLE_QEMU|primary-revert:YES_DISPOSABLE_QEMU|gui-revert-primary:YES_DISPOSABLE_QEMU|gui-keep-primary:YES_DISPOSABLE_QEMU|gui-expire-primary:YES_DISPOSABLE_QEMU|orientation-right90-revert:YES_DISPOSABLE_QEMU|orientation-primary90-revert:YES_DISPOSABLE_QEMU|orientation-gui-right90-revert:YES_DISPOSABLE_QEMU|orientation-right90-keep:YES_DISPOSABLE_QEMU|orientation-right90-expire:YES_DISPOSABLE_QEMU|refresh-right-revert:YES_DISPOSABLE_QEMU|refresh-right-keep:YES_DISPOSABLE_QEMU|refresh-right-expire:YES_DISPOSABLE_QEMU|resolution-right-revert:YES_DISPOSABLE_QEMU|resolution-right-keep:YES_DISPOSABLE_QEMU|resolution-right-expire:YES_DISPOSABLE_QEMU|resolution-gui-right-revert:YES_DISPOSABLE_QEMU|resolution-right-reject-retry:YES_DISPOSABLE_QEMU|generic-display-revert:YES_DISPOSABLE_QEMU|generic-display-withdrawal:YES_DISPOSABLE_QEMU|generic-display-withdrawal-preview:YES_DISPOSABLE_QEMU) ;;
+  expire:no|expire:YES_DISPOSABLE_QEMU|revert:YES_DISPOSABLE_QEMU|keep:YES_DISPOSABLE_QEMU|gui-revert:YES_DISPOSABLE_QEMU|gui-keep:YES_DISPOSABLE_QEMU|gui-expire:YES_DISPOSABLE_QEMU|gui-revert-175:YES_DISPOSABLE_QEMU|revert-175:YES_DISPOSABLE_QEMU|repeat-revert:YES_DISPOSABLE_QEMU|repeat-keep-revert:YES_DISPOSABLE_QEMU|primary-revert:YES_DISPOSABLE_QEMU|gui-revert-primary:YES_DISPOSABLE_QEMU|gui-keep-primary:YES_DISPOSABLE_QEMU|gui-expire-primary:YES_DISPOSABLE_QEMU|orientation-right90-revert:YES_DISPOSABLE_QEMU|orientation-primary90-revert:YES_DISPOSABLE_QEMU|orientation-gui-right90-revert:YES_DISPOSABLE_QEMU|orientation-right90-keep:YES_DISPOSABLE_QEMU|orientation-right90-expire:YES_DISPOSABLE_QEMU|refresh-right-revert:YES_DISPOSABLE_QEMU|refresh-right-keep:YES_DISPOSABLE_QEMU|refresh-right-expire:YES_DISPOSABLE_QEMU|resolution-right-revert:YES_DISPOSABLE_QEMU|resolution-right-keep:YES_DISPOSABLE_QEMU|resolution-right-expire:YES_DISPOSABLE_QEMU|resolution-gui-right-revert:YES_DISPOSABLE_QEMU|resolution-right-reject-retry:YES_DISPOSABLE_QEMU|generic-display-revert:YES_DISPOSABLE_QEMU|generic-display-withdrawal:YES_DISPOSABLE_QEMU|generic-display-withdrawal-preview:YES_DISPOSABLE_QEMU|generic-display-reconnect:YES_DISPOSABLE_QEMU) ;;
   *) die 'Invalid packaged scale decision or non-mixed decision scope' ;;
 esac
 case "$preview_mixed_scale" in
@@ -429,8 +432,9 @@ if [[ "$preview_outputs" == 2 ]]; then
   [[ -S "$display_socket" ]] || die 'Private display bus did not start'
   display_backend="dbus,addr=unix:path=$display_socket"
   withdrawal_args=()
-  if [[ "$preview_scale_decision" == generic-display-withdrawal || "$preview_scale_decision" == generic-display-withdrawal-preview ]]; then
+  if [[ "$preview_scale_decision" == generic-display-withdrawal || "$preview_scale_decision" == generic-display-withdrawal-preview || "$preview_scale_decision" == generic-display-reconnect ]]; then
     withdrawal_args=(--withdraw-after-installed-idle)
+    if [[ "$preview_scale_decision" == generic-display-reconnect ]]; then withdrawal_args+=(--reconnect-after-installed-idle); fi
   fi
   MELANIA_QEMU_VIRTUAL_EDID_HOST=YES_DISPOSABLE_QEMU \
     python3 "$root/scripts/qemu-native-dual-edid-host.py" --private-socket "$display_socket" \
@@ -551,12 +555,19 @@ if [[ -n "$display_observer" ]]; then
   display_observer=
   [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_SECOND_DISPLAY_HOST_CONNECTED=true' "$report/second-display-host.log")" == 1 ]] ||
     die 'Missing bounded host connection receipt for the second virtual monitor'
-  if [[ "$preview_scale_decision" == generic-display-withdrawal || "$preview_scale_decision" == generic-display-withdrawal-preview ]]; then
+  if [[ "$preview_scale_decision" == generic-display-withdrawal || "$preview_scale_decision" == generic-display-withdrawal-preview || "$preview_scale_decision" == generic-display-reconnect ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_ACK=true' "$report/second-display-host.log")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_READY=true' "$report/serial.normalized.log")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ROOT_DISCONNECTED=true' "$report/serial.normalized.log")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_INSTALLED_WITHDRAWAL_PASS=true' "$report/serial.normalized.log")" == 1 ]] ||
       die 'No independently observed installed connector withdrawal and retained app lifecycle'
+  fi
+  if [[ "$preview_scale_decision" == generic-display-reconnect ]]; then
+    [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_HOST_ACK=true' "$report/second-display-host.log")" == 1 &&
+       "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_HOST_READY=true' "$report/serial.normalized.log")" == 1 &&
+       "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_ROOT_CONNECTED=true' "$report/serial.normalized.log")" == 1 &&
+       "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_INSTALLED_RECONNECT_PASS=true' "$report/serial.normalized.log")" == 1 ]] ||
+      die 'No independently verified real reconnect and original retained client lifecycle'
   fi
 fi
 if [[ -n "$observer" ]]; then
