@@ -292,6 +292,9 @@ pub(super) fn run()->Result<()> {
         (Some(seat.get_keyboard(&qh,())),Some(seat.get_pointer(&qh,())))
     }else{(None,None)};
     let original=s.committed.mode.ok_or("single original raw mode missing")?;
+    if geometry=="refresh" && (original.0,original.1)!=(1024,768) {
+        return Err("single refresh fixture did not boot the independently observed 1024x768 extent".into());
+    }
     println!("MELANIA_QEMU_SINGLE_ORIGINAL_RAW={}x{}@{}",original.0,original.1,original.2);
     let comp=s.comp.clone().unwrap();let wm=s.wm.clone().unwrap();let shm=s.shm.clone().unwrap();
     let surface=comp.create_surface(&qh,());s.surface=Some(surface.clone());
@@ -355,6 +358,9 @@ pub(super) fn run()->Result<()> {
                 return Err("single geometry catalog lost actual mode".into());};
             if (r,id,index)!=(revision,connector,row){return Err("single geometry foreign mode".into());}
             let raw=(i32::try_from(width)?,i32::try_from(height)?,i32::try_from(refresh_millihz)?);
+            if geometry=="refresh" {
+                println!("MELANIA_QEMU_SINGLE_REFRESH_CATALOG connector={connector} row={row} current={} raw={}x{}@{}",row==current,raw.0,raw.1,raw.2);
+            }
             if row==current && raw!=original{return Err("single geometry original raw mismatch".into());}
             if geometry=="orientation" && row==current {
                 if orientations&Orientation::Degrees90.bit()==0{return Err("single portrait orientation unavailable".into());}

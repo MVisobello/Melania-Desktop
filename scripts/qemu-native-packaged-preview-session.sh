@@ -334,12 +334,17 @@ if [[ "$single_display" == yes ]]; then
     grep -Fxq 'MELANIA_QEMU_SINGLE_GEOMETRY_ROUNDTRIP=orientation raw=1280x800@74994 transform=0' "$work/client.log" ||
       fail packaged_single_orientation_wire_missing
   elif [[ "$single_geometry" == refresh ]]; then
-    actual_rate="$(sed -n 's/^MELANIA_QEMU_SINGLE_GEOMETRY_CANDIDATE=refresh raw=1280x800@\([1-9][0-9]*\) transform=0$/\1/p' "$work/client.log")"
-    target_connector="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=\([1-9][0-9]*\) size=1280x800 refresh_millihz=74994$/\1/p' "$work/render.log")"
-    [[ "$actual_rate" =~ ^[1-9][0-9]*$ && "$actual_rate" != 74994 && "$target_connector" =~ ^[1-9][0-9]*$ ]] &&
-    grep -Fxq 'MELANIA_QEMU_SINGLE_GEOMETRY_ROUNDTRIP=refresh raw=1280x800@74994 transform=0' "$work/client.log" &&
+    original_rate="$(sed -n 's/^MELANIA_QEMU_SINGLE_ORIGINAL_RAW=1024x768@\([1-9][0-9]*\)$/\1/p' "$work/client.log")"
+    actual_rate="$(sed -n 's/^MELANIA_QEMU_SINGLE_GEOMETRY_CANDIDATE=refresh raw=1024x768@\([1-9][0-9]*\) transform=0$/\1/p' "$work/client.log")"
+    [[ "$original_rate" =~ ^[1-9][0-9]*$ && "$actual_rate" =~ ^[1-9][0-9]*$ && "$actual_rate" != "$original_rate" ]] ||
+      fail packaged_single_original_refresh_catalog_missing
+    target_connector="$(sed -n "s/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=\\([1-9][0-9]*\\) size=1024x768 refresh_millihz=$original_rate$/\\1/p" "$work/render.log")"
+    [[ "$target_connector" =~ ^[1-9][0-9]*$ ]] &&
+    grep -Eq "^MELANIA_QEMU_SINGLE_REFRESH_CATALOG connector=$target_connector row=[0-9]+ current=true raw=1024x768@$original_rate$" "$work/client.log" &&
+    grep -Eq "^MELANIA_QEMU_SINGLE_REFRESH_CATALOG connector=$target_connector row=[0-9]+ current=false raw=1024x768@$actual_rate$" "$work/client.log" &&
+    grep -Fxq "MELANIA_QEMU_SINGLE_GEOMETRY_ROUNDTRIP=refresh raw=1024x768@$original_rate transform=0" "$work/client.log" &&
     grep -Fxq "MELANIA_NATIVE_INSTALLED_REFRESH_WAYLAND_PUBLISHED generation=9223372036854775810 restored=false connector=$target_connector refresh_millihz=$actual_rate" "$work/render.log" &&
-    grep -Fxq "MELANIA_NATIVE_INSTALLED_REFRESH_WAYLAND_PUBLISHED generation=9223372036854775811 restored=true connector=$target_connector refresh_millihz=74994" "$work/render.log" &&
+    grep -Fxq "MELANIA_NATIVE_INSTALLED_REFRESH_WAYLAND_PUBLISHED generation=9223372036854775811 restored=true connector=$target_connector refresh_millihz=$original_rate" "$work/render.log" &&
     awk '/^MELANIA_NATIVE_INSTALLED_REFRESH_KMS generation=/ {
       if (++count[$2]!=1 || cookies[$5]++ || $4 !~ /^crtc=[1-9][0-9]*$/ || $6 !~ /^sequence=[0-9]+$/ ||
          ($2=="generation=9223372036854775810" && $3!="restored=false") ||

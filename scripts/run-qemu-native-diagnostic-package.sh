@@ -460,6 +460,14 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU &&
 fi
 display=(-vga virtio)
 display_backend=none
+if [[ "$preview_outputs" == 1 && "$preview_scale_decision" == generic-display-single-refresh-revert ]]; then
+  # The default 1280x800 virtual EDID offers only its preferred timing.
+  # A single 1024x768 virtual scanout exposes the EDID's established
+  # 60Hz mode as well as the preferred timing. The guest still must
+  # independently enumerate an alternate actual same-extent mode.
+  display=(-vga none -device virtio-vga,id=melania-display,max_outputs=1,xres=1024,yres=768,edid=on)
+  printf '%s\n' 'MELANIA_QEMU_SINGLE_REFRESH_HOST_PREFERRED_EXTENT=1024x768' > "$report/single-refresh-host.txt"
+fi
 if [[ "$preview_outputs" == 1 && "$preview_scale_decision" == generic-display-single-lock-* ]]; then
   # The host screenshot oracle names the actual single virtual GPU.
   # Do not create a second connector or a synthetic black screenshot.
