@@ -598,6 +598,7 @@ struct BridgeState {
     installed_renderer_transport:bool,
     installed_scale_frame_fence:bool,
     installed_display_lock_experiment:bool,
+    installed_physical_display:bool,
     installed_display_transaction_busy:bool,
     installed_display_lock_pending:Option<PendingDisplayProtection>,
     installed_withdrawal_parked:bool,
@@ -6811,7 +6812,7 @@ fn start_installed_lock_from_key(state:&mut BridgeState,
 )->Result<(),Box<dyn Error>>{
     state.installed_lock_focus=state.focused.clone();
     if state.installed_display_lock_experiment && state.installed_display_transaction_busy &&
-        melania_native::native_gbm_scanout::installed_display_active_lock_vm_opt_in() {
+        (state.installed_physical_display || melania_native::native_gbm_scanout::installed_display_active_lock_vm_opt_in()) {
         if state.installed_display_lock_pending.is_some() || state.lock_input.input_blocked() ||
             !gesture.is_current(state.lifecycle.input_registry()) || state.installed_lock.is_none() ||
             state.gpu_watch.connector_reprobe_pending().is_some() ||
@@ -6829,7 +6830,7 @@ fn start_installed_lock_from_key(state:&mut BridgeState,
     }
     if state.installed_display_lock_experiment && state.installed_display_transaction_busy {
         if !begin_lock_input_isolation(state) {return Err("installed lock did not isolate the session".into());}
-        return Err("combined VM lock requested during unsettled display transaction".into());
+        return Err("combined installed lock requested during unsettled display transaction".into());
     }
     finish_installed_lock_from_key(state,gesture,device)
 }
@@ -8519,6 +8520,7 @@ fn stage_installed_shm_backend<'a>(
     package:&'a native_shell_child::PackagedShell,
     display_preview:bool,mixed_scale_fixture:bool,
     connector_reprobe:std::sync::Arc<std::sync::atomic::AtomicU64>,
+    physical:Option<melania_native::native_gbm_scanout::PhysicalInstalledDisplayAuthority>,
 )->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,
     native_shell_child::ShellSource<'a>,Option<(melania_native::session_lock::InstalledSessionLockController,String)>,
     Option<std::sync::mpsc::Receiver<LiveMultiModeEvent>>,
@@ -8536,10 +8538,13 @@ fn stage_installed_shm_backend<'a>(
     let (mode_tx,mode_rx)=std::sync::mpsc::sync_channel(1);
     let (scale_tx,scale_rx)=std::sync::mpsc::sync_channel(1);
     let lock_layout=installed_lock_supported_layout();
+    if physical.is_some() && (!display_preview || mixed_scale_fixture || lock_layout.is_none()) {
+        return Err("physical renderer lacks ordinary display control or installed PAM protection".into());
+    }
     let combined=display_preview && !mixed_scale_fixture &&
-        melania_native::native_gbm_scanout::installed_display_lock_vm_opt_in();
+        (physical.is_some() || melania_native::native_gbm_scanout::installed_display_lock_vm_opt_in());
     if combined && lock_layout.is_none() {
-        return Err("combined VM proof requires real installed PAM protection".into());
+        return Err("combined installed renderer requires real installed PAM protection".into());
     }
     if display_preview && lock_layout.is_some() && !combined {
         return Err("isolated mixed-scale proof does not admit the untested protected wake path".into());
@@ -8553,7 +8558,7 @@ fn stage_installed_shm_backend<'a>(
         use melania_native::native_gbm_scanout::{
             run_verified_installed_shm_worker,run_verified_installed_shm_with_lock_endpoint,
             run_verified_installed_mixed_scale_worker,run_verified_installed_generic_display_worker,
-            run_verified_installed_generic_display_worker_with_lock,
+            run_verified_installed_generic_display_worker_with_lock,run_verified_physical_generic_display_worker_with_lock,
         };
         let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
         let guard=||melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
@@ -8562,8 +8567,13 @@ fn stage_installed_shm_backend<'a>(
             run_verified_installed_mixed_scale_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),scale_rx,guard)
         } else if display_preview {
             if let Some(endpoint)=endpoint {
-                run_verified_installed_generic_display_worker_with_lock(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),
-                    scale_rx,connector_reprobe,endpoint,guard)
+                if let Some(authority)=physical {
+                    run_verified_physical_generic_display_worker_with_lock(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),
+                        scale_rx,connector_reprobe,endpoint,authority,guard)
+                } else {
+                    run_verified_installed_generic_display_worker_with_lock(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),
+                        scale_rx,connector_reprobe,endpoint,guard)
+                }
             } else {
                 run_verified_installed_generic_display_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),scale_rx,connector_reprobe,guard)
             }
@@ -8717,6 +8727,7 @@ fn stage_installed_protected_wake(
     owner:&OwnedSeatCard,path:&Path,epoch:PresentationToken,baseline:VtRoute,primary:u32,
     display:Option<(melania_native::output_scale::InstalledDisplayResumeSeed,
         std::sync::Arc<std::sync::atomic::AtomicU64>)>,
+    physical:Option<melania_native::native_gbm_scanout::PhysicalInstalledDisplayAuthority>,
 )->Result<(StagedEmbeddedKms,usize,InstalledWakeReview,InstalledWakeController,
     Option<InstalledWakeDisplayChannels>),Box<dyn Error>> {
     let presenter_fd=owner.duplicate_live_fd()?;
@@ -8733,6 +8744,7 @@ fn stage_installed_protected_wake(
     let (request_tx,request_rx)=std::sync::mpsc::sync_channel(1);
     let (publication_tx,publication_rx)=std::sync::mpsc::sync_channel(1);
     let display_enabled=display.is_some();
+    if physical.is_some() && !display_enabled {return Err("physical protected wake lost the settled display seed".into());}
     let worker=ContinuousKmsWorker::spawn_direct(sender)?;
     let (wake_tx,wake_rx)=std::sync::mpsc::sync_channel(1);
     let (review_tx,review_rx)=std::sync::mpsc::sync_channel(1);
@@ -8742,12 +8754,17 @@ fn stage_installed_protected_wake(
             let guard=||melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
                 &path,&identity_fd,Some(identity)).map(|_|());
             use melania_native::native_gbm_scanout::{
-                run_installed_protected_wake,run_installed_protected_wake_with_display,InstalledDisplayWakeLane,
+                run_installed_protected_wake,run_installed_protected_wake_with_display,run_physical_protected_wake_with_display,InstalledDisplayWakeLane,
             };
             let expected=(baseline.0,baseline.1,primary,wake_tx,review_rx);
             let result=if let Some((seed,reprobe))=display {
-                run_installed_protected_wake_with_display(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),
-                    expected,endpoint,request_rx,reprobe,InstalledDisplayWakeLane{seed,published:publication_tx},guard)
+                if let Some(authority)=physical {
+                    run_physical_protected_wake_with_display(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),
+                        expected,endpoint,request_rx,reprobe,InstalledDisplayWakeLane{seed,published:publication_tx},authority,guard)
+                } else {
+                    run_installed_protected_wake_with_display(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),
+                        expected,endpoint,request_rx,reprobe,InstalledDisplayWakeLane{seed,published:publication_tx},guard)
+                }
             } else {
                 run_installed_protected_wake(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),expected,endpoint,guard)
             };
@@ -11615,7 +11632,8 @@ fn qemu_sleep_idle_pair(state:&BridgeState)->bool {
 }
 
 type InstalledLoginCheck<'a> = dyn Fn(&str)->Result<(),Box<dyn Error>>+'a;
-type PhysicalRendererCheck<'a> = dyn Fn(&OwnedSeatCard)->Result<(),Box<dyn Error>>+'a;
+type PhysicalRendererCheck<'a> = dyn Fn(&OwnedSeatCard,&Path)->Result<
+    melania_native::native_gbm_scanout::PhysicalInstalledDisplayAuthority,Box<dyn Error>>+'a;
 
 pub fn run() -> Result<(),Box<dyn Error>> {
     run_with_login(None)
@@ -11645,8 +11663,8 @@ pub(crate) fn run_for_verified_package(
 /// Route an explicitly admitted physical login through the same bridge
 /// and exact packaged shell. The caller cannot select this by a VM
 /// environment flag; it must hold the private typed physical authority.
-/// Intentionally not exposed as a launcher until the worker's physical
-/// combined display+protection policy is wired and tested.
+/// No public launcher until the complete integrated matrix and physical
+/// candidate preparation are verified.
 #[cfg(feature="installed-session-preview")]
 #[allow(dead_code)]
 pub(crate) fn run_for_verified_physical_package(
@@ -11655,9 +11673,12 @@ pub(crate) fn run_for_verified_physical_package(
     authority.recheck(None)?;
     let package=native_shell_child::PackagedShell::observe(authority.login.clone(),true)?;
     let check=|seat:&str|authority.recheck(Some(seat));
-    let renderer=|owner:&OwnedSeatCard| {
+    let renderer=|owner:&OwnedSeatCard,path:&Path| {
         let baseline=crate::PhysicalRendererBaseline::capture(authority,owner)?;
-        baseline.recheck_before_start(authority,owner)
+        baseline.recheck_before_start(authority,owner)?;
+        let card=DrmDeviceFd::new(DeviceFd::from(owner.duplicate_live_fd()?));
+        melania_native::native_gbm_scanout::PhysicalInstalledDisplayAuthority::observe(
+            authority.login.clone(),&owner.acquired_seat(),path,owner.identity(),&card)
     };
     run_with_profile(Some(&check),Some(&package),xwayland,true,false,Some(&renderer))
 }
@@ -11679,18 +11700,19 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         return Err("XWayland preview requires the explicit authenticated package entry".into());
     }
     let installed_renderer=package.is_some();
-    if xwayland && display_preview && melania_native::native_gbm_scanout::installed_display_lock_vm_opt_in() &&
+    let physical_display=physical_renderer_check.is_some();
+    if !physical_display && xwayland && display_preview && melania_native::native_gbm_scanout::installed_display_lock_vm_opt_in() &&
         !melania_native::native_gbm_scanout::installed_display_x11_sleep_vm_opt_in() {
         return Err("combined disposable display/lock proof has no XWayland admission yet".into());
     }
-    // Only the explicit root-owned disposable VM path admits the
-    // initial settled XWayland connector lifecycle. The regular X11
-    // display preview retains its existing stricter topology gate.
+    // Only the typed physical admission or explicit root-owned VM path
+    // can use the settled XWayland connector lifecycle. The regular X11
+    // preview retains its existing stricter topology gate.
     let installed_x11_topology_experiment=if installed_renderer && xwayland && display_preview && !mixed_scale_fixture {
         use std::os::unix::fs::MetadataExt;
         let root=std::path::Path::new("/run/melania-native-login");
         let profile=std::path::Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
-        root.symlink_metadata().is_ok_and(|m|m.is_dir() && m.uid()==0 && m.mode()&0o022==0) &&
+        physical_display || root.symlink_metadata().is_ok_and(|m|m.is_dir() && m.uid()==0 && m.mode()&0o022==0) &&
             root.join("DISPOSABLE").symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o022==0) &&
             profile.symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
             std::fs::read_to_string(profile).ok().as_deref()==Some("mixed-scale-generic-display-xwayland-reconnect\n")
@@ -11827,7 +11849,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             .as_deref()==Ok("YES_DISPOSABLE_QEMU"),
         installed_renderer_transport:installed_renderer,
         installed_scale_frame_fence:false,installed_display_lock_experiment:display_preview && !mixed_scale_fixture &&
-            melania_native::native_gbm_scanout::installed_display_lock_vm_opt_in(),
+            (physical_display || melania_native::native_gbm_scanout::installed_display_lock_vm_opt_in()),
+        installed_physical_display:physical_display,
         installed_display_transaction_busy:false,installed_display_lock_pending:None,installed_withdrawal_parked:false,installed_withdrawal_shell_drain:None,installed_withdrawal_app_drain:None,installed_reconnect_eligible:false,installed_x11_topology_experiment,installed_scale_last_frame:None,
         persistent_shutdown_requested:false,
         persistent_shutdown_signal:Arc::clone(&shutdown_flag),
@@ -12915,10 +12938,11 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             .ok_or("integrated KMS requires a seat-discovered DRM primary device")?;
         integrated_drm=Some(OwnedSeatCard::acquire(&mut session,card_path,None)?);
         let owner=integrated_drm.as_ref().ok_or("missing integrated KMS lease")?;
-        if let Some(check)=physical_renderer_check {
-            check(owner)?;
+        let physical_authority=if let Some(check)=physical_renderer_check {
+            let granted=check(owner,card_path)?;
             println!("MELANIA_NATIVE_PHYSICAL_RENDERER_START_BOUND=true");
-        }
+            Some(granted)
+        } else {None};
         let mut mode_receipts=None;
         let mut sleep_restore=None;
         if !multihead_shm && (prepared_vt_enabled || direct_shm_only) {
@@ -12988,17 +13012,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             return Err("isolated live renderer needs its own persistent dual-output worker".into());
         }
         let staged=if let Some(package)=package {
-            if physical_renderer_check.is_some() {
-                // Refuse the internal physical branch before invoking a
-                // renderer until the worker has its distinct protected
-                // physical display/sleep policy. Initial actual console
-                // acquisition was read-only; cleanup releases the seat.
-                return Err("physical combined renderer admission not enabled".into());
-            }
             installed_wake_baseline=Some((owner.identity(),read_seat_route(owner)?));
             let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                 .ok_or("no current Wayland presentation epoch for installed worker")?;
-            let (staged,ready,source,lock,modes,scale_requests)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package,display_preview,mixed_scale_fixture,installed_connector_reprobe.clone())?;
+            let (staged,ready,source,lock,modes,scale_requests)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package,display_preview,mixed_scale_fixture,installed_connector_reprobe.clone(),physical_authority)?;
             multi_mode_rx=modes;
             installed_scale_requests=scale_requests;
             if let Some((controller,layout))=lock {
@@ -13250,12 +13267,12 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         }
                         let step=if isolated && state.installed_lock.is_some() &&
                             !state.installed_display_transaction_busy &&
-                            melania_native::native_gbm_scanout::installed_display_sleep_vm_opt_in() {
+                            (state.installed_physical_display || melania_native::native_gbm_scanout::installed_display_sleep_vm_opt_in()) {
                             // The main owner checks the exact raw modes and
                             // catalog before revoking the original lease.
                             InstalledSleepStep::PrepareDisplay{was_locked}
                         } else {InstalledSleepStep::Retiring(
-                            Err("combined VM sleep requires settled original display and protected input"))};
+                            Err("combined installed sleep requires settled original display and protected input"))};
                         *pending=Some((preparation,step,suspend_count));
                         return;
                     }
@@ -13680,10 +13697,11 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 let path=selected_kms_card.as_deref().ok_or("installed wake lacks a DRM path")?;
                 integrated_drm=Some(OwnedSeatCard::acquire(&mut session,path,Some(identity))?);
                 let owner=integrated_drm.as_ref().ok_or("installed wake DRM acquisition missing")?;
-                if let Some(check)=physical_renderer_check {
-                    check(owner)?;
+                let physical_authority=if let Some(check)=physical_renderer_check {
+                    let granted=check(owner,path)?;
                     println!("MELANIA_NATIVE_PHYSICAL_RENDERER_WAKE_BOUND=true");
-                }
+                    Some(granted)
+                } else {None};
                 let protected=state.native_presentation_guard.installed_protected_successor()
                     .map_err(|error|format!("could not mint installed protected wake epoch: {error:?}"))?;
                 let epoch=protected.ticket(true).ok_or("installed protected token missing")?;
@@ -13691,7 +13709,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 let display_resume=installed_sleep_display_seed.as_ref()
                     .map(|seed|(seed.clone(),installed_connector_reprobe.clone()));
                 let (staged,outputs,review,controller,wake_display)=stage_installed_protected_wake(
-                    owner,path,epoch,baseline.clone(),primary,display_resume)?;
+                    owner,path,epoch,baseline.clone(),primary,display_resume,physical_authority)?;
                 integrated_thread=Some(staged.presenter);
                 state.continuous_worker=Some(staged.worker);
                 package.check_renderer_seat(&seat_name)?;
