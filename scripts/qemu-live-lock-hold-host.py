@@ -677,7 +677,19 @@ def run_ordinary_packaged_lock(args):
             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_CREDENTIAL_CHANNEL_READY=true", flush=True)
             # QMP replies acknowledge enqueue, not USB polling. Under
             # TCG allow each complete HID edge before the next character.
-            timed_ordinary_credential(args.qmp, wrong_for(secret))
+            virtio = "MELANIA_QEMU_ORDINARY_LOCK_ROOT_VIRTIO_KEYBOARD=true" in args.serial.read_text(errors="replace").splitlines()
+            if virtio:
+                # The guest verifies a live complete neutral release in its
+                # actual protected editor. Explicit edge delivery does not
+                # depend on a QEMU virtual-time scheduled release timer.
+                press_key(args.qmp, "f8", edge_delay=0.25)
+                wait("NEUTRAL_FIRST_READY")
+                print("MELANIA_QEMU_ORDINARY_LOCK_HOST_NEUTRAL_FIRST_VERIFIED=true", flush=True)
+                # Synthetic fixture accounts are 24 hex digits; this
+                # distinct short incorrect string is never a real secret.
+                type_credential(args.qmp, b"wrong", edge_delay=0.20)
+            else:
+                timed_ordinary_credential(args.qmp, wrong_for(secret))
             phase.sendall(b"W")
             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_WRONG_INPUT_DELIVERED=true", flush=True)
             wait("REJECTED_READY")
@@ -687,9 +699,15 @@ def run_ordinary_packaged_lock(args):
                 raise RuntimeError("ordinary rejection exposed secondary monitor pixels")
             # Retry binds a fresh editor. Let the neutral key and its
             # release settle fully before beginning the next entry.
-            timed_ordinary_key(args.qmp, "f8")
-            time.sleep(0.35)
-            timed_ordinary_credential(args.qmp, secret)
+            if virtio:
+                press_key(args.qmp, "f8", edge_delay=0.25)
+                wait("NEUTRAL_RETRY_READY")
+                print("MELANIA_QEMU_ORDINARY_LOCK_HOST_NEUTRAL_RETRY_VERIFIED=true", flush=True)
+                type_credential(args.qmp, secret, edge_delay=0.20)
+            else:
+                timed_ordinary_key(args.qmp, "f8")
+                time.sleep(0.35)
+                timed_ordinary_credential(args.qmp, secret)
             phase.sendall(b"R")
             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_CORRECT_INPUT_DELIVERED=true", flush=True)
         finally:

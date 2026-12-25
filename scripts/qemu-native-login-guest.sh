@@ -672,6 +672,19 @@ PYAUTH
       done
       die "ordinary_lock_missing_marker: $marker"
     }
+    ordinary_neutral_ready() {
+      local expected=$1 end=$((SECONDS+15)) seen
+      while ((SECONDS < end)); do
+        ordinary_live || die ordinary_lock_lost_scope
+        [[ ! -L "$log" ]] || die ordinary_lock_untrusted_log
+        seen="$(grep -Fxc MELANIA_NATIVE_PROTECTED_KEYBOARD_NEUTRAL_RELEASE=true "$log" 2>/dev/null || true)"
+        [[ "$seen" =~ ^[0-9]+$ ]] || die ordinary_lock_invalid_neutral_receipt
+        if [[ "$seen" == "$expected" ]]; then return; fi
+        ((seen < expected)) || die ordinary_lock_unexpected_neutral_receipts
+        sleep .1
+      done
+      die ordinary_lock_neutral_release_missing
+    }
     exec {phase}<>"$phase_port"
     # This first stage includes GTK startup and six actual KMS frames under TCG.
     # Keep the interactive phase budgets and required receipts unchanged.
@@ -789,10 +802,18 @@ PYAUTH
       # Host QMP sends every HID edge separately. Bound delivery apart
       # from the real PAM result; an ACK is never a PAM receipt.
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_CREDENTIAL_CHANNEL_READY=true
+      if [[ "${virtual_keyboards:-0}" == 1 ]]; then
+        ordinary_neutral_ready 1
+        printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_NEUTRAL_FIRST_READY=true
+      fi
       [[ "$(timeout 60 head -c 1 <&"$phase")" == W ]] && ordinary_live ||
         die ordinary_lock_wrong_key_delivery_not_observed
       ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_REJECTED_REARMED=true
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_REJECTED_READY=true
+      if [[ "${virtual_keyboards:-0}" == 1 ]]; then
+        ordinary_neutral_ready 2
+        printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_NEUTRAL_RETRY_READY=true
+      fi
       [[ "$(timeout 60 head -c 1 <&"$phase")" == R ]] && ordinary_live ||
         die ordinary_lock_correct_key_delivery_not_observed
       ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_DESKTOP_RESTORED=true

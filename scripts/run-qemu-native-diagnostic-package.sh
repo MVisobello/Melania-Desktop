@@ -676,6 +676,12 @@ if [[ -n "$observer" ]]; then
         [[ "$(cat "$report/ordinary-keyboard.txt")" == 'MELANIA_QEMU_ORDINARY_LOCK_HOST_VIRTIO_KEYBOARD=true' &&
            "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_ROOT_VIRTIO_KEYBOARD=true' "$report/serial.normalized.log")" == 1 ]] ||
           die 'Missing real guest virtio keyboard verification'
+        [[ "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_NEUTRAL_FIRST_READY=true' "$report/serial.normalized.log")" == 1 &&
+           "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_NEUTRAL_RETRY_READY=true' "$report/serial.normalized.log")" == 1 &&
+           "$(grep -Fxc 'MELANIA_NATIVE_PROTECTED_KEYBOARD_NEUTRAL_RELEASE=true' "$report/serial.normalized.log")" == 2 &&
+           "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_HOST_NEUTRAL_FIRST_VERIFIED=true' "$report/qmp-ordinary-lock.log")" == 1 &&
+           "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_HOST_NEUTRAL_RETRY_VERIFIED=true' "$report/qmp-ordinary-lock.log")" == 1 ]] ||
+          die 'Missing real clean neutral key receipt before each credential'
         ;;
     esac
     if [[ "$ordinary_s3" != YES_DISPOSABLE_QEMU ]]; then

@@ -24,6 +24,7 @@ pub(crate) struct ProtectedKeyboard {
     observed_stale: bool,
     observed_reset: bool,
     observed_confirm: bool,
+    observed_neutral_release: bool,
 }
 
 pub(crate) struct PhysicalKey<'a> {
@@ -60,6 +61,7 @@ impl ProtectedKeyboard {
             down: [false; 768], held: 0, entry: ProtectedPasswordEntry::new(scope),
             vm_trace: crate::native_gbm_scanout::installed_display_lock_vm_opt_in(),
             observed_edge:false, observed_stale:false, observed_reset:false, observed_confirm:false,
+            observed_neutral_release:false,
         })
     }
 
@@ -131,7 +133,16 @@ impl ProtectedKeyboard {
         if !key.pressed {
             self.down[index] = false;
             self.held -= 1;
+            let neutral=self.state.key_get_one_sym(code).raw()==xkb::keysyms::KEY_F8;
             self.state.update_key(code, xkb::KeyDirection::Up);
+            // A disposable VM host can independently prove a complete,
+            // non-text key cycle reached this live protected editor before
+            // sending the private fixture credential. Nothing about text,
+            // character edges, or password length is logged.
+            if self.vm_trace && neutral && self.held==0 && !self.observed_neutral_release {
+                self.observed_neutral_release=true;
+                println!("MELANIA_NATIVE_PROTECTED_KEYBOARD_NEUTRAL_RELEASE=true");
+            }
             return None;
         }
         self.down[index] = true;
@@ -199,6 +210,23 @@ mod tests {
         assert!(submitted.matches_test_bytes(b"A"));
         assert!(ctl.event(current,key(36,false,0,107)).is_none());
         assert!(ctl.event(current,key(36,true,1,108)).is_none());
+    }
+
+    #[test]
+    fn protected_neutral_receipt_does_not_admit_or_modify_password() {
+        let mut ctl=keyboard();
+        ctl.vm_trace=true;
+        let current=Some(scope(1));
+        assert!(ctl.event(current,key(74,false,0,101)).is_none());
+        assert!(!ctl.observed_neutral_release);
+        assert!(ctl.event(current,key(74,true,1,102)).is_none()); // F8
+        assert!(!ctl.observed_neutral_release);
+        assert!(ctl.event(current,key(74,false,0,103)).is_none());
+        assert!(ctl.observed_neutral_release);
+        assert!(ctl.event(current,key(38,true,1,104)).is_none());
+        assert!(ctl.event(current,key(38,false,0,105)).is_none());
+        let submitted=ctl.event(current,key(36,true,1,106)).unwrap();
+        assert!(submitted.matches_test_bytes(b"a"));
     }
 
     #[test]
