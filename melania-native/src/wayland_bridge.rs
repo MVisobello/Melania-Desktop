@@ -9791,6 +9791,23 @@ struct InstalledWithdrawalBridgePlan {
     next:DirectOutputLayout,
     candidate_scene:RetainedGpuLayout,
 }
+// A test fence is not a presentation permit. These are the same strict
+// settled conditions required by the actual installed withdrawal admission.
+fn installed_scale_last_frame_ready(state:&BridgeState)->bool {
+    state.installed_scale_last_frame.is_some() && state.verified_shm_outputs.as_ref()
+        .is_some_and(|layout|layout.layout.projections().len()==2) &&
+    state.continuous_inflight.is_none() && state.continuous_pending.is_none() &&
+    state.continuous_client_ledger.waiting_len()==0 &&
+    state.direct_gpu_pending.is_none() && state.direct_gpu_clients.is_idle() &&
+    state.direct_gpu_shm_waiting.is_empty() && state.direct_gpu_shm_inflight.is_none() &&
+    state.direct_gpu_removal_queue.is_empty() && state.direct_gpu_removal_inflight.is_none() &&
+    state.direct_gpu_move_inflight.is_none() && state.direct_gpu_raise_inflight.is_none() &&
+    state.direct_gpu_visibility_inflight.is_none() && state.known_window_surfaces.retiring_count()==0 &&
+    state.presented_output_membership.mapped_count()==state.known_window_surfaces.live_count() &&
+    state.window_interaction.active_key().is_none() && state.pointer_buttons_held.is_empty() &&
+    !state.lock_input.input_blocked() &&
+    state.native_presentation_guard.ticket(state.lifecycle.seat_active()).is_some()
+}
 #[allow(dead_code)]
 fn prepare_installed_withdrawal_bridge(
     state:&mut BridgeState,before:PresentationToken,
@@ -11983,6 +12000,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         std::sync::mpsc::SyncSender<Vec<melania_native::layer_surface_layout::LayerReflowRole>>,
         Instant)>=None;
     let mut installed_withdrawal_pending_since:Option<Instant>=None;
+    let mut installed_idle_fixture_fenced=None::<Instant>;
     // Explicit isolated installed mixed VM only. Reuse the existing
     // Settings MODE protocol and authenticated same-user private socket.
     // Normal packaged sessions do not expose this diagnostic endpoint.
@@ -13857,6 +13875,36 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             state.continuous_frame_count==1 && !restored_mode_seen;
         if state.continuous_kms_mode && state.continuous_worker.is_some() && !waiting_for_mode_restore {
             state.poll_continuous_kms()?;
+        }
+        // Disposable-only exact idle-host witness. Shell repaints may follow
+        // the client's last callback; use the actual settled bridge boundary,
+        // not an arbitrary sleep or the client marker as proof of idleness.
+        if display_preview && !mixed_scale_fixture && !xwayland &&
+            installed_idle_fixture_fenced.is_none() &&
+            !state.installed_scale_frame_fence && installed_scale_last_frame_ready(&state) &&
+            !installed_scale_requested && installed_scale_choice.is_none() &&
+            installed_scale_pinned_roles.is_none() && installed_refresh_control.is_none() &&
+            installed_withdrawal_admission.is_none() && installed_withdrawal_plan.is_none() &&
+            state.gpu_watch.connector_reprobe_pending().is_none() {
+            use std::os::unix::fs::MetadataExt;
+            let root=std::path::Path::new("/run/melania-native-login");
+            let witness=root.join("withdrawal-fence");
+            let profile=std::path::Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
+            if root.symlink_metadata().is_ok_and(|m|m.is_dir() && m.uid()==0 && m.mode()&0o022==0) &&
+                root.join("DISPOSABLE").symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o022==0) &&
+                profile.symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+                std::fs::read_to_string(profile).ok().as_deref()==Some("generic-display-withdrawal\n") &&
+                witness.symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+                std::fs::read_to_string(witness).ok().as_deref()==Some("installed-idle-withdrawal\n") {
+                state.installed_scale_frame_fence=true;
+                state.installed_withdrawal_parked=true;
+                installed_idle_fixture_fenced=Some(Instant::now());
+                println!("MELANIA_NATIVE_INSTALLED_IDLE_WITHDRAWAL_SETTLED_FENCE=true");
+            }
+        }
+        if installed_idle_fixture_fenced.is_some_and(|start|start.elapsed()>=Duration::from_secs(8)) &&
+            state.installed_withdrawal_parked && state.gpu_watch.connector_reprobe_pending().is_none() {
+            return Err("disposable idle withdrawal fence did not observe a real same-card change".into());
         }
         // The mixed-scale worker may start ONLY from this settled
         // bridge boundary. A GTK shell redraw may have been submitted

@@ -74,6 +74,7 @@ if [[ -f "$payload/login-workload" && "$(cat "$payload/login-workload")" == grap
 fi
 installed_withdrawal=no
 withdrawal_armed=no
+withdrawal_fence_requested=no
 withdrawal_disconnected=no
 if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-preview-mixed-scale" &&
       "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal ]]; then
@@ -764,8 +765,16 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
     render="$base/user/render.log"
     first=/sys/class/drm/card0-Virtual-1
     second=/sys/class/drm/card0-Virtual-2
-    if [[ "$withdrawal_armed" == no && -f "$log" && ! -L "$log" &&
-          -f "$render" && ! -L "$render" ]] &&
+    if [[ "$withdrawal_fence_requested" == no && -f "$log" && ! -L "$log" ]] &&
+          grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log"; then
+      printf '%s\n' 'installed-idle-withdrawal' > "$base/.withdrawal-fence"
+      chmod 0444 "$base/.withdrawal-fence"
+      mv -T -- "$base/.withdrawal-fence" "$base/withdrawal-fence"
+      withdrawal_fence_requested=yes
+    fi
+    if [[ "$withdrawal_armed" == no && "$withdrawal_fence_requested" == yes &&
+          -f "$log" && ! -L "$log" && -f "$render" && ! -L "$render" ]] &&
+          grep -Fxq 'MELANIA_NATIVE_INSTALLED_IDLE_WITHDRAWAL_SETTLED_FENCE=true' "$render" &&
           grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log"; then
       [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log")" == 1 &&
          "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=4' "$render")" == 1 &&
