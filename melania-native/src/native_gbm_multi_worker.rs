@@ -2692,7 +2692,7 @@ pub fn run_verified_installed_mixed_scale_worker(
         return Err("installed mixed-scale proof requires the isolated QEMU kernel renderer".into());
     }
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,None,None,
-        ActiveScanoutProfile::InstalledSeat,Some((true,requests,None)),seat_guard)
+        ActiveScanoutProfile::InstalledSeat,Some((true,requests,None,None)),seat_guard)
 }
 
 /// Display-control renderer using the ordinary actual acquired modes and
@@ -2717,7 +2717,71 @@ pub fn run_verified_installed_generic_display_worker(
         return Err("installed display controller requires the original authenticated renderer".into());
     }
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,None,None,
-        ActiveScanoutProfile::InstalledSeat,Some((false,requests,Some(connector_reprobe))),seat_guard)
+        ActiveScanoutProfile::InstalledSeat,Some((false,requests,Some(connector_reprobe),None)),seat_guard)
+}
+
+/// Only a root-controlled, disposable VM may combine these two currently
+/// separately validated pathways. Physical and ordinary package entries
+/// remain unchanged until the protected wake and collision gates pass.
+#[doc(hidden)]
+pub fn installed_display_lock_vm_opt_in()->bool {
+    use std::{fs,os::unix::fs::MetadataExt,path::Path};
+    let root=Path::new("/run/melania-native-login");
+    let payload=Path::new("/mnt/melania-native-package");
+    let marker=payload.join("packaged-preview-mixed-scale");
+    let lock=payload.join("packaged-preview-lock");
+    let directory=|path:&Path|fs::symlink_metadata(path).is_ok_and(|m|
+        m.is_dir() && m.uid()==0 && m.mode()&0o022==0);
+    let flag=|path:&Path,value:&str|fs::symlink_metadata(path).is_ok_and(|m|
+        m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+        fs::read_to_string(path).ok().as_deref()==Some(value);
+    directory(root) && directory(payload) &&
+        fs::symlink_metadata(root.join("DISPOSABLE")).is_ok_and(|m|
+            m.is_file() && m.uid()==0 && m.mode()&0o022==0) &&
+        (flag(&marker,"mixed-scale-generic-display-lock-revert\n") ||
+         flag(&marker,"mixed-scale-generic-display-lock-active-revert\n") ||
+         flag(&marker,"mixed-scale-generic-display-lock-s3-revert\n") &&
+             flag(&payload.join("packaged-preview-s3"),"deep\n")) &&
+        flag(&lock,"ordinary-lock\n")
+}
+
+#[doc(hidden)]
+pub fn installed_display_active_lock_vm_opt_in()->bool {
+    use std::{fs,os::unix::fs::MetadataExt,path::Path};
+    let path=Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
+    installed_display_lock_vm_opt_in() &&
+        fs::symlink_metadata(path).is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+        fs::read_to_string(path).ok().as_deref()==Some("mixed-scale-generic-display-lock-active-revert\n")
+}
+
+#[doc(hidden)]
+pub fn installed_display_sleep_vm_opt_in()->bool {
+    use std::{fs,os::unix::fs::MetadataExt,path::Path};
+    let path=Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
+    installed_display_lock_vm_opt_in() &&
+        fs::symlink_metadata(path).is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+        fs::read_to_string(path).ok().as_deref()==Some("mixed-scale-generic-display-lock-s3-revert\n")
+}
+
+#[doc(hidden)]
+pub fn run_verified_installed_generic_display_worker_with_lock(
+    stream:UnixStream,card:DrmDeviceFd,
+    gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
+    ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
+    mode_lane:QemuLiveModeLane,
+    requests:std::sync::mpsc::Receiver<InstalledScaleRequest>,
+    connector_reprobe:std::sync::Arc<std::sync::atomic::AtomicU64>,
+    endpoint:crate::session_lock::InstalledRendererLockEndpoint,
+    seat_guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
+    if mode_lane.0.normal_generation().is_none() ||
+        !installed_preview_uses_vm_counter(&card) || !installed_display_lock_vm_opt_in() ||
+        !installed_renderer_environment_isolated(names.iter().map(|key|key.as_os_str())) {
+        return Err("display/lock composition requires the explicit authenticated disposable VM witness".into());
+    }
+    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,Some(endpoint.0),None,
+        ActiveScanoutProfile::InstalledSeat,Some((false,requests,Some(connector_reprobe),None)),seat_guard)
 }
 
 type InstalledWakeRoute=(
@@ -2746,6 +2810,44 @@ pub fn run_installed_protected_wake(
     }
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,Some(endpoint.0),Some(expected),
         ActiveScanoutProfile::InstalledSeat,None,seat_guard)
+}
+
+/// Only the exact settled original VM display cohort may be restored
+/// with an unopened normal presentation lane. The proof mailbox cannot
+/// carry ordinary catalog authority until PAM and replay are committed.
+#[doc(hidden)]
+pub struct InstalledDisplayWakePublication {
+    pub proof:InstalledScaleScanoutProof,
+    pub layout_revision:u64,
+    pub next_generations:crate::output_scale::InstalledScaleGenerations,
+}
+
+#[doc(hidden)]
+pub struct InstalledDisplayWakeLane {
+    pub seed:crate::output_scale::InstalledDisplayResumeSeed,
+    pub published:std::sync::mpsc::SyncSender<InstalledDisplayWakePublication>,
+}
+
+#[doc(hidden)]
+pub fn run_installed_protected_wake_with_display(
+    stream:UnixStream,card:DrmDeviceFd,
+    gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
+    ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
+    mode_lane:QemuLiveModeLane,expected:InstalledWakeRoute,
+    endpoint:crate::session_lock::InstalledRendererLockEndpoint,
+    requests:std::sync::mpsc::Receiver<InstalledScaleRequest>,
+    connector_reprobe:std::sync::Arc<std::sync::atomic::AtomicU64>,
+    wake:InstalledDisplayWakeLane,
+    seat_guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
+    if mode_lane.0.normal_generation().is_some() ||
+        !installed_preview_uses_vm_counter(&card) || !installed_display_sleep_vm_opt_in() ||
+        !installed_renderer_environment_isolated(names.iter().map(|key|key.as_os_str())) {
+        return Err("display wake requires an authenticated isolated protected VM epoch".into());
+    }
+    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,Some(endpoint.0),Some(expected),
+        ActiveScanoutProfile::InstalledSeat,Some((false,requests,Some(connector_reprobe),Some(wake))),seat_guard)
 }
 
 /// One exact ordinary SHM repaint may rebuild only the lost GLES context,
@@ -2826,12 +2928,13 @@ fn run_active_multi_shm(
     installed_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::InstalledRendererRequest>>,
     wake_route:Option<InstalledWakeRoute>,
     profile:ActiveScanoutProfile,
-    installed_scale_control:Option<(bool,std::sync::mpsc::Receiver<InstalledScaleRequest>,Option<std::sync::Arc<std::sync::atomic::AtomicU64>>)>,
+    installed_scale_control:Option<(bool,std::sync::mpsc::Receiver<InstalledScaleRequest>,
+        Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,Option<InstalledDisplayWakeLane>)>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
-    let (mixed_scale_fixture,installed_scale_requests,connector_reprobe)=match installed_scale_control {
-        Some((fixture,requests,reprobe))=>(fixture,Some(requests),reprobe),
-        None=>(false,None,None),
+    let (mixed_scale_fixture,installed_scale_requests,connector_reprobe,display_wake)=match installed_scale_control {
+        Some((fixture,requests,reprobe,wake))=>(fixture,Some(requests),reprobe,wake),
+        None=>(false,None,None,None),
     };
     let mut observed_connector_reprobe=0u64;
     let installed_mixed_scale=installed_scale_requests.is_some();
@@ -2945,8 +3048,10 @@ fn run_active_multi_shm(
     profile.check_route_count(topology.active.len())?;
     if installed_mixed_scale && !mixed_scale_fixture &&
         (profile!=ActiveScanoutProfile::InstalledSeat || topology.active.len()!=2 ||
-         installed_lock.is_some() || wake_route.is_some()) {
-        return Err("installed display controller requires an independently acquired unprotected two-head cohort".into());
+         wake_route.is_some()!=display_wake.is_some() || installed_lock.is_some() &&
+            (!installed_preview_uses_vm_counter(&card) || !installed_display_lock_vm_opt_in()) ||
+         display_wake.is_some() && (!installed_display_sleep_vm_opt_in() || installed_lock.is_none())) {
+        return Err("installed display controller requires an independently acquired two-head cohort and explicit protection policy".into());
     }
     if let Some((expected,expected_timings,_,_,_))=wake_route.as_ref() {
         crate::native_output_topology::verify_unchanged_scanout_epoch(
@@ -3009,6 +3114,12 @@ fn run_active_multi_shm(
         ActiveScanoutProfile::InstalledSeat=>NativeMultiOutputFlips::capture(&card,&swapchains)?,
     };
     flips.require_startup_epoch(&topology,&timings)?;
+    if let Some(wake)=display_wake.as_ref() {
+        // The freshly acquired real raw cohort has already been checked
+        // against the original console. Transfer only the software
+        // revision on the identical verified initial projection.
+        flips.adopt_verified_display_resume(&wake.seed)?;
+    }
     if let Some(clock)=startup_clock {
         println!("MELANIA_NATIVE_QEMU_STARTUP_SWAPCHAINS_READY_MS={}",clock.elapsed().as_millis());
     }
@@ -3499,7 +3610,7 @@ fn run_active_multi_shm(
                     return Err("unexpected, duplicate or misordered startup CRTC receipt".into());
                 }
                 if let Some((_,proof))=black_fronts.as_mut() {proof.record(receipt)?;}
-                if installed_mixed_scale && !mixed_scale_fixture {boot_receipts.push(receipt);}
+                if installed_mixed_scale && !mixed_scale_fixture && !protected_wake {boot_receipts.push(receipt);}
             }
         }
         guard()?;
@@ -3579,7 +3690,7 @@ fn run_active_multi_shm(
             settled.verify_live_scanout(card.as_fd(),mode_lane.0,&original)?;
             println!("MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_RESTORED=120,180 crtcs=2");
             Some(settled)
-        } else if installed_mixed_scale {
+        } else if installed_mixed_scale && !protected_wake {
             use crate::native_output_topology::inspect_stable_active_outputs_with_timings;
             let (mut routes,mut timings)=inspect_stable_active_outputs_with_timings(&card)?;
             routes.active.sort_unstable_by_key(|route|u32::from(route.connector));
@@ -3743,6 +3854,7 @@ fn run_active_multi_shm(
                 .ok_or("installed wake coverage lost its verification channel")?;
             let mut wake_stage=0u8;
             let mut wake_replayed=None;
+            let mut wake_display_receipts=Vec::new();
             let mut replayed_scene=None;
             let mut normal_offer=None;
             stream.set_read_timeout(Some(Duration::from_millis(100)))?;
@@ -3788,6 +3900,28 @@ fn run_active_multi_shm(
                         scene=replayed_scene.take().ok_or("installed wake lost its retained desktop scene")?;
                         mode_lane.0=normal;
                         guard()?;
+                        if let Some(wake)=display_wake.as_ref() {
+                            use crate::native_output_topology::inspect_stable_active_outputs_with_timings;
+                            let (mut routes,mut timings)=inspect_stable_active_outputs_with_timings(&card)?;
+                            routes.active.sort_unstable_by_key(|r|u32::from(r.connector));
+                            timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+                            let generation=wake_display_receipts.first()
+                                .map(|r:&crate::native_output_dispatch::MultiOutputFlipReceipt|r.generation)
+                                .ok_or("missing authenticated desktop replay receipt")?;
+                            if wake_display_receipts.len()!=routes.active.len() || routes.active.iter().any(|route|
+                                wake_display_receipts.iter().filter(|r|r.connector==route.connector &&
+                                    r.crtc==route.crtc && r.framebuffer==route.original_fb && r.generation==generation).count()!=1) {
+                                return Err("display wake proof lost exact authenticated fresh fronts".into());
+                            }
+                            let proof=InstalledScaleScanoutProof{lease:normal,epoch:after.0,generation,
+                                projections:flips.scaled_layout().projections().to_vec(),routes,timings,
+                                receipts:std::mem::take(&mut wake_display_receipts)};
+                            proof.verify_live_scanout(card.as_fd(),normal,flips.scaled_layout().projections())?;
+                            wake.published.try_send(InstalledDisplayWakePublication{proof,
+                                layout_revision:flips.scaled_layout().logical().revision(),
+                                next_generations:wake.seed.next_generations()})
+                                .map_err(|_|"display wake publication mailbox lost")?;
+                        }
                         committed.try_send(()).map_err(|_|"installed bridge abandoned normal rendering")?;
                         break;
                     }
@@ -3818,7 +3952,10 @@ fn run_active_multi_shm(
                             guard()?;
                             flips.check_deadlines(Instant::now())?;
                             if !drm_readable(&card)? {continue;}
-                            for receipt in flips.receive_ready()? {paint.record(receipt)?;}
+                            for receipt in flips.receive_ready()? {
+                                paint.record(receipt)?;
+                                if display_wake.is_some() {wake_display_receipts.push(receipt);}
+                            }
                         }
                         guard()?;
                         let proof=paint.finish(&mut flips)?;
@@ -4027,7 +4164,8 @@ fn run_active_multi_shm(
             }
             Ok(())
         };
-        let mut installed_scale_generations=crate::output_scale::InstalledScaleGenerations::default();
+        let mut installed_scale_generations=display_wake.as_ref().map(|wake|wake.seed.next_generations())
+            .unwrap_or_default();
         let mut installed_scale_admitted=None;
         let mut installed_scale_original:Option<(Vec<ScanoutProjection>,RecoverableLogicalScene,InstalledScaleScanoutProof,GpuViewport,InstalledGeometrySelection)>=None;
         let mut installed_resolution_original:Option<(crate::PreparedInstalledResolution,crate::output_scale::ScaledDesktopLayout,
@@ -4945,7 +5083,11 @@ fn run_active_multi_shm(
                 ReadEvent::Control(LiveBoundary::Installed(
                     crate::session_lock::InstalledRendererRequest::RetireAwake{lease,primary,snapshot}
                 ))=>{
-                    if profile!=ActiveScanoutProfile::InstalledSeat || lease!=mode_lane.0 ||
+                    if installed_mixed_scale && (!installed_display_sleep_vm_opt_in() ||
+                        installed_scale_original.is_some() || installed_refresh_original.is_some() ||
+                        installed_resolution_original.is_some() || installed_scale_admitted.is_some() ||
+                        installed_withdrawn.is_some()) ||
+                        profile!=ActiveScanoutProfile::InstalledSeat || lease!=mode_lane.0 ||
                         lease.normal_generation().is_none() || scene.windows().is_empty() {
                         return Err("awake sleep retirement has no confirmed installed desktop".into());
                     }
@@ -4970,6 +5112,16 @@ fn run_active_multi_shm(
                     if prior.is_none() && !protected_wake {
                         return Err("installed lock requires a presented desktop".into());
                     }
+                    // First combined proof admits a settled, original
+                    // two-head cohort only. No protected transaction may
+                    // silently keep an unconfirmed trial or enter a
+                    // withdrawn/reconnecting topology.
+                    if installed_mixed_scale &&
+                        (installed_scale_original.is_some() || installed_refresh_original.is_some() ||
+                         installed_resolution_original.is_some() || installed_scale_admitted.is_some() ||
+                         installed_withdrawn.is_some()) {
+                        return Err("combined VM lock requires a completely settled display transaction".into());
+                    }
                     let crate::session_lock::InstalledRenderLock{
                         protection,primary,language,prompt,commands,
                     }=request;
@@ -4984,6 +5136,12 @@ fn run_active_multi_shm(
                         match commands.recv_timeout(Duration::from_millis(100)) {
                             Ok(InstalledProtectedCommand::Restore(request))=>break request,
                             Ok(InstalledProtectedCommand::RetireForSleep(snapshot))=>{
+                                if installed_mixed_scale && (!installed_display_sleep_vm_opt_in() ||
+                                    installed_scale_original.is_some() || installed_refresh_original.is_some() ||
+                                    installed_resolution_original.is_some() || installed_scale_admitted.is_some() ||
+                                    installed_withdrawn.is_some()) {
+                                    return Err("combined VM protected sleep requires a settled original cohort".into());
+                                }
                                 // Only copy the immutable CPU scene from the
                                 // last confirmed desktop, not lock pixels,
                                 // old GBM/EGL objects or a restore permit.
