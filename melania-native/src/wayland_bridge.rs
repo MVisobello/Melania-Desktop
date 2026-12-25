@@ -9793,7 +9793,7 @@ fn installed_withdrawal_scope_matches(
     match (discarded,choice,saved,requested) {
         (None,None,None,false)=>key.generation==generations.candidate(),
         (Some(discarded),Some(choice),Some(saved),true)=>{
-            if !matches!(choice,InstalledGeometrySelection::Scale(_)|InstalledGeometrySelection::Orientation{..}) ||
+            if !matches!(choice,InstalledGeometrySelection::Scale(_)|InstalledGeometrySelection::Orientation{..}|InstalledGeometrySelection::Resolution{..}) ||
                 choice.connector()!=key.removed || discarded!=generations.candidate() ||
                 key.generation!=generations.restoration() || saved.epoch.routing_revision!=key.previous_routing {
                 return false;
@@ -13861,10 +13861,20 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         .ok_or("withdrawal lost original reconnect projection")?;
                     let old_mode=state.presented_output_membership.registered_output(plan.key.removed)
                         .and_then(|output|output.current_mode()).ok_or("withdrawal lost original returning wl_output mode")?;
-                    let returning_mode=melania_native::outputs::ExactModeKey{
+                    let published_mode=melania_native::outputs::ExactModeKey{
                         width:u16::try_from(old_mode.size.w)?,height:u16::try_from(old_mode.size.h)?,
                         refresh_millihz:u32::try_from(old_mode.refresh)?,
                     };
+                    let returning_mode=if let Some(saved)=installed_scale_pinned_roles.as_ref() {
+                        let original=saved.policy.original_raw_mode(plan.key.removed)
+                            .ok_or("withdrawal lost original verified raw mode of disappearing trial")?;
+                        melania_native::outputs::exact_mode_key(&original.0)
+                            .ok_or("withdrawal original returning timing invalid")?
+                    } else {published_mode};
+                    if (u32::from(returning_mode.width),u32::from(returning_mode.height))!=
+                        (returning_template.native_head().physical_width,returning_template.native_head().physical_height) {
+                        return Err("withdrawal reconnect seed raw mode differs from original projection".into());
+                    }
                     let token=publish_installed_withdrawal_bridge(&mut state,&mut multi_mode_bridge,&notice,owner,card_path,plan)?;
                     let (routes,timings)=read_seat_route(owner)?;
                     let survivor=routes.single_active()?;

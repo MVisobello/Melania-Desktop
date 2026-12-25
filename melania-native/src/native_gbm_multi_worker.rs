@@ -4484,16 +4484,20 @@ fn run_active_multi_shm(
             } else {eligible};
             let withdrawal=std::cell::RefCell::new(None::<crate::native_output_dispatch::InstalledIdleWithdrawal>);
             let reconnect=std::cell::RefCell::new(None::<crate::native_atomic_output_test::InstalledReconnectPlan>);
-            // The first active-trial scope supports scale or software
-            // orientation on the *disappearing* head only. The original
-            // survivor must still have its exact unchanged projection.
-            // No raw timing, protected session or selected-survivor
-            // rollback is authorized by this admission.
+            // An active preview is admissible only on the disappearing
+            // head, with the original surviving projection and raw timing
+            // unchanged. A raw-resolution preview additionally keeps the
+            // verified original mode and separately retires the old pair.
+            // Protected, refresh-only and selected-survivor rollback are
+            // not authorized by this admission.
             let can_withdraw=installed_mixed_scale && !mixed_scale_fixture && prior.is_some() &&
-                installed_withdrawn.is_none() &&
-                installed_refresh_original.is_none() && installed_resolution_original.is_none() &&
-                installed_scale_original.as_ref().is_none_or(|(_,_,_,_,choice)|
-                    matches!(choice,InstalledGeometrySelection::Scale(_)|InstalledGeometrySelection::Orientation{..}));
+                installed_withdrawn.is_none() && installed_refresh_original.is_none() &&
+                match (installed_scale_original.as_ref(),installed_resolution_original.as_ref()) {
+                    (None,None)=>true,
+                    (Some((_,_,_,_,InstalledGeometrySelection::Scale(_)|InstalledGeometrySelection::Orientation{..})),None)=>true,
+                    (Some((_,_,_,_,InstalledGeometrySelection::Resolution{..})),Some(_))=>true,
+                    _=>false,
+                };
             let event=read_frame_event_parkable(&mut stream,&gpu,prior,|phase| {
                 guard().map_err(io::Error::other)?;
                 if installed_mixed_scale && !mixed_scale_fixture && phase==FrameReadPhase::Boundary {
@@ -4645,9 +4649,12 @@ fn run_active_multi_shm(
                     let layer_plan=PreparedLayerWithdrawal::prepare(&from,&to,key.removed,&roles)
                         .map_err(|e|format!("withdrawal layer plan: {e:?}"))?;
                     let trial=scene.stage_installed_withdrawal(&from,&to,candidate_viewport,&layer_plan)?;
-                    let receipt=crate::native_atomic_output_test::detach_installed_withdrawn_scanout(
+                    let mut receipt=crate::native_atomic_output_test::detach_installed_withdrawn_scanout(
                         &card,&original.previous,&original.timings,&original.pairs,scope,key.generation,
                         &installed_withdrawal_uncertain,&mut guard)?;
+                    let retired_resolution_pair=if let Some((prepared,_,old_pairs))=installed_resolution_original.as_ref() {
+                        Some(receipt.retain_original_resolution_for_reconnect(&card,prepared,old_pairs,&mut guard)?)
+                    } else {None};
                     // Once the detach has happened retain the receipt until
                     // cleanup; a failed repaint/publication cannot resume
                     // a predecessor two-head restore or release live BOs.
@@ -4678,6 +4685,17 @@ fn run_active_multi_shm(
                     installed_withdrawal_published=true;
                     installed_returning_projection=Some(returning_template);
                     if let Some(discarded)=discarded_trial {
+                        if let Some(retired)=retired_resolution_pair {
+                            guard()?;
+                            crate::native_atomic_output_test::verify_installed_removed_scanout(&card,receipt.removed,retired)?;
+                            if swapchains.iter().any(|(_,pair)|pair.iter().any(|fb|retired.contains(fb))) {
+                                return Err("withdrawal raw preview cannot retire still-current predecessor pair".into());
+                            }
+                            buffers.borrow_mut().retain(|(fb,_,_)|!retired.contains(fb));
+                            installed_resolution_original.take().ok_or("withdrawal lost original resolution plan")?;
+                            resolution_uncertain.store(false,std::sync::atomic::Ordering::Release);
+                            println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_RESOLUTION_PAIR_RETIRED generation={discarded}");
+                        }
                         installed_scale_original.take().ok_or("withdrawal lost retired preview")?;
                         println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_PREVIEW_RETIRED generation={discarded}");
                     }

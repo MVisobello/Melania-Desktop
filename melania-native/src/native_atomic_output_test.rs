@@ -615,6 +615,7 @@ pub(crate) struct InstalledWithdrawalReceipt {
     pub(crate) removed:ActiveOutputRoute,
     pub(crate) survivor_timing:native_output_topology::ActiveOutputTiming<Mode>,
     pub(crate) removed_timing:native_output_topology::ActiveOutputTiming<Mode>,
+    returning_timing:native_output_topology::ActiveOutputTiming<Mode>,
     pub(crate) removed_owned:[framebuffer::Handle;2],
     pub(crate) survivor_owned:[framebuffer::Handle;2],
     pub(crate) detached_by_worker:bool,
@@ -691,6 +692,54 @@ impl InstalledWithdrawalReceipt {
         mut guard:impl FnMut()->Result<(),String>)->Result<(),Box<dyn Error>> {
         self.verify_survivor_front(card,self.survivor.original_fb,&mut guard)
     }
+    /// If the actually disappearing head itself owned a live raw-mode
+    /// trial, retain the original advertised full timing rather than
+    /// the detached temporary mode for a later reconnect. Both the
+    /// candidate and predecessor owned pair must be unbound now.
+    pub(crate) fn retain_original_resolution_for_reconnect(
+        &mut self,card:&DrmDeviceFd,prepared:&crate::PreparedInstalledResolution,
+        retained:&[(connector::Handle,[framebuffer::Handle;2])],
+        mut guard:impl FnMut()->Result<(),String>,
+    )->Result<[framebuffer::Handle;2],Box<dyn Error>> {
+        let id=u32::from(self.removed.connector);
+        let crtc=u32::from(self.removed.crtc);
+        let original=prepared.acquired.iter().find(|mode|mode.connector==id && mode.crtc==crtc)
+            .ok_or("withdrawn resolution lost original acquired raw mode")?;
+        let candidate=prepared.proposed.iter().find(|mode|mode.connector==id && mode.crtc==crtc)
+            .ok_or("withdrawn resolution lost actual qualified raw candidate")?;
+        if prepared.connector!=id || original.timing!=prepared.original || candidate.timing!=prepared.candidate ||
+            candidate.timing!=(self.removed_timing.mode,self.removed_timing.position) ||
+            prepared.acquired.len()!=2 || prepared.proposed.len()!=2 || retained.len()!=2 ||
+            original.timing==candidate.timing || original.timing.1!=(0,0) ||
+            crate::outputs::exact_mode_key(&original.timing.0).is_none() {
+            return Err("withdrawn resolution does not name its actual removed candidate and original mode".into());
+        }
+        let survivor=u32::from(self.survivor.connector);
+        let survivor_crtc=u32::from(self.survivor.crtc);
+        let unchanged=(self.survivor_timing.mode,self.survivor_timing.position);
+        if !prepared.acquired.iter().any(|mode|mode.connector==survivor && mode.crtc==survivor_crtc && mode.timing==unchanged) ||
+            !prepared.proposed.iter().any(|mode|mode.connector==survivor && mode.crtc==survivor_crtc && mode.timing==unchanged) {
+            return Err("withdrawn resolution changed the actual surviving raw timing".into());
+        }
+        let mut pairs=retained.iter().filter(|(connector,_)|*connector==self.removed.connector);
+        let old=pairs.next().ok_or("withdrawn resolution lost original retained pair")?.1;
+        if pairs.next().is_some() || old[0]==old[1] ||
+            old.iter().any(|fb|self.removed_owned.contains(fb) || self.survivor_owned.contains(fb)) ||
+            retained.iter().find(|(connector,_)|*connector==self.survivor.connector).map(|(_,pair)|*pair)!=Some(self.survivor_owned) {
+            return Err("withdrawn resolution predecessor pair has foreign ownership".into());
+        }
+        guard()?;
+        self.verify_current(card,&mut guard)?;
+        verify_installed_removed_scanout(card,self.removed,old)?;
+        self.verify_current(card,&mut guard)?;
+        self.returning_timing=native_output_topology::ActiveOutputTiming{
+            crtc:self.removed.crtc,mode:original.timing.0,position:original.timing.1,
+        };
+        println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_ORIGINAL_RESOLUTION_PINNED connector={id} size={}x{}",
+            original.timing.0.size().0,original.timing.0.size().1);
+        Ok(old)
+    }
+
     /// After a genuine new survivor repaint, the only permitted change
     /// from this detached snapshot is that survivor's other owned FB.
     pub(crate) fn verify_survivor_front(&self,card:&impl ControlDevice,front:framebuffer::Handle,
@@ -834,7 +883,7 @@ pub(crate) fn detach_installed_withdrawn_scanout(
     let removed_timing=*timings.iter().find(|timing|timing.crtc==removed.crtc)
         .ok_or("withdrawal omitted immutable departed timing")?;
     let receipt=InstalledWithdrawalReceipt{scope,generation,survivor,removed,survivor_timing,
-        removed_timing,removed_owned,survivor_owned,detached_by_worker:retained};
+        removed_timing,returning_timing:removed_timing,removed_owned,survivor_owned,detached_by_worker:retained};
     receipt.verify_current(card,&mut guard)?;
     println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_DETACHED generation={generation} survivor={} removed={} written={retained}",
         u32::from(survivor.connector),u32::from(removed.connector));
@@ -888,8 +937,9 @@ pub(crate) fn prepare_installed_reconnect(
     installed_modeset_queue_idle(card)?;
     card.set_client_capability(ClientCapability::Atomic,true)?;
     let mut survivor=withdrawn.survivor;survivor.original_fb=survivor_front;
-    let returning=withdrawn.removed;
-    let timing=withdrawn.removed_timing;
+    let mut returning=withdrawn.removed;
+    let timing=withdrawn.returning_timing;
+    (returning.width,returning.height)=timing.mode.size();
     if timing.crtc!=returning.crtc || timing.position!=(0,0) ||
         timing.mode.size()!=(returning.width,returning.height) {
         return Err("reconnect original raw viewport cannot fit one new dedicated owned pair".into());

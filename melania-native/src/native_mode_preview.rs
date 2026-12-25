@@ -93,6 +93,8 @@ impl<M:Eq> NativeModePreview<M> {
             before,proposed,seen:Vec::new(),state:PreviewState::Applying,watchdog})
     }
 
+    pub(crate) fn original_modes(&self)->&[OutputMode<M>] {&self.before}
+
     /// Drive from the compositor's monotonic timer even if no user or
     /// Wayland input arrives. A revoked VT/topology requires fresh probing:
     /// restoring old CRTC/plane state on an unrelated lease is forbidden.

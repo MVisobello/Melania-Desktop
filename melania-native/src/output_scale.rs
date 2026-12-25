@@ -684,6 +684,14 @@ impl<M:Clone+Eq> InstalledScalePreview<M> {
         Ok(Self{layout,candidate,candidate_modes,policy})
     }
 
+    /// Read the previously verified raw mode of a named connector.  This
+    /// is an original data snapshot, not authority to restore a CRTC
+    /// after a topology change. A returning output must re-advertise it.
+    pub fn original_raw_mode(&self,connector:u32)->Option<M> {
+        self.policy.original_modes().iter().find(|mode|mode.connector==connector)
+            .map(|mode|mode.timing.raw_timing.clone())
+    }
+
     /// Only apply a complete still-current layout during its original
     /// lease. A hotplug/seat change makes the old plan unusable.
     pub fn candidate_if_current(
