@@ -2720,6 +2720,49 @@ pub fn run_verified_installed_generic_display_worker(
         ActiveScanoutProfile::InstalledSeat,Some((false,requests,Some(connector_reprobe))),seat_guard)
 }
 
+/// Only a root-controlled, disposable VM may combine these two currently
+/// separately validated pathways. Physical and ordinary package entries
+/// remain unchanged until the protected wake and collision gates pass.
+#[doc(hidden)]
+pub fn installed_display_lock_vm_opt_in()->bool {
+    use std::{fs,os::unix::fs::MetadataExt,path::Path};
+    let root=Path::new("/run/melania-native-login");
+    let payload=Path::new("/mnt/melania-native-package");
+    let marker=payload.join("packaged-preview-mixed-scale");
+    let lock=payload.join("packaged-preview-lock");
+    let directory=|path:&Path|fs::symlink_metadata(path).is_ok_and(|m|
+        m.is_dir() && m.uid()==0 && m.mode()&0o022==0);
+    let flag=|path:&Path,value:&str|fs::symlink_metadata(path).is_ok_and(|m|
+        m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+        fs::read_to_string(path).ok().as_deref()==Some(value);
+    directory(root) && directory(payload) &&
+        fs::symlink_metadata(root.join("DISPOSABLE")).is_ok_and(|m|
+            m.is_file() && m.uid()==0 && m.mode()&0o022==0) &&
+        flag(&marker,"mixed-scale-generic-display-lock-revert\n") &&
+        flag(&lock,"ordinary-lock\n")
+}
+
+#[doc(hidden)]
+pub fn run_verified_installed_generic_display_worker_with_lock(
+    stream:UnixStream,card:DrmDeviceFd,
+    gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
+    ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
+    mode_lane:QemuLiveModeLane,
+    requests:std::sync::mpsc::Receiver<InstalledScaleRequest>,
+    connector_reprobe:std::sync::Arc<std::sync::atomic::AtomicU64>,
+    endpoint:crate::session_lock::InstalledRendererLockEndpoint,
+    seat_guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
+    if mode_lane.0.normal_generation().is_none() ||
+        !installed_preview_uses_vm_counter(&card) || !installed_display_lock_vm_opt_in() ||
+        !installed_renderer_environment_isolated(names.iter().map(|key|key.as_os_str())) {
+        return Err("display/lock composition requires the explicit authenticated disposable VM witness".into());
+    }
+    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,Some(endpoint.0),None,
+        ActiveScanoutProfile::InstalledSeat,Some((false,requests,Some(connector_reprobe))),seat_guard)
+}
+
 type InstalledWakeRoute=(
     crate::native_output_topology::NativeOutputTopology,
     Vec<crate::native_output_topology::ActiveOutputTiming<drm::control::Mode>>,
@@ -2945,8 +2988,9 @@ fn run_active_multi_shm(
     profile.check_route_count(topology.active.len())?;
     if installed_mixed_scale && !mixed_scale_fixture &&
         (profile!=ActiveScanoutProfile::InstalledSeat || topology.active.len()!=2 ||
-         installed_lock.is_some() || wake_route.is_some()) {
-        return Err("installed display controller requires an independently acquired unprotected two-head cohort".into());
+         wake_route.is_some() || installed_lock.is_some() &&
+            (!installed_preview_uses_vm_counter(&card) || !installed_display_lock_vm_opt_in())) {
+        return Err("installed display controller requires an independently acquired two-head cohort and explicit protection policy".into());
     }
     if let Some((expected,expected_timings,_,_,_))=wake_route.as_ref() {
         crate::native_output_topology::verify_unchanged_scanout_epoch(
@@ -4945,7 +4989,8 @@ fn run_active_multi_shm(
                 ReadEvent::Control(LiveBoundary::Installed(
                     crate::session_lock::InstalledRendererRequest::RetireAwake{lease,primary,snapshot}
                 ))=>{
-                    if profile!=ActiveScanoutProfile::InstalledSeat || lease!=mode_lane.0 ||
+                    if installed_mixed_scale ||
+                        profile!=ActiveScanoutProfile::InstalledSeat || lease!=mode_lane.0 ||
                         lease.normal_generation().is_none() || scene.windows().is_empty() {
                         return Err("awake sleep retirement has no confirmed installed desktop".into());
                     }
@@ -4970,6 +5015,16 @@ fn run_active_multi_shm(
                     if prior.is_none() && !protected_wake {
                         return Err("installed lock requires a presented desktop".into());
                     }
+                    // First combined proof admits a settled, original
+                    // two-head cohort only. No protected transaction may
+                    // silently keep an unconfirmed trial or enter a
+                    // withdrawn/reconnecting topology.
+                    if installed_mixed_scale &&
+                        (installed_scale_original.is_some() || installed_refresh_original.is_some() ||
+                         installed_resolution_original.is_some() || installed_scale_admitted.is_some() ||
+                         installed_withdrawn.is_some()) {
+                        return Err("combined VM lock requires a completely settled display transaction".into());
+                    }
                     let crate::session_lock::InstalledRenderLock{
                         protection,primary,language,prompt,commands,
                     }=request;
@@ -4984,6 +5039,9 @@ fn run_active_multi_shm(
                         match commands.recv_timeout(Duration::from_millis(100)) {
                             Ok(InstalledProtectedCommand::Restore(request))=>break request,
                             Ok(InstalledProtectedCommand::RetireForSleep(snapshot))=>{
+                                if installed_mixed_scale {
+                                    return Err("combined VM protected wake is not yet admitted".into());
+                                }
                                 // Only copy the immutable CPU scene from the
                                 // last confirmed desktop, not lock pixels,
                                 // old GBM/EGL objects or a restore permit.
