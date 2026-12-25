@@ -529,6 +529,7 @@ fn repaint_installed_withdrawal(
 /// new-route full repaint; never a synthetic or ordinary frame ACK.
 pub struct InstalledWithdrawalSceneNotice {
     pub key:crate::native_presentation_guard::InstalledTopologyKey,
+    pub discarded_trial:Option<u64>,
     pub before:crate::native_presentation_guard::PresentationToken,
     pub proof:crate::native_presentation_guard::InstalledSurvivorProof,
     pub scanout:InstalledScaleScanoutProof,
@@ -582,6 +583,7 @@ pub enum QemuLiveModeEvent {
     InstalledWithdrawalAdmission{
         before:crate::native_presentation_guard::PresentationToken,
         key:crate::native_presentation_guard::InstalledTopologyKey,
+        discarded_trial:Option<u64>,
         last:FrameIdentity,
         observed:std::sync::mpsc::SyncSender<Vec<crate::layer_surface_layout::LayerReflowRole>>,
     },
@@ -4302,11 +4304,16 @@ fn run_active_multi_shm(
                         role.visible && role.band()==NativeSceneBand::Top && role.layer_output()==Some(connector))
             } else {eligible};
             let withdrawal=std::cell::RefCell::new(None::<crate::native_output_dispatch::InstalledIdleWithdrawal>);
-            // Initially support only the generic installed idle desktop,
-            // never a protected session or a still-live modeset preview.
+            // The first active-trial scope supports scale or software
+            // orientation on the *disappearing* head only. The original
+            // survivor must still have its exact unchanged projection.
+            // No raw timing, protected session or selected-survivor
+            // rollback is authorized by this admission.
             let can_withdraw=installed_mixed_scale && !mixed_scale_fixture && prior.is_some() &&
-                installed_withdrawn.is_none() && installed_scale_original.is_none() &&
-                installed_refresh_original.is_none() && installed_resolution_original.is_none();
+                installed_withdrawn.is_none() &&
+                installed_refresh_original.is_none() && installed_resolution_original.is_none() &&
+                installed_scale_original.as_ref().is_none_or(|(_,_,_,_,choice)|
+                    matches!(choice,InstalledGeometrySelection::Scale(_)|InstalledGeometrySelection::Orientation{..}));
             let event=read_frame_event_parkable(&mut stream,&gpu,prior,|phase| {
                 guard().map_err(io::Error::other)?;
                 if can_withdraw && phase==FrameReadPhase::Boundary {
@@ -4375,13 +4382,24 @@ fn run_active_multi_shm(
                     let original=withdrawal.into_inner().ok_or("withdrawal lost exact idle cohort")?;
                     installed_withdrawal_attempted=true;
                     let last=prior.ok_or("withdrawal has no original ordinary frame")?;
+                    let discarded_trial=if let Some((before,_,shown,_,choice))=installed_scale_original.as_ref() {
+                        let survivor=u32::from(original.survivor);
+                        if choice.connector()!=u32::from(original.removed) ||
+                            shown.generation!=installed_scale_generations.candidate() ||
+                            shown.epoch!=original.epoch ||
+                            before.iter().find(|projection|projection.native_head().id==survivor)!=
+                                flips.scaled_layout().projections().iter().find(|projection|projection.native_head().id==survivor) {
+                            return Err("unsupported withdrawal of a survivor with active trial or changed original projection".into());
+                        }
+                        Some(shown.generation)
+                    } else {None};
                     let key=InstalledTopologyKey{previous_routing:original.epoch.generation().get(),
-                        generation:installed_scale_generations.candidate(),
+                        generation:if discarded_trial.is_some(){installed_scale_generations.restoration()}else{installed_scale_generations.candidate()},
                         survivor:u32::from(original.survivor),removed:u32::from(original.removed)};
                     let scope=ModePreviewEpoch{presentation:mode_lane.0,routing_revision:key.previous_routing};
                     let (observed,ack)=std::sync::mpsc::sync_channel(1);
                     mode_lane.1.try_send(QemuLiveModeEvent::InstalledWithdrawalAdmission{
-                        before:mode_lane.0,key,last,observed,
+                        before:mode_lane.0,key,discarded_trial,last,observed,
                     }).map_err(|_|"withdrawal bridge admission unavailable")?;
                     let admitted=Instant::now()+Duration::from_secs(5);
                     let roles=loop {
@@ -4421,7 +4439,7 @@ fn run_active_multi_shm(
                     let mut rects=trial.windows().iter().map(|role|(role.id,role.rect)).collect::<Vec<_>>();
                     rects.sort_unstable_by_key(|(slot,_)|*slot);
                     mode_lane.1.try_send(QemuLiveModeEvent::InstalledWithdrawalScene(InstalledWithdrawalSceneNotice{
-                        key,before:mode_lane.0,proof,scanout,viewport:candidate_viewport,rects,observed,
+                        key,discarded_trial,before:mode_lane.0,proof,scanout,viewport:candidate_viewport,rects,observed,
                         receipt:receipt.clone(),
                     })).map_err(|_|"withdrawal publication unavailable")?;
                     // Keep the original private receipt until independent
@@ -4438,6 +4456,10 @@ fn run_active_multi_shm(
                     receipt.verify_survivor_front(&card,drm::control::from_u32(actual)
                         .ok_or("withdrawal survivor has invalid final FB")?,&mut guard)?;
                     installed_withdrawal_published=true;
+                    if let Some(discarded)=discarded_trial {
+                        installed_scale_original.take().ok_or("withdrawal lost retired preview")?;
+                        println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_PREVIEW_RETIRED generation={discarded}");
+                    }
                     installed_withdrawal_uncertain.store(false,std::sync::atomic::Ordering::Release);
                     mode_lane.0=token;
                     scene=trial;

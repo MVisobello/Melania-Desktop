@@ -9778,6 +9778,34 @@ fn verify_installed_resolution_rejection(
 /// Pinned original live role inventory and layer anchor plan. The seat
 /// remains acquired, but ordinary presentation tokens are quarantined
 /// until the actual survivor repaint is independently verified.
+/// Retire an unresolved geometry preview only when the changed connector
+/// is itself the one actually removed and the originally verified
+/// surviving projection is byte-for-byte unchanged. Never confirm the
+/// vanished preview or restore its old route.
+fn installed_withdrawal_scope_matches(
+    state:&BridgeState,choice:Option<&InstalledGeometrySelection>,
+    saved:Option<&PublishedInstalledScaleScene>,requested:bool,
+    decision_pending:bool, generations:melania_native::output_scale::InstalledScaleGenerations,
+    key:melania_native::native_presentation_guard::InstalledTopologyKey,discarded:Option<u64>,
+)->bool {
+    if decision_pending {return false;}
+    match (discarded,choice,saved,requested) {
+        (None,None,None,false)=>key.generation==generations.candidate(),
+        (Some(discarded),Some(choice),Some(saved),true)=>{
+            if !matches!(choice,InstalledGeometrySelection::Scale(_)|InstalledGeometrySelection::Orientation{..}) ||
+                choice.connector()!=key.removed || discarded!=generations.candidate() ||
+                key.generation!=generations.restoration() || saved.epoch.routing_revision!=key.previous_routing {
+                return false;
+            }
+            let Some(current)=state.verified_shm_outputs.as_ref() else {return false;};
+            let before=saved.original.layout.projections().iter().find(|projection|projection.native_head().id==key.survivor);
+            before.is_some() && before==current.layout.projections().iter().find(|projection|projection.native_head().id==key.survivor) &&
+                saved.roles.iter().all(|(slot,surface)|surface.is_alive() && state.known_window_surfaces.get(*slot)==Some(surface))
+        },
+        _=>false,
+    }
+}
+
 #[allow(dead_code)]
 struct InstalledWithdrawalBridgePlan {
     key:melania_native::native_presentation_guard::InstalledTopologyKey,
@@ -11973,9 +12001,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     let mut multi_mode_bridge=LiveMultiModeBridge::default();
     let mut installed_scale_pinned_roles:Option<PublishedInstalledScaleScene>=None;
     let mut installed_withdrawal_plan:Option<InstalledWithdrawalBridgePlan>=None;
+    let mut installed_withdrawal_discarded_trial:Option<u64>=None;
     let mut installed_withdrawal_admission:Option<(PresentationToken,
         melania_native::native_presentation_guard::InstalledTopologyKey,
-        melania_native::native_frame_order::FrameIdentity,
+        Option<u64>,melania_native::native_frame_order::FrameIdentity,
         std::sync::mpsc::SyncSender<Vec<melania_native::layer_surface_layout::LayerReflowRole>>,
         Instant)>=None;
     let mut installed_withdrawal_pending_since:Option<Instant>=None;
@@ -13531,12 +13560,14 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     display.flush_clients()?;
                     notice.observed.try_send(ack).map_err(|_|"selected refresh publication acknowledgment expired")?;
                 }
-                Ok(LiveMultiModeEvent::InstalledWithdrawalAdmission{before,key,last,observed})=>{
+                Ok(LiveMultiModeEvent::InstalledWithdrawalAdmission{before,key,discarded_trial,last,observed})=>{
                     if !display_preview || mixed_scale_fixture || xwayland ||
                         installed_withdrawal_plan.is_some() || installed_withdrawal_admission.is_some() ||
-                        installed_scale_requested || installed_scale_choice.is_some() ||
-                        installed_scale_pinned_roles.is_some() || installed_scale_pending_notice.is_some() ||
-                        installed_refresh_control.is_some() || key.generation!=installed_scale_generations.candidate() ||
+                        installed_scale_pending_notice.is_some() || installed_refresh_control.is_some() ||
+                        !installed_withdrawal_scope_matches(&state,installed_scale_choice.as_ref(),
+                            installed_scale_pinned_roles.as_ref(),installed_scale_requested,
+                            installed_scale_restore_requested || installed_scale_keep_sent || installed_scale_keep.is_some(),
+                            installed_scale_generations,key,discarded_trial) ||
                         installed_orientation_epoch!=Some(melania_native::native_mode_preview::ModePreviewEpoch{
                             presentation:before,routing_revision:key.previous_routing}) ||
                         state.installed_scale_last_frame!=Some(last) ||
@@ -13549,11 +13580,12 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     // notification before granting the quarantined admission.
                     state.installed_scale_frame_fence=true;
                     state.installed_withdrawal_parked=true;
-                    installed_withdrawal_admission=Some((before,key,last,observed,Instant::now()));
+                    installed_withdrawal_admission=Some((before,key,discarded_trial,last,observed,Instant::now()));
                 }
                 Ok(LiveMultiModeEvent::InstalledWithdrawalScene(notice))=>{
                     if !display_preview || mixed_scale_fixture || xwayland ||
                         installed_withdrawal_admission.is_some() ||
+                        installed_withdrawal_discarded_trial!=notice.discarded_trial ||
                         installed_orientation_epoch.is_none_or(|epoch|epoch.presentation!=notice.before) {
                         return Err("installed survivor arrived on an unrelated display controller".into());
                     }
@@ -13563,6 +13595,17 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     let token=publish_installed_withdrawal_bridge(&mut state,&mut multi_mode_bridge,&notice,owner,card_path,plan)?;
                     display.flush_clients()?;
                     notice.observed.try_send(token).map_err(|_|"withdrawal survivor token was not consumed")?;
+                    if let Some(discarded)=installed_withdrawal_discarded_trial.take() {
+                        installed_scale_pinned_roles.take().ok_or("withdrawal lost retired preview")?;
+                        installed_scale_requested=false;
+                        installed_scale_restore_requested=false;
+                        installed_scale_keep_sent=false;
+                        installed_scale_keep=None;
+                        installed_scale_choice=None;
+                        installed_orientation_prepared=None;
+                        installed_scale_recovery=Default::default();
+                        println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_PREVIEW_RETIRED generation={discarded}");
+                    }
                     installed_scale_generations.advance().ok_or("withdrawal bridge generation exhausted")?;
                     installed_orientation_epoch=None;
                     installed_orientation_catalog=None;
@@ -13698,11 +13741,13 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 state.native_presentation_guard.revoke();
                 return Err("installed connector reprobe did not publish its verified survivor before deadline".into());
             }
-            if let Some((before,key,last,observed,received))=installed_withdrawal_admission.take() {
+            if let Some((before,key,discarded_trial,last,observed,received))=installed_withdrawal_admission.take() {
                 if received.elapsed()>=Duration::from_secs(4) ||
-                    state.installed_scale_last_frame!=Some(last) ||
-                    installed_scale_requested || installed_scale_choice.is_some() ||
-                    installed_scale_pinned_roles.is_some() || installed_refresh_control.is_some() {
+                    state.installed_scale_last_frame!=Some(last) || installed_refresh_control.is_some() ||
+                    !installed_withdrawal_scope_matches(&state,installed_scale_choice.as_ref(),
+                        installed_scale_pinned_roles.as_ref(),installed_scale_requested,
+                        installed_scale_restore_requested || installed_scale_keep_sent || installed_scale_keep.is_some(),
+                        installed_scale_generations,key,discarded_trial) {
                     return Err("installed connector admission lost its original settled frame".into());
                 }
                 let owner=integrated_drm.as_ref().ok_or("withdrawal admission lost original owned card")?;
@@ -13713,10 +13758,11 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 if installed_withdrawal_plan.replace(plan).is_some() {
                     return Err("overlapping installed connector quarantines".into());
                 }
+                installed_withdrawal_discarded_trial=discarded_trial;
                 observed.try_send(roles).map_err(|_|"withdrawal renderer did not receive admitted original layer plan")?;
                 println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_ADMITTED survivor={} removed={}",key.survivor,key.removed);
             }
-        } else if installed_withdrawal_admission.as_ref().is_some_and(|(_,_,_,_,received)|
+        } else if installed_withdrawal_admission.as_ref().is_some_and(|(_,_,_,_,_,received)|
             received.elapsed()>=Duration::from_secs(4)) {
             return Err("installed withdrawal lacked real same-card udev notification".into());
         }
@@ -14051,6 +14097,12 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 })()),
             })?;
         }
+        // A genuine connector reprobe is a separate transaction. No
+        // stale Keep/expiry may race its new routing token. The original
+        // trial is retained until actual survivor publication, then
+        // explicitly retired. A failed reprobe never revives it.
+        if state.gpu_watch.connector_reprobe_pending().is_none() &&
+            installed_withdrawal_admission.is_none() && installed_withdrawal_plan.is_none() {
         let refresh_decision=installed_refresh_control.as_ref().and_then(|control|
             control.decision(installed_orientation_epoch.filter(|epoch|
                 state.native_presentation_guard.ticket(state.lifecycle.seat_active())==Some(epoch.presentation)),Instant::now()));
@@ -14230,6 +14282,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     .map_err(|_|"installed scale boundary request channel unavailable")?;
                 println!("MELANIA_NATIVE_INSTALLED_SCALE_BOUNDARY_REQUESTED={} generation={}",last.sequence,last.generation);
             }
+        }
         }
         // The fence prohibits any new ordinary sampling. Deferred live
         // redraws of the same original roles need not be drained before
