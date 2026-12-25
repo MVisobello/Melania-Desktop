@@ -1448,63 +1448,98 @@ fn inspect_native_shell_bus() {
     println!("MELANIA_NATIVE_USER_BUS_BOUND=true");
 }
 
-/// Read-only prospective physical admission. This deliberately does not
-/// call the compositor, create a libseat session, open DRM/input, start
-/// PAM, launch a child, or register a display-manager session. A positive
-/// observation is only one prerequisite for a separately tested launcher.
+/// Verified read-only authority for a future, explicitly selected physical
+/// session. Private fields prevent an ordinary CLI/VM fixture from minting
+/// it. This is not a DRM lease, authentication receipt or frame proof.
+/// A future launcher must still obtain and prove actual device ownership.
 #[cfg(feature="installed-session-preview")]
-fn inspect_physical_preview_admission()->Result<(),Box<dyn std::error::Error>> {
-    if unsafe {libc::getuid()}==0 || unsafe {libc::getuid()}!=unsafe {libc::geteuid()} ||
-        env::var("LIBSEAT_BACKEND").as_deref()!=Ok("logind") {
-        return Err("physical preview requires non-root authenticated logind scope".into());
+struct PhysicalPreviewAdmission {
+    login: std::sync::Arc<LoginSnapshot>,
+    permit: melania_native::physical_preview_permit::PhysicalPreviewPermit,
+}
+
+#[cfg(feature="installed-session-preview")]
+impl PhysicalPreviewAdmission {
+    fn check_environment()->Result<(),Box<dyn std::error::Error>> {
+        if unsafe {libc::getuid()}==0 || unsafe {libc::getuid()}!=unsafe {libc::geteuid()} ||
+            env::var("LIBSEAT_BACKEND").as_deref()!=Ok("logind") {
+            return Err("physical preview requires non-root authenticated logind scope".into());
+        }
+        let vendor=fs::read_to_string("/sys/class/dmi/id/sys_vendor")?;
+        let model=fs::read_to_string("/sys/class/dmi/id/product_name")?;
+        if vendor.trim().is_empty() || model.trim().is_empty() ||
+            ["qemu","bochs","kvm","vmware","virtualbox","xen","hyper-v","virtual machine"]
+                .iter().any(|name|vendor.to_ascii_lowercase().contains(name)||model.to_ascii_lowercase().contains(name)) {
+            return Err("physical admission observation does not accept a recognized VM".into());
+        }
+        if env::vars_os().any(|(name,_)|{
+            let name=name.as_encoded_bytes();
+            name.starts_with(b"MELANIA_NATIVE_") || name.starts_with(b"MELANIA_QEMU_") ||
+                name==b"DISPLAY" || name==b"WAYLAND_DISPLAY"
+        }) {
+            return Err("physical admission refuses diagnostic or nested environment".into());
+        }
+        Ok(())
     }
-    let vendor=fs::read_to_string("/sys/class/dmi/id/sys_vendor")?;
-    let model=fs::read_to_string("/sys/class/dmi/id/product_name")?;
-    if vendor.trim().is_empty() || model.trim().is_empty() ||
-        ["QEMU","Bochs","KVM","VMware","VirtualBox","Xen","Hyper-V","Virtual Machine"]
-            .iter().any(|name|vendor.contains(name)||model.contains(name)) {
-        return Err("physical admission observation does not accept a recognized VM".into());
-    }
-    if env::vars_os().any(|(name,_)|{
-        let name=name.as_encoded_bytes();
-        name.starts_with(b"MELANIA_NATIVE_") || name.starts_with(b"MELANIA_QEMU_") ||
-            name==b"DISPLAY" || name==b"WAYLAND_DISPLAY"
-    }) {
-        return Err("physical admission refuses diagnostic or nested environment".into());
-    }
-    let login=std::sync::Arc::new(read_native_login()
-        .ok_or("no authenticated active physical login")?);
-    let identity=login.identity();
-    let verify=||->Result<(),Box<dyn std::error::Error>> {
+
+    fn check_login(login:&std::sync::Arc<LoginSnapshot>,acquired_seat:Option<&str>)
+        ->Result<(),Box<dyn std::error::Error>> {
+        let identity=login.identity();
         let active=fs::read_to_string("/sys/class/tty/tty0/active")?;
-        installed_launch_console::verify_active_console(identity.seat(),identity.vt(),None,&active)?;
+        installed_launch_console::verify_active_console(identity.seat(),identity.vt(),acquired_seat,&active)?;
         let current=login.clone();
         bounded_login_query(move||futures_lite::future::block_on(current.check_current()).ok())
             .ok_or("physical login no longer active")?;
         let active=fs::read_to_string("/sys/class/tty/tty0/active")?;
-        installed_launch_console::verify_active_console(identity.seat(),identity.vt(),None,&active)?;
+        installed_launch_console::verify_active_console(identity.seat(),identity.vt(),acquired_seat,&active)?;
         Ok(())
-    };
-    verify()?;
-    let permit=melania_native::physical_preview_permit::PhysicalPreviewPermit::
-        read_for_verified_installed_login(identity.uid(),identity.seat())?;
-    // The existing controller's mandatory PAM asset check is observational,
-    // not authentication. Also pin the existing admitted shell paths and
-    // verify the current user bus without starting or activating services.
-    if !melania_native::session_lock::InstalledSessionLockController::policy_ready() {
-        return Err("physical preview PAM protection support not installed".into());
     }
-    let paths=installed_shell_paths::resolve_installed_shell()?;
-    if paths.private_library.is_none() {
-        return Err("physical preview private layer-shell library not installed".into());
+
+    /// The current process and exact root-owned package, not its arguments,
+    /// supply identity. No seat or renderer is created here.
+    fn observe()->Result<Self,Box<dyn std::error::Error>> {
+        Self::check_environment()?;
+        let login=std::sync::Arc::new(read_native_login()
+            .ok_or("no authenticated active physical login")?);
+        Self::check_login(&login,None)?;
+        let identity=login.identity();
+        let permit=melania_native::physical_preview_permit::PhysicalPreviewPermit::
+            read_for_verified_installed_login(identity.uid(),identity.seat())?;
+        let authority=Self{login,permit};
+        authority.recheck(None)?;
+        Ok(authority)
     }
-    let current=login.clone();
-    bounded_login_query(move||futures_lite::future::block_on(async {
-        melania_native::native_user_bus::NativeUserBus::read_for_login(&current).await.ok()?;
-        Some(())
-    })).ok_or("physical preview user bus not verified")?;
-    verify()?;
-    permit.recheck_verified_installed_login()?;
+
+    /// The same authenticated login and permit must survive every
+    /// acquisition boundary, including the actual seat reported by libseat.
+    /// No diagnostic marker grants permission past this verification.
+    fn recheck(&self,acquired_seat:Option<&str>)->Result<(),Box<dyn std::error::Error>> {
+        Self::check_environment()?;
+        Self::check_login(&self.login,acquired_seat)?;
+        self.permit.recheck_verified_installed_login()?;
+        if !melania_native::session_lock::InstalledSessionLockController::policy_ready() {
+            return Err("physical preview PAM protection support not installed".into());
+        }
+        let paths=installed_shell_paths::resolve_installed_shell()?;
+        if paths.private_library.is_none() {
+            return Err("physical preview private layer-shell library not installed".into());
+        }
+        let current=self.login.clone();
+        bounded_login_query(move||futures_lite::future::block_on(async {
+            melania_native::native_user_bus::NativeUserBus::read_for_login(&current).await.ok()?;
+            Some(())
+        })).ok_or("physical preview user bus not verified")?;
+        Self::check_login(&self.login,acquired_seat)?;
+        self.permit.recheck_verified_installed_login()?;
+        Ok(())
+    }
+}
+
+/// Read-only prospective physical admission; no renderer, libseat, DRM,
+/// PAM verification, client or display-manager session is started.
+#[cfg(feature="installed-session-preview")]
+fn inspect_physical_preview_admission()->Result<(),Box<dyn std::error::Error>> {
+    let _authority=PhysicalPreviewAdmission::observe()?;
     println!("MELANIA_NATIVE_PHYSICAL_ADMISSION_OBSERVED=true");
     Ok(())
 }

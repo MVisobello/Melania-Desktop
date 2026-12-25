@@ -192,6 +192,20 @@ impl PhysicalPreviewPermit {
         if !permit.matches(uid,seat,boot,commit) {
             return Err("physical preview permit does not match the live login, boot and package".into());
         }
+        // A root administrator can revoke this opt-in by unlinking or
+        // replacing it. Reopen through the pinned directory and separately
+        // verify the live directory path; a removed old inode is not enough.
+        let current_file=open_pinned_regular(&root,b"permit\0")?.metadata()?;
+        let current_dir=fs::symlink_metadata(PERMIT_DIR)?;
+        if !current_file.is_file() || !file_trusted(current_file.uid(),current_file.mode(),current_file.nlink()) ||
+            current_file.dev()!=after.dev() || current_file.ino()!=after.ino() ||
+            current_file.len()!=after.len() || current_file.mtime()!=after.mtime() ||
+            current_file.mtime_nsec()!=after.mtime_nsec() || current_file.ctime()!=after.ctime() ||
+            current_file.ctime_nsec()!=after.ctime_nsec() ||
+            !current_dir.is_dir() || !directory_trusted(current_dir.uid(),current_dir.mode()) ||
+            current_dir.dev()!=dir.dev() || current_dir.ino()!=dir.ino() {
+            return Err("physical preview permit replaced during admission".into());
+        }
         Ok(permit)
     }
 
