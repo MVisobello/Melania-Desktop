@@ -815,16 +815,17 @@ fn submit_gpu_resize_buffer(state:&mut Client,queue:&mut wayland_client::EventQu
 fn installed_lock_display_roundtrip(state:&mut Client,queue:&mut wayland_client::EventQueue<Client>,
     surface:&wl_surface::WlSurface,path:&std::path::Path,index:u32,
     stale:Option<(melania_control::display_catalog::ScaleChoice,u64)>,
-    leave_pending:bool,stale_confirmation:Option<u64>,
+    leave_pending:bool,stale_confirmation:Option<u64>,kept_sleep:bool,
 )->Result<u64,Box<dyn Error>> {
     use melania_control::display_catalog::{request_scale,scale_options,ScaleChoice,ScaleCommand,ScaleReply};
     use melania_control::display_mode::{request,ModeCommand,ModeReply};
+    let (baseline,target)=if kept_sleep && index==9 {(150,180)}else{(120,150)};
     let deadline=Instant::now()+Duration::from_secs(12);
     let choice=loop {
         match request_scale(path,ScaleCommand::Options)? {
-            ScaleReply::Options{revision,connector,current120:120,mask}
-                if scale_options(mask).any(|scale|scale==150)=>{
-                break ScaleChoice{revision,connector,scale120:150};
+            ScaleReply::Options{revision,connector,current120,mask}
+                if current120==baseline && scale_options(mask).any(|scale|scale==target)=>{
+                break ScaleChoice{revision,connector,scale120:target};
             },
             ScaleReply::Rejected if Instant::now()<deadline=>{},
             _=>return Err("combined lock client did not receive the original live scale catalog".into()),
@@ -870,8 +871,10 @@ fn installed_lock_display_roundtrip(state:&mut Client,queue:&mut wayland_client:
         std::io::stdout().flush()?;
         return Ok(generation);
     }
-    if request(path,ModeCommand::Revert(generation))?!=ModeReply::Accepted {
-        return Err("combined lock client could not revert actual preview".into());
+    let keeping=kept_sleep && index==3;
+    let decision=if keeping {ModeCommand::Keep(generation)}else{ModeCommand::Revert(generation)};
+    if request(path,decision)?!=ModeReply::Accepted {
+        return Err("combined lock client could not decide actual preview".into());
     }
     let deadline=Instant::now()+Duration::from_secs(12);
     loop {
@@ -885,6 +888,22 @@ fn installed_lock_display_roundtrip(state:&mut Client,queue:&mut wayland_client:
             _=>return Err("combined lock client did not observe verified revert".into()),
         }
         thread::sleep(Duration::from_millis(40));
+    }
+    if kept_sleep {
+        let expected=if keeping {target}else{baseline};
+        let deadline=Instant::now()+Duration::from_secs(10);
+        loop {
+            match request_scale(path,ScaleCommand::Options)? {
+                ScaleReply::Options{connector,current120,..}
+                    if connector==choice.connector && current120==expected=>break,
+                ScaleReply::Rejected if Instant::now()<deadline=>{},
+                _=>return Err("kept sleep scale catalog did not preserve the exact choice".into()),
+            }
+            queue.roundtrip(state)?;
+            if state.frame_done_count!=index || !surface.is_alive(){return Err("kept sleep lost original app".into());}
+            thread::sleep(Duration::from_millis(40));
+        }
+        println!("MELANIA_QEMU_PACKAGED_APP_DISPLAY_KEPT_SCALE frame={index} scale120={expected} role={}",surface.id().protocol_id());
     }
     println!("MELANIA_QEMU_PACKAGED_APP_LOCK_DISPLAY_ROUNDTRIP frame={index} generation={generation} role={}",surface.id().protocol_id());
     std::io::stdout().flush()?;
@@ -1158,6 +1177,12 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if installed_continuity && _gpu_pointer.is_some()=>true,
         _=>return Err("wake pointer requires the original installed Wayland continuity client".into()),
     };
+    let installed_kept_sleep=match std::env::var("MELANIA_QEMU_PACKAGED_APP_KEPT_SLEEP").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if installed_wake_pointer && installed_lock_display.is_some() && !installed_lock_active &&
+            std::fs::read_to_string("/mnt/melania-native-package/packaged-preview-mixed-scale").ok().as_deref()==Some("mixed-scale-generic-display-kept-lock-s3-revert\n")=>true,
+        _=>return Err("kept software wake requires the isolated S3 profile".into()),
+    };
     let installed_integer_scale=match std::env::var("MELANIA_QEMU_PACKAGED_APP_INTEGER_SCALE").as_deref() {
         Err(std::env::VarError::NotPresent)=>1usize,
         Ok("2") if total==12 && !installed_continuity && !gpu_first && !gpu_second &&
@@ -1332,7 +1357,7 @@ fn main()->Result<(),Box<dyn Error>> {
             } else {None};
             let prior_confirmation=if index==9 && installed_lock_active {display_first_generation}else{None};
             let generation=installed_lock_display_roundtrip(&mut state,&mut queue,&surface,path,index,stale,
-                installed_lock_active && index==3,prior_confirmation)?;
+                installed_lock_active && index==3,prior_confirmation,installed_kept_sleep)?;
             if index==3 {display_first_generation=Some(generation);}
             if installed_x11_sleep {
                 println!("MELANIA_QEMU_PACKAGED_APP_X11_SLEEP_DISPLAY_SETTLED frame={index}");
@@ -1356,10 +1381,11 @@ fn main()->Result<(),Box<dyn Error>> {
                 let deadline=Instant::now()+Duration::from_secs(8);
                 display_sleep_choice=Some(loop {
                     match request_scale(path,ScaleCommand::Options)? {
-                        ScaleReply::Options{revision,connector,current120:120,mask}
-                            if scale_options(mask).any(|scale|scale==150)=>{
+                        ScaleReply::Options{revision,connector,current120,mask}
+                            if current120==(if installed_kept_sleep{150}else{120}) &&
+                                scale_options(mask).any(|scale|scale==(if installed_kept_sleep{180}else{150}))=>{
                             println!("MELANIA_QEMU_PACKAGED_APP_DISPLAY_SLEEP_CATALOG revision={revision} connector={connector}");
-                            break ScaleChoice{revision,connector,scale120:150};
+                            break ScaleChoice{revision,connector,scale120:if installed_kept_sleep{180}else{150}};
                         },
                         ScaleReply::Rejected if Instant::now()<deadline=>{},
                         _=>return Err("display sleep did not pin the original live catalog".into()),

@@ -843,7 +843,7 @@ PYAUTH
     if [[ -f "$payload/packaged-preview-mixed-scale" &&
           ! -L "$payload/packaged-preview-mixed-scale" ]]; then
       case "$(cat "$payload/packaged-preview-mixed-scale")" in
-        mixed-scale-generic-display-lock-revert|mixed-scale-generic-display-lock-active-revert|mixed-scale-generic-display-lock-s3-revert|mixed-scale-generic-display-xwayland-lock-s3-revert)
+        mixed-scale-generic-display-lock-revert|mixed-scale-generic-display-lock-active-revert|mixed-scale-generic-display-lock-s3-revert|mixed-scale-generic-display-kept-lock-s3-revert|mixed-scale-generic-display-xwayland-lock-s3-revert)
           post_unlock_deadline=$((SECONDS+85))
           until [[ ! -L "$base/user/native.log" ]] &&
                 grep -Fxq MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true "$base/user/native.log"; do

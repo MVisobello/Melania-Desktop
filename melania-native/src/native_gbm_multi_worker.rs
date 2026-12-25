@@ -2813,6 +2813,7 @@ pub fn installed_display_lock_vm_opt_in()->bool {
         (flag(&marker,"mixed-scale-generic-display-lock-revert\n") ||
          flag(&marker,"mixed-scale-generic-display-lock-active-revert\n") ||
          (flag(&marker,"mixed-scale-generic-display-lock-s3-revert\n") ||
+          flag(&marker,"mixed-scale-generic-display-kept-lock-s3-revert\n") ||
           flag(&marker,"mixed-scale-generic-display-xwayland-lock-s3-revert\n")) &&
              flag(&payload.join("packaged-preview-s3"),"deep\n")) &&
         flag(&lock,"ordinary-lock\n")
@@ -2834,7 +2835,17 @@ pub fn installed_display_sleep_vm_opt_in()->bool {
     installed_display_lock_vm_opt_in() &&
         fs::symlink_metadata(path).is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
         matches!(fs::read_to_string(path).ok().as_deref(),
-            Some("mixed-scale-generic-display-lock-s3-revert\n"|"mixed-scale-generic-display-xwayland-lock-s3-revert\n"))
+            Some("mixed-scale-generic-display-lock-s3-revert\n"|"mixed-scale-generic-display-kept-lock-s3-revert\n"|"mixed-scale-generic-display-xwayland-lock-s3-revert\n"))
+}
+
+/// Scoped protected wake test from an already kept software projection.
+#[doc(hidden)]
+pub fn installed_display_kept_sleep_vm_opt_in()->bool {
+    use std::{fs,os::unix::fs::MetadataExt,path::Path};
+    let path=Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
+    installed_display_sleep_vm_opt_in() &&
+        fs::symlink_metadata(path).is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+        fs::read_to_string(path).ok().as_deref()==Some("mixed-scale-generic-display-kept-lock-s3-revert\n")
 }
 
 /// Initial, explicitly isolated X11 + protected-display sleep test.
