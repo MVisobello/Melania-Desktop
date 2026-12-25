@@ -987,6 +987,9 @@ if [[ "$installed_withdrawal" == yes ]]; then
     /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SHELL_DRAIN_PRESENTED sequence=[0-9]+ slot=[12]$/ {presented=NR; if ($2 " " $3!=identity) bad=1; d++}
     END {exit !(h==1 && p==1 && r==1 && d==1 && held<parked && parked<retained && retained<repaint && repaint<presented && !bad)}
   ' "$work/render.log" || fail installed_withdrawal_shell_quarantine_not_proven
+  [[ "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_SHELL_OUTPUT_PINNED slot=1 connector=[1-9][0-9]*$' "$work/render.log")" == 1 &&
+     "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_SHELL_OUTPUT_PINNED slot=2 connector=[1-9][0-9]*$' "$work/render.log")" == 1 ]] ||
+    fail installed_withdrawal_shell_monitor_pin_not_verified
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_INSTALLED_WITHDRAWAL_PASS=true' >> "$work/render.log"
 fi
 # After reap prove the two original unique connections vanished, independent

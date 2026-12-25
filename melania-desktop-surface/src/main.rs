@@ -231,6 +231,29 @@ fn context_page(stack:&gtk::Stack, name:&str, title:&str, content:&GtkBox) {
     page.append(&back);page.append(&gtk::Separator::new(Orientation::Horizontal));page.append(content);
     stack.add_named(&page,Some(name));
 }
+// Gtk4-layer-shell automatically remaps unpinned windows when the
+// monitor list changes (including hidden popups on older versions).
+// The installed native controller already assigns its shell to the
+// unique origin output; pin that actual GDK monitor before realization
+// so removal of an unrelated secondary does not destroy the live role.
+// Ordinary Labwc and non-preview shell behavior is unchanged.
+fn native_preview_primary_monitor()->Option<gdk::Monitor> {
+    if std::env::var("XDG_CURRENT_DESKTOP").as_deref()!=Ok("Melania-Native") ||
+        std::env::var_os("MELANIA_DISPLAY_PREVIEW_SOCKET").is_none() {
+        return None;
+    }
+    let display=gdk::Display::default()?;
+    let monitors=display.monitors();
+    let mut origin=None;
+    for i in 0..monitors.n_items() {
+        let monitor=monitors.item(i)?.downcast::<gdk::Monitor>().ok()?;
+        let geometry=monitor.geometry();
+        if (geometry.x(),geometry.y())==(0,0) && geometry.width()>0 && geometry.height()>0 {
+            if origin.replace(monitor).is_some() {return None;}
+        }
+    }
+    origin
+}
 fn build(app: &Application) {
     melania_config::gtk_font::apply_default("Desktop");
     setup_melania_icon_theme();
@@ -249,6 +272,10 @@ fn build(app: &Application) {
     window.init_layer_shell();
     window.set_namespace(Some("melania-desktop"));
     window.set_layer(Layer::Background);
+    if let Some(monitor)=native_preview_primary_monitor() {
+        window.set_monitor(Some(&monitor));
+        println!("MELANIA_NATIVE_GTK_SHELL_MONITOR_PINNED namespace=melania-desktop");
+    }
     for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
         window.set_anchor(edge, true);
     }
