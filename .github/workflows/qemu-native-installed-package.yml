@@ -50,7 +50,7 @@ jobs:
   installed:
     # Keep every ordinary/Noble install lane unchanged. Only the dedicated
     # S3 probe gets the same newer host as the existing Forky sleep gate.
-    runs-on: ${{ (startsWith(github.ref, 'refs/heads/probe/packaging/native-greetd-packaged-preview-s3/') || startsWith(github.ref, 'refs/heads/probe/packaging/native-greetd-packaged-preview-s3-awake/')) && 'ubuntu-26.04' || 'ubuntu-24.04' }}
+    runs-on: ${{ (startsWith(github.ref, 'refs/heads/probe/packaging/native-greetd-packaged-preview-s3/') || startsWith(github.ref, 'refs/heads/probe/packaging/native-greetd-packaged-preview-s3-awake/') || startsWith(github.ref, 'refs/heads/probe/packaging/native-greetd-packaged-preview-mixed-scale/deb6')) && 'ubuntu-26.04' || 'ubuntu-24.04' }}
     timeout-minutes: 40
     steps:
       - name: Select the requested QEMU probe
@@ -91,7 +91,7 @@ jobs:
           if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-dual || "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-mixed-scale || "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-lock || "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-s3 ]]; then
             sudo apt-get install -y --no-install-recommends qemu-system-gui dbus-daemon libglib2.0-bin
           fi
-          if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-s3 ]]; then
+          if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-s3 || "$GITHUB_REF_NAME" =~ /deb6[0-9a-f]{7,36}$ ]]; then
             sudo apt-get install -y --no-install-recommends ovmf-generic
           fi
       - name: Build exact compositor package and Wayland client
@@ -206,11 +206,11 @@ jobs:
             dpkg-deb --root-owner-group --build "$pkg" reports/native-diagnostic-deb/melania-packaged-preview-fixture.deb
           fi
       - name: Build the exact optional lock support package
-        if: startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/deb4') || steps.variant.outputs.name == 'greetd-packaged-preview-s3' || steps.variant.outputs.name == 'greetd-packaged-preview-lock' || steps.variant.outputs.name == 'greetd-lock-package' || steps.variant.outputs.name == 'greetd-graphical-lock' || steps.variant.outputs.name == 'greetd-panel-lock' || steps.variant.outputs.name == 'greetd-shell-startup' || steps.variant.outputs.name == 'greetd-desktop-startup' || steps.variant.outputs.name == 'greetd-desktop-pointer' || steps.variant.outputs.name == 'greetd-start-pointer' || steps.variant.outputs.name == 'greetd-start-settings' || steps.variant.outputs.name == 'greetd-start-search' || steps.variant.outputs.name == 'greetd-start-lock' || steps.variant.outputs.name == 'greetd-desktop-lock' || steps.variant.outputs.name == 'greetd-empty-shell-lock'
+        if: startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/deb4') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/deb6') || steps.variant.outputs.name == 'greetd-packaged-preview-s3' || steps.variant.outputs.name == 'greetd-packaged-preview-lock' || steps.variant.outputs.name == 'greetd-lock-package' || steps.variant.outputs.name == 'greetd-graphical-lock' || steps.variant.outputs.name == 'greetd-panel-lock' || steps.variant.outputs.name == 'greetd-shell-startup' || steps.variant.outputs.name == 'greetd-desktop-startup' || steps.variant.outputs.name == 'greetd-desktop-pointer' || steps.variant.outputs.name == 'greetd-start-pointer' || steps.variant.outputs.name == 'greetd-start-settings' || steps.variant.outputs.name == 'greetd-start-search' || steps.variant.outputs.name == 'greetd-start-lock' || steps.variant.outputs.name == 'greetd-desktop-lock' || steps.variant.outputs.name == 'greetd-empty-shell-lock'
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-s3 ]]; then
+          if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-s3 || "$GITHUB_REF_NAME" =~ /deb6[0-9a-f]{7,36}$ ]]; then
             # Keep QEMU on the newer host but build this helper against
             # the older Debian ABI, not the runner's PAM and libc.
             out="$PWD/reports/native-diagnostic-deb"
@@ -271,7 +271,7 @@ jobs:
           official=https://cloud-images.ubuntu.com/noble/current
           algorithm=sha256
           firmware=bios
-          if [[ "$PROBE_VARIANT" == greetd-packaged-preview-s3 ]]; then
+          if [[ "$PROBE_VARIANT" == greetd-packaged-preview-s3 || "$GITHUB_REF_NAME" =~ /deb6[0-9a-f]{7,36}$ ]]; then
             image=debian-14-generic-amd64-daily.qcow2
             official=https://cloud.debian.org/images/cloud/forky/daily/latest
             algorithm=sha512
@@ -302,10 +302,10 @@ jobs:
                 preview_outputs=2
                 preview_mixed_scale=YES_DISPOSABLE_QEMU
               fi
-              if [[ "$PROBE_VARIANT" == greetd-packaged-preview-s3 ]]; then preview_s3=YES_DISPOSABLE_QEMU; fi
+              if [[ "$PROBE_VARIANT" == greetd-packaged-preview-s3 || "$GITHUB_REF_NAME" =~ /deb6[0-9a-f]{7,36}$ ]]; then preview_s3=YES_DISPOSABLE_QEMU; fi
               if [[ "$PROBE_VARIANT" == greetd-packaged-preview-lock || "$PROBE_VARIANT" == greetd-packaged-preview-s3 ||
                     ( "$PROBE_VARIANT" == greetd-packaged-preview-mixed-scale &&
-                      "$GITHUB_REF_NAME" =~ /deb4[0-9a-f]{7,36}$ ) ]]; then
+                      "$GITHUB_REF_NAME" =~ /deb[46][0-9a-f]{7,36}$ ) ]]; then
                 preview_outputs=2
                 preview_lock=YES_DISPOSABLE_QEMU
                 lock_support=reports/native-diagnostic-deb/melania-native-lock-support_0.1~vm2_amd64.deb
