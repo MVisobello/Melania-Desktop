@@ -3737,14 +3737,14 @@ fn run_active_multi_shm(
         // A private installed request, not the diagnostic keyboard lane.
         // The caller supplies the compositor-selected primary connector.
         // Both opaque coverage and a newer prompt require live KMS receipts.
-        let paint_installed_lock=|request:crate::session_lock::InstalledProtectionRequest,primary:u32,
+        let paint_installed_lock=|lease:crate::native_presentation_guard::PresentationToken,
+            request:crate::session_lock::InstalledProtectionRequest,primary:u32,
             language:crate::native_lock_prompt::PromptLanguage,
             flips:&mut NativeMultiOutputFlips<'_,_>,renderer:&mut Option<GlesRenderer>,
             draw:&mut ProtectedDraw<'_>,guard:&mut dyn FnMut()->Result<(),String>|
             ->Result<(crate::session_lock::InstalledPromptCoverage,
                 crate::session_lock::InstalledPromptFronts),Box<dyn Error>>{
             let crate::session_lock::InstalledProtectionRequest{intent,proof,reviewed,verified}=request;
-            let lease=mode_lane.0;
             if !matches!(profile,ActiveScanoutProfile::InstalledSeat) || !intent.matches_worker_lease(lease) {
                 return Err("installed lock requires its admitted renderer".into());
             }
@@ -4483,7 +4483,7 @@ fn run_active_multi_shm(
                         protection,primary,language,prompt,commands,
                     }=request;
                     let (coverage,mut fronts)=paint_installed_lock(
-                        protection,primary,language,&mut flips,&mut renderer,&mut draw,&mut guard)?;
+                        mode_lane.0,protection,primary,language,&mut flips,&mut renderer,&mut draw,&mut guard)?;
                     prompt.try_send(coverage).map_err(|_|"installed prompt was not received")?;
                     let request=loop {
                         use std::sync::mpsc::RecvTimeoutError;

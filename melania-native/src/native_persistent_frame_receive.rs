@@ -354,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn parked_connector_boundary_delivers_only_control_without_consuming_frame() {
+    fn installed_scale_plan_parked_connector_boundary_delivers_only_control_without_consuming_frame() {
         let (mut reader,mut writer)=UnixStream::pair().unwrap();
         writer.write_all(&header()).unwrap();
         let mut h=[0;32];
@@ -375,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn an_ordinary_control_or_partial_frame_never_crosses_new_parked_boundary() {
+    fn installed_scale_plan_an_ordinary_control_or_partial_frame_never_crosses_new_parked_boundary() {
         let (mut reader,mut writer)=UnixStream::pair().unwrap();
         let mut checks=0;
         let first=PersistentFrameRead::begin_or_control_phase_parked(
