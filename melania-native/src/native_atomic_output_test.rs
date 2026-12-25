@@ -492,11 +492,32 @@ fn installed_resolution_timing_matches(
 #[allow(dead_code)]
 pub(crate) struct InstalledProtectedRawWakeReceipt {
     pub(crate) lease:crate::native_presentation_guard::PresentationToken,
+    pub(crate) epoch:crate::native_output_dispatch::MultiOutputScanoutEpoch,
     pub(crate) before:native_output_topology::NativeOutputTopology,
     pub(crate) before_timings:Vec<native_output_topology::ActiveOutputTiming<Mode>>,
     pub(crate) after:native_output_topology::NativeOutputTopology,
     pub(crate) after_timings:Vec<native_output_topology::ActiveOutputTiming<Mode>>,
     pub(crate) events:Vec<(crtc::Handle,u32)>,
+}
+impl InstalledProtectedRawWakeReceipt {
+    #[allow(dead_code)]
+    pub(crate) fn verify_current(&self,card:&DrmDeviceFd,
+        mut guard:impl FnMut()->Result<(),String>)->Result<(),Box<dyn Error>> {
+        guard()?;
+        if self.lease.protected_generation().is_none() {
+            return Err("raw wake receipt lacks protected-only scope".into());
+        }
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        installed_modeset_queue_idle(card)?;
+        let (after,timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        native_output_topology::verify_unchanged_scanout_epoch(&self.after,&self.after_timings,&after,&timings)?;
+        if self.events.len()!=after.active.len() || after.active.iter().any(|route|
+            self.events.iter().filter(|(crtc,_)|*crtc==route.crtc).count()!=1) {
+            return Err("raw wake receipt no longer covers exact live CRTC events".into());
+        }
+        guard()?;
+        Ok(())
+    }
 }
 
 fn protected_raw_targets_are_distinct(
@@ -526,6 +547,7 @@ pub(crate) fn apply_installed_protected_raw_wake(
     card:&DrmDeviceFd,
     seed:&native_output_topology::InstalledKeptRawResumeCohort<Mode>,
     lease:crate::native_presentation_guard::PresentationToken,
+    epoch:crate::native_output_dispatch::MultiOutputScanoutEpoch,
     black_receipts:&[crate::native_output_dispatch::MultiOutputFlipReceipt],
     targets:&[ActiveTarget],
     uncertain:&std::sync::atomic::AtomicBool,
@@ -599,7 +621,7 @@ pub(crate) fn apply_installed_protected_raw_wake(
         return Err("protected raw wake lost the exact new KMS completion and owned fronts".into());
     }
     guard()?;
-    Ok(InstalledProtectedRawWakeReceipt{lease,before,before_timings,after,after_timings,events})
+    Ok(InstalledProtectedRawWakeReceipt{lease,epoch,before,before_timings,after,after_timings,events})
 }
 
 #[cfg(test)]

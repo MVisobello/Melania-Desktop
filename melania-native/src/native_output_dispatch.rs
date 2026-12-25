@@ -1279,6 +1279,60 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
     /// every flip ledger to its actual routed modeset event. The caller
     /// still owns all BOs and must verify the scene/Wayland publication,
     /// then issue the ordinary full-damage repaint before taking new work.
+    /// Separate protected-only raw wake adoption. Consume the actual
+    /// atomic receipt without recapturing an unrelated device or inventing
+    /// an ordinary authorization. Keep the same protected old acquisition
+    /// identity; a complete newly rendered black repaint is still required
+    /// before the password editor can be bound or the uncertainty cleared.
+    #[allow(dead_code)]
+    pub(crate) fn adopt_installed_protected_raw_wake(
+        &mut self,receipt:&crate::native_atomic_output_test::InstalledProtectedRawWakeReceipt,
+        lease:crate::native_presentation_guard::PresentationToken,
+        swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
+        seed:&crate::output_scale::InstalledDisplayResumeSeed,
+        mut guard:impl FnMut()->Result<(),String>,
+    )->Result<(),String> {
+        use crate::native_output_topology::{NativeOutputTopology,verify_unchanged_scanout_epoch};
+        let result=(||->Result<(),String>{
+            if !self.ready_for_selected_refresh() || receipt.epoch!=self.epoch ||
+                receipt.lease!=lease || lease.protected_generation().is_none() {
+                return Err("protected raw wake handoff lost original idle protected acquisition".into());
+            }
+            let before=NativeOutputTopology{active:self.outputs.iter().map(|output|{
+                let mut route=output.route;route.original_fb=output.front;route
+            }).collect()};
+            let timings=self.outputs.iter().map(|output|output.timing).collect::<Vec<_>>();
+            verify_unchanged_scanout_epoch(&before,&timings,&receipt.before,&receipt.before_timings)?;
+            receipt.verify_current(self.card,&mut guard).map_err(|error|error.to_string())?;
+            let fronts=receipt.after.active.iter().map(|route|(route.connector,route.original_fb)).collect::<Vec<_>>();
+            let mut next=Self::capture_at_fronts(self.card,swapchains,Some(&fronts))?;
+            next.require_startup_epoch(&receipt.after,&receipt.after_timings)?;
+            next.epoch=self.epoch;
+            next.qemu_counter=self.qemu_counter;
+            // The new physically acquired raw mode is now the kept raw
+            // extent. Transfer only the previously pinned software layout
+            // and next revision, not old frame or input authority.
+            for output in &mut next.outputs {
+                let mut events=receipt.events.iter().filter(|(crtc,_)|*crtc==output.route.crtc);
+                let (_,sequence)=events.next().ok_or("missing actual protected modeset CRTC event")?;
+                if events.next().is_some(){return Err("duplicate actual protected modeset CRTC event".into());}
+                output.ledger.anchor_verified_modeset(*sequence)
+                    .map_err(|error|format!("protected raw wake ledger anchor: {error:?}"))?;
+            }
+            next.adopt_verified_display_resume(seed)?;
+            let (_,routes)=next.prepare_protected_repaint()?;
+            if !next.verify_quiescent_topology()? ||
+                routes.len()!=next.outputs.len() || next.dirty_outputs().len()!=next.outputs.len() {
+                return Err("protected raw wake lost complete fresh repaint obligation".into());
+            }
+            receipt.verify_current(self.card,&mut guard).map_err(|error|error.to_string())?;
+            *self=next;
+            Ok(())
+        })();
+        if result.is_err(){self.revoke();}
+        result
+    }
+
     pub(crate) fn adopt_installed_resolution(
         &mut self,receipt:&crate::native_atomic_output_test::InstalledResolutionReceipt,
         swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
