@@ -776,6 +776,14 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
           -f "$log" && ! -L "$log" && -f "$render" && ! -L "$render" ]] &&
           grep -Eq '^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SHELL_RACE_HELD sequence=[1-9][0-9]* slot=[12]$' "$render" &&
           grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log"; then
+      race_sequence="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SHELL_RACE_HELD sequence=\([1-9][0-9]*\) slot=[12]$/\1/p' "$render")"
+      [[ "$race_sequence" =~ ^[1-9][0-9]*$ ]] || die installed_withdrawal_shell_race_invalid_identity
+      # Real KMS worker receipt must exist before unplug; the compositor
+      # deliberately has not yet consumed it or credited its callback.
+      if [[ "$(grep -Ec "^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=$race_sequence generation=[1-9][0-9]*$" "$render")" != 1 ]]; then
+        sleep .1
+        continue
+      fi
       [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log")" == 1 &&
          "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SHELL_RACE_HELD sequence=[1-9][0-9]* slot=[12]$' "$render")" == 1 &&
          "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=4' "$render")" == 1 &&
