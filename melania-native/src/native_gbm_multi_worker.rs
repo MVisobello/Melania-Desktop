@@ -455,6 +455,7 @@ fn repaint_installed_withdrawal(
     card:&DrmDeviceFd,flips:&mut NativeMultiOutputFlips<'_,DrmDeviceFd>,
     receipt:&crate::native_atomic_output_test::InstalledWithdrawalReceipt,
     staged:&crate::output_scale::ScaledDesktopLayout,
+    restore:Option<ScanoutProjection>,
     lease:crate::native_presentation_guard::PresentationToken,
     mut draw:impl FnMut(ScanoutProjection,framebuffer::Handle)->Result<(),String>,
     guard:&mut dyn FnMut()->Result<(),String>,
@@ -474,7 +475,7 @@ fn repaint_installed_withdrawal(
     }
     guard()?;
     receipt.verify_current(card,&mut *guard)?;
-    let epoch=flips.adopt_installed_withdrawal(receipt,staged,&mut *guard)?;
+    let epoch=flips.adopt_installed_withdrawal(receipt,staged,restore,&mut *guard)?;
     if flips.render_projected_dirty_outputs(receipt.generation,Duration::from_secs(3),|out,fb,_|{
         guard()?;
         if out!=*projection || fb!=back {return Err("withdrawal repaint selected a foreign surviving FB".into());}
@@ -4603,14 +4604,31 @@ fn run_active_multi_shm(
                     installed_withdrawal_attempted=true;
                     installed_reconnect_completed=false;
                     let last=prior.ok_or("withdrawal has no original ordinary frame")?;
+                    let mut restore_survivor=None;
                     let discarded_trial=if let Some((before,_,shown,_,choice))=installed_scale_original.as_ref() {
                         let survivor=u32::from(original.survivor);
-                        if choice.connector()!=u32::from(original.removed) ||
-                            shown.generation!=installed_scale_generations.candidate() ||
-                            shown.epoch!=original.epoch ||
-                            before.iter().find(|projection|projection.native_head().id==survivor)!=
-                                flips.scaled_layout().projections().iter().find(|projection|projection.native_head().id==survivor) {
-                            return Err("unsupported withdrawal of a survivor with active trial or changed original projection".into());
+                        let old=before.iter().find(|projection|projection.native_head().id==survivor).copied()
+                            .ok_or("withdrawal lost original surviving preview projection")?;
+                        let current=flips.scaled_layout().projections().iter().find(|projection|projection.native_head().id==survivor).copied()
+                            .ok_or("withdrawal lost actual surviving trial projection")?;
+                        if shown.generation!=installed_scale_generations.candidate() || shown.epoch!=original.epoch {
+                            return Err("withdrawal lost the current verified preview epoch".into());
+                        }
+                        if choice.connector()==u32::from(original.removed) {
+                            if old!=current {
+                                return Err("withdrawal disappearing-head trial changed surviving projection".into());
+                            }
+                        } else if choice.connector()==survivor &&
+                            matches!(choice,InstalledGeometrySelection::Scale(_)|InstalledGeometrySelection::Orientation{..}) {
+                            let desired=ScanoutProjection::new(crate::output_scale::ScaledOutput{
+                                logical_x:0,logical_y:0,..old.native_head()},old.orientation())
+                                .ok_or("withdrawal cannot normalize original selected survivor")?;
+                            if !crate::output_scale::installed_withdrawal_survivor_projection_matches(current,desired,Some(old)) {
+                                return Err("withdrawal cannot restore original surviving geometry-only preview".into());
+                            }
+                            restore_survivor=Some(old);
+                        } else {
+                            return Err("unsupported raw timing trial on actually surviving connector".into());
                         }
                         Some(shown.generation)
                     } else {None};
@@ -4640,14 +4658,17 @@ fn run_active_multi_shm(
                         .copied().ok_or("withdrawal lost original reconnect template")?;
                     let old=from.projections().iter().find(|projection|projection.native_head().id==key.survivor)
                         .copied().ok_or("withdrawal lost surviving projection")?;
+                    let target=restore_survivor.unwrap_or(old);
                     let projection=ScanoutProjection::new(crate::output_scale::ScaledOutput{
-                        logical_x:0,logical_y:0,..old.native_head()},old.orientation())
+                        logical_x:0,logical_y:0,..target.native_head()},target.orientation())
                         .ok_or("withdrawal cannot normalize surviving head")?;
                     let candidate_viewport=GpuViewport::for_single_origin_projection(projection,key.survivor)?;
                     let mut to=from.clone();
                     to.reconfigure_projected(vec![projection]).map_err(|e|format!("withdrawal projection: {e:?}"))?;
-                    let layer_plan=PreparedLayerWithdrawal::prepare(&from,&to,key.removed,&roles)
-                        .map_err(|e|format!("withdrawal layer plan: {e:?}"))?;
+                    let layer_plan=match restore_survivor {
+                        Some(old)=>PreparedLayerWithdrawal::prepare_restoring_survivor(&from,&to,key.removed,old,&roles),
+                        None=>PreparedLayerWithdrawal::prepare(&from,&to,key.removed,&roles),
+                    }.map_err(|e|format!("withdrawal layer plan: {e:?}"))?;
                     let trial=scene.stage_installed_withdrawal(&from,&to,candidate_viewport,&layer_plan)?;
                     let mut receipt=crate::native_atomic_output_test::detach_installed_withdrawn_scanout(
                         &card,&original.previous,&original.timings,&original.pairs,scope,key.generation,
@@ -4660,7 +4681,7 @@ fn run_active_multi_shm(
                     // a predecessor two-head restore or release live BOs.
                     installed_withdrawn=Some(receipt);
                     let receipt=installed_withdrawn.as_ref().expect("pinned actual detached scanout");
-                    let (scanout,proof)=repaint_installed_withdrawal(&card,&mut flips,receipt,&to,mode_lane.0,
+                    let (scanout,proof)=repaint_installed_withdrawal(&card,&mut flips,receipt,&to,restore_survivor,mode_lane.0,
                         |out,fb|draw(&mut renderer,RenderPass::Desktop(&trial,None,false),out,fb),&mut guard)?;
                     let (observed,ack)=std::sync::mpsc::sync_channel(1);
                     let mut rects=trial.windows().iter().map(|role|(role.id,role.rect)).collect::<Vec<_>>();
@@ -4685,6 +4706,9 @@ fn run_active_multi_shm(
                     installed_withdrawal_published=true;
                     installed_returning_projection=Some(returning_template);
                     if let Some(discarded)=discarded_trial {
+                        if restore_survivor.is_some() {
+                            println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SURVIVOR_GEOMETRY_RESTORED generation={discarded} connector={}",key.survivor);
+                        }
                         if let Some(retired)=retired_resolution_pair {
                             guard()?;
                             crate::native_atomic_output_test::verify_installed_removed_scanout(&card,receipt.removed,retired)?;

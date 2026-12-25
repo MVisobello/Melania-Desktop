@@ -9793,15 +9793,24 @@ fn installed_withdrawal_scope_matches(
     match (discarded,choice,saved,requested) {
         (None,None,None,false)=>key.generation==generations.candidate(),
         (Some(discarded),Some(choice),Some(saved),true)=>{
+            use melania_native::output_scale::{ScanoutProjection,ScaledOutput,installed_withdrawal_survivor_projection_matches};
             if !matches!(choice,InstalledGeometrySelection::Scale(_)|InstalledGeometrySelection::Orientation{..}|InstalledGeometrySelection::Resolution{..}) ||
-                choice.connector()!=key.removed || discarded!=generations.candidate() ||
+                discarded!=generations.candidate() ||
                 key.generation!=generations.restoration() || saved.epoch.routing_revision!=key.previous_routing {
                 return false;
             }
             let Some(current)=state.verified_shm_outputs.as_ref() else {return false;};
-            let before=saved.original.layout.projections().iter().find(|projection|projection.native_head().id==key.survivor);
-            before.is_some() && before==current.layout.projections().iter().find(|projection|projection.native_head().id==key.survivor) &&
-                saved.roles.iter().all(|(slot,surface)|surface.is_alive() && state.known_window_surfaces.get(*slot)==Some(surface))
+            let Some(before)=saved.original.layout.projections().iter().find(|projection|projection.native_head().id==key.survivor).copied()
+                else {return false;};
+            let Some(live)=current.layout.projections().iter().find(|projection|projection.native_head().id==key.survivor).copied()
+                else {return false;};
+            let valid=if choice.connector()==key.removed {before==live}
+                else if choice.connector()==key.survivor &&
+                    matches!(choice,InstalledGeometrySelection::Scale(_)|InstalledGeometrySelection::Orientation{..}) {
+                    ScanoutProjection::new(ScaledOutput{logical_x:0,logical_y:0,..before.native_head()},before.orientation())
+                        .is_some_and(|desired|installed_withdrawal_survivor_projection_matches(live,desired,Some(before)))
+                } else {false};
+            valid && saved.roles.iter().all(|(slot,surface)|surface.is_alive() && state.known_window_surfaces.get(*slot)==Some(surface))
         },
         _=>false,
     }
@@ -9824,6 +9833,7 @@ fn prepare_installed_withdrawal_bridge(
     state:&mut BridgeState,before:PresentationToken,
     key:melania_native::native_presentation_guard::InstalledTopologyKey,
     udev:melania_native::native_gpu_watch::ConnectorReprobe,
+    restore_survivor:Option<melania_native::output_scale::ScanoutProjection>,
 )->Result<(InstalledWithdrawalBridgePlan,Vec<melania_native::layer_surface_layout::LayerReflowRole>),Box<dyn Error>> {
     use melania_native::{output_scale::ScanoutProjection,layer_surface_layout::PreparedLayerWithdrawal};
     if state.gpu_watch.connector_reprobe_pending()!=Some(udev) ||
@@ -9845,8 +9855,9 @@ fn prepare_installed_withdrawal_bridge(
     }
     let old=current.layout.projections().iter().find(|projection|projection.native_head().id==key.survivor)
         .copied().ok_or("withdrawal lost original surviving projection")?;
+    let target=restore_survivor.unwrap_or(old);
     let projection=ScanoutProjection::new(melania_native::output_scale::ScaledOutput{
-        logical_x:0,logical_y:0,..old.native_head()},old.orientation())
+        logical_x:0,logical_y:0,..target.native_head()},target.orientation())
         .ok_or("withdrawal cannot normalize surviving output")?;
     let viewport=GpuViewport::for_single_origin_projection(projection,key.survivor)?;
     let mut layout=current.layout.clone();
@@ -9854,8 +9865,10 @@ fn prepare_installed_withdrawal_bridge(
     let primary=current.layout.outputs().iter().min_by_key(|head|head.logical_x)
         .ok_or("withdrawal lost pinned primary layer output")?.id;
     let layer_roles=installed_scale_layer_roles(state,primary,ScaleLayerCheck::Boundary)?;
-    let layers=PreparedLayerWithdrawal::prepare(&current.layout,&layout,key.removed,&layer_roles)
-        .map_err(|e|format!("withdrawal layer anchor plan: {e:?}"))?;
+    let layers=match restore_survivor {
+        Some(original)=>PreparedLayerWithdrawal::prepare_restoring_survivor(&current.layout,&layout,key.removed,original,&layer_roles),
+        None=>PreparedLayerWithdrawal::prepare(&current.layout,&layout,key.removed,&layer_roles),
+    }.map_err(|e|format!("withdrawal layer anchor plan: {e:?}"))?;
     let mut roles=Vec::new();
     for layer in &layer_roles {
         let surface=state.known_window_surfaces.get(layer.slot).filter(|surface|surface.is_alive())
@@ -9994,13 +10007,22 @@ fn publish_installed_withdrawal_bridge(
             role.reflow_pending=Some((plan.key.generation,serial,extent));
         }
     }
+    let before=plan.original.layout.projections().iter().find(|projection|projection.native_head().id==plan.key.survivor)
+        .ok_or("withdrawal lost current survivor transform")?;
+    let after=plan.next.layout.projections().first().ok_or("withdrawal lost restored survivor transform")?;
+    let changed_transform=(before.orientation()!=after.orientation()).then(||projection_output_transform(after.orientation()));
+    let changed_scale=(before.native_head().scale!=after.native_head().scale).then(||{
+        let scale=after.native_head().scale.numerator();
+        if scale==120 {Scale::Integer(1)}else{Scale::Fractional(f64::from(scale)/120.0)}
+    });
+    let restored_survivor_geometry=changed_transform.is_some() || changed_scale.is_some();
     state.verified_shm_outputs=Some(plan.next);
     state.direct_gpu_layout=plan.candidate_scene;
     let retiring=global_bridge.globals.remove(&plan.key.removed).ok_or("withdrawal lost retiring global")?;
     state.presented_output_membership.withdraw_confirmed(plan.key.removed,
         assignments.iter().map(|(surface,membership)|(surface,membership.clone())).collect())?;
     state.display_handle.remove_global::<BridgeState>(retiring);
-    survivor.change_current_state(None,None,None,Some((0,0).into()));
+    survivor.change_current_state(None,changed_transform,changed_scale,Some((0,0).into()));
     state.output=survivor;
     if state.installed_lock_primary.is_some() {state.installed_lock_primary=Some(plan.key.survivor);}
     let mode=notice.scanout.readback_modes()?.into_iter().next().ok_or("withdrawal omitted surviving mode")?;
@@ -10021,6 +10043,10 @@ fn publish_installed_withdrawal_bridge(
     // pixels still require their own real subsequent KMS receipt.
     let callback_time=(state.continuous_frame_count as u32).saturating_mul(16);
     for callback in redraws {if callback.is_alive(){callback.done(callback_time);}}
+    if restored_survivor_geometry {
+        println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_SURVIVOR_GEOMETRY_RESTORED generation={} connector={}",
+            plan.key.generation,plan.key.survivor);
+    }
     println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_PUBLISHED survivor={} removed={} roles={}",
         plan.key.survivor,plan.key.removed,plan.roles.len());
     Ok(token)
@@ -13900,6 +13926,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         installed_scale_choice=None;
                         installed_orientation_prepared=None;
                         installed_scale_recovery=Default::default();
+                        installed_scale_recovery.restored(Instant::now(),installed_layer_reflow_pending(&state));
                         println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_PREVIEW_RETIRED generation={discarded}");
                     }
                     installed_scale_generations.advance().ok_or("withdrawal bridge generation exhausted")?;
@@ -14096,7 +14123,12 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 let card_path=selected_kms_card.as_deref().ok_or("withdrawal admission lost original card path")?;
                 melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
                     card_path,owner.live_fd()?,Some(owner.identity()))?;
-                let (plan,roles)=prepare_installed_withdrawal_bridge(&mut state,before,key,udev)?;
+                let restore_survivor=if discarded_trial.is_some() && installed_scale_choice.as_ref().is_some_and(|choice|choice.connector()==key.survivor) {
+                    let saved=installed_scale_pinned_roles.as_ref().ok_or("withdrawal lost original selected-survivor trial")?;
+                    Some(saved.original.layout.projections().iter().find(|projection|projection.native_head().id==key.survivor)
+                        .copied().ok_or("withdrawal lost original surviving projection")?)
+                } else {None};
+                let (plan,roles)=prepare_installed_withdrawal_bridge(&mut state,before,key,udev,restore_survivor)?;
                 if installed_withdrawal_plan.replace(plan).is_some() {
                     return Err("overlapping installed connector quarantines".into());
                 }

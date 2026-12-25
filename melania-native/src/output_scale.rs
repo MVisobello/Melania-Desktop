@@ -267,6 +267,30 @@ pub fn installed_secondary_scale_placements(
 /// desktop. Changing the primary also moves the neighbor to the new
 /// logical seam. The caller must stage all bound layers before applying
 /// this plan; it deliberately does not grant presentation authority.
+/// A disappearing connector normally leaves the survivor projection
+/// unchanged except for its normalized origin. If that survivor was the
+/// selected head of a verified in-flight geometry-only preview, use
+/// exactly the original pre-trial scale OR software orientation (never
+/// a raw timing change or an arbitrary combined replacement).
+pub fn installed_withdrawal_survivor_projection_matches(
+    current:ScanoutProjection,projected:ScanoutProjection,restore:Option<ScanoutProjection>,
+)->bool {
+    let now=current.native_head();
+    let expected=restore.unwrap_or(current);
+    let baseline=expected.native_head();
+    let next=projected.native_head();
+    if (now.id,now.physical_width,now.physical_height)!=(baseline.id,baseline.physical_width,baseline.physical_height) ||
+        (next.id,next.physical_width,next.physical_height,next.scale,projected.orientation(),next.logical_x,next.logical_y)!=
+        (baseline.id,baseline.physical_width,baseline.physical_height,baseline.scale,expected.orientation(),0,0) {
+        return false;
+    }
+    if restore.is_some() {
+        (now.scale!=baseline.scale) ^ (current.orientation()!=expected.orientation())
+    } else {
+        true
+    }
+}
+
 pub fn installed_horizontal_scale_placements(
     current:&ScaledDesktopLayout,connector:u32,scale120:u32,
 )->Result<Vec<InstalledScalePlacement>,crate::output_layout::LayoutError> {

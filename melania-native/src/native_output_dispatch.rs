@@ -1363,6 +1363,7 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
     pub(crate) fn adopt_installed_withdrawal(
         &mut self,receipt:&crate::native_atomic_output_test::InstalledWithdrawalReceipt,
         staged:&crate::output_scale::ScaledDesktopLayout,
+        restore:Option<crate::output_scale::ScanoutProjection>,
         mut guard:impl FnMut()->Result<(),String>,
     )->Result<MultiOutputScanoutEpoch,String> {
         let result=(||->Result<MultiOutputScanoutEpoch,String>{
@@ -1388,11 +1389,9 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
             let [projection]=staged.projections() else {return Err("withdrawal has no sole surviving projection".into());};
             let previous=self.scaled_layout.projections().iter().find(|p|p.native_head().id==u32::from(receipt.survivor.connector))
                 .ok_or("withdrawal lost original surviving projection")?;
-            let raw=projection.native_head();let before=previous.native_head();
-            if (raw.id,raw.physical_width,raw.physical_height,raw.scale,projection.orientation())!=
-                (before.id,before.physical_width,before.physical_height,before.scale,previous.orientation()) ||
-                (raw.logical_x,raw.logical_y)!=(0,0) {
-                return Err("withdrawal did not preserve the exact surviving raw mode/scale/transform".into());
+            let raw=projection.native_head();
+            if !crate::output_scale::installed_withdrawal_survivor_projection_matches(*previous,*projection,restore) {
+                return Err("withdrawal did not preserve raw mode and independently qualified surviving projection".into());
             }
             receipt.verify_current(self.card,&mut guard).map_err(|error|error.to_string())?;
             let pair=old.buffers;

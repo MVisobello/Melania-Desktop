@@ -217,6 +217,25 @@ impl PreparedLayerWithdrawal {
         candidate:&crate::output_scale::ScaledDesktopLayout,
         removed:u32,roles:&[LayerReflowRole],
     )->Result<Self,LayoutError> {
+        Self::prepare_projected(current,candidate,removed,None,roles)
+    }
+
+    /// The caller independently pinned a still-active geometry-only
+    /// preview on the surviving selected connector. Reflow only to that
+    /// exact original projection while retiring the disappeared output.
+    pub fn prepare_restoring_survivor(
+        current:&crate::output_scale::ScaledDesktopLayout,
+        candidate:&crate::output_scale::ScaledDesktopLayout,
+        removed:u32,restore:crate::output_scale::ScanoutProjection,roles:&[LayerReflowRole],
+    )->Result<Self,LayoutError> {
+        Self::prepare_projected(current,candidate,removed,Some(restore),roles)
+    }
+
+    fn prepare_projected(
+        current:&crate::output_scale::ScaledDesktopLayout,
+        candidate:&crate::output_scale::ScaledDesktopLayout,
+        removed:u32,restore:Option<crate::output_scale::ScanoutProjection>,roles:&[LayerReflowRole],
+    )->Result<Self,LayoutError> {
         let [next]=candidate.projections() else {return Err(LayoutError::InvalidOutput);};
         let raw=next.native_head();
         if current.projections().len()!=2 || raw.id==removed || (raw.logical_x,raw.logical_y)!=(0,0) ||
@@ -226,9 +245,7 @@ impl PreparedLayerWithdrawal {
         }
         let old=current.projections().iter().find(|head|head.native_head().id==raw.id)
             .ok_or(LayoutError::InvalidOutput)?;
-        let prior=old.native_head();
-        if (prior.physical_width,prior.physical_height,prior.scale,old.orientation())!=
-            (raw.physical_width,raw.physical_height,raw.scale,next.orientation()) {
+        if !crate::output_scale::installed_withdrawal_survivor_projection_matches(*old,*next,restore) {
             return Err(LayoutError::InvalidOutput);
         }
         let mut planned=Vec::new();
@@ -294,6 +311,10 @@ fn installed_scale_plan_withdrawal_reflows_shell_roles_to_exact_surviving_output
     wrong.reconfigure_projected(vec![projection(2,0,1024,768,150)]).unwrap();
     assert!(PreparedLayerWithdrawal::prepare(&before,&wrong,1,&roles).is_err());
     assert!(plan.geometry_if_current(&before,&wrong).is_err());
+    let restored=PreparedLayerWithdrawal::prepare_restoring_survivor(&before,&wrong,1,
+        projection(2,1280,1024,768,150),&roles).unwrap();
+    let geometry=restored.geometry_if_current(&before,&wrong).unwrap();
+    assert_eq!(geometry[1].target,GpuRect{x:0,y:0,width:820,height:615});
 }
 
 fn axis(output:i64,length:u32,start:bool,end:bool,
