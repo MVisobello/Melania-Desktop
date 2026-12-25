@@ -6863,8 +6863,9 @@ fn start_installed_lock_from_key(state:&mut BridgeState,
         if state.installed_display_lock_pending.is_some() || state.lock_input.input_blocked() ||
             !gesture.is_current(state.lifecycle.input_registry()) || state.installed_lock.is_none() ||
             state.gpu_watch.connector_reprobe_pending().is_some() ||
-            state.verified_shm_outputs.as_ref().is_none_or(|current|current.layout.projections().len()!=2) {
-            return Err("display rollback protection lost the original two-head input scope".into());
+            state.verified_shm_outputs.as_ref().is_none_or(|current|
+                !melania_native::native_gbm_scanout::installed_original_protected_cohort_count(state.installed_original_display_count,current.layout.projections().len())) {
+            return Err("display rollback protection lost the original input/output scope".into());
         }
         // Physical input, grabs and selection are revoked immediately.
         // Leave the internal renderer's ordinary scene channel open only
@@ -8588,8 +8589,9 @@ fn stage_installed_shm_backend<'a>(
     if physical.is_some() && (!display_preview || mixed_scale_fixture || lock_layout.is_none()) {
         return Err("physical renderer lacks ordinary display control or installed PAM protection".into());
     }
+    let physical_profile=physical.is_some();
     let combined=display_preview && !mixed_scale_fixture &&
-        (physical.is_some() || melania_native::native_gbm_scanout::installed_display_lock_vm_opt_in());
+        (physical_profile || melania_native::native_gbm_scanout::installed_display_lock_vm_opt_in());
     if combined && lock_layout.is_none() {
         return Err("combined installed renderer requires real installed PAM protection".into());
     }
@@ -8682,7 +8684,8 @@ fn stage_installed_shm_backend<'a>(
             println!("MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_CONFIRMED=120,180");
             println!("MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_VIEWPORT={}x{}",expected_viewport.size().0,expected_viewport.size().1);
         } else if display_preview {
-            let expected_count=if melania_native::native_gbm_scanout::installed_single_display_vm_opt_in() && !combined {1}else{2};
+            let expected_count=if !physical_profile && ((!combined && melania_native::native_gbm_scanout::installed_single_display_vm_opt_in()) ||
+                (combined && melania_native::native_gbm_scanout::installed_single_display_protected_vm_opt_in())) {1}else{2};
             let logical=heads.iter().map(|head|head.logical_rect().ok_or("invalid ordinary display rectangle"))
                 .collect::<Result<Vec<_>,_>>()?;
             let viewport=GpuViewport::for_verified_installed_horizontal_cohort(&logical)?;
@@ -13586,7 +13589,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
              installed_scale_pinned_roles.is_some() || installed_refresh_control.is_some() ||
              state.installed_scale_frame_fence || state.gpu_watch.connector_reprobe_pending().is_some() ||
              installed_layer_reflow_pending(&state) ||
-             state.verified_shm_outputs.as_ref().is_none_or(|layout|layout.layout.projections().len()!=2));
+             state.verified_shm_outputs.as_ref().is_none_or(|layout|
+                  !melania_native::native_gbm_scanout::installed_original_protected_cohort_count(state.installed_original_display_count,layout.layout.projections().len())));
         let phase_started=Instant::now();
         events.dispatch(Some(wait),&mut state)?;
         for retired in state.retired_output_globals.due(Instant::now()) {
@@ -13870,7 +13874,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                                 if publication.layout_revision!=next.logical().revision() ||
                                     publication.next_generations!=seed.next_generations() ||
                                     publication.next_generations!=installed_scale_generations ||
-                                    publication.proof.verified_receipts().len()!=2 {
+                                    !melania_native::native_gbm_scanout::installed_original_protected_cohort_count(state.installed_original_display_count,publication.proof.verified_receipts().len()) ||
+                                    !melania_native::native_gbm_scanout::installed_original_protected_cohort_count(state.installed_original_display_count,next.projections().len()) {
                                     return Err("display wake lost monotonic catalog or fresh repaint cohort".into());
                                 }
                                 publication.proof.verify_live_scanout(owner.live_fd()?.as_fd(),token,next.projections())?;
@@ -15257,7 +15262,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     Instant::now()>=pending.deadline || !pending.gesture.is_current(state.lifecycle.input_registry())) ||
                 !state.lifecycle.seat_active() || state.native_presentation_guard.ticket(true).is_none() ||
                 state.gpu_watch.connector_reprobe_pending().is_some() ||
-                state.verified_shm_outputs.as_ref().is_none_or(|current|current.layout.projections().len()!=2) {
+                state.verified_shm_outputs.as_ref().is_none_or(|current|
+                    !melania_native::native_gbm_scanout::installed_original_protected_cohort_count(state.installed_original_display_count,current.layout.projections().len())) {
                 return Err("display rollback protection exceeded its bounded original input/output scope".into());
             }
             if !installed_scale_requested && installed_scale_choice.is_some() &&

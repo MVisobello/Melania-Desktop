@@ -2794,6 +2794,45 @@ pub fn installed_single_display_vm_opt_in()->bool {
             "mixed-scale-generic-display-single-refresh-revert\n"))
 }
 
+/// This is deliberately separate from unprotected one-head admission.
+/// Protected tests require the original root-owned immutable output-count
+/// marker, the exact lock/suspend profile, and the same ordinary PAM flag.
+/// The caller still verifies the actual acquired DRM routes and driver.
+#[doc(hidden)]
+pub fn installed_single_display_protected_vm_opt_in()->bool {
+    use std::{fs,os::unix::fs::MetadataExt,path::Path};
+    let payload=Path::new("/mnt/melania-native-package");
+    let mode=payload.join("packaged-preview-mixed-scale");
+    let count=payload.join("packaged-preview-outputs");
+    let immutable=|path:&Path|fs::symlink_metadata(path).is_ok_and(|m|
+        m.is_file() && m.uid()==0 && m.mode()&0o777==0o444);
+    cfg!(feature="installed-session-preview") &&
+        fs::read_to_string("/sys/class/dmi/id/sys_vendor").is_ok_and(|v|v.trim()=="QEMU") &&
+        installed_display_lock_vm_opt_in() && immutable(&mode) && immutable(&count) &&
+        fs::read_to_string(&count).ok().as_deref()==Some("1\n") &&
+        matches!(fs::read_to_string(&mode).ok().as_deref(),
+            Some("mixed-scale-generic-display-single-lock-revert\n" |
+                 "mixed-scale-generic-display-single-lock-active-revert\n" |
+                 "mixed-scale-generic-display-single-lock-s3-revert\n"))
+}
+
+// The original count is set only by independently verified boot KMS receipts.
+// A withdrawn two-output cohort must never masquerade as an original
+// single-output cohort merely because exactly one output survives.
+pub fn installed_original_protected_cohort_count(original:usize,current:usize)->bool {
+        matches!(original,1|2) && current==original
+}
+
+#[cfg(test)]
+#[test]
+fn installed_fresh_output_cohort_protection_rejects_withdrawn_or_added_output() {
+    assert!(installed_original_protected_cohort_count(1,1));
+    assert!(installed_original_protected_cohort_count(2,2));
+    for (original,current) in [(0,0),(0,1),(1,0),(1,2),(2,0),(2,1),(2,3),(3,3)] {
+        assert!(!installed_original_protected_cohort_count(original,current));
+    }
+}
+
 /// Only a root-controlled, disposable VM may combine these two currently
 /// separately validated pathways. Physical and ordinary package entries
 /// remain unchanged until the protected wake and collision gates pass.
@@ -2809,13 +2848,19 @@ pub fn installed_display_lock_vm_opt_in()->bool {
     let flag=|path:&Path,value:&str|fs::symlink_metadata(path).is_ok_and(|m|
         m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
         fs::read_to_string(path).ok().as_deref()==Some(value);
+    let single_count=cfg!(feature="installed-session-preview") &&
+        fs::read_to_string("/sys/class/dmi/id/sys_vendor").is_ok_and(|v|v.trim()=="QEMU") &&
+        flag(&payload.join("packaged-preview-outputs"),"1\n");
     directory(root) && directory(payload) &&
         fs::symlink_metadata(root.join("DISPOSABLE")).is_ok_and(|m|
             m.is_file() && m.uid()==0 && m.mode()&0o022==0) &&
         (flag(&marker,"mixed-scale-generic-display-lock-revert\n") ||
          flag(&marker,"mixed-scale-generic-display-lock-active-revert\n") ||
+         single_count && (flag(&marker,"mixed-scale-generic-display-single-lock-revert\n") ||
+             flag(&marker,"mixed-scale-generic-display-single-lock-active-revert\n")) ||
          (flag(&marker,"mixed-scale-generic-display-lock-s3-revert\n") ||
           flag(&marker,"mixed-scale-generic-display-kept-lock-s3-revert\n") ||
+           single_count && flag(&marker,"mixed-scale-generic-display-single-lock-s3-revert\n") ||
           flag(&marker,"mixed-scale-generic-display-xwayland-lock-s3-revert\n")) &&
              flag(&payload.join("packaged-preview-s3"),"deep\n")) &&
         flag(&lock,"ordinary-lock\n")
@@ -2827,7 +2872,8 @@ pub fn installed_display_active_lock_vm_opt_in()->bool {
     let path=Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
     installed_display_lock_vm_opt_in() &&
         fs::symlink_metadata(path).is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
-        fs::read_to_string(path).ok().as_deref()==Some("mixed-scale-generic-display-lock-active-revert\n")
+        matches!(fs::read_to_string(path).ok().as_deref(),
+            Some("mixed-scale-generic-display-lock-active-revert\n"|"mixed-scale-generic-display-single-lock-active-revert\n"))
 }
 
 #[doc(hidden)]
@@ -2837,7 +2883,7 @@ pub fn installed_display_sleep_vm_opt_in()->bool {
     installed_display_lock_vm_opt_in() &&
         fs::symlink_metadata(path).is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
         matches!(fs::read_to_string(path).ok().as_deref(),
-            Some("mixed-scale-generic-display-lock-s3-revert\n"|"mixed-scale-generic-display-kept-lock-s3-revert\n"|"mixed-scale-generic-display-xwayland-lock-s3-revert\n"))
+            Some("mixed-scale-generic-display-lock-s3-revert\n"|"mixed-scale-generic-display-kept-lock-s3-revert\n"|"mixed-scale-generic-display-xwayland-lock-s3-revert\n"|"mixed-scale-generic-display-single-lock-s3-revert\n"))
 }
 
 /// Scoped protected wake test from an already kept software projection.
@@ -3300,11 +3346,14 @@ fn run_active_multi_shm(
     } else {None};
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
     profile.check_route_count(topology.active.len())?;
-    // Only the explicit disposable single-head test permits one acquired
-    // output so far. Physical admission still requires the proved two-head
-    // path until this test completes; no implicit relaxation of hotplug.
-    let original_display_count=if installed_single_display_vm_opt_in() && installed_preview_uses_vm_counter(&card) &&
-        physical.is_none() && installed_lock.is_none() && wake_route.is_none() {1}else{2};
+    // Explicit, disjoint unprotected and protected single-output VM paths;
+    // no physical or withdrawn/reconnecting topology is admitted this way.
+    let single_unprotected=installed_single_display_vm_opt_in() &&
+        installed_lock.is_none() && wake_route.is_none();
+    let single_protected=installed_single_display_protected_vm_opt_in() &&
+        installed_lock.is_some() && (wake_route.is_none() || installed_display_sleep_vm_opt_in());
+    let original_display_count=if physical.is_none() && installed_preview_uses_vm_counter(&card) &&
+        (single_unprotected || single_protected) {1}else{2};
     if installed_mixed_scale && !mixed_scale_fixture &&
         (profile!=ActiveScanoutProfile::InstalledSeat || topology.active.len()!=original_display_count ||
          wake_route.is_some()!=display_wake.is_some() || installed_lock.is_some() &&
