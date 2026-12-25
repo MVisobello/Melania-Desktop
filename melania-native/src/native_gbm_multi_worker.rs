@@ -2790,7 +2790,8 @@ pub fn installed_single_display_vm_opt_in()->bool {
         fs::symlink_metadata(&marker).is_ok_and(|m|
             m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
         matches!(fs::read_to_string(marker).ok().as_deref(),Some("mixed-scale-generic-display-single-revert\n"|
-            "mixed-scale-generic-display-single-orientation-revert\n"|"mixed-scale-generic-display-single-resolution-revert\n"))
+            "mixed-scale-generic-display-single-orientation-revert\n"|"mixed-scale-generic-display-single-resolution-revert\n"|
+            "mixed-scale-generic-display-single-refresh-revert\n"))
 }
 
 /// Only a root-controlled, disposable VM may combine these two currently

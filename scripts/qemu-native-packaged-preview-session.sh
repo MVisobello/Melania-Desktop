@@ -84,6 +84,7 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-generic-display-single-revert) scale_decision=revert; generic_display=yes; single_display=yes; primary_scale=yes; scene_roles=3 ;;
     mixed-scale-generic-display-single-orientation-revert) scale_decision=revert; generic_display=yes; single_display=yes; single_geometry=orientation; primary_scale=yes; scene_roles=3 ;;
     mixed-scale-generic-display-single-resolution-revert) scale_decision=revert; generic_display=yes; single_display=yes; single_geometry=resolution; primary_scale=yes; scene_roles=3 ;;
+    mixed-scale-generic-display-single-refresh-revert) scale_decision=revert; generic_display=yes; single_display=yes; single_geometry=refresh; primary_scale=yes; scene_roles=3 ;;
     mixed-scale-generic-display-withdrawal) scale_decision=revert; generic_display=yes; installed_withdrawal=yes; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-primary) scale_decision=revert; generic_display=yes; installed_withdrawal=primary; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-survivor-scale) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; selected_survivor=yes; scene_roles=4 ;;
@@ -305,6 +306,22 @@ if [[ "$single_display" == yes ]]; then
     grep -Fxq 'MELANIA_QEMU_SINGLE_GEOMETRY_CANDIDATE=orientation raw=1280x800@74994 transform=270' "$work/client.log" &&
     grep -Fxq 'MELANIA_QEMU_SINGLE_GEOMETRY_ROUNDTRIP=orientation raw=1280x800@74994 transform=0' "$work/client.log" ||
       fail packaged_single_orientation_wire_missing
+  elif [[ "$single_geometry" == refresh ]]; then
+    actual_rate="$(sed -n 's/^MELANIA_QEMU_SINGLE_GEOMETRY_CANDIDATE=refresh raw=1280x800@\([1-9][0-9]*\) transform=0$/\1/p' "$work/client.log")"
+    target_connector="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=\([1-9][0-9]*\) size=1280x800 refresh_millihz=74994$/\1/p' "$work/render.log")"
+    [[ "$actual_rate" =~ ^[1-9][0-9]*$ && "$actual_rate" != 74994 && "$target_connector" =~ ^[1-9][0-9]*$ ]] &&
+    grep -Fxq 'MELANIA_QEMU_SINGLE_GEOMETRY_ROUNDTRIP=refresh raw=1280x800@74994 transform=0' "$work/client.log" &&
+    grep -Fxq "MELANIA_NATIVE_INSTALLED_REFRESH_WAYLAND_PUBLISHED generation=9223372036854775810 restored=false connector=$target_connector refresh_millihz=$actual_rate" "$work/render.log" &&
+    grep -Fxq "MELANIA_NATIVE_INSTALLED_REFRESH_WAYLAND_PUBLISHED generation=9223372036854775811 restored=true connector=$target_connector refresh_millihz=74994" "$work/render.log" &&
+    awk '/^MELANIA_NATIVE_INSTALLED_REFRESH_KMS generation=/ {
+      if (++count[$2]!=1 || cookies[$5]++ || $4 !~ /^crtc=[1-9][0-9]*$/ || $6 !~ /^sequence=[0-9]+$/ ||
+         ($2=="generation=9223372036854775810" && $3!="restored=false") ||
+         ($2=="generation=9223372036854775811" && $3!="restored=true")) bad=1;
+      if (!crtc) crtc=$4; else if(crtc!=$4) bad=1
+    } END {exit !(count["generation=9223372036854775810"]==1 && count["generation=9223372036854775811"]==1 && !bad)}' "$work/render.log" &&
+    ! grep -Eq '^MELANIA_NATIVE_INSTALLED_(SCALE|RESOLUTION)_REPAINT_KMS generation=922337203685477581[01] ' "$work/render.log" &&
+    ! grep -Eq '^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_CONFIGURE generation=922337203685477581[01] ' "$work/render.log" ||
+      fail packaged_single_original_refresh_not_verified
   else
     candidate_width=800; candidate_height=600
     grep -Fxq 'MELANIA_QEMU_SINGLE_GEOMETRY_CANDIDATE=resolution raw=800x600@60317 transform=0' "$work/client.log" &&
@@ -316,6 +333,7 @@ if [[ "$single_display" == yes ]]; then
     } END {exit !(count["generation=9223372036854775810"]==1 && count["generation=9223372036854775811"]==1 && !bad)}' "$work/render.log" ||
       fail packaged_single_raw_resolution_wire_or_atomic_receipt_missing
   fi
+  if [[ "$single_geometry" != refresh ]]; then
   awk -v geometry="$single_geometry" '
     /^MELANIA_NATIVE_INSTALLED_(SCALE|RESOLUTION)_REPAINT_KMS generation=922337203685477581[01] connector=[0-9]+ crtc=[0-9]+ fb=[0-9]+$/ {
       if (geometry=="resolution" && $1!="MELANIA_NATIVE_INSTALLED_RESOLUTION_REPAINT_KMS" ||
@@ -332,6 +350,7 @@ if [[ "$single_display" == yes ]]; then
       END {for(g=0;g<2;g++)for(s=1;s<=2;s++){key=(g?"generation=9223372036854775811":"generation=9223372036854775810") SUBSEP ("slot=" s);
       if(config[key]!=1 || ack[key]!=1) bad=1} exit !(!bad)}' "$work/render.log" ||
     fail packaged_single_real_scale_roundtrip_not_verified
+  fi
   if [[ "$single_geometry" != scale ]]; then
     printf 'MELANIA_QEMU_DM_PACKAGED_SINGLE_GEOMETRY_PASS=%s\n' "$single_geometry" >> "$work/render.log"
   fi

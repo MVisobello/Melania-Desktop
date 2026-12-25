@@ -186,6 +186,7 @@ pub(super) fn run()->Result<()> {
         "mixed-scale-generic-display-single-revert\n"=>"scale",
         "mixed-scale-generic-display-single-orientation-revert\n"=>"orientation",
         "mixed-scale-generic-display-single-resolution-revert\n"=>"resolution",
+        "mixed-scale-generic-display-single-refresh-revert\n"=>"refresh",
         _=>return Err("unknown single-display disposable geometry profile".into()),
     };
     let control=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
@@ -266,6 +267,11 @@ pub(super) fn run()->Result<()> {
             } else if geometry=="resolution" && raw==(800,600,60317) && raw!=original {
                 if choice.replace((DisplayChoice{revision,connector,mode:row,orientation:Orientation::Normal},raw,wl_output::Transform::Normal)).is_some(){
                     return Err("ambiguous single raw mode candidate".into());}
+            } else if geometry=="refresh" && (raw.0,raw.1)==(original.0,original.1) && raw.2!=original.2 {
+                if raw.2<=0{return Err("invalid actual same-size timing".into());}
+                if choice.as_ref().is_none_or(|(_,old,_)|raw.2<old.2) {
+                    choice=Some((DisplayChoice{revision,connector,mode:row,orientation:Orientation::Normal},raw,wl_output::Transform::Normal));
+                }
             }
         }
         let (choice,wanted,transform)=choice.ok_or("single target geometry unavailable in real catalog")?;
