@@ -180,9 +180,14 @@ fn wait_preview(q:&mut EventQueue<Single>,s:&mut Single,socket:&Path,scale:u32,m
 pub(super) fn run()->Result<()> {
     let marker=Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
     if !std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").is_ok_and(|s|s.trim()=="QEMU") ||
-        !marker.symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) ||
-        std::fs::read_to_string(marker).ok().as_deref()!=Some("mixed-scale-generic-display-single-revert\n"){
+        !marker.symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444){
         return Err("untrusted single-display disposable client witness".into());}
+    let geometry=match std::fs::read_to_string(marker)?.as_str() {
+        "mixed-scale-generic-display-single-revert\n"=>"scale",
+        "mixed-scale-generic-display-single-orientation-revert\n"=>"orientation",
+        "mixed-scale-generic-display-single-resolution-revert\n"=>"resolution",
+        _=>return Err("unknown single-display disposable geometry profile".into()),
+    };
     let control=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
         .ok_or("single fixture missing installed control endpoint")?);
     let connection=Connection::connect_to_env()?;let mut q=connection.new_event_queue::<Single>();let qh=q.handle();
@@ -210,6 +215,7 @@ pub(super) fn run()->Result<()> {
         .checked_mul(120).ok_or("original wl_output scale overflow")?;
     println!("MELANIA_QEMU_SINGLE_BOOTSTRAP_INTEGER_SCALE={initial}");
     paint(&mut q,&mut s,&shm,&surface,1,initial)?;paint(&mut q,&mut s,&shm,&surface,2,initial)?;
+    if geometry=="scale" {
     let mut selected=None;
     await_state(&mut q,&mut s,|_|{
         if let ScaleReply::Options{revision,connector,current120,mask}=display_catalog::request_scale(&control,ScaleCommand::Options)? {
@@ -230,6 +236,58 @@ pub(super) fn run()->Result<()> {
         display_mode::request(&control,ModeCommand::Revert(gen))?!=ModeReply::Rejected{return Err("single scale bad revert identity".into());}
     wait_preview(&mut q,&mut s,&control,120,original,wl_output::Transform::Normal,None)?;
     println!("MELANIA_QEMU_SINGLE_SCALE_ROUNDTRIP=120,150,120");
+    } else {
+        use melania_control::display_catalog::{request,CatalogCommand,CatalogReply,DisplayChoice,Orientation};
+        let mut revision=None;
+        await_state(&mut q,&mut s,|_|{
+            match request(&control,CatalogCommand::List)? {
+                CatalogReply::Catalog{revision:r,heads:1}=>{revision=Some(r);Ok(true)},
+                CatalogReply::Rejected=>Ok(false),
+                _=>Err("single geometry catalog did not expose one original head".into()),
+            }
+        })?;
+        let revision=revision.ok_or("no verified single geometry catalog")?;
+        let CatalogReply::Head{revision:r,connector,current,modes,orientations}
+            =request(&control,CatalogCommand::Head{revision,index:0})? else {
+            return Err("single geometry catalog lost original head".into());
+        };
+        if r!=revision || current>=modes{return Err("single geometry stale original catalog".into());}
+        let mut choice=None;
+        for row in 0..modes {
+            let CatalogReply::Mode{revision:r,connector:id,index,width,height,refresh_millihz}
+                =request(&control,CatalogCommand::Mode{revision,connector,index:row})? else {
+                return Err("single geometry catalog lost actual mode".into());};
+            if (r,id,index)!=(revision,connector,row){return Err("single geometry foreign mode".into());}
+            let raw=(i32::try_from(width)?,i32::try_from(height)?,i32::try_from(refresh_millihz)?);
+            if row==current && raw!=original{return Err("single geometry original raw mismatch".into());}
+            if geometry=="orientation" && row==current {
+                if orientations&Orientation::Degrees90.bit()==0{return Err("single portrait orientation unavailable".into());}
+                choice=Some((DisplayChoice{revision,connector,mode:row,orientation:Orientation::Degrees90},original,wl_output::Transform::_270));
+            } else if geometry=="resolution" && raw==(800,600,60317) && raw!=original {
+                if choice.replace((DisplayChoice{revision,connector,mode:row,orientation:Orientation::Normal},raw,wl_output::Transform::Normal)).is_some(){
+                    return Err("ambiguous single raw mode candidate".into());}
+            }
+        }
+        let (choice,wanted,transform)=choice.ok_or("single target geometry unavailable in real catalog")?;
+        let before=s.done;
+        if request(&control,CatalogCommand::Try(DisplayChoice{revision:revision+1,..choice}))?!=CatalogReply::Rejected ||
+            request(&control,CatalogCommand::Try(choice))?!=CatalogReply::Queued ||
+            request(&control,CatalogCommand::Try(choice))?!=CatalogReply::Rejected {
+            return Err("single geometry stale or duplicate accepted".into());
+        }
+        let gen=(1u64<<63)+2;
+        wait_preview(&mut q,&mut s,&control,120,wanted,transform,Some(gen))?;
+        if s.done<=before {return Err("single geometry did not receive a new actual Wayland batch".into());}
+        println!("MELANIA_QEMU_SINGLE_GEOMETRY_CANDIDATE={geometry} raw={}x{}@{} transform={}",wanted.0,wanted.1,wanted.2,if geometry=="orientation"{270}else{0});
+        paint(&mut q,&mut s,&shm,&surface,3,120)?;
+        let before=s.done;
+        if display_mode::request(&control,ModeCommand::Revert(gen-1))?!=ModeReply::Rejected ||
+            display_mode::request(&control,ModeCommand::Revert(gen))?!=ModeReply::Accepted ||
+            display_mode::request(&control,ModeCommand::Revert(gen))?!=ModeReply::Rejected{return Err("single geometry stale restoration accepted".into());}
+        wait_preview(&mut q,&mut s,&control,120,original,wl_output::Transform::Normal,None)?;
+        if s.done<=before{return Err("single geometry restore did not receive a fresh Wayland batch".into());}
+        println!("MELANIA_QEMU_SINGLE_GEOMETRY_ROUNDTRIP={geometry} raw={}x{}@{} transform=0",original.0,original.1,original.2);
+    }
     for index in 4..=12 {paint(&mut q,&mut s,&shm,&surface,index,120)?;}
     if s.frame!=12 || s.released!=12 || s.enters!=1 || s.failed {return Err("single display retained role not proved".into());}
     println!("MELANIA_QEMU_SINGLE_CLIENT_PASS=true");

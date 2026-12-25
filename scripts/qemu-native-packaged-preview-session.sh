@@ -27,6 +27,7 @@ combined_kept_sleep=no
 combined_display_active_lock=no
 generic_display=no
 single_display=no
+single_geometry=scale
 generic_x11=no
 generic_egl_retry=no
 installed_withdrawal=no
@@ -81,6 +82,8 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-generic-display-egl-retry) scale_decision=revert; generic_display=yes; generic_egl_retry=yes; scene_roles=4 ;;
     mixed-scale-generic-display-revert) scale_decision=revert; generic_display=yes; scene_roles=4 ;;
     mixed-scale-generic-display-single-revert) scale_decision=revert; generic_display=yes; single_display=yes; primary_scale=yes; scene_roles=3 ;;
+    mixed-scale-generic-display-single-orientation-revert) scale_decision=revert; generic_display=yes; single_display=yes; single_geometry=orientation; primary_scale=yes; scene_roles=3 ;;
+    mixed-scale-generic-display-single-resolution-revert) scale_decision=revert; generic_display=yes; single_display=yes; single_geometry=resolution; primary_scale=yes; scene_roles=3 ;;
     mixed-scale-generic-display-withdrawal) scale_decision=revert; generic_display=yes; installed_withdrawal=yes; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-primary) scale_decision=revert; generic_display=yes; installed_withdrawal=primary; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-survivor-scale) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; selected_survivor=yes; scene_roles=4 ;;
@@ -289,21 +292,49 @@ if [[ "$single_display" == yes ]]; then
     { cat "$work/client.log" >> "$work/render.log"; fail packaged_single_client_failed; }
   cat "$work/client.log" >> "$work/render.log"
   grep -Fxq 'MELANIA_QEMU_SINGLE_CLIENT_PASS=true' "$work/client.log" &&
+    awk -v geometry="$single_geometry" '/^MELANIA_QEMU_SINGLE_APP_CALLBACK=[1-9][0-9]* scale120=[1-9][0-9]*$/ {
+      split($1,p,"=");split($2,s,"="); if(p[2]!=++n || s[2]!=(n==3 && geometry=="scale"?150:120)) bad=1}
+      END {exit !(n==12 && !bad)}' "$work/client.log" || fail packaged_single_original_callbacks_missing
+  candidate_width=1024; candidate_height=640
+  if [[ "$single_geometry" == scale ]]; then
     grep -Fxq 'MELANIA_QEMU_SINGLE_SCALE_CANDIDATE=150' "$work/client.log" &&
-    grep -Fxq 'MELANIA_QEMU_SINGLE_SCALE_ROUNDTRIP=120,150,120' "$work/client.log" &&
-    awk '/^MELANIA_QEMU_SINGLE_APP_CALLBACK=[1-9][0-9]* scale120=[1-9][0-9]*$/ {
-      split($1,p,"=");split($2,s,"="); if(p[2]!=++n || s[2]!=(n==3?150:120)) bad=1}
-      END {exit !(n==12 && !bad)}' "$work/client.log" &&
-    awk '/^MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_KMS generation=922337203685477581[01] connector=[0-9]+ crtc=[0-9]+ fb=[0-9]+$/ {
+    grep -Fxq 'MELANIA_QEMU_SINGLE_SCALE_ROUNDTRIP=120,150,120' "$work/client.log" ||
+      fail packaged_single_scale_wire_missing
+  elif [[ "$single_geometry" == orientation ]]; then
+    candidate_width=800; candidate_height=1280
+    grep -Fxq 'MELANIA_QEMU_SINGLE_GEOMETRY_CANDIDATE=orientation raw=1280x800@74994 transform=270' "$work/client.log" &&
+    grep -Fxq 'MELANIA_QEMU_SINGLE_GEOMETRY_ROUNDTRIP=orientation raw=1280x800@74994 transform=0' "$work/client.log" ||
+      fail packaged_single_orientation_wire_missing
+  else
+    candidate_width=800; candidate_height=600
+    grep -Fxq 'MELANIA_QEMU_SINGLE_GEOMETRY_CANDIDATE=resolution raw=800x600@60317 transform=0' "$work/client.log" &&
+    grep -Fxq 'MELANIA_QEMU_SINGLE_GEOMETRY_ROUNDTRIP=resolution raw=1280x800@74994 transform=0' "$work/client.log" &&
+    awk '/^MELANIA_NATIVE_INSTALLED_RESOLUTION_KMS generation=922337203685477581[01] / {
+      if (++count[$2]!=1 || ($2=="generation=9223372036854775810" && $3!="restored=false") ||
+         ($2=="generation=9223372036854775811" && $3!="restored=true")) bad=1;
+      if (!crtc) crtc=$4; else if(crtc!=$4) bad=1
+    } END {exit !(count["generation=9223372036854775810"]==1 && count["generation=9223372036854775811"]==1 && !bad)}' "$work/render.log" ||
+      fail packaged_single_raw_resolution_wire_or_atomic_receipt_missing
+  fi
+  awk -v geometry="$single_geometry" '
+    /^MELANIA_NATIVE_INSTALLED_(SCALE|RESOLUTION)_REPAINT_KMS generation=922337203685477581[01] connector=[0-9]+ crtc=[0-9]+ fb=[0-9]+$/ {
+      if (geometry=="resolution" && $1!="MELANIA_NATIVE_INSTALLED_RESOLUTION_REPAINT_KMS" ||
+          geometry!="resolution" && $1!="MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_KMS") bad=1;
       if (++count[$2]!=1) bad=1; if(!conn) {conn=$3;crtc=$4} else if(conn!=$3 || crtc!=$4) bad=1}
       END {exit !(count["generation=9223372036854775810"]==1 && count["generation=9223372036854775811"]==1 && !bad)}' "$work/render.log" &&
-    awk '/^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_CONFIGURE generation=922337203685477581[01] slot=[12] / {
-      key=$2 SUBSEP $3; if (++config[key]!=1) bad=1; serial[key]=$4; size[key]=$5 SUBSEP $6}
+    awk -v w="$candidate_width" -v h="$candidate_height" '/^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_CONFIGURE generation=922337203685477581[01] slot=[12] / {
+      key=$2 SUBSEP $3; if (++config[key]!=1) bad=1; serial[key]=$4; size[key]=$5 SUBSEP $6;
+      width=($2=="generation=9223372036854775810"?w:1280);
+      height=($3=="slot=1"?60:($2=="generation=9223372036854775810"?h:800));
+      if ($5!="width=" width || $6!="height=" height) bad=1}
       /^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_KMS_ACK generation=922337203685477581[01] slot=[12] / {
       key=$2 SUBSEP $3; if (++ack[key]!=1 || serial[key]!=$4 || size[key]!=$5 SUBSEP $6) bad=1}
       END {for(g=0;g<2;g++)for(s=1;s<=2;s++){key=(g?"generation=9223372036854775811":"generation=9223372036854775810") SUBSEP ("slot=" s);
       if(config[key]!=1 || ack[key]!=1) bad=1} exit !(!bad)}' "$work/render.log" ||
     fail packaged_single_real_scale_roundtrip_not_verified
+  if [[ "$single_geometry" != scale ]]; then
+    printf 'MELANIA_QEMU_DM_PACKAGED_SINGLE_GEOMETRY_PASS=%s\n' "$single_geometry" >> "$work/render.log"
+  fi
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_SINGLE_DISPLAY_PASS=true' 'MELANIA_QEMU_DM_PACKAGED_APP_CALLBACKS=12' >> "$work/render.log"
 fi
 if [[ "$expected_outputs" == 2 ]]; then
