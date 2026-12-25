@@ -974,6 +974,85 @@ pub(crate) struct InstalledReconnectReceipt {
     pub(crate) routes:native_output_topology::NativeOutputTopology,
     pub(crate) timings:Vec<native_output_topology::ActiveOutputTiming<Mode>>,
 }
+impl InstalledReconnectReceipt {
+    /// Independent actual readback permits only the new returning pair
+    /// and the original surviving pair, with unchanged full raw modes.
+    /// No old detached pair may still appear on any plane.
+    pub(crate) fn verify_repaint_fronts(
+        &self,card:&impl ControlDevice,
+        fronts:&[(connector::Handle,framebuffer::Handle)],
+        mut guard:impl FnMut()->Result<(),String>,
+    )->Result<(),Box<dyn Error>> {
+        if fronts.len()!=2 {return Err("reconnect proof lacks both owned fronts".into());}
+        let mut expected=self.routes.clone();
+        let mut seen=BTreeSet::new();
+        for route in &mut expected.active {
+            let pair=if route.connector==self.plan.survivor.connector {
+                self.plan.old_pairs[0]
+            } else if route.connector==self.plan.returning.connector {
+                self.new_pair
+            } else {return Err("reconnect proof contains a foreign connector".into());};
+            let mut matching=fronts.iter().filter(|(id,_)|*id==route.connector);
+            let (_,front)=matching.next().ok_or("reconnect proof lacks original connector's front")?;
+            if matching.next().is_some() || !pair.contains(front) ||
+                self.plan.old_pairs[1].contains(front) || !seen.insert(u32::from(*front)) {
+                return Err("reconnect proof borrowed or aliased an old buffer".into());
+            }
+            route.original_fb=*front;
+        }
+        let returning=expected.active.iter().find(|r|r.connector==self.plan.returning.connector)
+            .ok_or("reconnect proof lost the returning route")?;
+        let verify=||->Result<(),Box<dyn Error>>{
+            crate::native_drm_master::verify_drm_master(card.as_fd())?;
+            installed_modeset_queue_idle(card)?;
+            let (mut current,mut timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+            current.active.sort_unstable_by_key(|r|u32::from(r.connector));
+            timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+            native_output_topology::verify_unchanged_scanout_epoch(&expected,&self.timings,&current,&timings)?;
+            let plane=card.get_plane(self.plan.plane)?;
+            if plane.crtc()!=Some(returning.crtc) || plane.framebuffer()!=Some(returning.original_fb) ||
+                read_orientation(card,*returning)?!=crate::native_mode_preview::OutputOrientation::Normal {
+                return Err("reconnect proof lost returning owned primary plane".into());
+            }
+            let (w,h)=(u64::from(returning.width),u64::from(returning.height));
+            for (name,value) in [
+                (b"SRC_X".as_slice(),0),(b"SRC_Y".as_slice(),0),
+                (b"SRC_W".as_slice(),w<<16),(b"SRC_H".as_slice(),h<<16),
+                (b"CRTC_X".as_slice(),0),(b"CRTC_Y".as_slice(),0),
+                (b"CRTC_W".as_slice(),w),(b"CRTC_H".as_slice(),h),
+            ] {
+                if get_property(card,self.plan.plane,name)?.1!=value {
+                    return Err("reconnected plane no longer matches exact raw viewport".into());
+                }
+            }
+            let survivor=expected.active.iter().find(|r|r.connector==self.plan.survivor.connector)
+                .ok_or("reconnect proof lost the original survivor")?;
+            if read_orientation(card,*survivor)?!=crate::native_mode_preview::OutputOrientation::Normal {
+                return Err("reconnect changed surviving hardware-plane rotation".into());
+            }
+            let planes=card.plane_handles()?;
+            if planes.is_empty() || planes.len()>MAX_PLANES {return Err("reconnect proof invalid plane inventory".into());}
+            for plane in planes {
+                let state=card.get_plane(plane)?;
+                let raw=get_property(card,plane,b"FB_ID")?.1;
+                if raw!=state.framebuffer().map(|fb|u64::from(u32::from(fb))).unwrap_or(0) ||
+                    self.plan.old_pairs[1].iter().any(|fb|raw==u64::from(u32::from(*fb))) {
+                    return Err("reconnect has a still-bound predecessor buffer".into());
+                }
+            }
+            Ok(())
+        };
+        guard()?;
+        verify()?;
+        guard()?;
+        verify()?;
+        guard()?;
+        Ok(())
+    }
+
+    pub(crate) fn survivor_owned(&self)->[framebuffer::Handle;2] {self.plan.old_pairs[0]}
+}
+
 #[allow(dead_code)]
 pub(crate) fn activate_installed_reconnect(
     card:&DrmDeviceFd,withdrawn:&InstalledWithdrawalReceipt,plan:&InstalledReconnectPlan,

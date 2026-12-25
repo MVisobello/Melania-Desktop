@@ -1288,6 +1288,72 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
     }
 
 
+    /// Adopt an actually reconnected old connector on a wholly new
+    /// two-head routing epoch. The survivor keeps its true monotonic
+    /// flip ledger. No returned receipt authorizes a client frame until
+    /// both heads have been freshly rendered and independently confirmed.
+    #[allow(dead_code)]
+    pub(crate) fn adopt_installed_reconnect(
+        &mut self,receipt:&crate::native_atomic_output_test::InstalledReconnectReceipt,
+        staged:&crate::output_scale::ScaledDesktopLayout,
+        mut guard:impl FnMut()->Result<(),String>,
+    )->Result<MultiOutputScanoutEpoch,String> {
+        let result=(||->Result<MultiOutputScanoutEpoch,String>{
+            let plan=&receipt.plan;
+            if !self.ready_for_selected_refresh() || self.outputs.len()!=1 ||
+                self.epoch.generation().get()!=plan.scope.routing_revision ||
+                plan.scope.presentation.normal_generation().is_none() {
+                return Err("reconnect lost the original idle surviving dispatch epoch".into());
+            }
+            let old=&self.outputs[0];
+            let mut expected=old.route;expected.original_fb=old.front;
+            if expected!=plan.survivor || old.timing!=plan.survivor_timing ||
+                old.buffers!=receipt.survivor_owned() ||
+                receipt.new_pair.iter().any(|fb|old.buffers.contains(fb)) {
+                return Err("reconnect receipt changed survivor owned scanout".into());
+            }
+            let [survivor]=self.scaled_layout.projections() else {return Err("reconnect lacks original survivor projection".into());};
+            let survivor_id=u32::from(plan.survivor.connector);
+            let returning_id=u32::from(plan.returning.connector);
+            if staged.projections().len()!=2 || survivor.native_head().id!=survivor_id ||
+                staged.projections().iter().find(|p|p.native_head().id==survivor_id)!=Some(survivor) {
+                return Err("reconnect changed original surviving logical projection".into());
+            }
+            let returning=staged.projections().iter().find(|p|p.native_head().id==returning_id)
+                .ok_or("reconnect lost returning logical projection")?.native_head();
+            if (returning.physical_width,returning.physical_height)!=(u32::from(plan.returning.width),u32::from(plan.returning.height)) {
+                return Err("reconnect returning projection does not fit exact raw mode".into());
+            }
+            let owned=[(plan.survivor.connector,old.buffers),(plan.returning.connector,receipt.new_pair)];
+            let fronts=[(plan.survivor.connector,old.front),(plan.returning.connector,receipt.new_pair[0])];
+            receipt.verify_repaint_fronts(self.card,&fronts,&mut guard).map_err(|error|error.to_string())?;
+            let mut next=Self::capture_at_fronts(self.card,&owned,Some(&fronts))?;
+            if next.epoch==self.epoch {return Err("reconnect did not retire the predecessor routing epoch".into());}
+            next.require_startup_epoch(&receipt.routes,&receipt.timings)?;
+            next.qemu_counter=self.qemu_counter;
+            next.scaled_layout=self.scaled_layout.clone();
+            let mut dirty=vec![survivor_id,returning_id];dirty.sort_unstable();
+            let reflowed=next.reconfigure_projected_layout(staged.projections().to_vec())?;
+            let mut observed_dirty=next.dirty_outputs();observed_dirty.sort_unstable();
+            if !reflowed || next.scaled_layout.projections()!=staged.projections() ||
+                observed_dirty!=dirty || !next.verify_quiescent_topology()? {
+                return Err("reconnect did not stage a fresh full two-head repaint".into());
+            }
+            receipt.verify_repaint_fronts(self.card,&fronts,&mut guard).map_err(|error|error.to_string())?;
+            let retained=next.outputs.iter_mut().find(|output|output.route.connector==plan.survivor.connector)
+                .ok_or("reconnect lost surviving vblank ledger owner")?;
+            retained.ledger=std::mem::take(&mut self.outputs[0].ledger);
+            let epoch=next.epoch;
+            self.revoke();
+            *self=next;
+            println!("MELANIA_NATIVE_INSTALLED_RECONNECT_DISPATCH_ADOPTED routing_revision={} survivor={} returning={}",
+                epoch.generation(),survivor_id,returning_id);
+            Ok(epoch)
+        })();
+        if result.is_err() {self.revoke();}
+        result
+    }
+
     /// Rebind the dispatcher after a genuinely verified one-head detach.
     /// Unlike a same-route timing change, a removed connector necessarily
     /// retires the previous routing epoch. Preserve the surviving CRTC's
