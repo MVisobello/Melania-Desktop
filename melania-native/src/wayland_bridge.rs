@@ -593,6 +593,7 @@ struct BridgeState {
     installed_withdrawal_shell_drain:Option<InstalledWithdrawalShellDrain>,
     installed_withdrawal_app_drain:Option<InstalledWithdrawalAppDrain>,
     installed_reconnect_eligible:bool,
+    installed_x11_topology_experiment:bool,
     installed_scale_last_frame:Option<melania_native::native_frame_order::FrameIdentity>,
     persistent_shutdown_requested:bool,
     persistent_shutdown_signal:Arc<AtomicBool>,
@@ -9931,7 +9932,7 @@ fn installed_withdrawal_scope_matches(
     decision_pending:bool, generations:melania_native::output_scale::InstalledScaleGenerations,
     key:melania_native::native_presentation_guard::InstalledTopologyKey,discarded:Option<u64>,
 )->bool {
-    if decision_pending {return false;}
+    if decision_pending || state.installed_x11_topology_experiment && discarded.is_some() {return false;}
     match (discarded,choice,saved,requested) {
         (None,None,None,false)=>key.generation==generations.candidate(),
         (Some(discarded),Some(choice),Some(saved),true)=>{
@@ -9972,6 +9973,7 @@ struct InstalledWithdrawalBridgePlan {
     original:DirectOutputLayout,
     original_scene:RetainedGpuLayout,
     roles:Vec<(u64,WlSurface)>,
+    apps:Vec<InstalledDisplayRole>,
     layers:melania_native::layer_surface_layout::PreparedLayerWithdrawal,
     next:DirectOutputLayout,
     candidate_scene:RetainedGpuLayout,
@@ -10126,14 +10128,25 @@ fn prepare_installed_withdrawal_bridge(
         roles.push((layer.slot,surface.clone()));
     }
     let staged=state.direct_gpu_layout.stage_installed_withdrawal(&current.layout,&layout,viewport,key.removed)?;
+    let mut apps=Vec::new();
     for (slot,rect) in state.direct_gpu_layout.bottom_to_top().filter(|(slot,_)|*slot>2) {
         let surface=state.known_window_surfaces.get(slot).filter(|surface|surface.is_alive())
             .ok_or("withdrawal lost an original app surface")?;
-        if !state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) ||
-            state.direct_gpu_layout.is_visible(slot)!=Some(true) ||
+        let role=installed_display_app_role(state,slot,surface)?;
+        if state.direct_gpu_layout.is_visible(slot)!=Some(true) ||
             state.presented_output_membership.assignment(surface)!=Some(&current.assignment(rect,None)?) {
-            return Err("withdrawal initial scope requires original settled visible XDG roots".into());
+            return Err("withdrawal initial scope requires original settled visible roots".into());
         }
+        if let Some(x11)=role.x11.as_ref() {
+            let actual=x11.window.geometry();
+            let next=staged.geometry(slot).ok_or("withdrawal lost exact X11 destination")?;
+            if !state.installed_x11_topology_experiment || restore_survivor.is_some() || restore_raw.is_some() ||
+                (actual.loc.x,actual.loc.y,actual.size.w,actual.size.h)!=(rect.x,rect.y,rect.width,rect.height) ||
+                (next.width,next.height)!=(rect.width,rect.height) {
+                return Err("withdrawal cannot resize, replace or move an unverified X11 retained buffer".into());
+            }
+        }
+        apps.push(role);
         roles.push((slot,surface.clone()));
     }
     roles.sort_unstable_by_key(|(slot,_)|*slot);
@@ -10144,7 +10157,7 @@ fn prepare_installed_withdrawal_bridge(
         .map_err(|e|format!("withdrawal presentation quarantine: {e:?}"))?;
     state.installed_scale_frame_fence=true;
     Ok((InstalledWithdrawalBridgePlan{key,udev,fence,original:current.clone(),
-        original_scene:state.direct_gpu_layout.clone(),roles,layers,
+        original_scene:state.direct_gpu_layout.clone(),roles,apps,layers,
         next:DirectOutputLayout{layout,legacy_physical_scale:None},candidate_scene:staged,restore_raw},layer_roles))
 }
 
@@ -10181,6 +10194,7 @@ fn publish_installed_withdrawal_bridge(
     let mut assignments=Vec::new();
     let mut bindings=Vec::new();
     let survivor_scale=plan.next.layout.outputs().first().ok_or("missing surviving scale")?.scale;
+    let mut x11_moves=Vec::new();
     for (slot,surface) in &plan.roles {
         if !surface.is_alive() || state.known_window_surfaces.get(*slot)!=Some(surface) {
             return Err("withdrawal publication replaced an original Wayland role".into());
@@ -10209,6 +10223,20 @@ fn publish_installed_withdrawal_bridge(
             entry.target
         } else {
             let rect=plan.candidate_scene.geometry(*slot).ok_or("withdrawal lost staged original app")?;
+            let pinned=plan.apps.iter().find(|role|role.slot==*slot)
+                .ok_or("withdrawal lost original app family")?;
+            if &installed_display_app_role(state,*slot,surface)?!=pinned {
+                return Err("withdrawal original XDG or X11 family changed before publication".into());
+            }
+            if let Some(x11)=pinned.x11.as_ref() {
+                let prior=plan.original_scene.geometry(*slot).ok_or("withdrawal lost exact X11 original geometry")?;
+                let actual=x11.window.geometry();
+                if (actual.loc.x,actual.loc.y,actual.size.w,actual.size.h)!=(prior.x,prior.y,prior.width,prior.height) ||
+                    (prior.width,prior.height)!=(rect.width,rect.height) {
+                    return Err("withdrawal X11 geometry or extent changed before receipt".into());
+                }
+                x11_moves.push((*slot,x11.clone(),rect,(prior.x,prior.y)!=(rect.x,rect.y)));
+            }
             let assignment=plan.next.assignment(rect,None)?;
             if assignment.entered.as_slice()!=[plan.key.survivor] {
                 return Err("withdrawal did not place original XDG root on surviving head".into());
@@ -10274,6 +10302,15 @@ fn publish_installed_withdrawal_bridge(
     let restored_survivor_geometry=changed_transform.is_some() || changed_scale.is_some() || changed_mode.is_some();
     state.verified_shm_outputs=Some(plan.next);
     state.direct_gpu_layout=plan.candidate_scene;
+    for (slot,x11,rect,moved) in x11_moves {
+        if x11.window.xwm_id()!=Some(x11.xwm) || x11.window.window_id()!=x11.xid ||
+            state.native_x11_slot(x11.xwm,&x11.window)!=Some(slot) {
+            return Err("withdrawal lost original X11 identity".into());
+        }
+        if moved {x11.window.configure(Rectangle::from_loc_and_size((rect.x,rect.y),(rect.width,rect.height)))?;}
+        println!("MELANIA_NATIVE_INSTALLED_TOPOLOGY_X11_ROLE_VERIFIED phase=withdrawal slot={slot} xid={} x={} y={} width={} height={} moved={moved}",
+            x11.xid,rect.x,rect.y,rect.width,rect.height);
+    }
     let retiring=global_bridge.globals.remove(&plan.key.removed).ok_or("withdrawal lost retiring global")?;
     state.presented_output_membership.withdraw_confirmed(plan.key.removed,
         assignments.iter().map(|(surface,membership)|(surface,membership.clone())).collect())?;
@@ -10375,6 +10412,7 @@ struct InstalledReconnectBridgePlan {
     original:DirectOutputLayout,
     original_scene:RetainedGpuLayout,
     roles:Vec<(u64,WlSurface)>,
+    apps:Vec<InstalledDisplayRole>,
     layers:Vec<melania_native::layer_surface_layout::LayerReflowRole>,
     next:DirectOutputLayout,
     candidate_scene:RetainedGpuLayout,
@@ -10452,15 +10490,24 @@ fn prepare_installed_reconnect_bridge(
         binding.stage_unchanged_output_revision(&state.presented_output_membership,&current.layout,&layout)?;
         roles.push((layer.slot,surface.clone()));
     }
+    let mut apps=Vec::new();
     for (slot,rect) in state.direct_gpu_layout.bottom_to_top().filter(|(slot,_)|*slot>2) {
         let surface=state.known_window_surfaces.get(slot).filter(|surface|surface.is_alive())
             .ok_or("reconnect lost original application")?;
-        if !state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) ||
-            state.direct_gpu_layout.is_visible(slot)!=Some(true) ||
+        let role=installed_display_app_role(state,slot,surface)?;
+        if state.direct_gpu_layout.is_visible(slot)!=Some(true) ||
             state.presented_output_membership.assignment(surface)!=Some(&current.assignment(rect,None)?) ||
             staged.geometry(slot)!=Some(rect) {
-            return Err("reconnect changed original visible XDG root or geometry".into());
+            return Err("reconnect changed original visible root or geometry".into());
         }
+        if let Some(x11)=role.x11.as_ref() {
+            let actual=x11.window.geometry();
+            if !state.installed_x11_topology_experiment ||
+                (actual.loc.x,actual.loc.y,actual.size.w,actual.size.h)!=(rect.x,rect.y,rect.width,rect.height) {
+                return Err("reconnect lost settled original X11 geometry".into());
+            }
+        }
+        apps.push(role);
         roles.push((slot,surface.clone()));
     }
     roles.sort_unstable_by_key(|(slot,_)|*slot);
@@ -10471,7 +10518,7 @@ fn prepare_installed_reconnect_bridge(
         .map_err(|e|format!("reconnect presentation quarantine: {e:?}"))?;
     state.installed_scale_frame_fence=true;
     Ok(InstalledReconnectBridgePlan{key,udev,fence,original:current.clone(),
-        original_scene:state.direct_gpu_layout.clone(),roles,layers,
+        original_scene:state.direct_gpu_layout.clone(),roles,apps,layers,
         next:DirectOutputLayout{layout,legacy_physical_scale:None},candidate_scene:staged,
         survivor_front,returning_mode:seed.returning_mode})
 }
@@ -10547,6 +10594,19 @@ fn publish_installed_reconnect_bridge(
             entry.original
         } else {
             let rect=plan.candidate_scene.geometry(*slot).ok_or("reconnect lost original app geometry")?;
+            let pinned=plan.apps.iter().find(|role|role.slot==*slot)
+                .ok_or("reconnect lost original app family")?;
+            if &installed_display_app_role(state,*slot,surface)?!=pinned {
+                return Err("reconnect original XDG or X11 family changed before publication".into());
+            }
+            if let Some(x11)=pinned.x11.as_ref() {
+                let actual=x11.window.geometry();
+                if (actual.loc.x,actual.loc.y,actual.size.w,actual.size.h)!=(rect.x,rect.y,rect.width,rect.height) {
+                    return Err("reconnect silently changed original X11 placement".into());
+                }
+                println!("MELANIA_NATIVE_INSTALLED_TOPOLOGY_X11_ROLE_VERIFIED phase=reconnect slot={} xid={} x={} y={} width={} height={} moved=false",
+                    slot,x11.xid,rect.x,rect.y,rect.width,rect.height);
+            }
             let prior=state.presented_output_membership.assignment(surface).ok_or("reconnect lost original app membership")?;
             let assignment=plan.next.assignment(rect,prior.preferred.map(|(head,_)|head))?;
             if !assignment.entered.contains(&plan.key.survivor) {
@@ -11469,6 +11529,18 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         return Err("XWayland preview requires the explicit authenticated package entry".into());
     }
     let installed_renderer=package.is_some();
+    // Only the explicit root-owned disposable VM path admits the
+    // initial settled XWayland connector lifecycle. The regular X11
+    // display preview retains its existing stricter topology gate.
+    let installed_x11_topology_experiment=if installed_renderer && xwayland && display_preview && !mixed_scale_fixture {
+        use std::os::unix::fs::MetadataExt;
+        let root=std::path::Path::new("/run/melania-native-login");
+        let profile=std::path::Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
+        root.symlink_metadata().is_ok_and(|m|m.is_dir() && m.uid()==0 && m.mode()&0o022==0) &&
+            root.join("DISPOSABLE").symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o022==0) &&
+            profile.symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+            std::fs::read_to_string(profile).ok().as_deref()==Some("mixed-scale-generic-display-xwayland-reconnect\n")
+    } else {false};
     if installed_renderer && std::env::vars_os().any(|(name,_)|{
         let name=name.as_encoded_bytes();
         name.starts_with(b"MELANIA_NATIVE_") || name.starts_with(b"MELANIA_QEMU_") ||
@@ -11600,7 +11672,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         persistent_kms_mode:installed_renderer || std::env::var("MELANIA_NATIVE_PERSISTENT_KMS")
             .as_deref()==Ok("YES_DISPOSABLE_QEMU"),
         installed_renderer_transport:installed_renderer,
-        installed_scale_frame_fence:false,installed_withdrawal_parked:false,installed_withdrawal_shell_drain:None,installed_withdrawal_app_drain:None,installed_reconnect_eligible:false,installed_scale_last_frame:None,
+        installed_scale_frame_fence:false,installed_withdrawal_parked:false,installed_withdrawal_shell_drain:None,installed_withdrawal_app_drain:None,installed_reconnect_eligible:false,installed_x11_topology_experiment,installed_scale_last_frame:None,
         persistent_shutdown_requested:false,
         persistent_shutdown_signal:Arc::clone(&shutdown_flag),
         continuous_worker:None,continuous_inflight:None,
@@ -11970,7 +12042,9 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             !state.installed_scale_frame_fence && shell_drain.is_none() {
             installed_withdrawal_app_candidate(state)
         } else {None};
-        let candidate=display_preview && !mixed_scale_fixture && !xwayland &&
+        let candidate=display_preview && !mixed_scale_fixture && (!xwayland || state.installed_x11_topology_experiment) &&
+            state.native_x11_mode_pending.is_none() && state.native_x11_mode_inflight.is_none() &&
+            state.native_x11_resize.is_none() &&
             state.verified_shm_outputs.as_ref().is_some_and(|layout|
                 layout.layout.projections().len()==2 ||
                 layout.layout.projections().len()==1 && state.installed_reconnect_eligible) &&
@@ -14218,7 +14292,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     notice.observed.try_send(ack).map_err(|_|"selected refresh publication acknowledgment expired")?;
                 }
                 Ok(LiveMultiModeEvent::InstalledWithdrawalAdmission{before,key,discarded_trial,last,observed})=>{
-                    if !display_preview || mixed_scale_fixture || xwayland ||
+                    if !display_preview || mixed_scale_fixture || (xwayland && !state.installed_x11_topology_experiment) ||
                         installed_withdrawal_plan.is_some() || installed_withdrawal_admission.is_some() ||
                         installed_scale_pending_notice.is_some() || installed_refresh_control.is_some() ||
                         !installed_withdrawal_scope_matches(&state,installed_scale_choice.as_ref(),
@@ -14252,7 +14326,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     installed_withdrawal_admission=Some((before,key,discarded_trial,last,observed,Instant::now()));
                 }
                 Ok(LiveMultiModeEvent::InstalledWithdrawalScene(notice))=>{
-                    if !display_preview || mixed_scale_fixture || xwayland ||
+                    if !display_preview || mixed_scale_fixture || (xwayland && !state.installed_x11_topology_experiment) ||
                         installed_withdrawal_admission.is_some() ||
                         installed_withdrawal_discarded_trial!=notice.discarded_trial ||
                         installed_orientation_epoch.is_none_or(|epoch|epoch.presentation!=notice.before) {
@@ -14319,7 +14393,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     state.submit_continuous_frame()?;
                 }
                 Ok(LiveMultiModeEvent::InstalledReconnectAdmission{before,key,last,returning,observed})=>{
-                    if !display_preview || mixed_scale_fixture || xwayland ||
+                    if !display_preview || mixed_scale_fixture || (xwayland && !state.installed_x11_topology_experiment) ||
                         !state.installed_reconnect_eligible || installed_reconnect_plan.is_some() ||
                         installed_reconnect_admission.is_some() || installed_withdrawal_plan.is_some() ||
                         installed_withdrawal_admission.is_some() ||
@@ -14339,7 +14413,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     installed_reconnect_admission=Some((before,key,last,returning,observed,Instant::now()));
                 }
                 Ok(LiveMultiModeEvent::InstalledReconnectScene(notice))=>{
-                    if !display_preview || mixed_scale_fixture || xwayland || !state.installed_reconnect_eligible ||
+                    if !display_preview || mixed_scale_fixture || (xwayland && !state.installed_x11_topology_experiment) || !state.installed_reconnect_eligible ||
                         installed_reconnect_admission.is_some() || installed_withdrawal_admission.is_some() ||
                         installed_reconnect_seed.as_ref().is_none_or(|seed|seed.before!=notice.before ||
                             seed.routing!=notice.key.previous_routing || seed.returning.native_head().id!=notice.key.returning) {
@@ -14733,7 +14807,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         // live-preview boundary. This does not authorize a topology
         // mutation and is absent on normal sessions. The host must still
         // perform the actual unplug/replug and prove real connector state.
-        if display_preview && !mixed_scale_fixture && !xwayland &&
+        if display_preview && !mixed_scale_fixture && (!xwayland || state.installed_x11_topology_experiment) &&
             !state.installed_scale_frame_fence && fixture_topology_boundary_settled(&state) &&
             installed_withdrawal_admission.is_none() && installed_withdrawal_plan.is_none() &&
             installed_reconnect_admission.is_none() && installed_reconnect_plan.is_none() &&
@@ -14760,7 +14834,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             let reconnect=root.join("reconnect-fence");
             if installed_fixture_withdrawal_fenced.is_none() && heads==2 &&
                 ((matches!(mode.as_deref(),Some("mixed-scale-generic-display-withdrawal\n"|"mixed-scale-generic-display-reconnect\n"|
-                     "mixed-scale-generic-display-withdrawal-primary\n")) && idle) ||
+                     "mixed-scale-generic-display-withdrawal-primary\n"|"mixed-scale-generic-display-xwayland-reconnect\n")) && idle) ||
                     (matches!(mode.as_deref(),Some("mixed-scale-generic-display-withdrawal-preview\n"|
                      "mixed-scale-generic-display-withdrawal-orientation-preview\n"|
                      "mixed-scale-generic-display-withdrawal-resolution-preview\n")) && active)) &&
@@ -14772,7 +14846,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 println!("MELANIA_NATIVE_INSTALLED_TOPOLOGY_WITHDRAWAL_SETTLED_FENCE=true");
             } else if installed_fixture_withdrawal_fenced.is_some() && installed_fixture_reconnect_fenced.is_none() &&
                 heads==1 && idle && state.installed_reconnect_eligible && installed_reconnect_seed.is_some() &&
-                mode.as_deref()==Some("mixed-scale-generic-display-reconnect\n") && trusted_file(&reconnect) &&
+                matches!(mode.as_deref(),Some("mixed-scale-generic-display-reconnect\n"|"mixed-scale-generic-display-xwayland-reconnect\n")) && trusted_file(&reconnect) &&
                 std::fs::read_to_string(&reconnect).ok().as_deref()==Some("installed-topology-reconnect\n") {
                 state.installed_scale_frame_fence=true;
                 state.installed_withdrawal_parked=true;
