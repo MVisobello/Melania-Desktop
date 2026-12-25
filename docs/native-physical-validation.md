@@ -19,6 +19,12 @@ Dopo l'accesso nel candidato nativo autorizzato ripetere con il PID del nuovo pr
 - Verificare che il selettore del display manager mantenga Labwc predefinito, che la rimozione del candidato non rimuova Labwc e che la procedura di accesso/uscita non introduca riutilizzo di autorizzazione, buffer o socket obsoleti. Conservare il pacchetto e il comando di ripristino esatto per la distribuzione verificata.
 - Preparare l'avvio fisico soltanto dopo questi gate. Non usare opzioni per aggirare DRM, PAM o controlli di sicurezza.
 
+## Preparazione del permesso opt-in (non ancora un'istruzione di avvio)
+
+Il controllo di ammissione fisica osservazionale richiede un permesso esplicito, root-owned e legato al boot, all'UID non root, al seat e al commit del pacchetto installato. Lo script `scripts/native-physical-permit.py` prepara o revoca **soltanto** quel permesso, senza registrare la sessione, senza avviare il compositore, aprire DRM o modificare Labwc. La preparazione sarà documentata nel pacchetto finale; **non eseguire grant durante questa fase di sviluppo**. È stata verificata con prove sintetiche, non su hardware.
+
+Il futuro procedimento richiederà all'amministratore di scegliere esplicitamente un accesso locale realmente attivo, verificato con logind e console; lo script ricontrolla identità, boot e revisione prima della pubblicazione atomica e non sovrascrive un permesso esistente. La revoca rimuove solo il permesso, non termina un processo già in esecuzione. Resta obbligatoria la verifica dal processo nativo del proprio accesso locale, del file eseguibile installato, di PAM, shell e bus utente, e poi dell'autorità DRM acquisita. Nessun permesso amministrativo equivale a prova di rendering o autenticazione.
+
 ## Sequenza del collaudo unico (da completare prima di consegnare la build)
 
 | Fase | Cosa verificare | Evidenza minima |
