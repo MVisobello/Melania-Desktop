@@ -656,6 +656,12 @@ if [[ -n "$observer" ]]; then
     observer=
     [[ "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_HOST_PIXELS_AND_KEYS_PASS=true' "$report/qmp-ordinary-lock.log")" == 1 ]] ||
       die 'Missing ordinary lock host evidence'
+    if [[ "$ordinary_s3" != YES_DISPOSABLE_QEMU ]]; then
+      [[ "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_HOST_PROMPT_PIXELS_VERIFIED=true' "$report/qmp-ordinary-lock.log")" == 1 &&
+         "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_HOST_WRONG_INPUT_DELIVERED=true' "$report/qmp-ordinary-lock.log")" == 1 &&
+         "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_HOST_CORRECT_INPUT_DELIVERED=true' "$report/qmp-ordinary-lock.log")" == 1 ]] ||
+        die 'Missing independently acknowledged host keyboard delivery'
+    fi
     if [[ "$preview_scale_decision" == generic-display-lock-revert || "$preview_scale_decision" == generic-display-lock-active-revert || "$preview_scale_decision" == generic-display-lock-s3-revert ]]; then
       [[ "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_DISPLAY_LOCK_ROUNDTRIPS_VERIFIED=true' "$report/serial.normalized.log")" == 1 ]] ||
         die 'Missing actual before/after PAM lock display roundtrips'

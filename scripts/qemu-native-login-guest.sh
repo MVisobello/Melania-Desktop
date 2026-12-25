@@ -770,8 +770,15 @@ PYAUTH
       [[ "$credential" =~ ^[0-9a-f]{24}$ ]] || die ordinary_lock_credential_invalid
       printf '%s\n' "$credential" >&"$phase"
       unset credential
+      # Host QMP sends every HID edge separately. Bound delivery apart
+      # from the real PAM result; an ACK is never a PAM receipt.
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_CREDENTIAL_CHANNEL_READY=true
+      [[ "$(timeout 60 head -c 1 <&"$phase")" == W ]] && ordinary_live ||
+        die ordinary_lock_wrong_key_delivery_not_observed
       ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_REJECTED_REARMED=true
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_REJECTED_READY=true
+      [[ "$(timeout 60 head -c 1 <&"$phase")" == R ]] && ordinary_live ||
+        die ordinary_lock_correct_key_delivery_not_observed
       ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_DESKTOP_RESTORED=true
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_RESTORED_READY=true
     fi

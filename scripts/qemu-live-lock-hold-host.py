@@ -651,10 +651,14 @@ def run_ordinary_packaged_lock(args):
                 except OSError:
                     pass
                 raise
+        print("MELANIA_QEMU_ORDINARY_LOCK_HOST_PROMPT_PIXELS_VERIFIED=true", flush=True)
         phase.sendall(b"C")
         secret = read_installed_guest_credential(phase)
         try:
+            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_CREDENTIAL_CHANNEL_READY=true", flush=True)
             type_credential(args.qmp, wrong_for(secret))
+            phase.sendall(b"W")
+            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_WRONG_INPUT_DELIVERED=true", flush=True)
             wait("REJECTED_READY")
             primary, secondary = capture("rejected")
             verify_graphical_primary(*primary, rejected=True)
@@ -662,6 +666,8 @@ def run_ordinary_packaged_lock(args):
                 raise RuntimeError("ordinary rejection exposed secondary monitor pixels")
             press_key(args.qmp, "f8", edge_delay=0.08)
             type_credential(args.qmp, secret)
+            phase.sendall(b"R")
+            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_CORRECT_INPUT_DELIVERED=true", flush=True)
         finally:
             del secret
         wait("RESTORED_READY")
