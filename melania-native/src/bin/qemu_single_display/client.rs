@@ -17,6 +17,7 @@ struct OutputBatch {
     mode:Option<(i32,i32,i32)>,
     origin:Option<(i32,i32)>,
     transform:Option<wl_output::Transform>,
+    integer_scale:Option<i32>,
 }
 
 #[derive(Default)]
@@ -65,6 +66,7 @@ impl Dispatch<wl_output::WlOutput,()> for Single {
             wl_output::Event::Mode{flags,width,height,refresh} if matches!(flags,WEnum::Value(v) if v.contains(wl_output::Mode::Current))=>{
                 s.pending.mode=Some((width,height,refresh));
             },
+            wl_output::Event::Scale{factor}=>s.pending.integer_scale=Some(factor),
             wl_output::Event::Done=>{s.committed=s.pending;s.done+=1;},
             _=>{}
         }
@@ -138,13 +140,13 @@ fn pump(q:&mut EventQueue<Single>,s:&mut Single)->Result<()> {
 fn await_state(q:&mut EventQueue<Single>,s:&mut Single,mut check:impl FnMut(&Single)->Result<bool>)->Result<()> {
     let end=Instant::now()+Duration::from_secs(22);
     loop {if s.failed{return Err("single fixture identity failed".into());} if check(s)?{return Ok(());}
-        if Instant::now()>=end{return Err("single fixture verified boundary timed out".into());} pump(q,s)?;}
+        if Instant::now()>=end{return Err(format!("single fixture boundary expired configured={} enters={} preferred={} frame={} release={} committed={:?}",s.configured,s.enters,s.scale,s.frame,s.released,s.committed).into());} pump(q,s)?;}
 }
 
-fn paint(q:&mut EventQueue<Single>,s:&mut Single,shm:&wl_shm::WlShm,surface:&wl_surface::WlSurface,index:u32)->Result<()>{
+fn paint(q:&mut EventQueue<Single>,s:&mut Single,shm:&wl_shm::WlShm,surface:&wl_surface::WlSurface,index:u32,raster_scale:u32)->Result<()>{
     let qh=q.handle();
-    let (width,height)=(360*s.scale/120,224*s.scale/120);
-    if !(120..=240).contains(&s.scale) || width==0 || height==0 {return Err("invalid actual fractional preference".into());}
+    let (width,height)=(360*raster_scale/120,224*raster_scale/120);
+    if !(120..=240).contains(&raster_scale) || width==0 || height==0 {return Err("invalid actual fractional preference".into());}
     let path=std::env::temp_dir().join(format!("melania-single-{}-{index}",std::process::id()));
     let mut file=OpenOptions::new().create_new(true).read(true).write(true).open(&path)?;
     std::fs::remove_file(path)?;
@@ -157,7 +159,7 @@ fn paint(q:&mut EventQueue<Single>,s:&mut Single,shm:&wl_shm::WlShm,surface:&wl_
     surface.attach(Some(&buffer),0,0);
     surface.damage_buffer(0,0,width as i32,height as i32);
     surface.commit();
-    await_state(q,s,|s|Ok(s.frame==index && s.released==index && s.enters==1))?;
+    await_state(q,s,|s|Ok(s.frame==index && s.released==index && s.enters==1 && s.scale==raster_scale))?;
     buffer.destroy();pool.destroy();
     println!("MELANIA_QEMU_SINGLE_APP_CALLBACK={index} scale120={}",s.scale);
     Ok(())
@@ -188,7 +190,8 @@ pub(super) fn run()->Result<()> {
     let mut s=Single::default();
     await_state(&mut q,&mut s,|s|Ok(s.comp.is_some() && s.wm.is_some() && s.shm.is_some() &&
         s.scale_manager.is_some() && s.viewporter.is_some() && s.done>0 && s.committed.mode.is_some() &&
-        s.committed.origin==Some((0,0)) && s.committed.transform==Some(wl_output::Transform::Normal)))?;
+        s.committed.origin==Some((0,0)) && s.committed.transform==Some(wl_output::Transform::Normal) &&
+        s.committed.integer_scale==Some(1)))?;
     let original=s.committed.mode.ok_or("single original raw mode missing")?;
     println!("MELANIA_QEMU_SINGLE_ORIGINAL_RAW={}x{}@{}",original.0,original.1,original.2);
     let comp=s.comp.clone().unwrap();let wm=s.wm.clone().unwrap();let shm=s.shm.clone().unwrap();
@@ -197,8 +200,16 @@ pub(super) fn run()->Result<()> {
     let _fraction=s.scale_manager.as_ref().unwrap().get_fractional_scale(&surface,&qh,());
     let viewport=s.viewporter.as_ref().unwrap().get_viewport(&surface,&qh,());viewport.set_destination(360,224);
     surface.set_buffer_scale(1);x.set_window_geometry(0,0,360,224);surface.commit();
-    await_state(&mut q,&mut s,|s|Ok(s.configured && s.scale==120 && s.enters==0))?;
-    paint(&mut q,&mut s,&shm,&surface,1)?;paint(&mut q,&mut s,&shm,&surface,2)?;
+    // Before mapping there is no verified surface/output membership; a
+    // compositor may defer preferred_scale until the first real scanout.
+    // Bootstrap using the actual original wl_output integer scale, not a
+    // fabricated fractional event. paint() still requires actual enter,
+    // preferred_scale, callback and release from that first presentation.
+    await_state(&mut q,&mut s,|s|Ok(s.configured && s.enters==0 && (s.scale==0 || s.scale==120)))?;
+    let initial=u32::try_from(s.committed.integer_scale.ok_or("missing original wl_output scale")?)?
+        .checked_mul(120).ok_or("original wl_output scale overflow")?;
+    println!("MELANIA_QEMU_SINGLE_BOOTSTRAP_INTEGER_SCALE={initial}");
+    paint(&mut q,&mut s,&shm,&surface,1,initial)?;paint(&mut q,&mut s,&shm,&surface,2,initial)?;
     let mut selected=None;
     await_state(&mut q,&mut s,|_|{
         if let ScaleReply::Options{revision,connector,current120,mask}=display_catalog::request_scale(&control,ScaleCommand::Options)? {
@@ -213,13 +224,13 @@ pub(super) fn run()->Result<()> {
     let gen=(1u64<<63)+2;
     wait_preview(&mut q,&mut s,&control,150,original,wl_output::Transform::Normal,Some(gen))?;
     println!("MELANIA_QEMU_SINGLE_SCALE_CANDIDATE=150");
-    paint(&mut q,&mut s,&shm,&surface,3)?;
+    paint(&mut q,&mut s,&shm,&surface,3,150)?;
     if display_mode::request(&control,ModeCommand::Revert(gen-1))?!=ModeReply::Rejected ||
         display_mode::request(&control,ModeCommand::Revert(gen))?!=ModeReply::Accepted ||
         display_mode::request(&control,ModeCommand::Revert(gen))?!=ModeReply::Rejected{return Err("single scale bad revert identity".into());}
     wait_preview(&mut q,&mut s,&control,120,original,wl_output::Transform::Normal,None)?;
     println!("MELANIA_QEMU_SINGLE_SCALE_ROUNDTRIP=120,150,120");
-    for index in 4..=12 {paint(&mut q,&mut s,&shm,&surface,index)?;}
+    for index in 4..=12 {paint(&mut q,&mut s,&shm,&surface,index,120)?;}
     if s.frame!=12 || s.released!=12 || s.enters!=1 || s.failed {return Err("single display retained role not proved".into());}
     println!("MELANIA_QEMU_SINGLE_CLIENT_PASS=true");
     Ok(())
