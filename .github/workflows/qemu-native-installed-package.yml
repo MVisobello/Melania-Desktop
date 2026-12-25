@@ -128,6 +128,8 @@ jobs:
             python3 scripts/test-native-physical-permit.py
             python3 scripts/test-native-physical-candidate-package.py
             python3 scripts/test-native-physical-bundle.py
+            python3 scripts/test-native-physical-workload-metrics.py
+            python3 scripts/test-native-session-compare.py
             python3 scripts/test-native-physical-pacing.py
             python3 scripts/test-native-session-compare.py
             # This runner has no authorized installed package permit or
@@ -267,6 +269,12 @@ jobs:
               'Description: Private QEMU validation shell, not a session registration' > "$pkg/DEBIAN/control"
             dpkg-deb --root-owner-group --build "$pkg" reports/native-diagnostic-deb/melania-packaged-preview-fixture.deb
           fi
+      - name: Compile the equal nonprivileged application workload
+        if: startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a12') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a13')
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/build-native-physical-workload.sh reports/physical-workload/melania-physical-workload
       - name: Assemble and audit an uninstalled physical candidate bundle
         if: startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a13')
         shell: bash

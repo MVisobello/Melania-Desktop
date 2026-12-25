@@ -49,6 +49,28 @@ class CompareTest(unittest.TestCase):
         r[0]['summary']['gpu_busy_equivalent_percent_one_engine'] = {'different': {'median': 4}}
         self.assertIsNone(module.compare(r)['results']['idle']['gpu_busy_equivalent_percent_one_engine'])
 
+    def test_pacing_scope_cannot_be_mixed(self):
+        r=captures()
+        for capture in r:
+            capture['frame_pacing_evidence']={'source':'verified_drm_page_flip_monotonic','connector':36,'crtc':35}
+        self.assertEqual(module.compare(r)['results']['idle']['metrics']['frame_p95_interval_ms']['native_minus_labwc'],0)
+        r[0]['frame_pacing_evidence']['source']='application_callback_receipt_not_presentation'
+        self.assertIsNone(module.compare(r)['results']['idle']['metrics']['frame_p95_interval_ms']['native_minus_labwc'])
+
+    def test_common_workload_protocol(self):
+        r=captures()
+        for capture in r:
+            if capture['phase']=='load':
+                capture['summary']['application_callback_cadence']={
+                    'scope':'application_callback_receipt_not_presentation','client_count':2,
+                    'width':640,'height':480,'requested_fps':30,'requested_seconds':90,
+                    'callbacks_total':3500,'worst_client_p95_ms':40,'worst_client_gap_ms':50}
+        result=module.compare(r)['results']['load']
+        self.assertTrue(result['comparable_application_callback_scope'])
+        self.assertEqual(result['metrics']['application_callbacks_total']['native_minus_labwc'],0)
+        r[3]['summary']['application_callback_cadence']['client_count']=1
+        with self.assertRaises(ValueError):module.compare(r)
+
     def test_invalid_cohort(self):
         for field, value in [('kernel', 'other'), ('executable_basename', 'launcher'), ('sample_count', 59),
                              ('sampling_end_monotonic_ns', 40_000_000_000)]:

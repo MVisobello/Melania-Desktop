@@ -90,10 +90,16 @@ dpkg-deb --root-owner-group --build "$pkg" "$stage/final/melania-packaged-previe
 # diagnostics macro. Its own package only installs inactive PAM support.
 env -u MELANIA_QEMU_PAM_CONTROL_DIAGNOSTICS bash scripts/package-native-lock-support-deb.sh "$version" "$stage/final"
 python3 scripts/verify-native-physical-bundle.py --directory "$stage/final" --commit "$commit" --version "$version"
+# The external workload and collectors are not installed into the session.
+install -m 0755 reports/physical-workload/melania-physical-workload "$stage/final/melania-physical-workload"
+for tool in native-physical-preflight.py native-session-measure.py native-session-compare.py native-physical-pacing.py native-physical-workload-metrics.py; do
+    install -m 0644 "scripts/$tool" "$stage/final/$tool"
+done
+install -m 0644 docs/native-physical-candidate-test.md "$stage/final/PROCEDURA-COLLAUDO.md"
 printf 'commit=%s\nversion=%s\narchitecture=amd64\nbuild_scope=physical-candidate-uninstalled\n' "$commit" "$version" > "$stage/final/BUILD"
 (
     cd "$stage/final"
-    sha256sum -- *.deb BUILD > SHA256SUMS
+    sha256sum -- *.deb BUILD melania-physical-workload *.py PROCEDURA-COLLAUDO.md > SHA256SUMS
     sha256sum -c SHA256SUMS
 )
 mkdir -p "$(dirname "$out")"

@@ -14,6 +14,9 @@ METRICS = {
     'pss_median_kib': ('pss_kib', 'median'),
     'frame_p95_interval_ms': ('frame_pacing', 'p95_interval_ms'),
     'presented_frames': ('frame_pacing', 'presented_frames'),
+    'application_callbacks_total': ('application_callback_cadence','callbacks_total'),
+    'application_worst_client_p95_ms': ('application_callback_cadence','worst_client_p95_ms'),
+    'application_worst_client_gap_ms': ('application_callback_cadence','worst_client_gap_ms'),
 }
 
 
@@ -90,6 +93,30 @@ def gpu_metrics(groups):
     return result
 
 
+def comparable_frame_scope(group):
+    # Do not silently compare kernel page-flip timestamps to a different
+    # externally sourced measurement or the Wayland callback cadence.
+    evidence=[r.get('frame_pacing_evidence') for r in group]
+    if any(not isinstance(e,dict) or e.get('source')!='verified_drm_page_flip_monotonic' for e in evidence):
+        return False
+    return all((e.get('connector'),e.get('crtc'))==(evidence[0].get('connector'),evidence[0].get('crtc'))
+               for e in evidence) and all(isinstance(evidence[0].get(k),int) and evidence[0][k]>0 for k in ('connector','crtc'))
+
+
+def comparable_callback_scope(group):
+    entries=[r['summary'].get('application_callback_cadence') for r in group]
+    if any(not isinstance(e,dict) for e in entries):
+        return False
+    def protocol(e):
+        return tuple(e.get(k) for k in ('scope','client_count','width','height','requested_fps','requested_seconds'))
+    reference=protocol(entries[0])
+    if reference[0]!='application_callback_receipt_not_presentation' or reference[2:4]!=(640,480):
+        return False
+    if any(protocol(e)!=reference for e in entries):
+        raise ValueError('application benchmark protocol differs between captures')
+    return True
+
+
 def compare(reports):
     if not reports:
         raise ValueError('no captures')
@@ -114,11 +141,22 @@ def compare(reports):
     result = {}
     for phase in PHASES:
         g = {label: groups[label, phase] for label in LABELS}
+        all_runs=g['labwc']+g['melania-native']
+        frame_scope=comparable_frame_scope(all_runs)
+        callback_scope=comparable_callback_scope(all_runs)
+        metrics={}
+        for metric,keys in METRICS.items():
+            if (keys[0]=='frame_pacing' and not frame_scope or
+                    keys[0]=='application_callback_cadence' and not callback_scope):
+                metrics[metric]=compare_values([None],[None])
+            else:
+                metrics[metric]=compare_values(
+                    [value_at(r['summary'], keys) for r in g['labwc']],
+                    [value_at(r['summary'], keys) for r in g['melania-native']])
         result[phase] = {
-            'metrics': {metric: compare_values(
-                [value_at(r['summary'], keys) for r in g['labwc']],
-                [value_at(r['summary'], keys) for r in g['melania-native']])
-                        for metric, keys in METRICS.items()},
+            'metrics': metrics,
+            'comparable_drm_presentation_scope': frame_scope,
+            'comparable_application_callback_scope': callback_scope,
             'gpu_busy_equivalent_percent_one_engine': gpu_metrics(g),
         }
     return {'schema': 1, 'source': 'compositor_process_only',
@@ -127,7 +165,7 @@ def compare(reports):
             'sample_count': platform[2], 'interval_s': platform[3],
             'runs_per_compositor_phase': counts.pop(),
             'results': result,
-            'note': 'Null means missing or non-comparable evidence, never zero. Frame pacing is not input latency.'}
+            'note': 'Null means missing or non-comparable evidence, never zero. Application callback cadence is not screen presentation; neither is input latency.'}
 
 
 def main():

@@ -53,7 +53,19 @@ while (( SECONDS < deadline )); do
     [[ "$(/usr/bin/python3 -I "$root/native-physical-permit.py" verify-package)" == "MELANIA_PHYSICAL_CANDIDATE_PACKAGE_VERIFIED=$commit" ]] ||
       fail 'Candidate packages changed while awaiting permission.'
     [[ -c "/dev/tty$vt" && -r "/dev/tty$vt" ]] || fail 'Authenticated VT cannot be inherited by the candidate.'
+    # Capture only this candidate session's own stdout/stderr; do not
+    # read, overwrite or export unrelated system or user logs.
+    state="${XDG_STATE_HOME:-$HOME/.local/state}/melania-physical-candidate"
+    [[ "$state" == /* ]] || fail 'Candidate log directory must be absolute.'
+    umask 077
+    mkdir -p -- "$state"
+    [[ -d "$state" && ! -L "$state" && "$(stat -c '%u' "$state")" == "$EUID" ]] ||
+      fail 'Candidate log directory does not belong to this user.'
+    log="$(mktemp "$state/session.$session_id.XXXXXXXX.log")" || fail 'Could not reserve unique candidate log.'
+    printf 'MELANIA_PHYSICAL_CANDIDATE_LOG=%s\n' "$log"
     exec 0<"/dev/tty$vt"
+    exec >"$log" 2>&1
+    printf 'MELANIA_PHYSICAL_CANDIDATE_SESSION=%s commit=%s\n' "$session_id" "$commit"
     exec "$binary" --packaged-session-physical-candidate
   fi
   sleep 2
