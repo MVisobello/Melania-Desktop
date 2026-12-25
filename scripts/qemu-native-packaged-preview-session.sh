@@ -977,16 +977,18 @@ wait "$child" || fail packaged_preview_did_not_restore_console
 if [[ "$installed_withdrawal" == yes ]]; then
   [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_WITHDRAWAL_CONSOLE_SURVIVOR_RESTORED=true' "$work/render.log")" == 1 ]] ||
     fail installed_withdrawal_survivor_console_not_restored
-  # The actual shell frame receipt and callbacks must be withheld across
-  # the old route, then released only after the independent survivor paint.
+  grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_APP_CALLBACK_AFTER_WIRE=true' "$work/client.log" ||
+    fail installed_withdrawal_app_callback_preceded_survivor_wire
+  # The actual app frame and callback must be withheld across the old
+  # route, then released only after the independent survivor paint.
   awk '
-    /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SHELL_RACE_HELD sequence=[0-9]+ slot=[12]$/ {held=NR; identity=$2 " " $3; h++}
-    /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SHELL_DRAIN_PARKED sequence=[0-9]+ slot=[12]$/ {parked=NR; if ($2 " " $3!=identity) bad=1; p++}
-    /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SHELL_DRAIN_RETAINED sequence=[0-9]+ slot=[12]$/ {retained=NR; if ($2 " " $3!=identity) bad=1; r++}
+    /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_APP_RACE_HELD sequence=[0-9]+ slot=[3-9][0-9]*$/ {held=NR; identity=$2 " " $3; h++}
+    /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_APP_DRAIN_PARKED sequence=[0-9]+ slot=[3-9][0-9]*$/ {parked=NR; if ($2 " " $3!=identity) bad=1; p++}
+    /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_APP_DRAIN_RETAINED sequence=[0-9]+ slot=[3-9][0-9]*$/ {retained=NR; if ($2 " " $3!=identity) bad=1; r++}
     /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SURVIVOR_REPAINT / {repaint=NR}
-    /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SHELL_DRAIN_PRESENTED sequence=[0-9]+ slot=[12]$/ {presented=NR; if ($2 " " $3!=identity) bad=1; d++}
+    /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_APP_DRAIN_PRESENTED sequence=[0-9]+ slot=[3-9][0-9]*$/ {presented=NR; if ($2 " " $3!=identity) bad=1; d++}
     END {exit !(h==1 && p==1 && r==1 && d==1 && held<parked && parked<retained && retained<repaint && repaint<presented && !bad)}
-  ' "$work/render.log" || fail installed_withdrawal_shell_quarantine_not_proven
+  ' "$work/render.log" || fail installed_withdrawal_app_quarantine_not_proven
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_INSTALLED_WITHDRAWAL_PASS=true' >> "$work/render.log"
 fi
 # After reap prove the two original unique connections vanished, independent

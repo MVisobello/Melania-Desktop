@@ -767,17 +767,23 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
     second=/sys/class/drm/card0-Virtual-2
     if [[ "$withdrawal_race_requested" == no && -f "$log" && ! -L "$log" ]] &&
           grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log"; then
-      printf '%s\n' 'installed-withdrawal-shell-race' > "$base/.withdrawal-shell-race"
-      chmod 0444 "$base/.withdrawal-shell-race"
-      mv -T -- "$base/.withdrawal-shell-race" "$base/withdrawal-shell-race"
+      printf '%s\n' 'installed-withdrawal-app-race' > "$base/.withdrawal-app-race"
+      chmod 0444 "$base/.withdrawal-app-race"
+      mv -T -- "$base/.withdrawal-app-race" "$base/withdrawal-app-race"
       withdrawal_race_requested=yes
     fi
     if [[ "$withdrawal_armed" == no && "$withdrawal_race_requested" == yes &&
           -f "$log" && ! -L "$log" && -f "$render" && ! -L "$render" ]] &&
-          grep -Eq '^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SHELL_RACE_HELD sequence=[1-9][0-9]* slot=[12]$' "$render" &&
+          grep -Eq '^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_APP_RACE_HELD sequence=[1-9][0-9]* slot=[3-9][0-9]*$' "$render" &&
           grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log"; then
+      race_sequence="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_APP_RACE_HELD sequence=\([1-9][0-9]*\) slot=[3-9][0-9]*$/\1/p' "$render")"
+      [[ "$race_sequence" =~ ^[1-9][0-9]*$ ]] || die installed_withdrawal_app_race_invalid_identity
+      if [[ "$(grep -Ec "^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=$race_sequence generation=[1-9][0-9]*$" "$render")" != 1 ]]; then
+        sleep .1
+        continue
+      fi
       [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log")" == 1 &&
-         "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SHELL_RACE_HELD sequence=[1-9][0-9]* slot=[12]$' "$render")" == 1 &&
+         "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_APP_RACE_HELD sequence=[1-9][0-9]* slot=[3-9][0-9]*$' "$render")" == 1 &&
          "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=4' "$render")" == 1 &&
          "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
          "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == enabled &&
