@@ -1256,7 +1256,7 @@ impl RecoverableLogicalScene {
         plan:&crate::layer_surface_layout::PreparedLayerReflow,
     )->Result<Self,&'static str>{
         let geometry=plan.geometry_if_current(from,to).map_err(|_|"stale retained layer reflow plan")?;
-        if GpuViewport::for_installed_horizontal_heads(to.logical().outputs())?!=viewport {
+        if GpuViewport::for_verified_installed_horizontal_cohort(to.logical().outputs())?!=viewport {
             return Err("retained reflow viewport does not match the candidate");
         }
         let mut next=self.clone();

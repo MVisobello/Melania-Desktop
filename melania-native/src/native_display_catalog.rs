@@ -463,8 +463,9 @@ fn installed_orientation_inventory(
     layout:&crate::output_scale::ScaledDesktopLayout,allowed:&[(u32,u8)],
 )->Result<Vec<(connector::Handle,RenderedOrientation)>,Box<dyn Error>> {
     use crate::output_scale::PreparedInstalledScaleLayout;
-    if layout.projections().len()!=2 || allowed.len()!=2 {
-        return Err("installed orientation requires both original heads".into());
+    if layout.projections().is_empty() || layout.projections().len()>crate::output_layout::MAX_LAYOUT_OUTPUTS ||
+        allowed.len()!=layout.projections().len() {
+        return Err("installed orientation requires every original head exactly once".into());
     }
     let mut seen=std::collections::BTreeSet::new();
     allowed.iter().map(|(id,mask)|{

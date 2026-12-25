@@ -489,7 +489,7 @@ fn installed_resolution_timing_matches(
 /// Full installed resolution leg, separate from the isolated QEMU
 /// roundtrip. Actual observed current fronts and all raw timings must
 /// match the independently prepared catalog/role layout. This writes
-/// only a single exact selected new raw timing and both owned newly
+/// only a single exact selected new raw timing and all owned newly
 /// painted fronts in one real atomic request. Unknown outcome leaves
 /// uncertainty armed so the outer owner retires rather than dropping
 /// potentially-scanned buffers or guessing a rollback.
@@ -504,7 +504,8 @@ pub(crate) fn apply_installed_resolution_leg(
     use std::sync::atomic::Ordering;
     use crate::{native_mode_preview::OutputOrientation,output_scale::ScanoutProjection};
     if generation==0 || scope.presentation.normal_generation().is_none() ||
-        scope.routing_revision==0 || targets.len()!=2 || uncertain.load(Ordering::Acquire)!=restored {
+        scope.routing_revision==0 || targets.is_empty() || targets.len()>crate::output_layout::MAX_LAYOUT_OUTPUTS ||
+        uncertain.load(Ordering::Acquire)!=restored {
         return Err("resolution leg lacks its original acquisition or expected transaction phase".into());
     }
     let trial=prepared.layout.candidate_if_current(original_layout)
@@ -514,7 +515,8 @@ pub(crate) fn apply_installed_resolution_leg(
     } else {
         (&prepared.acquired,&prepared.proposed,original_layout.projections(),trial)
     };
-    if current_layout.projections()!=prior_layout || prior.len()!=2 || next.len()!=2 {
+    if current_layout.projections()!=prior_layout || prior.len()!=targets.len() || next.len()!=targets.len() ||
+        prior_layout.len()!=targets.len() || next_layout.len()!=targets.len() {
         return Err("resolution transaction lost its original projection cohort".into());
     }
     let target_mode=next.iter().find(|mode|mode.connector==prepared.connector)

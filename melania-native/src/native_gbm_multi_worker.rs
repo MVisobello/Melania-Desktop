@@ -380,9 +380,11 @@ fn repaint_installed_resolution_layout(
     let trial=prepared.layout.candidate_if_current(original)
         .map_err(|_|"resolution lost its original layout revision")?;
     let expected=if restored {original.projections()} else {trial};
-    if generation==0 || staged.projections()!=expected || old_pairs.len()!=2 ||
-        next_pairs.len()!=2 || fronts.len()!=2 || !flips.dirty_outputs().is_empty() {
-        return Err("resolution requires exact staged two-head scene and settled swapchains".into());
+    let count=expected.len();
+    if generation==0 || count==0 || count>crate::output_layout::MAX_LAYOUT_OUTPUTS ||
+        staged.projections()!=expected || old_pairs.len()!=count ||
+        next_pairs.len()!=count || fronts.len()!=count || !flips.dirty_outputs().is_empty() {
+        return Err("resolution requires exact staged complete scene and settled swapchains".into());
     }
     let (mut routes,mut timings)=inspect_stable_active_outputs_with_timings(card)?;
     routes.active.sort_unstable_by_key(|r|u32::from(r.connector));
@@ -417,7 +419,7 @@ fn repaint_installed_resolution_layout(
         draw(mapping,back)?;
         targets.push(ActiveTarget{route:*route,owned_framebuffer:back});
     }
-    if targets.len()!=2 || inventory.len()!=4 {
+    if targets.len()!=count || inventory.len()!=count*2 {
         return Err("resolution candidate does not cover the original CRTC cohort".into());
     }
     let receipt=apply_installed_resolution_leg(card,prepared,original,flips.scaled_layout(),
@@ -3504,7 +3506,8 @@ fn run_active_multi_shm(
     // The installed mixed desktop needs the full primary head's work
     // area. Other diagnostic lanes keep their original rectangular bounds.
     let viewport=if installed_mixed_scale {
-        GpuViewport::for_installed_horizontal_heads(&logical)?
+        if mixed_scale_fixture {GpuViewport::for_installed_horizontal_heads(&logical)?}
+        else {GpuViewport::for_verified_installed_horizontal_cohort(&logical)?}
     } else {
         let width=logical.iter().map(|head|i64::from(head.x)+i64::from(head.width)).max()
             .ok_or("no desktop extent")?;
@@ -4566,7 +4569,7 @@ fn run_active_multi_shm(
                             projections:shown.projections,routes,timings,receipts:Vec::new()};
                         proof.verify_live_scanout(card.as_fd(),mode_lane.0,flips.scaled_layout().projections())?;
                         let heads=flips.scaled_layout().logical().outputs();
-                        let kept_viewport=GpuViewport::for_installed_horizontal_heads(heads)?;
+                        let kept_viewport=GpuViewport::for_verified_installed_horizontal_cohort(heads)?;
                         let proof=attest_installed_scale_scene(&mode_lane,proof,false,true,kept_viewport,&scene)?;
                         proof.verify_live_scanout(card.as_fd(),mode_lane.0,flips.scaled_layout().projections())?;
                         guard()?;
@@ -4757,7 +4760,7 @@ fn run_active_multi_shm(
                     .map_err(|e|format!("live scale candidate: {e:?}"))?.to_vec())
                     .map_err(|e|format!("live scale geometry: {e:?}"))?;
                 let heads=candidate.logical().outputs();
-                let candidate_viewport=GpuViewport::for_installed_horizontal_heads(heads)?;
+                let candidate_viewport=GpuViewport::for_verified_installed_horizontal_cohort(heads)?;
                 let trial=if let Some(roles)=request.layer_reflow.as_ref() {
                     let plan=crate::layer_surface_layout::PreparedLayerReflow::prepare(flips.scaled_layout(),&candidate,roles)
                         .map_err(|e|format!("live reflow anchors: {e:?}"))?;
