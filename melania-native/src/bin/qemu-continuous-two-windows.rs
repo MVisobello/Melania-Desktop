@@ -1174,6 +1174,31 @@ fn main()->Result<(),Box<dyn Error>> {
             std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
         _=>return Err("generic display client requires authenticated installed fixture".into()),
     };
+    let generic_x11_display=match std::env::var("MELANIA_QEMU_PACKAGED_GENERIC_X11_DISPLAY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("no") if installed_mixed=>false,
+        Ok("YES_DISPOSABLE_QEMU") if generic_display && state.installed_reconnect_fixture=>true,
+        _=>return Err("mixed X11 topology witness requires authenticated installed reconnect fixture".into()),
+    };
+    let wait_x11_stage=|expected:&str|->Result<(),Box<dyn Error>> {
+        use std::{fs,os::unix::fs::MetadataExt};
+        let runtime=std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR")?);
+        let owner=fs::symlink_metadata(&runtime)?;
+        if !runtime.is_absolute() || !owner.is_dir() || owner.mode()&0o777!=0o700 {
+            return Err("untrusted generic X11 display runtime".into());
+        }
+        let path=runtime.join("melania-display-x11-stage");
+        let deadline=Instant::now()+Duration::from_secs(18);
+        loop {
+            if fs::symlink_metadata(&path).is_ok_and(|meta|meta.is_file() &&
+                meta.uid()==owner.uid() && meta.mode()&0o777==0o600) &&
+                fs::read_to_string(&path).ok().as_deref()==Some(expected) {
+                return Ok(());
+            }
+            if Instant::now()>=deadline {return Err(format!("X11 display stage not verified: {expected}").into());}
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
     if state.installed_withdrawal_fixture && !generic_display {
         return Err("installed withdrawal fixture lost the exact generic display admission".into());
     }
@@ -1558,6 +1583,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     println!("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_WIRE_VERIFIED role_a={} role_b={} removed_global={}",
                         first.id().protocol_id(),second.id().protocol_id(),state.withdrawn_global.unwrap());
                     std::io::stdout().flush()?;
+                    if generic_x11_display {wait_x11_stage("withdrawal-painted\n")?;}
                     break;
                 }
                 if Instant::now()>=deadline {return Err("installed withdrawal wire publication expired".into());}
@@ -1595,6 +1621,7 @@ fn main()->Result<(),Box<dyn Error>> {
                             returning.id().protocol_id(),left.id().protocol_id(),first.id().protocol_id(),second.id().protocol_id(),
                             Some(*name)==state.withdrawn_global);
                         std::io::stdout().flush()?;
+                        if generic_x11_display {wait_x11_stage("reconnect-painted\n")?;}
                         break;
                     }
                 }
@@ -2909,6 +2936,11 @@ fn main()->Result<(),Box<dyn Error>> {
             }
         }
         if installed_mixed && active_geometry.is_none() && !installed_orientation && !installed_refresh && !installed_resolution && (index==2 || repeat_scale && index==6) && !installed_gui {
+            if generic_x11_display && index==2 {
+                println!("MELANIA_QEMU_PACKAGED_GENERIC_X11_WAITING=true");
+                std::io::stdout().flush()?;
+                wait_x11_stage("ready\n")?;
+            }
             use melania_control::display_catalog::{request_scale,ScaleChoice,ScaleCommand,ScaleReply};
             let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
                 .ok_or("missing authenticated installed scale selection endpoint")?);
@@ -3021,6 +3053,7 @@ fn main()->Result<(),Box<dyn Error>> {
             if primary_scale {println!("MELANIA_QEMU_PACKAGED_PRIMARY_SEAM={}",if trial {1024}else{1280});}
             if trial {
                 println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE={baseline},{requested}");
+                if generic_x11_display {std::io::stdout().flush()?;wait_x11_stage("candidate-painted\n")?;}
                 // Separate the two asynchronous stages in the disposable
                 // primary-shell fixture: actual layer reconfiguration
                 // and ordinary original-role rendering. The real compositor
@@ -3075,6 +3108,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     } else {println!("MELANIA_QEMU_PACKAGED_SCALE_IPC_REVERT_SETTLED=true");}
                 }
                 println!("MELANIA_QEMU_PACKAGED_SCALE_WIRE_ROUNDTRIP={baseline},{requested},{baseline}");
+                if generic_x11_display {std::io::stdout().flush()?;wait_x11_stage("restored-painted\n")?;}
             }
             std::io::stdout().flush()?;
         }

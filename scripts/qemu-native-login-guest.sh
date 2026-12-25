@@ -77,6 +77,7 @@ active_geometry=no
 withdrawal_armed=no
 withdrawal_fence_requested=no
 withdrawal_disconnected=no
+topology_scene_roles=4
 reconnect_armed=no
 reconnect_fence_requested=no
 reconnect_connected=no
@@ -88,7 +89,8 @@ if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-prev
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-resolution-preview ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-app-race ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-shell-race ||
-        "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-reconnect ) ]]; then
+        "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-reconnect ||
+        "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-xwayland-reconnect ) ]]; then
   [[ "$(stat -c '%u:%a:%F' "$payload/packaged-preview-mixed-scale")" == '0:444:regular file' &&
      "$(cat "$payload/login-workload")" == packaged-preview &&
      "$(cat "$payload/packaged-preview-outputs")" == 2 &&
@@ -109,6 +111,9 @@ if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-prev
     active_geometry=resolution
   elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-reconnect ]]; then
     installed_withdrawal=reconnect
+  elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-xwayland-reconnect ]]; then
+    installed_withdrawal=reconnect
+    topology_scene_roles=5
   elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-app-race ]]; then
     installed_withdrawal=app-race
   elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-shell-race ]]; then
@@ -843,7 +848,7 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
           ! grep -Fq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=4' "$render" ||
           die installed_active_withdrawal_already_decided
       else
-        [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=4' "$render")" == 1 ]] ||
+        [[ "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=$topology_scene_roles" "$render")" == 1 ]] ||
           die installed_idle_withdrawal_not_settled
       fi
       [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log")" == 1 &&

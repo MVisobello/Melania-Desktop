@@ -37,7 +37,8 @@ def write_file(root: Path, relative: str, data: str, mode: int = 0o644) -> None:
 
 
 def build(binary: Path, version: str, commit: str, output: Path,
-          native_portals_config: Path | None = None) -> Path:
+          native_portals_config: Path | None = None,
+          staged_xwayland_validation: bool = False) -> Path:
     if re.fullmatch(r"[0-9][a-zA-Z0-9.+~:-]*", version) is None:
         raise ValueError("Invalid Debian version")
     subprocess.run(["dpkg", "--validate-version", version], check=True)
@@ -63,6 +64,14 @@ def build(binary: Path, version: str, commit: str, output: Path,
         if portal_config != expected:
             raise ValueError("Unexpected native-only portal configuration")
         runtime_dependencies += ("xdg-desktop-portal", "xdg-desktop-portal-gtk")
+
+    if staged_xwayland_validation:
+        # Only the deliberately staged VM binary exposes this entry.
+        # Ordinary diagnostic packages must not acquire X11 dependencies.
+        if (portal_config is None or
+                b"--packaged-session-generic-display-xwayland-preview" not in binary.read_bytes()):
+            raise ValueError("Expected the explicit staged XWayland display validation binary")
+        runtime_dependencies += ("xwayland", "xterm", "x11-utils")
 
     output.mkdir(parents=True, exist_ok=True)
     archive = output / f"{PACKAGE}_{version.replace(':', '%3a')}_amd64.deb"
@@ -99,9 +108,11 @@ def main() -> None:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--native-portals-config", type=Path,
                         help="Include the native-only portal configuration in an opt-in validation package")
+    parser.add_argument("--staged-xwayland-validation", action="store_true",
+                        help="Include X11 dependencies only for the explicit staged VM validation package")
     args = parser.parse_args()
     try:
-        print(build(args.binary, args.version, args.commit, args.output, args.native_portals_config))
+        print(build(args.binary, args.version, args.commit, args.output, args.native_portals_config, args.staged_xwayland_validation))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
 

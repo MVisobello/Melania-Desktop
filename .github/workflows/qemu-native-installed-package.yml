@@ -143,7 +143,7 @@ jobs:
           fi
           python3 scripts/package-native-diagnostic-deb.py --binary target/debug/melania-native --commit "$GITHUB_SHA" --version 0.1~vm2 --output reports/native-diagnostic-deb "${portal_config[@]}"
       - name: Compile the explicit staged XWayland display control
-        if: startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a11')
+        if: startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a11') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/debc')
         shell: bash
         run: |
           set -euo pipefail
@@ -158,6 +158,11 @@ jobs:
           cargo --config "$staging/cargo.toml" rustc --locked -p melania-native --bin melania-native --features installed-session-preview -- --cfg melania_staged_xwayland
           LC_ALL=C grep -aFq -- '--packaged-session-generic-display-xwayland-preview' target/debug/melania-native
           echo "MELANIA_STAGED_XWAYLAND_DISPLAY_ENTRY_PRESENT=true"
+          if [[ "$GITHUB_REF_NAME" == probe/packaging/native-greetd-packaged-preview-mixed-scale/debc* ]]; then
+            strip --strip-debug target/debug/melania-native
+            python3 scripts/package-native-diagnostic-deb.py --binary target/debug/melania-native --commit "$GITHUB_SHA" --version 0.1~vm2 --output reports/native-diagnostic-deb --native-portals-config integration/melania-native-portals.conf --staged-xwayland-validation
+            echo "MELANIA_STAGED_XWAYLAND_DISPLAY_PACKAGE_CREATED=true"
+          fi
           # The staged build uses a temporary patch; retain the exact
           # repository lockfile for the separately built stock GTK shell.
           cp "$staging/original.Cargo.lock" Cargo.lock
