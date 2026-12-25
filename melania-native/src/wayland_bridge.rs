@@ -12228,10 +12228,15 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector={} size={}x{} refresh_millihz={}",
                 head.id,key.width,key.height,key.refresh_millihz);
         }
-        if layout.outputs().iter().any(|head|head.scale.numerator()!=120) {
+        // Advertise the actual fractional protocol before clients bind
+        // even at initially integer 100% generic display startup.
+        if display_preview || layout.outputs().iter().any(|head|head.scale.numerator()!=120) {
             state.multihead_fractional=Some((
                 FractionalScaleManagerState::new::<BridgeState>(&handle),
                 ViewporterState::new::<BridgeState>(&handle)));
+            if display_preview && !mixed_scale_fixture {
+                println!("MELANIA_NATIVE_INSTALLED_GENERIC_FRACTIONAL_PROTOCOL_READY=true");
+            }
         }
         state.verified_shm_outputs=Some(DirectOutputLayout{layout,legacy_physical_scale:None});
     } else {
