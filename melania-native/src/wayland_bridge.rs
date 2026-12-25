@@ -469,6 +469,14 @@ struct DirectOutputFlight {
 type ContinuousFlight=(PlannedSceneFrame,Vec<(WlSurface,wl_buffer::WlBuffer)>,
     Option<DirectOutputFlight>);
 
+/// Private, time-bounded input fence while a verified tentative display
+/// transaction settles. It is not a published lock or a PAM authority.
+struct PendingDisplayProtection {
+    gesture:melania_native::native_lock_gesture::InstalledLockIntent,
+    device:String,
+    deadline:Instant,
+}
+
 struct BridgeState {
     qemu_wake_frame:Option<QemuWakeFrameSlot>,
     qemu_s3_dma_protocol:Option<QemuS3DmaProtocol>,
@@ -576,6 +584,7 @@ struct BridgeState {
     installed_scale_frame_fence:bool,
     installed_display_lock_experiment:bool,
     installed_display_transaction_busy:bool,
+    installed_display_lock_pending:Option<PendingDisplayProtection>,
     installed_withdrawal_parked:bool,
     installed_withdrawal_shell_drain:Option<InstalledWithdrawalShellDrain>,
     installed_reconnect_eligible:bool,
@@ -6764,17 +6773,37 @@ fn bounded_v120(value:Option<f64>)->Option<i32> {
 fn start_installed_lock_from_key(state:&mut BridgeState,
     gesture:melania_native::native_lock_gesture::InstalledLockIntent,device:&str,
 )->Result<(),Box<dyn Error>>{
-    let primary=state.installed_lock_primary.ok_or("installed lock lacks a verified primary")?;
-    let layout=state.installed_lock_layout.clone().ok_or("installed lock lacks an admitted keymap")?;
     state.installed_lock_focus=state.focused.clone();
-    if !begin_lock_input_isolation(state) {
-        return Err("installed lock did not isolate the session".into());
+    if state.installed_display_lock_experiment && state.installed_display_transaction_busy &&
+        melania_native::native_gbm_scanout::installed_display_active_lock_vm_opt_in() {
+        if state.installed_display_lock_pending.is_some() || state.lock_input.input_blocked() ||
+            !gesture.is_current(state.lifecycle.input_registry()) || state.installed_lock.is_none() ||
+            state.gpu_watch.connector_reprobe_pending().is_some() ||
+            state.verified_shm_outputs.as_ref().is_none_or(|current|current.layout.projections().len()!=2) {
+            return Err("display rollback protection lost the original two-head input scope".into());
+        }
+        // Physical input, grabs and selection are revoked immediately.
+        // Leave the internal renderer's ordinary scene channel open only
+        // while it drains and restores the tentative display geometry.
+        revoke_wayland_client_input(state);
+        state.installed_display_lock_pending=Some(PendingDisplayProtection{
+            gesture,device:device.to_owned(),deadline:Instant::now()+Duration::from_secs(12)});
+        println!("MELANIA_NATIVE_INSTALLED_LOCK_INPUT_FENCED_FOR_DISPLAY_ROLLBACK=true");
+        return Ok(());
     }
     if state.installed_display_lock_experiment && state.installed_display_transaction_busy {
-        // This first isolated composition must fail closed rather than
-        // grant a protected lease over an unresolved display trial.
+        if !begin_lock_input_isolation(state) {return Err("installed lock did not isolate the session".into());}
         return Err("combined VM lock requested during unsettled display transaction".into());
     }
+    finish_installed_lock_from_key(state,gesture,device)
+}
+
+fn finish_installed_lock_from_key(state:&mut BridgeState,
+    gesture:melania_native::native_lock_gesture::InstalledLockIntent,device:&str,
+)->Result<(),Box<dyn Error>>{
+    let primary=state.installed_lock_primary.ok_or("installed lock lacks a verified primary")?;
+    let layout=state.installed_lock_layout.clone().ok_or("installed lock lacks an admitted keymap")?;
+    if !begin_lock_input_isolation(state) {return Err("installed lock did not isolate the session".into());}
     state.installed_lock.as_mut().ok_or("installed lock controller is absent")?.begin(
         gesture,&state.lock_input,&state.native_presentation_guard,
         state.lifecycle.input_registry(),device,&layout,primary,Instant::now())?;
@@ -6797,6 +6826,13 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
     // No new WM action or pixel request may race the final KMS receipt.
     if state.persistent_stop_pending() || state.installed_withdrawal_parked || state.gpu_watch.connector_reprobe_pending().is_some() {return;}
     if state.prepared_vt.blocks_input() {return;}
+    if state.installed_display_lock_pending.is_some() &&
+        !matches!(&event,InputEvent::DeviceAdded{..}|InputEvent::DeviceRemoved{..}) {
+        // A tentative display is not a locked desktop, but it no longer
+        // has authority to deliver physical input. Only the internal
+        // scene/rollback pipeline may run until protected coverage.
+        return;
+    }
     // No physical input reaches a Wayland client after a VT/seat pause.
     let seat_ticket=state.native_presentation_guard.ticket(state.lifecycle.seat_active());
     if state.live_lock_hold.is_some() && !state.lock_input.input_blocked() {
@@ -11561,7 +11597,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         installed_renderer_transport:installed_renderer,
         installed_scale_frame_fence:false,installed_display_lock_experiment:display_preview && !mixed_scale_fixture &&
             melania_native::native_gbm_scanout::installed_display_lock_vm_opt_in(),
-        installed_display_transaction_busy:false,installed_withdrawal_parked:false,installed_withdrawal_shell_drain:None,installed_reconnect_eligible:false,installed_scale_last_frame:None,
+        installed_display_transaction_busy:false,installed_display_lock_pending:None,installed_withdrawal_parked:false,installed_withdrawal_shell_drain:None,installed_reconnect_eligible:false,installed_scale_last_frame:None,
         persistent_shutdown_requested:false,
         persistent_shutdown_signal:Arc::clone(&shutdown_flag),
         continuous_worker:None,continuous_inflight:None,
@@ -14786,12 +14822,67 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         // after the fourth role appeared; drain it first and fence
         // admissions before sending the exact last acknowledged frame.
         use melania_native::native_mode_preview::PreviewState;
+        if state.installed_display_lock_pending.is_some() {
+            use melania_control::display_mode::{ModeCommand,ModeReply};
+            if state.installed_display_lock_pending.as_ref().is_some_and(|pending|
+                    Instant::now()>=pending.deadline || !pending.gesture.is_current(state.lifecycle.input_registry())) ||
+                !state.lifecycle.seat_active() || state.native_presentation_guard.ticket(true).is_none() ||
+                state.gpu_watch.connector_reprobe_pending().is_some() ||
+                state.verified_shm_outputs.as_ref().is_none_or(|current|current.layout.projections().len()!=2) {
+                return Err("display rollback protection exceeded its bounded original input/output scope".into());
+            }
+            if !installed_scale_requested && installed_scale_choice.is_some() &&
+                installed_scale_pinned_roles.is_none() && installed_refresh_control.is_none() {
+                installed_scale_choice=None;
+                installed_orientation_prepared=None;
+                installed_orientation_catalog=None;
+                installed_scale_keep=None;
+            }
+            // Never undo a Keep that was already accepted before the
+            // gesture. Otherwise issue explicit revert immediately after
+            // an actual candidate publishes, with its current generation.
+            if installed_scale_keep.is_none() && !installed_scale_keep_sent &&
+                !installed_scale_restore_requested && !installed_layer_reflow_pending(&state) {
+                if let Some(saved)=installed_scale_pinned_roles.as_mut() {
+                    let active=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
+                        .map(|presentation|melania_native::native_mode_preview::ModePreviewEpoch{
+                            presentation,routing_revision:saved.epoch.routing_revision});
+                    let now=Instant::now();
+                    if let Some((generation,_))=saved.policy.confirmation_window(active,now) {
+                        saved.policy.request_revert(generation,active,now)
+                            .map_err(|error|format!("protection priority display rollback: {error:?}"))?;
+                        saved.explicit_revert=true;
+                        println!("MELANIA_NATIVE_INSTALLED_LOCK_DISPLAY_ROLLBACK_REQUESTED generation={generation}");
+                    }
+                } else if let Some(control)=installed_refresh_control.as_ref() {
+                    let now=Instant::now();
+                    let active=installed_orientation_epoch.filter(|epoch|
+                        state.native_presentation_guard.ticket(state.lifecycle.seat_active())==Some(epoch.presentation));
+                    if let ModeReply::Preview{generation,..}=control.request(active,ModeCommand::Status,now) {
+                        if control.request(active,ModeCommand::Revert(generation),now)!=ModeReply::Accepted {
+                            return Err("protection priority refresh rollback was refused".into());
+                        }
+                        println!("MELANIA_NATIVE_INSTALLED_LOCK_DISPLAY_ROLLBACK_REQUESTED generation={generation}");
+                    }
+                }
+            }
+            if !installed_scale_requested && installed_scale_choice.is_none() &&
+                installed_scale_pinned_roles.is_none() && installed_refresh_control.is_none() &&
+                !state.installed_scale_frame_fence && !installed_layer_reflow_pending(&state) {
+                let pending=state.installed_display_lock_pending.take().ok_or("missing fenced lock intent")?;
+                println!("MELANIA_NATIVE_INSTALLED_LOCK_DISPLAY_SETTLED=true");
+                finish_installed_lock_from_key(&mut state,pending.gesture,&pending.device)?;
+            }
+        }
         if let Some(endpoint)=installed_scale_control.as_mut() {
             use melania_control::{display_mode::{ModeCommand,ModeReply},
                 display_catalog::{ScaleChoice,ScaleCommand,ScaleReply}};
             use melania_native::native_mode_preview_ipc::{DisplayRequest,InstalledDisplayReply};
             endpoint.pump_installed_request(|request|match request {
                 DisplayRequest::Mode(command)=>InstalledDisplayReply::Mode((||{
+                if state.installed_display_lock_pending.is_some() && command!=ModeCommand::Status {
+                    return ModeReply::Rejected;
+                }
                 if state.gpu_watch.connector_reprobe_pending().is_some() || installed_withdrawal_admission.is_some() || installed_withdrawal_plan.is_some() ||
                     installed_reconnect_admission.is_some() || installed_reconnect_plan.is_some() {
                     return if command==ModeCommand::Status {ModeReply::Pending}else{ModeReply::Rejected};
@@ -14850,7 +14941,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 })()),
                 DisplayRequest::Scale(command)=>InstalledDisplayReply::Scale((||{
                 if installed_scale_requested || installed_scale_choice.is_some() || state.installed_scale_frame_fence ||
-                    state.installed_scale_last_frame.is_none() || installed_layer_reflow_pending(&state) || state.lock_input.input_blocked() ||
+                    state.installed_scale_last_frame.is_none() || state.installed_display_lock_pending.is_some() || installed_layer_reflow_pending(&state) || state.lock_input.input_blocked() ||
                     state.native_presentation_guard.ticket(state.lifecycle.seat_active()).is_none() {
                     if matches!(command,ScaleCommand::Try(_)) {
                         println!("MELANIA_NATIVE_INSTALLED_SCALE_SELECTION_REJECTED=busy_or_unverified");
@@ -14905,7 +14996,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 use std::os::fd::AsFd;
                 use melania_control::display_catalog::{CatalogCommand,CatalogReply};
                 if installed_scale_requested || installed_scale_choice.is_some() || state.installed_scale_frame_fence ||
-                    state.installed_scale_last_frame.is_none() || installed_layer_reflow_pending(&state) ||
+                    state.installed_scale_last_frame.is_none() || state.installed_display_lock_pending.is_some() || installed_layer_reflow_pending(&state) ||
                     state.lock_input.input_blocked() ||
                     state.known_window_surfaces.live_count()<3 ||
                     state.known_window_surfaces.retiring_count()!=0 ||

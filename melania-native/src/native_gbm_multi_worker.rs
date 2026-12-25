@@ -2739,9 +2739,19 @@ pub fn installed_display_lock_vm_opt_in()->bool {
         fs::symlink_metadata(root.join("DISPOSABLE")).is_ok_and(|m|
             m.is_file() && m.uid()==0 && m.mode()&0o022==0) &&
         (flag(&marker,"mixed-scale-generic-display-lock-revert\n") ||
+         flag(&marker,"mixed-scale-generic-display-lock-active-revert\n") ||
          flag(&marker,"mixed-scale-generic-display-lock-s3-revert\n") &&
              flag(&payload.join("packaged-preview-s3"),"deep\n")) &&
         flag(&lock,"ordinary-lock\n")
+}
+
+#[doc(hidden)]
+pub fn installed_display_active_lock_vm_opt_in()->bool {
+    use std::{fs,os::unix::fs::MetadataExt,path::Path};
+    let path=Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
+    installed_display_lock_vm_opt_in() &&
+        fs::symlink_metadata(path).is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+        fs::read_to_string(path).ok().as_deref()==Some("mixed-scale-generic-display-lock-active-revert\n")
 }
 
 #[doc(hidden)]
