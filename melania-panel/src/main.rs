@@ -44,12 +44,39 @@ fn run(program: &str) {
 fn label(txt:&str,class:&str)->Label{
     let l=Label::new(Some(txt)); l.set_xalign(0.0); if !class.is_empty() {l.add_css_class(class);} l
 }
+// Gtk4-layer-shell automatically remaps unpinned windows when the
+// monitor list changes (including hidden popups on older versions).
+// The installed native controller already assigns its shell to the
+// unique origin output; pin that actual GDK monitor before realization
+// so removal of an unrelated secondary does not destroy the live role.
+// Ordinary Labwc and non-preview shell behavior is unchanged.
+fn native_preview_primary_monitor()->Option<gdk::Monitor> {
+    if std::env::var("XDG_CURRENT_DESKTOP").as_deref()!=Ok("Melania-Native") ||
+        std::env::var_os(melania_control::display_mode::MODE_SOCKET_ENV).is_none() {
+        return None;
+    }
+    let display=gdk::Display::default()?;
+    let monitors=display.monitors();
+    let mut origin=None;
+    for i in 0..monitors.n_items() {
+        let monitor=monitors.item(i)?.downcast::<gdk::Monitor>().ok()?;
+        let geometry=monitor.geometry();
+        if (geometry.x(),geometry.y())==(0,0) && geometry.width()>0 && geometry.height()>0 {
+            if origin.replace(monitor).is_some() {return None;}
+        }
+    }
+    origin
+}
 fn make_surface(app:&Application,kind:Layer,anchors:&[Edge],width:i32,height:i32,margin:i32,namespace:&str,exclusive:i32)->ApplicationWindow {
     let w=ApplicationWindow::builder().application(app).default_width(width).default_height(height).decorated(false).build();
     let appearance = melania_config::load().unwrap_or_default();
     w.add_css_class(&format!("melania-theme-{}", appearance.appearance_theme()));
     // gtk4-layer-shell must be initialized before any realization.
     w.init_layer_shell();w.set_namespace(Some(namespace));w.set_layer(kind);
+    if let Some(monitor)=native_preview_primary_monitor() {
+        w.set_monitor(Some(&monitor));
+        println!("MELANIA_NATIVE_GTK_SHELL_MONITOR_PINNED namespace={namespace}");
+    }
     for &edge in anchors {w.set_anchor(edge,true);}
     if anchors.contains(&Edge::Bottom) {w.set_margin(Edge::Bottom,margin);}
     if anchors.contains(&Edge::Top) {w.set_margin(Edge::Top,margin);}
