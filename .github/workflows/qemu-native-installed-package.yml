@@ -134,6 +134,10 @@ jobs:
             admission_result="$(env -i PATH=/usr/bin:/bin LIBSEAT_BACKEND=logind target/debug/melania-native --inspect-native-physical-admission 2>&1)" || admission_status=$?
             test "$admission_status" = 78
             test "$admission_result" = MELANIA_NATIVE_PHYSICAL_ADMISSION_OBSERVED=false
+            renderer_status=0
+            renderer_result="$(env -i PATH=/usr/bin:/bin LIBSEAT_BACKEND=logind target/debug/melania-native --inspect-native-physical-renderer 2>&1)" || renderer_status=$?
+            test "$renderer_status" = 78
+            test "$renderer_result" = MELANIA_NATIVE_PHYSICAL_RENDERER_BASELINE_OBSERVED=false
             # This variant already installs dbus-daemon. Validate original
             # broker identity/release on the test's own disposable broker,
             # never the CI runner's user session.

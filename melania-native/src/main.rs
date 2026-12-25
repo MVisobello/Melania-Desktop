@@ -1632,6 +1632,70 @@ fn inspect_physical_preview_admission()->Result<(),Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Explicit physical preflight for the eventual unified hardware trial.
+/// Acquire only the verified local seat card, read the ORIGINAL active
+/// DRM topology twice, then release it. Never allocate a BO, set a
+/// mode, start libinput, advertise Wayland, or register a login session.
+#[cfg(feature="installed-session-preview")]
+fn inspect_physical_renderer_baseline()->Result<(),Box<dyn Error>> {
+    let authority=PhysicalPreviewAdmission::observe()?;
+    let identity=authority.login.identity();
+    let tty=installed_launch_console::checked_tty(identity.vt())?;
+    if fs::read_link("/proc/self/fd/0")?!=Path::new("/dev").join(tty) {
+        return Err("physical renderer preflight must run on its dedicated inherited local VT".into());
+    }
+    let (mut session,notifier)=LibSeatSession::new()?;
+    let seat=session.seat();
+    authority.recheck(Some(&seat))?;
+    let udev=UdevBackend::new(&seat)?;
+    let watch=melania_native::native_gpu_watch::NativeGpuWatch::from_discovered(
+        udev.device_list().map(|(id,path)|(id as u64,path.to_path_buf())));
+    let candidate=watch.single_primary_card()
+        .map_err(|error|format!("physical primary card selection refused: {error:?}"))?.to_path_buf();
+    if watch.revoked() {
+        return Err("physical preflight received an inconsistent seat device baseline".into());
+    }
+    let mut events=calloop::EventLoop::<bool>::try_new()?;
+    events.handle().insert_source(notifier,|event,_,changed|{
+        if matches!(event,SessionEvent::PauseSession) {*changed=true;}
+    })?;
+    events.handle().insert_source(udev,|_event,_,changed|{*changed=true;})?;
+    let mut changed=false;
+    events.dispatch(Some(Duration::ZERO),&mut changed)?;
+    if changed || !session.is_active() {
+        return Err("physical preflight seat or topology changed before acquisition".into());
+    }
+    let mut owner=OwnedSeatCard::acquire(&mut session,&candidate,None)?;
+    let observed=(||->Result<PhysicalRendererBaseline,Box<dyn Error>>{
+        let baseline=PhysicalRendererBaseline::capture(&authority,&owner)?;
+        events.dispatch(Some(Duration::ZERO),&mut changed)?;
+        if changed || !session.is_active() {
+            return Err("physical preflight seat or topology changed during observation".into());
+        }
+        baseline.recheck_before_start(&authority,&owner)?;
+        events.dispatch(Some(Duration::ZERO),&mut changed)?;
+        if changed || !session.is_active() {
+            return Err("physical preflight seat or topology changed before release".into());
+        }
+        Ok(baseline)
+    })();
+    // Always release the original libseat descriptor before producing
+    // a result. A failed cleanup cannot count as a successful preflight.
+    let released=owner.release();
+    released?;
+    let baseline=observed?;
+    let outputs=melania_native::native_output_topology::observe_startup_outputs(
+        &baseline.route,&baseline.timings,|mode|melania_native::outputs::exact_mode_key(&mode))?;
+    println!("MELANIA_NATIVE_PHYSICAL_RENDERER_BASELINE_OBSERVED=true driver={} outputs={}",baseline.driver,outputs.len());
+    for output in outputs {
+        println!("MELANIA_NATIVE_PHYSICAL_RENDERER_OUTPUT connector={} crtc={} width={} height={} refresh_millihz={}",
+            u32::from(output.route.connector),u32::from(output.route.crtc),
+            output.key.width,output.key.height,output.key.refresh_millihz);
+    }
+    println!("MELANIA_NATIVE_PHYSICAL_RENDERER_BASELINE_RELEASED=true");
+    Ok(())
+}
+
 fn verified_installed_seat()->Result<(),Box<dyn std::error::Error>> {
     // Only the explicit installed VM lane calls this. Keep the current
     // diagnostics and normal launch refusal as separate entry points.
@@ -1706,6 +1770,13 @@ fn main() {
         [flag] if flag=="--capabilities" =>print_capabilities(),
         [flag] if flag=="--inspect-native-login" =>inspect_native_login(),
         [flag] if flag=="--inspect-native-shell-bus" =>inspect_native_shell_bus(),
+        #[cfg(feature="installed-session-preview")]
+        [flag] if flag=="--inspect-native-physical-renderer" =>{
+            if inspect_physical_renderer_baseline().is_err() {
+                eprintln!("MELANIA_NATIVE_PHYSICAL_RENDERER_BASELINE_OBSERVED=false");
+                std::process::exit(78);
+            }
+        }
         #[cfg(feature="installed-session-preview")]
         [flag] if flag=="--inspect-native-physical-admission" =>{
             if inspect_physical_preview_admission().is_err() {
