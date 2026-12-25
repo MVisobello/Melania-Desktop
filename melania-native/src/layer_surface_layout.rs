@@ -217,7 +217,7 @@ impl PreparedLayerWithdrawal {
         candidate:&crate::output_scale::ScaledDesktopLayout,
         removed:u32,roles:&[LayerReflowRole],
     )->Result<Self,LayoutError> {
-        Self::prepare_projected(current,candidate,removed,None,roles)
+        Self::prepare_projected(current,candidate,removed,None,false,roles)
     }
 
     /// The caller independently pinned a still-active geometry-only
@@ -228,13 +228,23 @@ impl PreparedLayerWithdrawal {
         candidate:&crate::output_scale::ScaledDesktopLayout,
         removed:u32,restore:crate::output_scale::ScanoutProjection,roles:&[LayerReflowRole],
     )->Result<Self,LayoutError> {
-        Self::prepare_projected(current,candidate,removed,Some(restore),roles)
+        Self::prepare_projected(current,candidate,removed,Some(restore),false,roles)
+    }
+
+    /// Independently retained raw resolution rollback of selected
+    /// surviving monitor, following actual loss of the other connector.
+    pub fn prepare_restoring_raw_survivor(
+        current:&crate::output_scale::ScaledDesktopLayout,
+        candidate:&crate::output_scale::ScaledDesktopLayout,
+        removed:u32,restore:crate::output_scale::ScanoutProjection,roles:&[LayerReflowRole],
+    )->Result<Self,LayoutError> {
+        Self::prepare_projected(current,candidate,removed,Some(restore),true,roles)
     }
 
     fn prepare_projected(
         current:&crate::output_scale::ScaledDesktopLayout,
         candidate:&crate::output_scale::ScaledDesktopLayout,
-        removed:u32,restore:Option<crate::output_scale::ScanoutProjection>,roles:&[LayerReflowRole],
+        removed:u32,restore:Option<crate::output_scale::ScanoutProjection>,raw_restore:bool,roles:&[LayerReflowRole],
     )->Result<Self,LayoutError> {
         let [next]=candidate.projections() else {return Err(LayoutError::InvalidOutput);};
         let raw=next.native_head();
@@ -245,9 +255,10 @@ impl PreparedLayerWithdrawal {
         }
         let old=current.projections().iter().find(|head|head.native_head().id==raw.id)
             .ok_or(LayoutError::InvalidOutput)?;
-        if !crate::output_scale::installed_withdrawal_survivor_projection_matches(*old,*next,restore) {
-            return Err(LayoutError::InvalidOutput);
-        }
+        let matches=if raw_restore {
+            restore.is_some_and(|baseline|crate::output_scale::installed_withdrawal_survivor_raw_restore_matches(*old,*next,baseline))
+        } else {crate::output_scale::installed_withdrawal_survivor_projection_matches(*old,*next,restore)};
+        if !matches {return Err(LayoutError::InvalidOutput);}
         let mut planned=Vec::new();
         for role in roles {
             if role.slot==0 || planned.iter().any(|other:&LayerWithdrawalGeometry|other.role.slot==role.slot) ||

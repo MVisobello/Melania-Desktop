@@ -291,6 +291,33 @@ pub fn installed_withdrawal_survivor_projection_matches(
     }
 }
 
+/// Qualified original raw-resolution rollback of the still-connected
+/// selected survivor. Software scale/orientation remain exact; only the
+/// independently retained raw mode may have a different extent.
+pub fn installed_withdrawal_survivor_raw_restore_matches(
+    current:ScanoutProjection,projected:ScanoutProjection,original:ScanoutProjection,
+)->bool {
+    let now=current.native_head();let before=original.native_head();let next=projected.native_head();
+    now.id==before.id && now.scale==before.scale && current.orientation()==original.orientation() &&
+        (now.physical_width,now.physical_height)!=(before.physical_width,before.physical_height) &&
+        (next.id,next.physical_width,next.physical_height,next.scale,projected.orientation(),next.logical_x,next.logical_y)==
+        (before.id,before.physical_width,before.physical_height,before.scale,original.orientation(),0,0)
+}
+
+#[cfg(test)]
+#[test]
+fn installed_scale_plan_withdrawal_raw_restore_requires_exact_prior_extent_and_scale() {
+    use crate::native_mode_preview::OutputOrientation::Normal;
+    let projection=|w,h,scale|ScanoutProjection::new(ScaledOutput{id:36,logical_x:0,logical_y:0,
+        physical_width:w,physical_height:h,scale:OutputScale120::new(scale).unwrap()},Normal).unwrap();
+    let live=projection(800,600,120);
+    let original=projection(1280,800,120);
+    assert!(installed_withdrawal_survivor_raw_restore_matches(live,original,original));
+    assert!(!installed_withdrawal_survivor_raw_restore_matches(live,projection(1024,768,120),original));
+    assert!(!installed_withdrawal_survivor_raw_restore_matches(live,projection(1280,800,150),original));
+    assert!(!installed_withdrawal_survivor_raw_restore_matches(live,live,live));
+}
+
 pub fn installed_horizontal_scale_placements(
     current:&ScaledDesktopLayout,connector:u32,scale120:u32,
 )->Result<Vec<InstalledScalePlacement>,crate::output_layout::LayoutError> {

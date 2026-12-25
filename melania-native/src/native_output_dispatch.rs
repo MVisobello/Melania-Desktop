@@ -1354,6 +1354,77 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
         result
     }
 
+    /// The other connector was actually detached; the selected survivor
+    /// then genuinely restored its original raw timing on its retained
+    /// owned pair. Bind both proofs to the old idle dispatcher and
+    /// re-anchor only the actual modeset CRTC's vblank ledger, under a
+    /// completely new one-head routing epoch.
+    #[allow(dead_code)]
+    pub(crate) fn adopt_installed_withdrawal_raw_restored(
+        &mut self,receipt:&crate::native_atomic_output_test::InstalledWithdrawalRawRestore,
+        staged:&crate::output_scale::ScaledDesktopLayout,
+        original:crate::output_scale::ScanoutProjection,
+        mut guard:impl FnMut()->Result<(),String>,
+    )->Result<MultiOutputScanoutEpoch,String> {
+        let result=(||->Result<MultiOutputScanoutEpoch,String>{
+            let detached=&receipt.detached;
+            let restored=&receipt.restored;
+            if !self.ready_for_selected_refresh() || self.outputs.len()!=2 ||
+                detached.scope.routing_revision!=self.epoch.generation().get() ||
+                detached.scope!=restored.scope || detached.generation!=restored.generation ||
+                detached.generation==0 || detached.scope.presentation.normal_generation().is_none() {
+                return Err("raw withdrawal rollback lost original two-head dispatch epoch".into());
+            }
+            let old=self.outputs.iter().find(|output|output.route.connector==detached.survivor.connector)
+                .ok_or("raw withdrawal rollback lost selected survivor")?;
+            let gone=self.outputs.iter().find(|output|output.route.connector==detached.removed.connector)
+                .ok_or("raw withdrawal rollback lost removed route")?;
+            let mut expected=old.route;expected.original_fb=old.front;
+            let mut expected_gone=gone.route;expected_gone.original_fb=gone.front;
+            if expected!=detached.survivor || expected_gone!=detached.removed ||
+                old.timing!=detached.survivor_timing || old.buffers!=detached.survivor_owned ||
+                gone.buffers!=detached.removed_owned || detached.removed!=restored.removed ||
+                receipt.retired_candidate!=old.buffers ||
+                restored.survivor_owned.iter().any(|fb|old.buffers.contains(fb) || gone.buffers.contains(fb)) {
+                return Err("raw withdrawal rollback receipt changed frozen predecessor route/pair".into());
+            }
+            let [projection]=staged.projections() else {return Err("raw withdrawal rollback missing sole original projection".into());};
+            let live=self.scaled_layout.projections().iter().find(|mapping|mapping.native_head().id==u32::from(restored.survivor.connector))
+                .ok_or("raw withdrawal rollback lost prior selected projection")?;
+            let raw=projection.native_head();
+            if !crate::output_scale::installed_withdrawal_survivor_raw_restore_matches(*live,*projection,original) ||
+                raw.id!=u32::from(restored.survivor.connector) ||
+                (raw.physical_width,raw.physical_height)!=(u32::from(restored.survivor.width),u32::from(restored.survivor.height)) {
+                return Err("raw withdrawal rollback differs from exact original surviving projection".into());
+            }
+            let front=restored.survivor.original_fb;
+            receipt.verify_survivor_front(self.card,front,&mut guard).map_err(|error|error.to_string())?;
+            let mut next=Self::capture_at_fronts(self.card,&[(restored.survivor.connector,restored.survivor_owned)],
+                Some(&[(restored.survivor.connector,front)]))?;
+            if self.epoch==next.epoch {return Err("raw withdrawal rollback did not create a new routing epoch".into());}
+            next.require_startup_epoch(&crate::native_output_topology::NativeOutputTopology{active:vec![restored.survivor]},
+                std::slice::from_ref(&restored.survivor_timing))?;
+            next.qemu_counter=self.qemu_counter;
+            next.scaled_layout=self.scaled_layout.clone();
+            if !next.reconfigure_projected_layout(staged.projections().to_vec())? ||
+                next.scaled_layout.projections()!=staged.projections() ||
+                next.dirty_outputs()!=vec![raw.id] || !next.verify_quiescent_topology()? {
+                return Err("raw withdrawal rollback cannot stage fresh survivor repaint".into());
+            }
+            next.outputs[0].ledger.anchor_verified_modeset(receipt.actual_modeset_sequence)
+                .map_err(|error|format!("raw withdrawal survivor modeset ledger anchor: {error:?}"))?;
+            receipt.verify_survivor_front(self.card,front,&mut guard).map_err(|error|error.to_string())?;
+            let epoch=next.epoch;
+            self.revoke();
+            *self=next;
+            println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SURVIVOR_RAW_DISPATCH_ADOPTED generation={} routing_revision={} connector={}",
+                restored.generation,epoch.generation(),raw.id);
+            Ok(epoch)
+        })();
+        if result.is_err() {self.revoke();}
+        result
+    }
+
     /// Rebind the dispatcher after a genuinely verified one-head detach.
     /// Unlike a same-route timing change, a removed connector necessarily
     /// retires the previous routing epoch. Preserve the surviving CRTC's
