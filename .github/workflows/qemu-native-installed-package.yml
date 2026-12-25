@@ -149,6 +149,7 @@ jobs:
           git clone --depth 1 --branch v1.1.1 https://github.com/wmww/gtk4-layer-shell.git "$layer"
           test "$(git -C "$layer" rev-parse HEAD)" = 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
           if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-mixed-scale ]]; then
+            python3 scripts/test-stage-native-gtk-layer-shell.py
             python3 scripts/stage-native-gtk-layer-shell.py --source "$layer"
           fi
           meson setup "$layer/build" "$layer" --prefix=/usr/local -Dintrospection=false -Dvapi=false \
@@ -183,6 +184,14 @@ jobs:
               install -m 0755 "target/debug/$name" "$root/target/debug/$name"
             done
             install -m 0644 target/debug/melania-gtk4-layer-shell.so.0 "$root/target/melania-labwc-session/lib/libgtk4-layer-shell.so.0"
+            docs="$pkg/usr/share/doc/melania-packaged-preview-fixture"
+            install -d -m 0755 "$docs"
+            install -m 0644 "$layer/LICENSE" "$docs/gtk4-layer-shell.LICENSE"
+            if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-mixed-scale ]]; then
+              printf '%s\n' 'Private GTK4 layer-shell v1.1.1, upstream commit 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389.' \
+                'Local source transformation: stage-native-gtk-layer-shell.py; native display preview environment only.' > "$docs/gtk4-layer-shell-local-change.txt"
+              install -m 0644 scripts/stage-native-gtk-layer-shell.py "$docs/stage-native-gtk-layer-shell.py"
+            fi
             printf '%s\n' 'Package: melania-packaged-preview-fixture' 'Version: 0.1~vm2' \
               'Architecture: amd64' 'Maintainer: Melania Desktop' \
               'Description: Private QEMU validation shell, not a session registration' > "$pkg/DEBIAN/control"
