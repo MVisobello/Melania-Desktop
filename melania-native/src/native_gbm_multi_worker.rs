@@ -100,6 +100,19 @@ impl InstalledScaleScanoutProof {
     }
     pub fn verified_receipts(&self)->&[crate::native_output_dispatch::MultiOutputFlipReceipt] {&self.receipts}
     pub fn projections(&self)->&[ScanoutProjection] {&self.projections}
+    /// Initial or newly painted output admission must cover every
+    /// independent connector/CRTC/front in this exact generation. A
+    /// settled Keep/rejection readback deliberately uses the separate
+    /// verify_live_scanout because it must not claim new page flips.
+    pub fn verify_fresh_complete_output_cohort(&self,fd:std::os::fd::BorrowedFd<'_>,
+        lease:crate::native_presentation_guard::PresentationToken,
+        expected:&[ScanoutProjection])->Result<(),Box<dyn Error>> {
+        let routes=self.routes.active.iter().map(|route|
+            (u32::from(route.connector),u32::from(route.crtc),u32::from(route.original_fb)))
+            .collect::<Vec<_>>();
+        verify_fresh_installed_output_receipts(self.generation,&routes,&self.receipts)?;
+        self.verify_live_scanout(fd,lease,expected)
+    }
     pub fn verify_live_scanout(&self,fd:std::os::fd::BorrowedFd<'_>,
         lease:crate::native_presentation_guard::PresentationToken,
         expected:&[ScanoutProjection])->Result<(),Box<dyn Error>> {
@@ -123,6 +136,40 @@ impl InstalledScaleScanoutProof {
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
         Ok(())
     }
+}
+
+/// Cohort-level receipt check independent of renderer ordering, suitable
+/// for both the current VM pair and the eventual physical route count.
+/// Does not grant device, renderer or login authority.
+fn verify_fresh_installed_output_receipts(generation:u64,
+    routes:&[(u32,u32,u32)],
+    receipts:&[crate::native_output_dispatch::MultiOutputFlipReceipt],
+)->Result<(),&'static str> {
+    use crate::native_output_topology::MAX_ACTIVE_DRM_OUTPUTS;
+    use std::collections::BTreeSet;
+    if generation==0 || !(1..=MAX_ACTIVE_DRM_OUTPUTS).contains(&routes.len()) ||
+        receipts.len()!=routes.len() {
+        return Err("fresh installed output proof has an incomplete cohort");
+    }
+    let mut connectors=BTreeSet::new();
+    let mut crtcs=BTreeSet::new();
+    let mut fbs=BTreeSet::new();
+    let mut expected=BTreeSet::new();
+    for &(connector,crtc,fb) in routes {
+        if connector==0 || crtc==0 || fb==0 || !connectors.insert(connector) ||
+            !crtcs.insert(crtc) || !fbs.insert(fb) {
+            return Err("fresh installed output proof has ambiguous routes");
+        }
+        expected.insert((connector,crtc,fb));
+    }
+    for receipt in receipts {
+        if receipt.generation!=generation ||
+            !expected.remove(&(receipt.connector.into(),receipt.crtc.into(),receipt.framebuffer.into())) {
+            return Err("fresh installed output proof has stale, duplicate or foreign receipt");
+        }
+    }
+    if !expected.is_empty() {return Err("fresh installed output proof omitted an acquired route");}
+    Ok(())
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -6010,6 +6057,33 @@ fn run_active_multi_shm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn installed_fresh_output_cohort_requires_exact_independent_receipts() {
+        use crate::native_output_dispatch::MultiOutputFlipReceipt;
+        let receipt=|id:u32,generation:u64|MultiOutputFlipReceipt{
+            connector:drm::control::from_u32(id).unwrap(),
+            crtc:drm::control::from_u32(id+100).unwrap(),
+            framebuffer:drm::control::from_u32(id+200).unwrap(),
+            generation,vblank:0,
+        };
+        let single=[(5,105,205)];
+        let pair=[(5,105,205),(8,108,208)];
+        let triple=[(5,105,205),(8,108,208),(12,112,212)];
+        let a=receipt(5,9);let b=receipt(8,9);let c=receipt(12,9);
+        assert!(verify_fresh_installed_output_receipts(9,&single,&[a]).is_ok());
+        assert!(verify_fresh_installed_output_receipts(9,&pair,&[b,a]).is_ok());
+        assert!(verify_fresh_installed_output_receipts(9,&triple,&[c,a,b]).is_ok());
+        assert!(verify_fresh_installed_output_receipts(0,&single,&[a]).is_err());
+        assert!(verify_fresh_installed_output_receipts(9,&pair,&[a]).is_err());
+        assert!(verify_fresh_installed_output_receipts(9,&pair,&[a,a]).is_err());
+        assert!(verify_fresh_installed_output_receipts(9,&pair,&[a,c]).is_err());
+        assert!(verify_fresh_installed_output_receipts(9,&pair,&[a,receipt(8,8)]).is_err());
+        assert!(verify_fresh_installed_output_receipts(9,&[(5,105,205),(8,105,208)],&[a,b]).is_err());
+        assert!(verify_fresh_installed_output_receipts(9,&[(5,105,205),(8,108,205)],&[a,b]).is_err());
+        assert!(verify_fresh_installed_output_receipts(9,&[(5,105,205),(5,108,208)],&[a,b]).is_err());
+        assert!(verify_fresh_installed_output_receipts(9,&[],&[]).is_err());
+    }
+
     #[test]
     fn installed_scanout_uses_actual_route_count_and_rejects_fixture_controls() {
         use std::{ffi::OsStr,os::unix::ffi::OsStrExt};

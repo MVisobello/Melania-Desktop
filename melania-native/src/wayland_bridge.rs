@@ -8619,7 +8619,7 @@ fn stage_installed_shm_backend<'a>(
             let proof=ready.installed_scale_roundtrip.as_ref()
                 .ok_or("installed scale startup omitted the real repaint proof")?;
             let fd=owner.live_fd()?;
-            proof.verify_live_scanout(fd.as_fd(),epoch,&ready.projections)?;
+            proof.verify_fresh_complete_output_cohort(fd.as_fd(),epoch,&ready.projections)?;
             package.check_renderer_seat(seat_name)?;
             println!("MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_BRIDGE_VERIFIED=true");
             println!("MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_CONFIRMED=120,180");
@@ -8639,7 +8639,7 @@ fn stage_installed_shm_backend<'a>(
             let proof=ready.installed_scale_roundtrip.as_ref().ok_or("missing actual ordinary boot scanout proof")?;
             if proof.verified_receipts().len()!=2 {return Err("ordinary display control omitted original KMS receipts".into());}
             let fd=owner.live_fd()?;
-            proof.verify_live_scanout(fd.as_fd(),epoch,&ready.projections)?;
+            proof.verify_fresh_complete_output_cohort(fd.as_fd(),epoch,&ready.projections)?;
             package.check_renderer_seat(seat_name)?;
             println!("MELANIA_NATIVE_INSTALLED_GENERIC_DISPLAY_BRIDGE_VERIFIED=true");
         } else if ready.installed_scale_roundtrip.is_some() ||
