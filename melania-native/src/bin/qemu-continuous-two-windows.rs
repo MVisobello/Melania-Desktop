@@ -1473,7 +1473,10 @@ fn main()->Result<(),Box<dyn Error>> {
             // submitted until the independently unplugged right global
             // vanishes and B enters the exact original primary proxy.
             let left=state.original_membership_outputs[0].clone().ok_or("lost original surviving output")?;
-            let deadline=Instant::now()+Duration::from_secs(22);
+            // Wait for the naturally updating actual GTK shell, including
+            // the next clock minute. The host still disconnects only after
+            // proof of a real submitted shell frame.
+            let deadline=Instant::now()+Duration::from_secs(90);
             loop {
                 queue.roundtrip(&mut state)?;
                 if state.withdrawal_wire_failed || state.frame_done_count!=10 ||

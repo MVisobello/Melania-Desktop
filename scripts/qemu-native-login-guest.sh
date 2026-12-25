@@ -74,6 +74,7 @@ if [[ -f "$payload/login-workload" && "$(cat "$payload/login-workload")" == grap
 fi
 installed_withdrawal=no
 withdrawal_armed=no
+withdrawal_race_requested=no
 withdrawal_disconnected=no
 if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-preview-mixed-scale" &&
       "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal ]]; then
@@ -764,10 +765,19 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
     render="$base/user/render.log"
     first=/sys/class/drm/card0-Virtual-1
     second=/sys/class/drm/card0-Virtual-2
-    if [[ "$withdrawal_armed" == no && -f "$log" && ! -L "$log" &&
-          -f "$render" && ! -L "$render" ]] &&
+    if [[ "$withdrawal_race_requested" == no && -f "$log" && ! -L "$log" ]] &&
+          grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log"; then
+      printf '%s\n' 'installed-withdrawal-shell-race' > "$base/.withdrawal-shell-race"
+      chmod 0444 "$base/.withdrawal-shell-race"
+      mv -T -- "$base/.withdrawal-shell-race" "$base/withdrawal-shell-race"
+      withdrawal_race_requested=yes
+    fi
+    if [[ "$withdrawal_armed" == no && "$withdrawal_race_requested" == yes &&
+          -f "$log" && ! -L "$log" && -f "$render" && ! -L "$render" ]] &&
+          grep -Eq '^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SHELL_RACE_HELD sequence=[1-9][0-9]* slot=[12]$' "$render" &&
           grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log"; then
       [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log")" == 1 &&
+         "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SHELL_RACE_HELD sequence=[1-9][0-9]* slot=[12]$' "$render")" == 1 &&
          "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=4' "$render")" == 1 &&
          "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
          "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == enabled &&
