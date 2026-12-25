@@ -127,6 +127,7 @@ jobs:
             python3 scripts/test-native-physical-preflight.py
             python3 scripts/test-native-physical-permit.py
             python3 scripts/test-native-physical-candidate-package.py
+            python3 scripts/test-native-physical-bundle.py
             python3 scripts/test-native-physical-pacing.py
             python3 scripts/test-native-session-compare.py
             # This runner has no authorized installed package permit or
@@ -165,7 +166,7 @@ jobs:
           fi
           python3 scripts/package-native-diagnostic-deb.py --binary target/debug/melania-native --commit "$GITHUB_SHA" --version 0.1~vm2 --output reports/native-diagnostic-deb "${portal_config[@]}"
       - name: Compile the explicit staged XWayland display control
-        if: startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a11') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a12') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/debc') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/debe')
+        if: startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a11') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a12') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a13') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/debc') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/debe')
         shell: bash
         run: |
           set -euo pipefail
@@ -179,7 +180,7 @@ jobs:
           cargo --config "$staging/cargo.toml" update -p smithay --precise 0.7.0
           staged_features=installed-session-preview
           physical_compile=no
-          if [[ "$GITHUB_REF_NAME" == probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a12* ]]; then
+          if [[ "$GITHUB_REF_NAME" =~ /dea5a1[23][0-9a-f]{7,34}$ ]]; then
             # This starts as a compile-only branch. The ordinary package
             # binary MUST NOT contain the candidate physical entry.
             if LC_ALL=C grep -aFq -- '--packaged-session-physical-candidate' target/debug/melania-native; then
@@ -266,6 +267,18 @@ jobs:
               'Description: Private QEMU validation shell, not a session registration' > "$pkg/DEBIAN/control"
             dpkg-deb --root-owner-group --build "$pkg" reports/native-diagnostic-deb/melania-packaged-preview-fixture.deb
           fi
+      - name: Assemble and audit an uninstalled physical candidate bundle
+        if: startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a13')
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/build-native-physical-candidate-bundle.sh "$GITHUB_SHA" "$RUNNER_TEMP/melania-gtk4-layer-shell/LICENSE" reports/physical-candidate
+      - uses: actions/upload-artifact@v4
+        if: success() && startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a13')
+        with:
+          name: native-physical-candidate-uninstalled
+          path: reports/physical-candidate/
+          if-no-files-found: error
       - name: Build the exact optional lock support package
         if: startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/ded8') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/ded9') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dedb') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/ded4') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/deb4') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/deb5') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/deb6') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/debe') || steps.variant.outputs.name == 'greetd-packaged-preview-s3' || steps.variant.outputs.name == 'greetd-packaged-preview-lock' || steps.variant.outputs.name == 'greetd-lock-package' || steps.variant.outputs.name == 'greetd-graphical-lock' || steps.variant.outputs.name == 'greetd-panel-lock' || steps.variant.outputs.name == 'greetd-shell-startup' || steps.variant.outputs.name == 'greetd-desktop-startup' || steps.variant.outputs.name == 'greetd-desktop-pointer' || steps.variant.outputs.name == 'greetd-start-pointer' || steps.variant.outputs.name == 'greetd-start-settings' || steps.variant.outputs.name == 'greetd-start-search' || steps.variant.outputs.name == 'greetd-start-lock' || steps.variant.outputs.name == 'greetd-desktop-lock' || steps.variant.outputs.name == 'greetd-empty-shell-lock'
         run: |

@@ -12,6 +12,7 @@ spec = importlib.util.spec_from_file_location("packager", Path(__file__).with_na
 packager = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(packager)
 COMMIT = "a" * 40
+VERSION = f"0.1~vm2+g{COMMIT}+physical1"
 PORTAL = ("[preferred]\ndefault=gtk\n"
           "org.freedesktop.impl.portal.Screenshot=none\n"
           "org.freedesktop.impl.portal.ScreenCast=none\n"
@@ -45,19 +46,20 @@ class CandidatePackaging(unittest.TestCase):
         with self.assertRaises(ValueError):
             packager.build(self.candidate, "0.1~vm2", COMMIT, self.output, self.portal, True)
         with self.assertRaises(ValueError):
-            packager.build(self.normal, "0.1~vm2+physical1", COMMIT, self.output, self.portal, True, True)
+            packager.build(self.normal, VERSION, COMMIT, self.output, self.portal, True, True)
         with self.assertRaises(ValueError):
             packager.build(self.candidate, "0.1~vm2", COMMIT, self.output, self.portal, True, True)
         with self.assertRaises(ValueError):
-            packager.build(self.candidate, "0.1~vm2+physical1", COMMIT, self.output, self.portal, False, True)
+            packager.build(self.candidate, VERSION, COMMIT, self.output, self.portal, False, True)
         with self.assertRaises(ValueError):
-            packager.build(self.candidate, "0.1~vm2+physical1", COMMIT, self.output, None, True, True)
+            packager.build(self.candidate, VERSION, COMMIT, self.output, None, True, True)
 
     def test_candidate_package_identity_and_no_session_install(self):
-        deb = packager.build(self.candidate, "0.1~vm2+physical1", COMMIT, self.output, self.portal, True, True)
-        subprocess.run(["dpkg", "--compare-versions", "0.1~vm2+physical1", "gt", "0.1~vm2"], check=True)
+        deb = packager.build(self.candidate, VERSION, COMMIT, self.output, self.portal, True, True)
+        subprocess.run(["dpkg", "--compare-versions", VERSION, "gt", "0.1~vm2"], check=True)
         fields = subprocess.check_output(["dpkg-deb", "-f", deb, "Depends"], text=True)
-        for dependency in ("melania-native-lock-support", "melania-packaged-preview-fixture", "xwayland"):
+        for dependency in (f"melania-native-lock-support (= {VERSION})",
+                           f"melania-packaged-preview-fixture (= {VERSION})", "xwayland"):
             self.assertIn(dependency, fields)
         extracted = self.root / "extracted"
         control = self.root / "control"

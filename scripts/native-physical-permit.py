@@ -5,6 +5,7 @@ This creates only a boot-, UID-, seat-, session-, VT- and installed-commit-bound
 It does not register a session, touch DRM, change Labwc, or authenticate PAM.
 """
 import argparse
+import hashlib
 import os
 import pathlib
 import re
@@ -54,11 +55,50 @@ def open_regular(fd, name, mode):
     return entry
 
 
+def candidate_package_version(commit):
+    if not COMMIT_RE.fullmatch(commit + '\n'):
+        raise ValueError('invalid candidate package revision')
+    names = ('melania-native-diagnostic', 'melania-native-lock-support',
+             'melania-packaged-preview-fixture')
+    versions = []
+    for name in names:
+        query = subprocess.run(
+            ['/usr/bin/dpkg-query', '-W', '-f=${Status}\\t${Version}\\n', name],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=5, env={'PATH':'/usr/bin:/bin', 'LC_ALL':'C'})
+        # The format above must contain actual field delimiters, and exactly
+        # one installed amd64 package must match each explicit package name.
+        status, sep, version = query.stdout.rstrip('\n').partition('\t')
+        if not sep or status != 'install ok installed' or not re.fullmatch(
+                r'0\.1~vm2\+g' + commit + r'\+physical[1-9][0-9]*', version):
+            raise ValueError('physical candidate package set is absent, mixed or not fully installed')
+        versions.append(version)
+    if len(set(versions)) != 1:
+        raise ValueError('physical candidate package versions differ')
+    return versions[0]
+
+
 def installed_commit():
     fd = open_directory(PACKAGE)
     try:
-        exe_fd = open_regular(fd, 'melania-native', 0o755)
-        os.close(exe_fd)
+        # Hash the actual pinned installed native executable once per check,
+        # not a caller-supplied path or a replaceable filename.
+        with os.fdopen(open_regular(fd, 'melania-native', 0o755), 'rb') as binary:
+            before_binary = os.fstat(binary.fileno())
+            if not 1 <= before_binary.st_size <= 512 * 1024 * 1024:
+                raise ValueError('unbounded installed candidate executable')
+            h = hashlib.sha256()
+            count = 0
+            while chunk := binary.read(1024 * 1024):
+                count += len(chunk)
+                if count > before_binary.st_size:
+                    raise ValueError('candidate executable grew during verification')
+                h.update(chunk)
+            after_binary = os.fstat(binary.fileno())
+        if (count != before_binary.st_size or before_binary.st_size != after_binary.st_size
+                or before_binary.st_mtime_ns != after_binary.st_mtime_ns
+                or before_binary.st_ctime_ns != after_binary.st_ctime_ns):
+            raise ValueError('candidate executable changed while hashing')
         entry = open_regular(fd, 'COMMIT', 0o644)
         with os.fdopen(entry, 'rb') as source:
             before = os.fstat(source.fileno())
@@ -70,10 +110,20 @@ def installed_commit():
         commit = data.decode('ascii')
         if not COMMIT_RE.fullmatch(commit):
             raise ValueError('installed package commit is invalid')
-        return commit[:-1]
+        commit = commit[:-1]
+        with os.fdopen(open_regular(fd, 'PHYSICAL-CANDIDATE', 0o644), 'rb') as manifest:
+            expected = ('commit=' + commit + '\nsha256=' + h.hexdigest() + '\n').encode('ascii')
+            if manifest.read(len(expected) + 1) != expected:
+                raise ValueError('candidate binary does not match package manifest')
+        candidate_package_version(commit)
+        current_binary = os.stat('melania-native', dir_fd=fd, follow_symlinks=False)
+        trust_file(current_binary, 0o755)
+        if (current_binary.st_dev, current_binary.st_ino, current_binary.st_ctime_ns) != (
+                before_binary.st_dev, before_binary.st_ino, before_binary.st_ctime_ns):
+            raise ValueError('candidate executable replaced during verification')
+        return commit
     finally:
         os.close(fd)
-
 
 def parse_local_session(text):
     fields = {}
@@ -222,12 +272,15 @@ def main():
     grant_parser = command.add_parser('grant')
     grant_parser.add_argument('--session', required=True, help='explicit current local logind session ID')
     command.add_parser('revoke')
+    command.add_parser('verify-package', help='read-only verify exact candidate packages; no permit granted')
     args = parser.parse_args()
     try:
         if args.operation == 'grant':
             grant(args.session)
-        else:
+        elif args.operation == 'revoke':
             revoke()
+        else:
+            print('MELANIA_PHYSICAL_CANDIDATE_PACKAGE_VERIFIED=' + installed_commit())
     except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as error:
         parser.exit(1, f'permit operation refused: {error}\n')
 

@@ -15,6 +15,22 @@ COMMIT = '0123456789abcdef0123456789abcdef01234567'
 
 
 class PermitTest(unittest.TestCase):
+    def test_package_set_is_exact_revision(self):
+        version = f'0.1~vm2+g{COMMIT}+physical1'
+        def result(v, status='install ok installed'):
+            class Observation:
+                stdout = status + '\t' + v + '\n'
+            return Observation()
+        with patch.object(p.subprocess, 'run', side_effect=[result(version)]*3):
+            self.assertEqual(p.candidate_package_version(COMMIT), version)
+        for observations in (
+                [result(version), result(version), result(version.replace('physical1','physical2'))],
+                [result(version), result('0.1~vm2'), result(version)],
+                [result(version), result(version,'install ok unpacked'), result(version)]):
+            with patch.object(p.subprocess, 'run', side_effect=observations):
+                with self.assertRaises(ValueError):
+                    p.candidate_package_version(COMMIT)
+
     def test_exact_record(self):
         identity = p.parse_local_session(SESSION)
         self.assertEqual(identity, (1000, 'seat0', 2, 'c1'))

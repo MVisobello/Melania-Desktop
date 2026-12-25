@@ -21,6 +21,8 @@ commit="$(cat "$root/COMMIT")"
 expected="$(sha256sum "$binary" | cut -d' ' -f1)"
 [[ "$(cat "$manifest")" == "$(printf 'commit=%s\nsha256=%s' "$commit" "$expected")" ]] ||
   fail 'Candidate revision or executable hash differs from its manifest.'
+[[ "$(/usr/bin/python3 -I "$root/native-physical-permit.py" verify-package)" == "MELANIA_PHYSICAL_CANDIDATE_PACKAGE_VERIFIED=$commit" ]] ||
+  fail 'The three exact physical candidate packages must be installed together.'
 [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]] ||
   fail 'Nested desktop and X11 sessions are not supported.'
 export LIBSEAT_BACKEND=logind
@@ -48,6 +50,8 @@ while (( SECONDS < deadline )); do
   # This is read-only and refuses without an explicit valid root permit.
   if timeout --signal=TERM --kill-after=1s 15s "$binary" --inspect-native-physical-admission >/dev/null 2>&1; then
     [[ "$(verify_local_session)" == "$vt" ]] || fail 'Session changed before renderer acquisition.'
+    [[ "$(/usr/bin/python3 -I "$root/native-physical-permit.py" verify-package)" == "MELANIA_PHYSICAL_CANDIDATE_PACKAGE_VERIFIED=$commit" ]] ||
+      fail 'Candidate packages changed while awaiting permission.'
     [[ -c "/dev/tty$vt" && -r "/dev/tty$vt" ]] || fail 'Authenticated VT cannot be inherited by the candidate.'
     exec 0<"/dev/tty$vt"
     exec "$binary" --packaged-session-physical-candidate

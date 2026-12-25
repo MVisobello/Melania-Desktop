@@ -50,7 +50,8 @@ def write_file(root: Path, relative: str, data: str, mode: int = 0o644) -> None:
 def build(binary: Path, version: str, commit: str, output: Path,
           native_portals_config: Path | None = None,
           staged_xwayland_validation: bool = False,
-          physical_candidate_validation: bool = False) -> Path:
+          physical_candidate_validation: bool = False,
+          physical_shlib_depends: str | None = None) -> Path:
     if re.fullmatch(r"[0-9][a-zA-Z0-9.+~:-]*", version) is None:
         raise ValueError("Invalid Debian version")
     subprocess.run(["dpkg", "--validate-version", version], check=True)
@@ -72,8 +73,12 @@ def build(binary: Path, version: str, commit: str, output: Path,
         raise ValueError("Physical candidate binary requires explicit candidate package scope")
     if physical_candidate_validation and (
             not staged_xwayland_validation or native_portals_config is None
-            or re.search(r"(?:~|\+)physical[1-9][0-9]*$", version) is None):
+            or re.fullmatch(rf"0\.1~vm2\+g{commit}\+physical[1-9][0-9]*", version) is None):
         raise ValueError("Physical candidate requires staged XWayland, native portals and distinct physicalN version")
+    if physical_shlib_depends is not None and (
+            not physical_candidate_validation
+            or not re.fullmatch(r"[a-z0-9][a-z0-9+.:~(), |<>=-]{0,8191}", physical_shlib_depends)):
+        raise ValueError("Invalid candidate-only dynamic library dependencies")
     portal_config = None
     runtime_dependencies = DEPENDENCIES
     if native_portals_config is not None:
@@ -97,7 +102,13 @@ def build(binary: Path, version: str, commit: str, output: Path,
     if physical_candidate_validation:
         # Keep the existing private root-owned package paths. Require
         # actual installed PAM and managed shell support as dependencies.
-        runtime_dependencies += ("melania-native-lock-support", "melania-packaged-preview-fixture", "python3")
+        runtime_dependencies += (
+            f"melania-native-lock-support (= {version})",
+            f"melania-packaged-preview-fixture (= {version})",
+            "python3",
+        )
+        if physical_shlib_depends:
+            runtime_dependencies += (physical_shlib_depends,)
 
     output.mkdir(parents=True, exist_ok=True)
     archive = output / f"{PACKAGE}_{version.replace(':', '%3a')}_amd64.deb"
@@ -152,10 +163,11 @@ def main() -> None:
                         help="Include X11 dependencies only for the explicit staged VM validation package")
     parser.add_argument("--physical-candidate-validation", action="store_true",
                         help="Package a separately gated physical candidate without registering a login session")
+    parser.add_argument("--physical-shlib-depends", help="Candidate-only dependencies resolved by dpkg-shlibdeps on the actual executable")
     args = parser.parse_args()
     try:
         print(build(args.binary, args.version, args.commit, args.output, args.native_portals_config,
-                    args.staged_xwayland_validation, args.physical_candidate_validation))
+                    args.staged_xwayland_validation, args.physical_candidate_validation, args.physical_shlib_depends))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
 
