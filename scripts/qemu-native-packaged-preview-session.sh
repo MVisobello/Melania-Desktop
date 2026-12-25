@@ -21,6 +21,7 @@ if [[ -e "$payload/packaged-preview-lock" ]]; then
 fi
 mixed_scale_preview=no
 generic_display=no
+installed_withdrawal=no
 scale_decision=expire
 gui_decision=no
 trial_scale=150
@@ -68,6 +69,7 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-resolution-gui-right-revert) scale_decision=revert; resolution_trial=right-resolution-revert; gui_decision=revert; scene_roles=5 ;;
     mixed-scale-resolution-right-reject-retry) scale_decision=revert; resolution_trial=right-resolution-reject-retry; scene_roles=4 ;;
     mixed-scale-generic-display-revert) scale_decision=revert; generic_display=yes; scene_roles=4 ;;
+    mixed-scale-generic-display-withdrawal) scale_decision=revert; generic_display=yes; installed_withdrawal=yes; scene_roles=4 ;;
     *) fail untrusted_packaged_scale_decision ;;
   esac
   [[ "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]] ||
@@ -224,6 +226,9 @@ if [[ "$expected_outputs" == 2 ]]; then
       "MELANIA_QEMU_PACKAGED_REPEAT_KEEP=$repeat_keep" "MELANIA_QEMU_PACKAGED_PRIMARY_SCALE=$primary_scale"
       "MELANIA_QEMU_PACKAGED_GENERIC_DISPLAY=$(if [[ "$generic_display" == yes ]]; then echo YES_DISPOSABLE_QEMU; else echo no; fi)"
       "MELANIA_QEMU_PACKAGED_ORIENTATION=$orientation_trial" "MELANIA_QEMU_PACKAGED_REFRESH=$refresh_trial" "MELANIA_QEMU_PACKAGED_RESOLUTION=$resolution_trial")
+    if [[ "$installed_withdrawal" == yes ]]; then
+      client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=YES_DISPOSABLE_QEMU)
+    fi
     # Only the root-owned, digest-checked witness chooses the test.
     scale_socket="$(sed -n 's/^MELANIA_NATIVE_QEMU_MODE_PREVIEW_SOCKET=//p' "$work/render.log")"
     [[ "$scale_socket" == "$XDG_RUNTIME_DIR/melania-$child-display-preview.sock" &&
@@ -420,6 +425,31 @@ if [[ "$expected_outputs" == 2 ]]; then
       ! grep -q '^MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_CONFIRMED=' "$work/render.log" ||
         fail packaged_generic_display_roundtrip_not_verified
       printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_GENERIC_DISPLAY_PASS=true' >> "$work/render.log"
+      if [[ "$installed_withdrawal" == yes ]]; then
+        survivor="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=\([0-9][0-9]*\) size=1280x800 refresh_millihz=74994$/\1/p' "$work/render.log")"
+        [[ "$survivor" =~ ^[1-9][0-9]*$ && "$survivor" != "$target_connector" &&
+           "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_ADMITTED survivor=$survivor removed=$target_connector" "$work/render.log")" == 1 &&
+           "$(grep -Ec "^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_DETACHED generation=9223372036854775812 survivor=$survivor removed=$target_connector written=(true|false)$" "$work/render.log")" == 1 &&
+           "$(grep -Ec "^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SURVIVOR_REPAINT generation=9223372036854775812 connector=$survivor crtc=[1-9][0-9]* fb=[1-9][0-9]*$" "$work/render.log")" == 1 &&
+           "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_PUBLISHED survivor=$survivor removed=$target_connector roles=4" "$work/render.log")" == 1 &&
+           "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_WITHDRAWAL_RENDERER_REJOINED survivor=$survivor removed=$target_connector" "$work/render.log")" == 1 ]] ||
+          fail installed_withdrawal_missing_actual_kernel_and_bridge_repaint
+        awk -v survivor="$survivor" '
+          /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_RENDERER_REJOINED / {rejoin=NR}
+          /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=/ && rejoin {
+            if ($4!="connector=" survivor) wrong=1
+            count++
+          }
+          END {exit !(rejoin && count>=2 && !wrong)}
+        ' "$work/render.log" || fail installed_withdrawal_missing_new_survivor_scanouts
+        awk '
+          /^MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true$/ {armed=NR}
+          /^MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_WIRE_VERIFIED role_a=[0-9]+ role_b=[0-9]+ removed_global=[0-9]+$/ {wire=NR; wires++}
+          /^MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_FRESH_CALLBACK=11 role=[0-9]+$/ {a=NR}
+          /^MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_FRESH_CALLBACK=12 role=[0-9]+$/ {b=NR}
+          END {exit !(armed && wires==1 && armed<wire && wire<a && a<b)}
+        ' "$work/client.log" || fail installed_withdrawal_lost_original_wire_and_callbacks
+      fi
     elif [[ "$orientation_trial" != no ]]; then
       selected="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_ORIENTATION_SELECTED //p' "$work/render.log")"
       if [[ "$orientation_trial" == primary90-revert ]]; then
@@ -944,6 +974,11 @@ fi
 printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_PORTAL_EXACT_CHILDREN_CONTINUED=true' >> "$work/render.log"
 kill -TERM "$child"
 wait "$child" || fail packaged_preview_did_not_restore_console
+if [[ "$installed_withdrawal" == yes ]]; then
+  [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_WITHDRAWAL_CONSOLE_SURVIVOR_RESTORED=true' "$work/render.log")" == 1 ]] ||
+    fail installed_withdrawal_survivor_console_not_restored
+  printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_INSTALLED_WITHDRAWAL_PASS=true' >> "$work/render.log"
+fi
 # After reap prove the two original unique connections vanished, independent
 # of the compositor receipt. Do not query or replace any new well-known owner.
 [[ "$(portal_broker_id)" == "$broker_before" &&

@@ -72,6 +72,20 @@ if [[ -f "$payload/login-workload" && "$(cat "$payload/login-workload")" == grap
     die graphical_lock_device_missing
   printf '%s\n' on > "$second/status"
 fi
+installed_withdrawal=no
+withdrawal_armed=no
+withdrawal_disconnected=no
+if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-preview-mixed-scale" &&
+      "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal ]]; then
+  [[ "$(stat -c '%u:%a:%F' "$payload/packaged-preview-mixed-scale")" == '0:444:regular file' &&
+     "$(cat "$payload/login-workload")" == packaged-preview &&
+     "$(cat "$payload/packaged-preview-outputs")" == 2 &&
+     "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 &&
+     "$(sha256sum < "$payload/packaged-preview-mixed-scale" | cut -d' ' -f1)" == \
+     "$(grep -E '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS" | cut -d' ' -f1)" ]] ||
+    die installed_withdrawal_untrusted_payload
+  installed_withdrawal=yes
+fi
 ordinary_lock=no
 if [[ -f "$payload/packaged-preview-lock" && ! -L "$payload/packaged-preview-lock" &&
       "$(cat "$payload/packaged-preview-lock")" == ordinary-lock &&
@@ -745,6 +759,34 @@ window=210
 deadline=$((SECONDS+window))
 until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>/dev/null; do
   (( SECONDS < deadline )) || die two_login_sessions_did_not_return_to_greeter
+  if [[ "$installed_withdrawal" == yes ]]; then
+    log="$base/user/client.log"
+    render="$base/user/render.log"
+    first=/sys/class/drm/card0-Virtual-1
+    second=/sys/class/drm/card0-Virtual-2
+    if [[ "$withdrawal_armed" == no && -f "$log" && ! -L "$log" &&
+          -f "$render" && ! -L "$render" ]] &&
+          grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log"; then
+      [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log")" == 1 &&
+         "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=4' "$render")" == 1 &&
+         "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+         "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == enabled &&
+         "$(cat /sys/class/tty/tty0/active)" == tty1 ]] ||
+        die installed_withdrawal_original_real_connectors_not_verified
+      withdrawal_armed=yes
+      withdrawal_deadline=$((SECONDS+22))
+      printf '%s\n' 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_READY=true'
+    fi
+    if [[ "$withdrawal_armed" == yes && "$withdrawal_disconnected" == no ]]; then
+      (( SECONDS < withdrawal_deadline )) || die installed_withdrawal_root_readback_expired
+      [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled ]] ||
+        die installed_withdrawal_surviving_connector_changed
+      if [[ "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]]; then
+        withdrawal_disconnected=yes
+        printf '%s\n' 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ROOT_DISCONNECTED=true'
+      fi
+    fi
+  fi
   systemctl is-active --quiet "$session_unit" || die actual_greetd_not_running
   [[ ! -e "$base/greeter/abort" ]] || die fixture_greeter_aborted
   if grep -Fqs MELANIA_QEMU_DM_SESSION_FAIL= "$base/user/native.log" "$base/user/labwc.log"; then
@@ -752,6 +794,11 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
   fi
   sleep .2
 done
+if [[ "$installed_withdrawal" == yes ]]; then
+  [[ "$withdrawal_armed" == yes && "$withdrawal_disconnected" == yes &&
+     "$(cat /sys/class/drm/card0-Virtual-2/status)" == disconnected ]] ||
+    die installed_withdrawal_root_disconnect_not_retained
+fi
 native_line="$(grep -Ex 'MELANIA_QEMU_DM_AUTHENTICATED_SESSION=native uid=[0-9]+ id=[A-Za-z0-9]+' "$base/user/native.log")"
 labwc_line="$(grep -Ex 'MELANIA_QEMU_DM_AUTHENTICATED_SESSION=labwc uid=[0-9]+ id=[A-Za-z0-9]+' "$base/user/labwc.log")"
 [[ "$native_line" == *" uid=$uid id="* && "$labwc_line" == *" uid=$uid id="* ]] ||

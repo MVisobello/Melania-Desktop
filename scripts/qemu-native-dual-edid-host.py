@@ -82,7 +82,7 @@ def connect_for_boot(bus, timeout):
             continue
         set_right(bus, identity, 1024, 768)
         print("MELANIA_QEMU_PACKAGED_SECOND_DISPLAY_HOST_CONNECTED=true", flush=True)
-        return
+        return identity
     raise ValueError("QEMU's two host consoles were not available before startup")
 
 
@@ -93,6 +93,7 @@ def main():
     parser.add_argument("--before", type=int, required=True)
     parser.add_argument("--terminal-disposable-on-failure", action="store_true")
     parser.add_argument("--connect-for-boot", action="store_true")
+    parser.add_argument("--withdraw-after-installed-idle", action="store_true")
     args = parser.parse_args()
     if os.environ.get("MELANIA_QEMU_VIRTUAL_EDID_HOST") != "YES_DISPOSABLE_QEMU":
         parser.error("explicit stock disposable QEMU EDID host scope required")
@@ -105,12 +106,21 @@ def main():
             stat.S_IMODE(directory.st_mode) != 0o700 or not 1 <= args.before <= 2100):
         parser.error("expected a bounded dedicated private VM D-Bus socket in an owned 0700 directory")
     bus = f"unix:path={args.private_socket}"
+    if args.withdraw_after_installed_idle and not args.connect_for_boot:
+        parser.error("installed withdrawal requires the independently connected startup head")
     if args.connect_for_boot:
         # Keep the second screen connected for this VM's entire lifetime.
         # Guest connector readback, not this ACK, determines the outcome.
         if args.terminal_disposable_on_failure or args.before > 90:
             parser.error("startup attach requires a dedicated short host deadline")
-        connect_for_boot(bus, args.before)
+        identity = connect_for_boot(bus, args.before)
+        if args.withdraw_after_installed_idle:
+            # Root guest witness checks both original connectors before
+            # this actual host-side virtual unplug. Never reconnect in
+            # this session or use host ACK instead of real guest readback.
+            wait_serial(args.serial, "MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_READY=true", 210)
+            set_right(bus, identity, 0, 0)
+            print("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_ACK=true", flush=True)
         return
     wait_serial(args.serial,"MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RIGHT=true",args.before)
     identity = console_identities(bus)

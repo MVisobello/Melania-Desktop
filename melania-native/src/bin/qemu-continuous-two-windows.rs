@@ -357,6 +357,7 @@ struct Client {
     output_enters:[u32;2],
     output_enter_error:bool,
     preview_withdrawal:bool,
+    installed_withdrawal_fixture:bool,
     withdrawal_armed:bool,
     withdrawal_wire_failed:bool,
     original_output_names:Vec<(u32,wl_output::WlOutput)>,
@@ -387,7 +388,7 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
              event:wl_registry::Event,_:&(),_:&Connection,qh:&QueueHandle<Self>) {
         if let wl_registry::Event::GlobalRemove{name}=event {
             if let Some(wire)=state.translated_preview.as_mut() {wire.remove(name);}
-            if state.preview_withdrawal &&
+            if (state.preview_withdrawal || state.installed_withdrawal_fixture) &&
                 state.original_output_names.iter().any(|(id,_)|*id==name) {
                 let retired=state.original_membership_outputs[1].as_ref().is_some_and(|right|
                     state.original_output_names.iter().any(|(id,output)|*id==name && output==right));
@@ -409,7 +410,7 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
                 "wl_output"=>{
                     let output:wl_output::WlOutput=registry.bind(name,version.min(3),qh,());
                     if let Some(wire)=state.translated_preview.as_mut() {wire.add(name,&output);}
-                    if state.preview_withdrawal {
+                    if state.preview_withdrawal || state.installed_withdrawal_fixture {
                         if state.original_output_names.len()>=2 ||
                             state.original_output_names.iter().any(|(id,_)|*id==name) {
                             state.withdrawal_wire_failed=true;
@@ -734,7 +735,7 @@ impl Dispatch<wl_compositor::WlCompositor,()> for Client {
 impl Dispatch<wl_surface::WlSurface,()> for Client {
     fn event(state:&mut Self,surface:&wl_surface::WlSurface,event:wl_surface::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>){
-        if state.preview_withdrawal && state.withdrawal_armed {
+        if (state.preview_withdrawal || state.installed_withdrawal_fixture) && state.withdrawal_armed {
             if let wl_surface::Event::Enter{output}|wl_surface::Event::Leave{output}=&event {
                 if state.second_surface.as_ref()!=Some(surface) {
                     state.withdrawal_wire_failed=true;
@@ -1002,6 +1003,13 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if state.multihead_shm=>true,
         _=>return Err("preview survivor client requires the explicit isolated two-head fixture".into()),
     };
+    state.installed_withdrawal_fixture=match std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if !state.preview_withdrawal && state.multihead_mixed_scale &&
+            std::env::var("MELANIA_QEMU_PACKAGED_GENERIC_DISPLAY").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var("MELANIA_QEMU_PACKAGED_APP_MIXED_SCALE").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
+        _=>return Err("withdrawal wire fixture requires the ordinary authenticated generic controller".into()),
+    };
     let dense_left=match std::env::var("MELANIA_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if state.preview_withdrawal && state.multihead_mixed_scale=>true,
@@ -1110,6 +1118,9 @@ fn main()->Result<(),Box<dyn Error>> {
             std::env::var_os("MELANIA_QEMU_PACKAGED_GUI_SOCKET").is_none()=>true,
         _=>return Err("generic display client requires authenticated installed fixture".into()),
     };
+    if state.installed_withdrawal_fixture && !generic_display {
+        return Err("installed withdrawal fixture lost the exact generic display admission".into());
+    }
     let trial_scale=match std::env::var("MELANIA_QEMU_PACKAGED_TRIAL_SCALE").as_deref() {
         Err(std::env::VarError::NotPresent)=>150u32,
         Ok("150") if installed_mixed=>150,
@@ -1457,6 +1468,32 @@ fn main()->Result<(),Box<dyn Error>> {
         Some([find((0,0))?,find((1280,0))?])
     } else {None};
     for index in 1..=12u32 {
+        if state.installed_withdrawal_fixture && index==11 {
+            // The original two windows remain mapped. No more frame is
+            // submitted until the independently unplugged right global
+            // vanishes and B enters the exact original primary proxy.
+            let left=state.original_membership_outputs[0].clone().ok_or("lost original surviving output")?;
+            let deadline=Instant::now()+Duration::from_secs(22);
+            loop {
+                queue.roundtrip(&mut state)?;
+                if state.withdrawal_wire_failed || state.frame_done_count!=10 ||
+                    state.first_surface.as_ref()!=Some(&first) || state.second_surface.as_ref()!=Some(&second) ||
+                    !first.is_alive() || !second.is_alive() {
+                    return Err("installed withdrawal created a false callback or replaced an original role".into());
+                }
+                if state.withdrawn_global.is_some() && state.relocated_membership==2 &&
+                    state.fractions==[120,120] &&
+                    state.paired_done.iter().any(|(proxy,mode,origin,_)|
+                        proxy==&left && *mode==(1280,800,74994) && *origin==(0,0)) {
+                    println!("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_WIRE_VERIFIED role_a={} role_b={} removed_global={}",
+                        first.id().protocol_id(),second.id().protocol_id(),state.withdrawn_global.unwrap());
+                    std::io::stdout().flush()?;
+                    break;
+                }
+                if Instant::now()>=deadline {return Err("installed withdrawal wire publication expired".into());}
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
         if let Some([left,right])=&refresh_outputs {
             if index==3 || index==5 {
                 let (stage,rate)=if index==3 {("candidate",74993)}else if keep_refresh {("kept",74993)}else{("restored",60004)};
@@ -1966,6 +2003,22 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         println!("MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED={index} window={}",
                  if index%2==1 {"A"} else {"B"});
+        if state.installed_withdrawal_fixture {
+            if state.withdrawal_wire_failed || (index>10 && state.relocated_membership!=2) {
+                return Err("installed withdrawal lost original wire membership".into());
+            }
+            if index==10 {
+                if state.fractions!=[120,120] || state.frame_done_count!=10 ||
+                    state.original_output_names.len()!=2 || state.withdrawn_global.is_some() {
+                    return Err("withdrawal baseline did not retain both original 100% outputs".into());
+                }
+                state.withdrawal_armed=true;
+                println!("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true");
+            }
+            if index>10 {
+                println!("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_FRESH_CALLBACK={index} role={}",surface.id().protocol_id());
+            }
+        }
         if managed_role_pixels {
             // The client callback is delivered only after the actual Rust
             // KMS worker confirms the virtual CRTC framebuffer.
