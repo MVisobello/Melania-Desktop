@@ -73,6 +73,7 @@ if [[ -f "$payload/login-workload" && "$(cat "$payload/login-workload")" == grap
   printf '%s\n' on > "$second/status"
 fi
 installed_withdrawal=no
+active_geometry=no
 withdrawal_armed=no
 withdrawal_fence_requested=no
 withdrawal_disconnected=no
@@ -82,6 +83,8 @@ reconnect_connected=no
 if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-preview-mixed-scale" &&
       ( "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-preview ||
+        "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-orientation-preview ||
+        "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-resolution-preview ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-app-race ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-shell-race ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-reconnect ) ]]; then
@@ -95,6 +98,12 @@ if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-prev
   installed_withdrawal=yes
   if [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-preview ]]; then
     installed_withdrawal=preview
+  elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-orientation-preview ]]; then
+    installed_withdrawal=preview
+    active_geometry=orientation
+  elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-resolution-preview ]]; then
+    installed_withdrawal=preview
+    active_geometry=resolution
   elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-reconnect ]]; then
     installed_withdrawal=reconnect
   elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-app-race ]]; then
@@ -816,7 +825,13 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
           ;;
       esac
       if [[ "$installed_withdrawal" == preview ]]; then
-        [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=4' "$render")" == 1 &&
+        candidate_scales=120,150
+        if [[ "$active_geometry" != no ]]; then
+          candidate_scales=120,120
+          grep -Eq "^MELANIA_QEMU_PACKAGED_ACTIVE_GEOMETRY_WIRE=$active_geometry connector=[1-9][0-9]* width=[1-9][0-9]* height=[1-9][0-9]* refresh_millihz=[1-9][0-9]* transform=(270|0)$" "$log" ||
+            die installed_active_geometry_missing_actual_wire
+        fi
+        [[ "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=$candidate_scales roles=4" "$render")" == 1 &&
            "$(grep -Ec '^MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ACTIVE_TRIAL generation=9223372036854775810 remaining_ms=[1-9][0-9]*$' "$log")" == 1 ]] &&
           ! grep -Fq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=4' "$render" ||
           die installed_active_withdrawal_already_decided

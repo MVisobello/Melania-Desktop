@@ -1041,13 +1041,19 @@ fn main()->Result<(),Box<dyn Error>> {
     };
     state.installed_withdrawal_fixture=match std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU"|"ACTIVE_PREVIEW_DISPOSABLE_QEMU"|"RECONNECT_DISPOSABLE_QEMU"|"APP_RACE_DISPOSABLE_QEMU") if !state.preview_withdrawal && state.multihead_mixed_scale &&
+        Ok("YES_DISPOSABLE_QEMU"|"ACTIVE_PREVIEW_DISPOSABLE_QEMU"|"RECONNECT_DISPOSABLE_QEMU"|"APP_RACE_DISPOSABLE_QEMU"|"ACTIVE_ORIENTATION_DISPOSABLE_QEMU"|"ACTIVE_RESOLUTION_DISPOSABLE_QEMU") if !state.preview_withdrawal && state.multihead_mixed_scale &&
             std::env::var("MELANIA_QEMU_PACKAGED_GENERIC_DISPLAY").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             std::env::var("MELANIA_QEMU_PACKAGED_APP_MIXED_SCALE").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
         _=>return Err("withdrawal wire fixture requires the ordinary authenticated generic controller".into()),
     };
+    let active_geometry=match std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref() {
+        Ok("ACTIVE_ORIENTATION_DISPOSABLE_QEMU")=>Some("orientation"),
+        Ok("ACTIVE_RESOLUTION_DISPOSABLE_QEMU")=>Some("resolution"),
+        _=>None,
+    };
     state.installed_withdrawal_active=state.installed_withdrawal_fixture &&
-        std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref()==Ok("ACTIVE_PREVIEW_DISPOSABLE_QEMU");
+        (std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref()==Ok("ACTIVE_PREVIEW_DISPOSABLE_QEMU") ||
+         active_geometry.is_some());
     state.installed_withdrawal_app_race=state.installed_withdrawal_fixture &&
         std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref()==Ok("APP_RACE_DISPOSABLE_QEMU");
     state.installed_reconnect_fixture=state.installed_withdrawal_fixture &&
@@ -1859,7 +1865,7 @@ fn main()->Result<(),Box<dyn Error>> {
         // Both clients replace their old wl_shm content with the requested
         // geometry and the CPU compositor clears the old pixels in QMP.
         let dense_frame=if dense_left {(index>=3 && index%2==1) || index>=11}
-            else {state.multihead_mixed_scale && index>=4 && index%2==0 &&
+            else {active_geometry.is_none() && state.multihead_mixed_scale && index>=4 && index%2==0 &&
                 (!generic_display || index==4) && (!state.preview_withdrawal || index<=10)};
         let (client_w,client_h)=if primary_scale && (index==3 || installed_keep && index>=5 && index%2==1) {
             if state.fractions!=[150,180] {return Err("primary trial lacks real fractional preference".into());}
@@ -2130,7 +2136,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 }
                 println!("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_APP_CALLBACK_AFTER_WIRE=true");
             } else if index==withdraw_at {
-                let expected=if state.installed_withdrawal_active {[120,150]}else{[120,120]};
+                let expected=if state.installed_withdrawal_active && active_geometry.is_none() {[120,150]}else{[120,120]};
                 if state.fractions!=expected || state.frame_done_count!=withdraw_at ||
                     state.original_output_names.len()!=2 || state.withdrawn_global.is_some() {
                     return Err("withdrawal baseline did not retain both original outputs".into());
@@ -2817,7 +2823,83 @@ fn main()->Result<(),Box<dyn Error>> {
             }
             std::io::stdout().flush()?;
         }
-        if installed_mixed && !installed_orientation && !installed_refresh && !installed_resolution && (index==2 || repeat_scale && index==6) && !installed_gui {
+        if let Some(kind)=active_geometry.filter(|_|index==2) {
+            use melania_control::display_catalog::{request,CatalogCommand,CatalogReply,DisplayChoice,Orientation};
+            let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
+                .ok_or("missing authenticated active geometry endpoint")?);
+            let right=state.original_membership_outputs[1].clone().ok_or("missing original returning display")?;
+            let left=state.original_membership_outputs[0].clone().ok_or("missing original surviving display")?;
+            let original_done=state.paired_done.iter().find(|(output,_,_,_)|output==&right)
+                .ok_or("missing original right mode receipt")?.3;
+            let deadline=Instant::now()+Duration::from_secs(8);
+            let revision=loop{
+                match request(&path,CatalogCommand::List)? {
+                    CatalogReply::Catalog{revision,heads:2}=>break revision,
+                    CatalogReply::Rejected if Instant::now()<deadline=>thread::sleep(Duration::from_millis(40)),
+                    _=>return Err("active geometry catalog has no original two-head cohort".into()),
+                }
+            };
+            let mut selected=None;
+            for head in 0..2u8 {
+                let CatalogReply::Head{revision:r,connector,current,modes,orientations}
+                    =request(&path,CatalogCommand::Head{revision,index:head})? else {
+                    return Err("active geometry catalog lost an original head".into());
+                };
+                if r!=revision || current>=modes {return Err("active geometry stale head".into());}
+                let CatalogReply::Mode{revision:r,connector:id,index,width,height,refresh_millihz}
+                    =request(&path,CatalogCommand::Mode{revision,connector,index:current})? else {
+                    return Err("active geometry original mode missing".into());
+                };
+                if (r,id,index)!=(revision,connector,current) {
+                    return Err("active geometry current mode identity changed".into());
+                }
+                if (width,height,refresh_millihz)!=(1024,768,74993) {continue;}
+                let choice=if kind=="orientation" {
+                    if orientations&Orientation::Degrees90.bit()==0 {return Err("active portrait mode unavailable".into());}
+                    DisplayChoice{revision,connector,mode:current,orientation:Orientation::Degrees90}
+                } else {
+                    let mut mode=None;
+                    for row in 0..modes {
+                        let CatalogReply::Mode{revision:r,connector:id,index,width,height,refresh_millihz}
+                            =request(&path,CatalogCommand::Mode{revision,connector,index:row})? else {
+                            return Err("active geometry raw mode row unavailable".into());
+                        };
+                        if (r,id,index)!=(revision,connector,row) {return Err("stale raw mode row".into());}
+                        if (width,height,refresh_millihz)==(800,600,60317) {
+                            if mode.replace(row).is_some() {return Err("ambiguous raw test mode".into());}
+                        }
+                    }
+                    DisplayChoice{revision,connector,mode:mode.ok_or("exact 800x600@60317 mode unavailable")?,orientation:Orientation::Normal}
+                };
+                if selected.replace(choice).is_some() {return Err("ambiguous active secondary choice".into());}
+            }
+            let choice=selected.ok_or("active geometry right head absent")?;
+            if request(&path,CatalogCommand::Try(DisplayChoice{revision:revision+1,..choice}))?!=CatalogReply::Rejected ||
+                request(&path,CatalogCommand::Try(choice))?!=CatalogReply::Queued ||
+                request(&path,CatalogCommand::Try(choice))?!=CatalogReply::Rejected {
+                return Err("active geometry admitted stale or duplicate transaction".into());
+            }
+            let wanted=if kind=="orientation" {(1024,768,74993)}else{(800,600,60317)};
+            let transform=if kind=="orientation" {wl_output::Transform::_270}else{wl_output::Transform::Normal};
+            let deadline=Instant::now()+Duration::from_secs(20);
+            loop {
+                queue.roundtrip(&mut state)?;
+                if state.frame_done_count!=2 || state.fractions!=[120,120] || state.output_enters!=[1,1] ||
+                    state.output_enter_error {return Err("active geometry altered original surface identities".into());}
+                if state.paired_done.iter().any(|(output,mode,origin,done)|output==&right && *mode==wanted &&
+                        *origin==(1280,0) && *done>original_done) &&
+                    state.paired_transforms.iter().any(|(output,value)|output==&right && *value==transform) &&
+                    state.paired_done.iter().any(|(output,mode,origin,_)|output==&left && *mode==(1280,800,74994) && *origin==(0,0)) {
+                    println!("MELANIA_QEMU_PACKAGED_ACTIVE_GEOMETRY_WIRE={kind} connector={} width={} height={} refresh_millihz={} transform={}",
+                        choice.connector,wanted.0,wanted.1,wanted.2,if kind=="orientation" {270}else{0});
+                    std::io::stdout().flush()?;
+                    break;
+                }
+                if Instant::now()>=deadline {return Err("active geometry candidate real wire receipt timed out".into());}
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
+        if installed_mixed && active_geometry.is_none() && !installed_orientation && !installed_refresh && !installed_resolution && (index==2 || repeat_scale && index==6) && !installed_gui {
             use melania_control::display_catalog::{request_scale,ScaleChoice,ScaleCommand,ScaleReply};
             let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET")
                 .ok_or("missing authenticated installed scale selection endpoint")?);
@@ -2873,7 +2955,7 @@ fn main()->Result<(),Box<dyn Error>> {
             previous_scale_choice=Some(choice);
             println!("MELANIA_QEMU_PACKAGED_SCALE_SELECTION_ACCEPTED revision={revision} connector={connector} scale120={selected_scale}");
         }
-        if installed_mixed && !installed_orientation && !installed_refresh && !installed_resolution && (index==2 || (index==4 && !installed_keep && !state.installed_withdrawal_active) || repeat_scale && matches!(index,6|8)) {
+        if installed_mixed && active_geometry.is_none() && !installed_orientation && !installed_refresh && !installed_resolution && (index==2 || (index==4 && !installed_keep && !state.installed_withdrawal_active) || repeat_scale && matches!(index,6|8)) {
             // Draw fresh original-role frames 3 and 4 during the actual
             // confirmation interval, then hold the next commit for expiry.
             use rustix::event::{poll,PollFd,PollFlags};

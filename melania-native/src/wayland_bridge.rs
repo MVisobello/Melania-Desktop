@@ -14752,7 +14752,9 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             let reconnect=root.join("reconnect-fence");
             if installed_fixture_withdrawal_fenced.is_none() && heads==2 &&
                 ((matches!(mode.as_deref(),Some("mixed-scale-generic-display-withdrawal\n"|"mixed-scale-generic-display-reconnect\n")) && idle) ||
-                    (mode.as_deref()==Some("mixed-scale-generic-display-withdrawal-preview\n") && active)) &&
+                    (matches!(mode.as_deref(),Some("mixed-scale-generic-display-withdrawal-preview\n"|
+                     "mixed-scale-generic-display-withdrawal-orientation-preview\n"|
+                     "mixed-scale-generic-display-withdrawal-resolution-preview\n")) && active)) &&
                 trusted_file(&withdrawal) &&
                 std::fs::read_to_string(&withdrawal).ok().as_deref()==Some("installed-topology-withdrawal\n") {
                 state.installed_scale_frame_fence=true;

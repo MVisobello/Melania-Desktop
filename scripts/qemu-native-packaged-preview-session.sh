@@ -22,6 +22,7 @@ fi
 mixed_scale_preview=no
 generic_display=no
 installed_withdrawal=no
+active_geometry=no
 scale_decision=expire
 gui_decision=no
 trial_scale=150
@@ -71,6 +72,8 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-generic-display-revert) scale_decision=revert; generic_display=yes; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal) scale_decision=revert; generic_display=yes; installed_withdrawal=yes; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-preview) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; scene_roles=4 ;;
+    mixed-scale-generic-display-withdrawal-orientation-preview) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; active_geometry=orientation; scene_roles=4 ;;
+    mixed-scale-generic-display-withdrawal-resolution-preview) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; active_geometry=resolution; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-app-race) scale_decision=revert; generic_display=yes; installed_withdrawal=app-race; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-shell-race) scale_decision=revert; generic_display=yes; installed_withdrawal=shell-race; scene_roles=4 ;;
     mixed-scale-generic-display-reconnect) scale_decision=revert; generic_display=yes; installed_withdrawal=reconnect; scene_roles=4 ;;
@@ -235,7 +238,11 @@ if [[ "$expected_outputs" == 2 ]]; then
     elif [[ "$installed_withdrawal" == app-race ]]; then
       client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=APP_RACE_DISPOSABLE_QEMU)
     elif [[ "$installed_withdrawal" == preview ]]; then
-      client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=ACTIVE_PREVIEW_DISPOSABLE_QEMU)
+      case "$active_geometry" in
+        orientation) client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=ACTIVE_ORIENTATION_DISPOSABLE_QEMU) ;;
+        resolution) client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=ACTIVE_RESOLUTION_DISPOSABLE_QEMU) ;;
+        *) client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=ACTIVE_PREVIEW_DISPOSABLE_QEMU) ;;
+      esac
     elif [[ "$installed_withdrawal" == reconnect ]]; then
       client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=RECONNECT_DISPOSABLE_QEMU)
     fi
@@ -404,7 +411,7 @@ if [[ "$expected_outputs" == 2 ]]; then
     ' "$work/render.log" || fail packaged_mixed_scale_missing_repaint_receipts
 
     fi
-    if [[ "$refresh_trial" == no && "$resolution_trial" == no ]]; then
+    if [[ "$refresh_trial" == no && "$resolution_trial" == no && "$active_geometry" != resolution ]]; then
     repaint_decision="$scale_decision"
     if [[ "$installed_withdrawal" == preview ]]; then repaint_decision=withdraw; fi
     awk -v decision="$repaint_decision" '
@@ -420,7 +427,40 @@ if [[ "$expected_outputs" == 2 ]]; then
     if [[ "$generic_display" == yes ]]; then
       selected="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_SCALE_SELECTED //p' "$work/render.log")"
       target_connector="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=\([0-9][0-9]*\) size=1024x768 refresh_millihz=74993$/\1/p' "$work/render.log")"
-      if [[ "$installed_withdrawal" == preview ]]; then
+      if [[ "$installed_withdrawal" == preview && "$active_geometry" != no ]]; then
+        [[ "$target_connector" =~ ^[1-9][0-9]*$ ]] &&
+        grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,120 roles=4' "$work/render.log" &&
+        grep -Fxq 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,120' "$work/client.log" &&
+        grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_STALE_TRIAL_REJECTED=true' "$work/client.log" &&
+        grep -Fxq 'MELANIA_NATIVE_INSTALLED_WITHDRAWAL_PREVIEW_RETIRED generation=9223372036854775810' "$work/render.log" &&
+        grep -Fxq 'MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_PREVIEW_RETIRED generation=9223372036854775810' "$work/render.log" &&
+        ! grep -Eq '^MELANIA_NATIVE_INSTALLED_SCALE_(SCENE_RESTORED=|REVERT_ACCEPTED |KEEP_ACCEPTED )' "$work/render.log" &&
+        ! grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_(WIRE_ROUNDTRIP=|IPC_REVERT_ACCEPTED |IPC_KEEP_SETTLED )' "$work/client.log" ||
+          fail installed_active_geometry_trial_not_verified
+        if [[ "$active_geometry" == orientation ]]; then
+          grep -Eq "^MELANIA_NATIVE_INSTALLED_ORIENTATION_SELECTED revision=[1-9][0-9]* connector=$target_connector degrees=90$" "$work/render.log" &&
+          grep -Fxq "MELANIA_QEMU_PACKAGED_ACTIVE_GEOMETRY_WIRE=orientation connector=$target_connector width=1024 height=768 refresh_millihz=74993 transform=270" "$work/client.log" &&
+          grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=candidate viewport=2048x1024' "$work/render.log" ||
+            fail active_withdrawal_orientation_candidate_missing
+        else
+          grep -Eq "^MELANIA_NATIVE_INSTALLED_RESOLUTION_SELECTED revision=[1-9][0-9]* connector=$target_connector mode=[0-9]+$" "$work/render.log" &&
+          grep -Fxq "MELANIA_QEMU_PACKAGED_ACTIVE_GEOMETRY_WIRE=resolution connector=$target_connector width=800 height=600 refresh_millihz=60317 transform=0" "$work/client.log" &&
+          grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=candidate viewport=2080x800' "$work/render.log" &&
+          grep -Fxq 'MELANIA_NATIVE_INSTALLED_WITHDRAWAL_RESOLUTION_PAIR_RETIRED generation=9223372036854775810' "$work/render.log" ||
+            fail active_withdrawal_resolution_candidate_missing
+          awk '
+            /^MELANIA_NATIVE_INSTALLED_RESOLUTION_KMS generation=9223372036854775810 restored=false crtc=[1-9][0-9]* sequence=[0-9]+$/ {
+              if (crtc[$4]++) bad=1; modes++
+            }
+            /^MELANIA_NATIVE_INSTALLED_RESOLUTION_REPAINT_KMS generation=9223372036854775810 connector=[1-9][0-9]* crtc=[1-9][0-9]* fb=[1-9][0-9]*$/ {
+              if (connectors[$3]++ || repaint_crtc[$4]++) bad=1; paints++
+            }
+            /^MELANIA_NATIVE_INSTALLED_RESOLUTION_KMS generation=9223372036854775811/ {bad=1}
+            END {exit !(modes==2 && paints==2 && !bad)}
+          ' "$work/render.log" || fail active_withdrawal_missing_actual_raw_candidate_modeset
+        fi
+        printf '%s\n' "MELANIA_QEMU_DM_PACKAGED_ACTIVE_GEOMETRY_WITHDRAWAL_VERIFIED=$active_geometry" >> "$work/render.log"
+      elif [[ "$installed_withdrawal" == preview ]]; then
         [[ "$target_connector" =~ ^[1-9][0-9]*$ &&
            "$selected" =~ ^revision=[1-9][0-9]*\ connector=$target_connector\ scale120=150$ &&
            "$(grep -c '^MELANIA_NATIVE_INSTALLED_SCALE_SELECTED ' "$work/render.log")" == 1 ]] &&
