@@ -524,6 +524,88 @@ fn repaint_installed_withdrawal(
     Ok((proof,survivor))
 }
 
+/// Actual full retained-scene repaint after a genuine returning known
+/// connector was attached. First acquire a fresh dispatcher epoch and
+/// bind the exact two owned swapchains; both genuine new flips are
+/// required and neither contributes ordinary frame callback credit.
+#[allow(dead_code)]
+fn repaint_installed_reconnect(
+    card:&DrmDeviceFd,flips:&mut NativeMultiOutputFlips<'_,DrmDeviceFd>,
+    receipt:&crate::native_atomic_output_test::InstalledReconnectReceipt,
+    staged:&crate::output_scale::ScaledDesktopLayout,
+    lease:crate::native_presentation_guard::PresentationToken,generation:u64,
+    mut draw:impl FnMut(ScanoutProjection,framebuffer::Handle)->Result<(),String>,
+    guard:&mut dyn FnMut()->Result<(),String>,
+)->Result<(InstalledScaleScanoutProof,crate::native_presentation_guard::InstalledReconnectProof),Box<dyn Error>> {
+    use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
+    use crate::native_presentation_guard::{InstalledReconnectKey,InstalledReconnectProof};
+    let plan=&receipt.plan;
+    if plan.scope.presentation!=lease || generation==0 ||
+        flips.presentation_epoch().is_none_or(|epoch|epoch.generation().get()!=plan.scope.routing_revision) ||
+        staged.projections().len()!=2 {return Err("reconnect repaint lost original survivor admission".into());}
+    let survivor_pair=receipt.survivor_owned();
+    let survivor_back=survivor_pair.into_iter().find(|fb|*fb!=plan.survivor.original_fb)
+        .ok_or("reconnect lost exact survivor inactive buffer")?;
+    let returning_back=receipt.new_pair[1];
+    let survivor_id=u32::from(plan.survivor.connector);
+    let returning_id=u32::from(plan.returning.connector);
+    let expected=[
+        (plan.survivor.connector,plan.survivor.crtc,plan.survivor.original_fb,survivor_back),
+        (plan.returning.connector,plan.returning.crtc,receipt.new_pair[0],returning_back),
+    ];
+    guard()?;
+    receipt.verify_repaint_fronts(card,&[(expected[0].0,expected[0].2),(expected[1].0,expected[1].2)],&mut *guard)?;
+    let epoch=flips.adopt_installed_reconnect(receipt,staged,&mut *guard)?;
+    if flips.render_projected_dirty_outputs(generation,Duration::from_secs(3),|out,fb,_|{
+        guard()?;
+        if !expected.iter().any(|(connector,_,_,back)|u32::from(*connector)==out.native_head().id && *back==fb) {
+            return Err("reconnect repaint selected a foreign owned buffer".into());
+        }
+        draw(out,fb)?;
+        guard()
+    })?!=2 {return Err("reconnect repaint did not submit both actual CRTCs".into());}
+    let mut frames=Vec::new();
+    while frames.len()<2 {
+        guard()?;
+        flips.check_deadlines(Instant::now())?;
+        if !drm_readable(card)? {continue;}
+        for frame in flips.receive_ready()? {
+            if frames.iter().any(|old:&crate::native_output_dispatch::MultiOutputFlipReceipt|old.connector==frame.connector) ||
+                frame.generation!=generation ||
+                !expected.iter().any(|(connector,crtc,_,back)|frame.connector==*connector && frame.crtc==*crtc && frame.framebuffer==*back) {
+                return Err("reconnect repaint received duplicate or foreign CRTC receipt".into());
+            }
+            frames.push(frame);
+        }
+    }
+    let (observed,fronts)=flips.checked_current_fronts()?;
+    if epoch!=observed || !flips.dirty_outputs().is_empty() ||
+        fronts.len()!=2 || !expected.iter().all(|(connector,crtc,_,back)|
+            fronts.contains(&(u32::from(*connector),u32::from(*crtc),u32::from(*back)))) ||
+        flips.scaled_layout().projections()!=staged.projections() {
+        return Err("reconnect repaint did not settle to both exact new-route projections".into());
+    }
+    let owned_fronts=expected.iter().map(|(connector,_,_,back)|(*connector,*back)).collect::<Vec<_>>();
+    receipt.verify_repaint_fronts(card,&owned_fronts,&mut *guard)?;
+    let (mut routes,mut timings)=inspect_stable_active_outputs_with_timings(card)?;
+    routes.active.sort_unstable_by_key(|r|u32::from(r.connector));
+    timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+    let mut actual=receipt.routes.clone();
+    for route in &mut actual.active {
+        route.original_fb=owned_fronts.iter().find(|(connector,_)|*connector==route.connector)
+            .ok_or("reconnect lost actual successor front")?.1;
+    }
+    verify_unchanged_scanout_epoch(&actual,&receipt.timings,&routes,&timings)?;
+    let scanout=InstalledScaleScanoutProof{lease,epoch,generation,projections:staged.projections().to_vec(),routes,timings,receipts:frames};
+    scanout.verify_live_scanout(card.as_fd(),lease,staged.projections())?;
+    let key=InstalledReconnectKey{previous_routing:plan.scope.routing_revision,generation,survivor:survivor_id,returning:returning_id};
+    let original_fronts=expected.map(|(connector,crtc,old,_)|(u32::from(connector),u32::from(crtc),u32::from(old)));
+    let proof=InstalledReconnectProof::from_verified_flips(lease,key,epoch.generation().get(),original_fronts,scanout.verified_receipts())
+        .ok_or("reconnect cannot mint actual two-CRTC fresh proof")?;
+    println!("MELANIA_NATIVE_INSTALLED_RECONNECT_FRESH_REPAINT generation={generation} survivor={survivor_id} returning={returning_id}");
+    Ok((scanout,proof))
+}
+
 /// Independent bridge publication for an actually detached survivor.
 /// Contains the original same-master withdrawal evidence and one genuine
 /// new-route full repaint; never a synthetic or ordinary frame ACK.

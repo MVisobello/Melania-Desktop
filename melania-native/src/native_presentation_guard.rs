@@ -147,6 +147,70 @@ impl InstalledSurvivorProof {
     pub fn scope(self)->InstalledTopologyKey {self.key}
 }
 
+/// Same owned DRM node, actual returning known connector. The previous
+/// one-head routing is quarantined until both actual fresh repaint
+/// receipts and independent bridge output publication agree.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct InstalledReconnectKey {
+    pub previous_routing:u64,
+    pub generation:u64,
+    pub survivor:u32,
+    pub returning:u32,
+}
+impl InstalledReconnectKey {
+    fn valid(self)->bool {
+        self.previous_routing!=0 && self.generation!=0 && self.survivor!=0 &&
+            self.returning!=0 && self.survivor!=self.returning
+    }
+}
+pub struct InstalledReconnectFence {
+    previous:PresentationToken,
+    next_epoch:u64,
+    key:InstalledReconnectKey,
+    deadline:Instant,
+}
+#[derive(Clone,Copy,Debug)]
+pub struct InstalledReconnectProof {
+    before:PresentationToken,
+    key:InstalledReconnectKey,
+    new_routing:u64,
+    // (connector, CRTC, actual old front, actual acknowledged new front)
+    fronts:[(u32,u32,u32,u32);2],
+}
+impl InstalledReconnectProof {
+    #[allow(dead_code)]
+    pub(crate) fn from_verified_flips(
+        before:PresentationToken,key:InstalledReconnectKey,new_routing:u64,
+        original_fronts:[(u32,u32,u32);2],
+        receipts:&[crate::native_output_dispatch::MultiOutputFlipReceipt],
+    )->Option<Self> {
+        if before.normal_generation().is_none() || !key.valid() || new_routing==0 ||
+            new_routing==key.previous_routing || receipts.len()!=2 {return None;}
+        let mut fronts=[(0,0,0,0);2];
+        let mut fb_ids=std::collections::BTreeSet::new();
+        let mut crtcs=std::collections::BTreeSet::new();
+        for (i,id) in [key.survivor,key.returning].into_iter().enumerate() {
+            let mut matching=original_fronts.iter().filter(|(connector,_,_)|*connector==id);
+            let (_,crtc,old)=*matching.next()?;
+            if matching.next().is_some() || crtc==0 || old==0 || !crtcs.insert(crtc) || !fb_ids.insert(old) {
+                return None;
+            }
+            let mut observed=receipts.iter().filter(|receipt|u32::from(receipt.connector)==id);
+            let receipt=observed.next()?;
+            let actual=u32::from(receipt.framebuffer);
+            if observed.next().is_some() || receipt.generation!=key.generation ||
+                u32::from(receipt.crtc)!=crtc || actual==0 || !fb_ids.insert(actual) {
+                return None;
+            }
+            fronts[i]=(id,crtc,old,actual);
+        }
+        Some(Self{before,key,new_routing,fronts})
+    }
+    pub fn routing_revision(self)->u64 {self.new_routing}
+    pub fn scanout(self)->[(u32,u32,u32,u32);2] {self.fronts}
+    pub fn scope(self)->InstalledReconnectKey {self.key}
+}
+
 #[derive(Default,Debug)]
 pub struct NativePresentationGuard {
     phase:PresentationPhase,
@@ -245,6 +309,37 @@ impl NativePresentationGuard {
     pub fn finish_installed_withdrawal(
         &mut self,fence:InstalledTopologyFence,proof:InstalledSurvivorProof,
         seat_active:bool,now:Instant,verify_live_scanout:impl FnOnce(InstalledSurvivorProof)->bool,
+    )->Result<PresentationToken,PresentationError> {
+        if self.phase!=PresentationPhase::TopologyQuarantined {
+            return Err(PresentationError::UnverifiedTopology);
+        }
+        if !seat_active || now>=fence.deadline || self.owner!=Some(fence.previous.owner) ||
+            self.epoch!=fence.next_epoch || fence.previous!=proof.before ||
+            fence.key!=proof.key || proof.new_routing==fence.key.previous_routing ||
+            !verify_live_scanout(proof) {
+            self.revoke();
+            return Err(PresentationError::UnverifiedTopology);
+        }
+        self.phase=PresentationPhase::Active;
+        self.ticket(seat_active).ok_or(PresentationError::UnverifiedTopology)
+    }
+
+    pub fn begin_installed_reconnect(
+        &mut self,before:PresentationToken,seat_active:bool,key:InstalledReconnectKey,now:Instant,
+    )->Result<InstalledReconnectFence,PresentationError> {
+        if before.protected_only || !self.accepts(before,seat_active) || !key.valid() {
+            return Err(PresentationError::UnverifiedTopology);
+        }
+        let deadline=now.checked_add(Duration::from_secs(8)).ok_or(PresentationError::UnverifiedTopology)?;
+        let next_epoch=self.epoch.checked_add(1).ok_or(PresentationError::GenerationExhausted)?;
+        self.phase=PresentationPhase::TopologyQuarantined;
+        self.epoch=next_epoch;
+        Ok(InstalledReconnectFence{previous:before,next_epoch,key,deadline})
+    }
+
+    pub fn finish_installed_reconnect(
+        &mut self,fence:InstalledReconnectFence,proof:InstalledReconnectProof,
+        seat_active:bool,now:Instant,verify_live_scanout:impl FnOnce(InstalledReconnectProof)->bool,
     )->Result<PresentationToken,PresentationError> {
         if self.phase!=PresentationPhase::TopologyQuarantined {
             return Err(PresentationError::UnverifiedTopology);
@@ -394,6 +489,36 @@ mod tests {
         assert!(guard.permanently_revoked());
     }
 
+
+    #[test]
+    fn installed_scale_plan_reconnect_requires_two_new_distinct_actual_receipts_and_new_routing() {
+        use crate::native_output_dispatch::MultiOutputFlipReceipt;
+        let mut guard=NativePresentationGuard::default();
+        guard.arm_initial(true).unwrap();
+        let before=guard.ticket(true).unwrap();
+        let key=InstalledReconnectKey{previous_routing:8,generation:101,survivor:4,returning:5};
+        let now=Instant::now();
+        let receipt=|connector,crtc,fb,generation|MultiOutputFlipReceipt{
+            connector:drm::control::from_u32(connector).unwrap(),
+            crtc:drm::control::from_u32(crtc).unwrap(),
+            framebuffer:drm::control::from_u32(fb).unwrap(),generation,vblank:100};
+        let old=[(4,12,23),(5,13,30)];
+        let good=[receipt(4,12,22,101),receipt(5,13,31,101)];
+        assert!(InstalledReconnectProof::from_verified_flips(before,key,8,old,&good).is_none());
+        assert!(InstalledReconnectProof::from_verified_flips(before,key,9,old,&good[..1]).is_none());
+        assert!(InstalledReconnectProof::from_verified_flips(before,key,9,old,&[good[0],receipt(5,13,23,101)]).is_none());
+        assert!(InstalledReconnectProof::from_verified_flips(before,key,9,old,&[good[0],receipt(5,13,31,100)]).is_none());
+        let proof=InstalledReconnectProof::from_verified_flips(before,key,9,old,&good).unwrap();
+        let fence=guard.begin_installed_reconnect(before,true,key,now).unwrap();
+        assert_eq!(guard.ticket(true),None);
+        let fresh=guard.finish_installed_reconnect(fence,proof,true,now,|owned|
+            owned.scanout()==[(4,12,23,22),(5,13,30,31)] && owned.routing_revision()==9).unwrap();
+        assert!(!guard.accepts(before,true));
+        assert!(guard.accepts(fresh,true));
+        let fence=guard.begin_installed_reconnect(fresh,true,key,now).unwrap();
+        assert!(guard.finish_installed_reconnect(fence,proof,true,now,|_|true).is_err());
+        assert!(guard.permanently_revoked());
+    }
 
     #[test]
     fn installed_wake_token_cannot_reopen_the_revoked_bridge() {
