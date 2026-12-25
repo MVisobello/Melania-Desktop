@@ -71,6 +71,8 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-generic-display-revert) scale_decision=revert; generic_display=yes; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal) scale_decision=revert; generic_display=yes; installed_withdrawal=yes; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-preview) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; scene_roles=4 ;;
+    mixed-scale-generic-display-withdrawal-app-race) scale_decision=revert; generic_display=yes; installed_withdrawal=app-race; scene_roles=4 ;;
+    mixed-scale-generic-display-withdrawal-shell-race) scale_decision=revert; generic_display=yes; installed_withdrawal=shell-race; scene_roles=4 ;;
     mixed-scale-generic-display-reconnect) scale_decision=revert; generic_display=yes; installed_withdrawal=reconnect; scene_roles=4 ;;
     *) fail untrusted_packaged_scale_decision ;;
   esac
@@ -228,8 +230,10 @@ if [[ "$expected_outputs" == 2 ]]; then
       "MELANIA_QEMU_PACKAGED_REPEAT_KEEP=$repeat_keep" "MELANIA_QEMU_PACKAGED_PRIMARY_SCALE=$primary_scale"
       "MELANIA_QEMU_PACKAGED_GENERIC_DISPLAY=$(if [[ "$generic_display" == yes ]]; then echo YES_DISPOSABLE_QEMU; else echo no; fi)"
       "MELANIA_QEMU_PACKAGED_ORIENTATION=$orientation_trial" "MELANIA_QEMU_PACKAGED_REFRESH=$refresh_trial" "MELANIA_QEMU_PACKAGED_RESOLUTION=$resolution_trial")
-    if [[ "$installed_withdrawal" == yes ]]; then
+    if [[ "$installed_withdrawal" == yes || "$installed_withdrawal" == shell-race ]]; then
       client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=YES_DISPOSABLE_QEMU)
+    elif [[ "$installed_withdrawal" == app-race ]]; then
+      client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=APP_RACE_DISPOSABLE_QEMU)
     elif [[ "$installed_withdrawal" == preview ]]; then
       client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=ACTIVE_PREVIEW_DISPOSABLE_QEMU)
     elif [[ "$installed_withdrawal" == reconnect ]]; then
@@ -1056,6 +1060,22 @@ if [[ "$installed_withdrawal" != no ]]; then
     [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_WITHDRAWAL_CONSOLE_SURVIVOR_RESTORED=true' "$work/render.log")" == 1 ]] ||
       fail installed_withdrawal_survivor_console_not_restored
   fi
+  if [[ "$installed_withdrawal" == app-race || "$installed_withdrawal" == shell-race ]]; then
+    kind=SHELL; [[ "$installed_withdrawal" == shell-race ]] || kind=APP
+    if [[ "$kind" == APP ]]; then
+      grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_APP_CALLBACK_AFTER_WIRE=true' "$work/client.log" ||
+        fail installed_withdrawal_app_callback_preceded_survivor_wire
+    fi
+    # Match the exact genuine old frame, retained and new KMS proof.
+    awk -v kind="$kind" '
+      $1=="MELANIA_NATIVE_INSTALLED_WITHDRAWAL_" kind "_RACE_HELD" {held=NR; identity=$2 " " $3; h++}
+      $1=="MELANIA_NATIVE_INSTALLED_WITHDRAWAL_" kind "_DRAIN_PARKED" {parked=NR; if ($2 " " $3!=identity) bad=1; p++}
+      $1=="MELANIA_NATIVE_INSTALLED_WITHDRAWAL_" kind "_DRAIN_RETAINED" {retained=NR; if ($2 " " $3!=identity) bad=1; r++}
+      /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SURVIVOR_REPAINT / {repaint=NR}
+      $1=="MELANIA_NATIVE_INSTALLED_WITHDRAWAL_" kind "_DRAIN_PRESENTED" {presented=NR; if ($2 " " $3!=identity) bad=1; d++}
+      END {exit !(h==1 && p==1 && r==1 && d==1 && held<parked && parked<retained && retained<repaint && repaint<presented && !bad)}
+    ' "$work/render.log" || fail installed_withdrawal_exact_quarantine_not_proven
+  fi
   [[ "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_SHELL_OUTPUT_PINNED slot=1 connector=[1-9][0-9]*$' "$work/render.log")" == 1 &&
      "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_SHELL_OUTPUT_PINNED slot=2 connector=[1-9][0-9]*$' "$work/render.log")" == 1 ]] ||
     fail installed_withdrawal_shell_monitor_pin_not_verified
@@ -1078,7 +1098,7 @@ child=
 record_drm_inventory after >> "$work/render.log"
 [[ ! -e "$XDG_RUNTIME_DIR/$socket" && ! -e "/proc/$panel" && ! -e "/proc/$desktop" ]] ||
   fail packaged_preview_resources_not_retired
-awk -v heads="$expected_outputs" -v gui="$gui_decision" '
+awk -v heads="$expected_outputs" -v gui="$gui_decision" -v appwithdraw="$installed_withdrawal" '
   /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=[1-9][0-9]* verified=[1-9][0-9]*$/ {
     split($2,a,"="); split($3,b,"="); if(a[2]==heads && b[2]==heads) boot=NR; boots++
   }
@@ -1092,6 +1112,23 @@ awk -v heads="$expected_outputs" -v gui="$gui_decision" '
     if (app && !appdone) {
       split($1, v, "=")
       scanouts[v[2],$2,$3]=1
+      scanout_epoch[$2]=v[2]; scanout_generation[$2]=$3; scanout_count[$2]++
+    }
+  }
+  /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=[1-9][0-9]* generation=[1-9][0-9]*$/ {
+    if (app && !appdone) {
+      split($1,seq,"="); split($2,gen,"=")
+      rawack_gen[seq[2]]=gen[2]; rawack_count[seq[2]]++; rawack_line[seq[2]]=NR
+    }
+  }
+  /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_APP_DRAIN_PRESENTED sequence=[1-9][0-9]* slot=[3-9][0-9]*$/ {
+    if (app && !appdone) {
+      split($2,seq,"="); n=seq[2]; epoch=scanout_epoch[n]; generation=scanout_generation[n]
+      if (appwithdraw!="app-race" || ++drained!=1 || scanout_count[n]!=1 ||
+          rawack_count[n]!=1 || rawack_line[n]>=NR || generation!=rawack_gen[n] ||
+          !scanouts[epoch,n,generation] || seen[epoch,n,generation]++ ||
+          (last_epoch==epoch && n+0<=last_seq)) invalid++
+      last_epoch=epoch; last_seq=n+0; appframes++
     }
   }
   /^MELANIA_NATIVE_INSTALLED_SHM_KMS_ACK_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
@@ -1109,7 +1146,8 @@ awk -v heads="$expected_outputs" -v gui="$gui_decision" '
   END {exit !(boots==1 && modes==heads && !duplicates && panels==1 && desktops==1 &&
               boot && boot<panel && panel<desktop && desktop<restore && restore<released &&
               (heads==1 || (starts==1 && finishes==1 && desktop<app && app<appdone &&
-               appdone<restore && (gui!="no" ? appframes>=13 : appframes==12) && !invalid)))}
+               appdone<restore && (gui!="no" ? appframes>=13 : appframes==12) &&
+               (appwithdraw!="app-race" || drained==1) && !invalid)))}
 ' "$work/render.log" || fail packaged_preview_missing_ordered_KMS_and_restore
 printf 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_OUTPUTS=%s\n' "$expected_outputs"
 printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_SESSION_PASS=true'

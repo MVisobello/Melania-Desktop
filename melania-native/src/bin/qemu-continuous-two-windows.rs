@@ -375,6 +375,7 @@ struct Client {
     preview_withdrawal:bool,
     installed_withdrawal_fixture:bool,
     installed_withdrawal_active:bool,
+    installed_withdrawal_app_race:bool,
     installed_reconnect_fixture:bool,
     reconnect_armed:bool,
     returned_global:Option<(u32,wl_output::WlOutput)>,
@@ -1040,13 +1041,15 @@ fn main()->Result<(),Box<dyn Error>> {
     };
     state.installed_withdrawal_fixture=match std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU"|"ACTIVE_PREVIEW_DISPOSABLE_QEMU"|"RECONNECT_DISPOSABLE_QEMU") if !state.preview_withdrawal && state.multihead_mixed_scale &&
+        Ok("YES_DISPOSABLE_QEMU"|"ACTIVE_PREVIEW_DISPOSABLE_QEMU"|"RECONNECT_DISPOSABLE_QEMU"|"APP_RACE_DISPOSABLE_QEMU") if !state.preview_withdrawal && state.multihead_mixed_scale &&
             std::env::var("MELANIA_QEMU_PACKAGED_GENERIC_DISPLAY").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             std::env::var("MELANIA_QEMU_PACKAGED_APP_MIXED_SCALE").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
         _=>return Err("withdrawal wire fixture requires the ordinary authenticated generic controller".into()),
     };
     state.installed_withdrawal_active=state.installed_withdrawal_fixture &&
         std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref()==Ok("ACTIVE_PREVIEW_DISPOSABLE_QEMU");
+    state.installed_withdrawal_app_race=state.installed_withdrawal_fixture &&
+        std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref()==Ok("APP_RACE_DISPOSABLE_QEMU");
     state.installed_reconnect_fixture=state.installed_withdrawal_fixture &&
         std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref()==Ok("RECONNECT_DISPOSABLE_QEMU");
     let withdraw_at=if state.installed_withdrawal_active {4}else if state.installed_reconnect_fixture {6}else{10};
@@ -1967,6 +1970,24 @@ fn main()->Result<(),Box<dyn Error>> {
                 .observe_normal_after_revert(&state)?;
             state.translated_preview.as_mut().ok_or("translated observer lost")?.track_frames=false;
         }
+        if state.installed_withdrawal_app_race && index==10 {
+            if state.fractions!=[120,120] || state.frame_done_count!=9 ||
+                state.original_output_names.len()!=2 || state.withdrawn_global.is_some() {
+                return Err("app withdrawal baseline did not retain both original 100% outputs".into());
+            }
+            state.withdrawal_armed=true;
+            println!("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true");
+            std::io::stdout().flush()?;
+            use std::os::unix::fs::MetadataExt;
+            let witness=std::path::Path::new("/run/melania-native-login/withdrawal-app-race");
+            let deadline=Instant::now()+Duration::from_secs(8);
+            loop {
+                if witness.symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+                    std::fs::read_to_string(witness).ok().as_deref()==Some("installed-withdrawal-app-race\n") {break;}
+                if Instant::now()>=deadline {return Err("disposable app race witness did not arrive".into());}
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
         let callback=surface.frame(&qh,());
         if let Some(assertions)=translated_assertions.as_ref().filter(|_|matches!(index,9|10)) {
             assertions.track_fresh(&mut state,surface,&buffer,&callback)?;
@@ -1975,7 +1996,7 @@ fn main()->Result<(),Box<dyn Error>> {
         surface.damage_buffer(0,0,client_w as i32,client_h as i32);
         let frame_start=Instant::now();
         surface.commit();
-        let deadline=frame_start+Duration::from_secs(10);
+        let deadline=frame_start+Duration::from_secs(if state.installed_withdrawal_app_race && index==10 {22}else{10});
         let mut read_backpressure=0u32;
         let mut write_backpressure=0u32;
         while !state.buffer_released || state.frame_done_count<index ||
@@ -1992,6 +2013,11 @@ fn main()->Result<(),Box<dyn Error>> {
                     Err(err)=>return Err(err.into()),
                 };
                 queue.dispatch_pending(&mut state)?;
+                if state.installed_withdrawal_app_race && index==10 &&
+                    (state.buffer_released || state.frame_done_count>=index) &&
+                    (state.withdrawn_global.is_none() || state.relocated_membership!=2) {
+                    return Err("app callback or buffer release preceded verified survivor wire".into());
+                }
                 if state.buffer_released && state.frame_done_count>=index {break;}
                 if let Some(guard)=queue.prepare_read() {
                     let socket=guard.connection_fd();
@@ -2097,7 +2123,13 @@ fn main()->Result<(),Box<dyn Error>> {
             if state.withdrawal_wire_failed || (index>withdraw_at && state.relocated_membership!=2) {
                 return Err("installed withdrawal lost original wire membership".into());
             }
-            if index==withdraw_at {
+            if state.installed_withdrawal_app_race && index==10 {
+                if state.fractions!=[120,120] || state.frame_done_count!=10 ||
+                    state.withdrawn_global.is_none() || state.relocated_membership!=2 {
+                    return Err("quarantined app callback was not delivered on the verified surviving output".into());
+                }
+                println!("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_APP_CALLBACK_AFTER_WIRE=true");
+            } else if index==withdraw_at {
                 let expected=if state.installed_withdrawal_active {[120,150]}else{[120,120]};
                 if state.fractions!=expected || state.frame_done_count!=withdraw_at ||
                     state.original_output_names.len()!=2 || state.withdrawn_global.is_some() {

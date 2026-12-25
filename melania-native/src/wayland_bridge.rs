@@ -12625,6 +12625,23 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         std::sync::mpsc::SyncSender<Vec<melania_native::layer_surface_layout::LayerReflowRole>>,
         Instant)>=None;
     let mut installed_withdrawal_pending_since:Option<Instant>=None;
+    // Explicit, root-owned disposable test barrier. The product drain
+    // policy does not depend on these markers or delayed ACK consumption.
+    let race_kind=if display_preview && !mixed_scale_fixture && !xwayland {
+        use std::os::unix::fs::MetadataExt;
+        let root=std::path::Path::new("/run/melania-native-login");
+        let profile=std::path::Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
+        if root.symlink_metadata().is_ok_and(|m|m.is_dir() && m.uid()==0 && m.mode()&0o022==0) &&
+            root.join("DISPOSABLE").symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o022==0) &&
+            profile.symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) {
+            match std::fs::read_to_string(profile).ok().as_deref() {
+                Some("mixed-scale-generic-display-withdrawal-app-race\n")=>Some(true),
+                Some("mixed-scale-generic-display-withdrawal-shell-race\n")=>Some(false),
+                _=>None,
+            }
+        } else {None}
+    } else {None};
+    let mut installed_race_hold=None::<(melania_native::native_frame_order::FrameIdentity,Instant)>;
     let mut installed_fixture_withdrawal_fenced=None::<Instant>;
     let mut installed_fixture_reconnect_fenced=None::<Instant>;
     let mut installed_reconnect_seed:Option<InstalledReconnectBridgeSeed>=None;
@@ -14654,6 +14671,41 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         // restored wl_output before allowing that frame callback to be sent.
         let waiting_for_mode_restore=mode_roundtrip &&
             state.continuous_frame_count==1 && !restored_mode_seen;
+        if let Some(app)=race_kind.filter(|_|installed_race_hold.is_none() &&
+            !state.installed_scale_frame_fence && state.gpu_watch.connector_reprobe_pending().is_none()) {
+            use std::os::unix::fs::MetadataExt;
+            let file=if app {"withdrawal-app-race"}else{"withdrawal-shell-race"};
+            let witness=std::path::Path::new("/run/melania-native-login").join(file);
+            let value=if app {"installed-withdrawal-app-race\n"}else{"installed-withdrawal-shell-race\n"};
+            if witness.symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+                std::fs::read_to_string(witness).ok().as_deref()==Some(value) {
+                let candidate=if app {
+                    installed_withdrawal_app_candidate(&state).map(|d|(d.identity(),d.planned.ticket.sequence,d.slot))
+                }else {
+                    installed_withdrawal_shell_candidate(&state).map(|d|(d.identity(),d.planned.ticket.sequence,d.slot))
+                };
+                if let Some((frame,sequence,slot))=candidate {
+                    installed_race_hold=Some((frame,Instant::now()));
+                    if app {println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_APP_RACE_HELD sequence={sequence} slot={slot}");}
+                    else {println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SHELL_RACE_HELD sequence={sequence} slot={slot}");}
+                }
+            }
+        }
+        let hold_race_receipt=installed_race_hold.is_some_and(|(frame,_)|{
+            let same=if race_kind==Some(true) {
+                state.continuous_inflight.as_ref().is_some_and(|(planned,_,_)|
+                    melania_native::native_frame_order::FrameIdentity::new(
+                        planned.ticket.epoch,planned.ticket.sequence,planned.generation)==frame)
+            } else {
+                state.retained_ticket.is_some_and(|(_,_,planned)|
+                    melania_native::native_frame_order::FrameIdentity::new(
+                        planned.ticket.epoch,planned.ticket.sequence,planned.generation)==frame)
+            };
+            same && state.gpu_watch.connector_reprobe_pending().is_none()
+        });
+        if hold_race_receipt && installed_race_hold.is_some_and(|(_,since)|since.elapsed()>=Duration::from_secs(8)) {
+            return Err("disposable withdrawal race did not observe a real same-card change".into());
+        }
         // Withdrawal and reconnect quarantine both intentionally retire
         // their predecessor normal token. The ordinary ACK lane is empty
         // and must stay closed until the independent new scanout receipt.
@@ -14666,7 +14718,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             return Err("ordinary frame or presentation token crossed connector quarantine".into());
         }
         if state.continuous_kms_mode && state.continuous_worker.is_some() &&
-            !waiting_for_mode_restore && !topology_quarantined {
+            !waiting_for_mode_restore && !hold_race_receipt && !topology_quarantined {
             state.poll_continuous_kms()?;
         }
         // Exact disposable root witness for a settled ordinary or

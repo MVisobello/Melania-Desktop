@@ -82,6 +82,8 @@ reconnect_connected=no
 if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-preview-mixed-scale" &&
       ( "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-preview ||
+        "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-app-race ||
+        "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-shell-race ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-reconnect ) ]]; then
   [[ "$(stat -c '%u:%a:%F' "$payload/packaged-preview-mixed-scale")" == '0:444:regular file' &&
      "$(cat "$payload/login-workload")" == packaged-preview &&
@@ -95,6 +97,10 @@ if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-prev
     installed_withdrawal=preview
   elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-reconnect ]]; then
     installed_withdrawal=reconnect
+  elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-app-race ]]; then
+    installed_withdrawal=app-race
+  elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-shell-race ]]; then
+    installed_withdrawal=shell-race
   fi
 fi
 ordinary_lock=no
@@ -777,15 +783,38 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
     second=/sys/class/drm/card0-Virtual-2
     if [[ "$withdrawal_fence_requested" == no && -f "$log" && ! -L "$log" ]] &&
           grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log"; then
-      printf '%s\n' 'installed-topology-withdrawal' > "$base/.withdrawal-fence"
-      chmod 0444 "$base/.withdrawal-fence"
-      mv -T -- "$base/.withdrawal-fence" "$base/withdrawal-fence"
+      witness=withdrawal-fence
+      value=installed-topology-withdrawal
+      if [[ "$installed_withdrawal" == app-race ]]; then witness=withdrawal-app-race; value=installed-withdrawal-app-race; fi
+      if [[ "$installed_withdrawal" == shell-race ]]; then witness=withdrawal-shell-race; value=installed-withdrawal-shell-race; fi
+      printf '%s\n' "$value" > "$base/.$witness"
+      chmod 0444 "$base/.$witness"
+      mv -T -- "$base/.$witness" "$base/$witness"
       withdrawal_fence_requested=yes
     fi
     if [[ "$withdrawal_armed" == no && "$withdrawal_fence_requested" == yes &&
           -f "$log" && ! -L "$log" && -f "$render" && ! -L "$render" ]] &&
-          grep -Fxq 'MELANIA_NATIVE_INSTALLED_TOPOLOGY_WITHDRAWAL_SETTLED_FENCE=true' "$render" &&
           grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log"; then
+      case "$installed_withdrawal" in
+        app-race|shell-race)
+          if [[ "$installed_withdrawal" == app-race ]]; then
+            race_marker='^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_APP_RACE_HELD sequence=[1-9][0-9]* slot=[3-9][0-9]*$'
+          else
+            race_marker='^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SHELL_RACE_HELD sequence=[1-9][0-9]* slot=[12]$'
+          fi
+          if [[ "$(grep -Ec "$race_marker" "$render")" != 1 ]]; then sleep .1; continue; fi
+          race_sequence="$(grep -E "$race_marker" "$render" | sed -n 's/^.* sequence=\([1-9][0-9]*\) slot=[0-9]*$/\1/p')"
+          [[ "$race_sequence" =~ ^[1-9][0-9]*$ ]] || die installed_withdrawal_race_invalid_identity
+          if [[ "$(grep -Ec "^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=$race_sequence generation=[1-9][0-9]*$" "$render")" != 1 ]]; then
+            sleep .1; continue
+          fi
+          ;;
+        *)
+          if ! grep -Fxq 'MELANIA_NATIVE_INSTALLED_TOPOLOGY_WITHDRAWAL_SETTLED_FENCE=true' "$render"; then
+            sleep .1; continue
+          fi
+          ;;
+      esac
       if [[ "$installed_withdrawal" == preview ]]; then
         [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=4' "$render")" == 1 &&
            "$(grep -Ec '^MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ACTIVE_TRIAL generation=9223372036854775810 remaining_ms=[1-9][0-9]*$' "$log")" == 1 ]] &&
