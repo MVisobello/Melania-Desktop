@@ -1765,11 +1765,39 @@ fn run_installed_session_preview(xwayland:bool,display_preview:bool,mixed_scale_
     wayland_bridge::run_for_verified_package(&|seat|verify(Some(seat)),login.clone(),xwayland,display_preview,mixed_scale_fixture)
 }
 
+/// Only a separately compiled, explicitly permitted candidate may reach
+/// the physical renderer. Ordinary native/VM and Labwc binaries keep
+/// their old entry points; no display-manager registration is performed.
+#[cfg(feature="physical-session-candidate")]
+fn run_physical_session_candidate()->Result<(),Box<dyn Error>> {
+    if !cfg!(melania_staged_xwayland) {
+        return Err("physical candidate requires the staged native XWayland build".into());
+    }
+    let authority=PhysicalPreviewAdmission::observe()?;
+    let identity=authority.login.identity();
+    let tty=installed_launch_console::checked_tty(identity.vt())?;
+    if fs::read_link("/proc/self/fd/0")?!=Path::new("/dev").join(tty) {
+        return Err("physical candidate requires its own authenticated inherited local VT".into());
+    }
+    authority.recheck(None)?;
+    println!("MELANIA_NATIVE_PHYSICAL_CANDIDATE_ADMISSION_VERIFIED=true");
+    wayland_bridge::run_for_verified_physical_package(&authority,true)?;
+    println!("MELANIA_NATIVE_PHYSICAL_CANDIDATE_RETIRED=true");
+    Ok(())
+}
+
 fn main() {
     match env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [flag] if flag=="--capabilities" =>print_capabilities(),
         [flag] if flag=="--inspect-native-login" =>inspect_native_login(),
         [flag] if flag=="--inspect-native-shell-bus" =>inspect_native_shell_bus(),
+        #[cfg(feature="physical-session-candidate")]
+        [flag] if flag=="--packaged-session-physical-candidate" =>{
+            if run_physical_session_candidate().is_err() {
+                eprintln!("MELANIA_NATIVE_PHYSICAL_CANDIDATE_REFUSED=true");
+                std::process::exit(78);
+            }
+        }
         #[cfg(feature="installed-session-preview")]
         [flag] if flag=="--inspect-native-physical-renderer" =>{
             if inspect_physical_renderer_baseline().is_err() {

@@ -11,6 +11,10 @@ license.workspace = true
 # Disposable installed-package validation. Not built into release binaries
 # and never registers a display-manager session by itself.
 installed-session-preview = []
+# An isolated, manually selected hardware-validation candidate; never in
+# the normal package or VM preview unless explicitly built with this
+# separate feature and staged XWayland capability.
+physical-session-candidate = ["installed-session-preview"]
 
 [dependencies]
 smithay = { version = "0.7.0", default-features = false, features = [

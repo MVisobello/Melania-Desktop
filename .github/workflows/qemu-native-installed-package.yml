@@ -163,7 +163,7 @@ jobs:
           fi
           python3 scripts/package-native-diagnostic-deb.py --binary target/debug/melania-native --commit "$GITHUB_SHA" --version 0.1~vm2 --output reports/native-diagnostic-deb "${portal_config[@]}"
       - name: Compile the explicit staged XWayland display control
-        if: startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a11') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/debc') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/debe')
+        if: startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a11') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a12') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/debc') || startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/debe')
         shell: bash
         run: |
           set -euo pipefail
@@ -175,7 +175,27 @@ jobs:
           python3 scripts/stage-native-xwayland-smithay.py --archive "$crate" --output "$staging/adapter"
           printf '\n[patch.crates-io]\nsmithay = { path = "%s" }\n' "$staging/adapter" > "$staging/cargo.toml"
           cargo --config "$staging/cargo.toml" update -p smithay --precise 0.7.0
-          cargo --config "$staging/cargo.toml" rustc --locked -p melania-native --bin melania-native --features installed-session-preview -- --cfg melania_staged_xwayland
+          staged_features=installed-session-preview
+          physical_compile=no
+          if [[ "$GITHUB_REF_NAME" == probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a12* ]]; then
+            # This starts as a compile-only branch. The ordinary package
+            # binary MUST NOT contain the candidate physical entry.
+            if LC_ALL=C grep -aFq -- '--packaged-session-physical-candidate' target/debug/melania-native; then
+              echo 'ordinary installed preview unexpectedly exposed physical candidate'
+              exit 1
+            fi
+            staged_features=physical-session-candidate
+            physical_compile=yes
+          fi
+          cargo --config "$staging/cargo.toml" rustc --locked -p melania-native --bin melania-native --features "$staged_features" -- --cfg melania_staged_xwayland
+          if [[ "$physical_compile" == yes ]]; then
+            LC_ALL=C grep -aFq -- '--packaged-session-physical-candidate' target/debug/melania-native
+            candidate_status=0
+            candidate_result="$(env -i PATH=/usr/bin:/bin LIBSEAT_BACKEND=logind target/debug/melania-native --packaged-session-physical-candidate 2>&1)" || candidate_status=$?
+            test "$candidate_status" = 78
+            test "$candidate_result" = MELANIA_NATIVE_PHYSICAL_CANDIDATE_REFUSED=true
+            echo "MELANIA_PHYSICAL_CANDIDATE_COMPILED_AND_UNADMITTED_REFUSED=true"
+          fi
           LC_ALL=C grep -aFq -- '--packaged-session-generic-display-xwayland-preview' target/debug/melania-native
           echo "MELANIA_STAGED_XWAYLAND_DISPLAY_ENTRY_PRESENT=true"
           if [[ "$GITHUB_REF_NAME" == probe/packaging/native-greetd-packaged-preview-mixed-scale/debc* || "$GITHUB_REF_NAME" == probe/packaging/native-greetd-packaged-preview-mixed-scale/debe* ]]; then
