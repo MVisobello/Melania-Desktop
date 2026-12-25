@@ -119,6 +119,14 @@ jobs:
             cargo build --locked -p melania-native --bin qemu-continuous-two-windows
             cargo test --locked -p melania-native --bin qemu-continuous-two-windows reconnect_global_names_accept_only_removed_or_new_names
             cargo test --locked -p melania-native --lib retired_output_global_grace
+            cargo test --locked -p melania-native --lib physical_preview_permit
+            # This runner has no authorized installed package permit or
+            # active physical login. The new read-only inspection must
+            # refuse with exactly one fixed result and must not launch.
+            admission_status=0
+            admission_result="$(env -i PATH=/usr/bin:/bin LIBSEAT_BACKEND=logind target/debug/melania-native --inspect-native-physical-admission 2>&1)" || admission_status=$?
+            test "$admission_status" = 78
+            test "$admission_result" = MELANIA_NATIVE_PHYSICAL_ADMISSION_OBSERVED=false
             # This variant already installs dbus-daemon. Validate original
             # broker identity/release on the test's own disposable broker,
             # never the CI runner's user session.

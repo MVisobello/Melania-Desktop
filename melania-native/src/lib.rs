@@ -62,6 +62,7 @@ mod native_prompt_keyboard;
 mod native_wake_scanout;
 pub mod native_logind_sleep;
 pub mod native_logind_session;
+pub mod physical_preview_permit;
 pub mod native_user_bus;
 pub mod native_sleep_dispatch;
 pub mod native_frame_budget;

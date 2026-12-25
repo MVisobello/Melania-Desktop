@@ -1448,6 +1448,67 @@ fn inspect_native_shell_bus() {
     println!("MELANIA_NATIVE_USER_BUS_BOUND=true");
 }
 
+/// Read-only prospective physical admission. This deliberately does not
+/// call the compositor, create a libseat session, open DRM/input, start
+/// PAM, launch a child, or register a display-manager session. A positive
+/// observation is only one prerequisite for a separately tested launcher.
+#[cfg(feature="installed-session-preview")]
+fn inspect_physical_preview_admission()->Result<(),Box<dyn std::error::Error>> {
+    if unsafe {libc::getuid()}==0 || unsafe {libc::getuid()}!=unsafe {libc::geteuid()} ||
+        env::var("LIBSEAT_BACKEND").as_deref()!=Ok("logind") {
+        return Err("physical preview requires non-root authenticated logind scope".into());
+    }
+    let vendor=fs::read_to_string("/sys/class/dmi/id/sys_vendor")?;
+    let model=fs::read_to_string("/sys/class/dmi/id/product_name")?;
+    if vendor.trim().is_empty() || model.trim().is_empty() ||
+        ["QEMU","Bochs","KVM","VMware","VirtualBox","Xen","Hyper-V","Virtual Machine"]
+            .iter().any(|name|vendor.contains(name)||model.contains(name)) {
+        return Err("physical admission observation does not accept a recognized VM".into());
+    }
+    if env::vars_os().any(|(name,_)|{
+        let name=name.as_encoded_bytes();
+        name.starts_with(b"MELANIA_NATIVE_") || name.starts_with(b"MELANIA_QEMU_") ||
+            name==b"DISPLAY" || name==b"WAYLAND_DISPLAY"
+    }) {
+        return Err("physical admission refuses diagnostic or nested environment".into());
+    }
+    let login=std::sync::Arc::new(read_native_login()
+        .ok_or("no authenticated active physical login")?);
+    let identity=login.identity();
+    let verify=||->Result<(),Box<dyn std::error::Error>> {
+        let active=fs::read_to_string("/sys/class/tty/tty0/active")?;
+        installed_launch_console::verify_active_console(identity.seat(),identity.vt(),None,&active)?;
+        let current=login.clone();
+        bounded_login_query(move||futures_lite::future::block_on(current.check_current()).ok())
+            .ok_or("physical login no longer active")?;
+        let active=fs::read_to_string("/sys/class/tty/tty0/active")?;
+        installed_launch_console::verify_active_console(identity.seat(),identity.vt(),None,&active)?;
+        Ok(())
+    };
+    verify()?;
+    let permit=melania_native::physical_preview_permit::PhysicalPreviewPermit::
+        read_for_verified_installed_login(identity.uid(),identity.seat())?;
+    // The existing controller's mandatory PAM asset check is observational,
+    // not authentication. Also pin the existing admitted shell paths and
+    // verify the current user bus without starting or activating services.
+    if !melania_native::session_lock::InstalledSessionLockController::policy_ready() {
+        return Err("physical preview PAM protection support not installed".into());
+    }
+    let paths=installed_shell_paths::resolve_installed_shell()?;
+    if paths.private_library.is_none() {
+        return Err("physical preview private layer-shell library not installed".into());
+    }
+    let current=login.clone();
+    bounded_login_query(move||futures_lite::future::block_on(async {
+        melania_native::native_user_bus::NativeUserBus::read_for_login(&current).await.ok()?;
+        Some(())
+    })).ok_or("physical preview user bus not verified")?;
+    verify()?;
+    permit.recheck_verified_installed_login()?;
+    println!("MELANIA_NATIVE_PHYSICAL_ADMISSION_OBSERVED=true");
+    Ok(())
+}
+
 fn verified_installed_seat()->Result<(),Box<dyn std::error::Error>> {
     // Only the explicit installed VM lane calls this. Keep the current
     // diagnostics and normal launch refusal as separate entry points.
@@ -1522,6 +1583,13 @@ fn main() {
         [flag] if flag=="--capabilities" =>print_capabilities(),
         [flag] if flag=="--inspect-native-login" =>inspect_native_login(),
         [flag] if flag=="--inspect-native-shell-bus" =>inspect_native_shell_bus(),
+        #[cfg(feature="installed-session-preview")]
+        [flag] if flag=="--inspect-native-physical-admission" =>{
+            if inspect_physical_preview_admission().is_err() {
+                eprintln!("MELANIA_NATIVE_PHYSICAL_ADMISSION_OBSERVED=false");
+                std::process::exit(78);
+            }
+        }
         [flag] if flag=="--experimental-seat" =>{
             if let Err(error)=experiment(){
                 eprintln!("Melania native stage1: {error}");
