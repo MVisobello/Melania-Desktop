@@ -467,6 +467,29 @@ impl<M:Copy+PartialEq> InstalledKeptRawResumeCohort<M> {
     }
 }
 
+/// Compare two separately observed protected-console cohorts. A fresh
+/// seat/renderer owner can legitimately have another framebuffer ID;
+/// all connector/encoder/CRTC identities, raw extents and full timings
+/// including source origins must still match. Only the original pinned
+/// one- or two-output cohort may use this narrow protected wake path.
+pub fn verify_installed_protected_console_cohort<M:PartialEq>(
+    before:&NativeOutputTopology,before_timings:&[ActiveOutputTiming<M>],
+    after:&NativeOutputTopology,after_timings:&[ActiveOutputTiming<M>],
+)->Result<(),String> {
+    verify_unchanged_scanout_epoch(before,before_timings,before,before_timings)?;
+    verify_unchanged_scanout_epoch(after,after_timings,after,after_timings)?;
+    if !matches!(before.active.len(),1|2) || before.active.len()!=after.active.len() {
+        return Err("protected console lost its complete original supported route count".into());
+    }
+    verify_restored_output_timings(before_timings,after_timings)?;
+    if before.active.iter().any(|route|after.active.iter().filter(|live|
+        (live.connector,live.crtc,live.original_encoder,live.width,live.height)==
+        (route.connector,route.crtc,route.original_encoder,route.width,route.height)).count()!=1) {
+        return Err("protected console acquired a foreign or changed original route".into());
+    }
+    Ok(())
+}
+
 /// Read-only plan for an in-place refresh change. Pin the entire current
 /// scanout cohort, but propose a new raw mode for only the selected CRTC.
 /// This is not a DRM submission, completion receipt or lease grant.
@@ -730,6 +753,27 @@ mod tests {
         let one=InstalledKeptRawResumeCohort::prepare_settled(&single,&[tb],&kept_single,&[tk],key,true).unwrap();
         assert_eq!(one.target_after_verified_console(&single,&[tb],key).unwrap(),(b.connector,(chosen,3)));
         assert!(one.verify_restored_kept(&kept_single,&[tk],key).is_ok());
+    }
+    #[test]
+    fn installed_fresh_output_cohort_protected_console_preserves_single_or_dual_original() {
+        let a=route(36,35,51,1280,800);let b=route(43,42,53,1024,768);
+        let fresh_a=route(36,35,61,1280,800);let fresh_b=route(43,42,65,1024,768);
+        let ta=ActiveOutputTiming{crtc:a.crtc,mode:74_994u32,position:(0,0)};
+        let tb=ActiveOutputTiming{crtc:b.crtc,mode:74_993u32,position:(0,0)};
+        let one=NativeOutputTopology{active:vec![a]};
+        let one_fresh=NativeOutputTopology{active:vec![fresh_a]};
+        let two=NativeOutputTopology{active:vec![a,b]};
+        let two_fresh=NativeOutputTopology{active:vec![fresh_b,fresh_a]};
+        assert!(verify_installed_protected_console_cohort(&one,&[ta],&one_fresh,&[ta]).is_ok());
+        assert!(verify_installed_protected_console_cohort(&two,&[ta,tb],&two_fresh,&[tb,ta]).is_ok());
+        assert!(verify_installed_protected_console_cohort(&two,&[ta,tb],&one_fresh,&[ta]).is_err());
+        assert!(verify_installed_protected_console_cohort(&one,&[ta],&two_fresh,&[ta,tb]).is_err());
+        assert!(verify_installed_protected_console_cohort(&one,&[ta],&one_fresh,&[ActiveOutputTiming{mode:60_000,..ta}]).is_err());
+        assert!(verify_installed_protected_console_cohort(&one,&[ta],&one_fresh,&[ActiveOutputTiming{position:(1,0),..ta}]).is_err());
+        let foreign=NativeOutputTopology{active:vec![route(44,35,61,1280,800)]};
+        assert!(verify_installed_protected_console_cohort(&one,&[ta],&foreign,&[ta]).is_err());
+        let duplicate=NativeOutputTopology{active:vec![a,a]};
+        assert!(verify_installed_protected_console_cohort(&duplicate,&[ta,ta],&two_fresh,&[ta,tb]).is_err());
     }
     #[test]
     fn independent_real_crtcs_can_both_scan_out_at_framebuffer_origin_zero() {

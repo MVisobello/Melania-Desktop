@@ -8770,12 +8770,8 @@ struct InstalledWakeDisplayChannels {
 }
 
 fn installed_same_console_modes(before:&VtRoute,after:&VtRoute)->bool {
-    use melania_native::native_output_topology::verify_restored_output_timings;
-    before.0.active.len()==2 && after.0.active.len()==2 &&
-        verify_restored_output_timings(&before.1,&after.1).is_ok() &&
-        before.0.active.iter().all(|route|after.0.active.iter().filter(|live|
-            (live.connector,live.crtc,live.original_encoder,live.width,live.height)==
-            (route.connector,route.crtc,route.original_encoder,route.width,route.height)).count()==1)
+    melania_native::native_output_topology::verify_installed_protected_console_cohort(
+        &before.0,&before.1,&after.0,&after.1).is_ok()
 }
 
 /// The worker initially accepts only protected wake commands. Its frame and
