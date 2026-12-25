@@ -184,6 +184,7 @@ impl InstalledScaleGenerations {
 #[derive(Clone,Debug)]
 pub struct InstalledDisplayResumeSeed {
     original:ScaledDesktopLayout,
+    kept_software:bool,
     next_revision:u64,
     next_generations:InstalledScaleGenerations,
 }
@@ -200,8 +201,43 @@ impl InstalledDisplayResumeSeed {
             next_generations.candidate().checked_add(1).is_none() {
             return None;
         }
+        Self::prepare(current,next_generations,false)
+    }
+    /// Separately opt in only after pinning a settled layout and verifying
+    /// that its real raw mode/timing cohort is unchanged. This seed carries
+    /// *software* projections, not permission to set a different DRM mode.
+    /// The caller still owns the original actual console/seat check.
+    pub fn prepare_settled_software(
+        current:&ScaledDesktopLayout,next_generations:InstalledScaleGenerations,settled:bool,
+    )->Option<Self> {
+        if !settled || next_generations.candidate()<(1u64<<63)+2 ||
+            next_generations.candidate().checked_add(1).is_none() {
+            return None;
+        }
+        ordered_installed_horizontal_cohort(current.projections()).ok()?;
+        Self::prepare(current,next_generations,true)
+    }
+    fn prepare(current:&ScaledDesktopLayout,next_generations:InstalledScaleGenerations,kept_software:bool)->Option<Self> {
         let next_revision=current.logical().revision().checked_add(1)?;
-        Some(Self{original:current.clone(),next_revision,next_generations})
+        Some(Self{original:current.clone(),kept_software,next_revision,next_generations})
+    }
+    /// A newly acquired normal 100% physical layout may not carry the
+    /// compositor's last kept software transforms. Check the entire fresh
+    /// ordered raw cohort (identity, extents and order) before returning the
+    /// pinned projection. Actual DRM CRTC/timing, master and authority
+    /// checks remain mandatory outside this pure geometry method.
+    pub fn reconcile_verified_raw_acquisition(&self,fresh:&ScaledDesktopLayout)->Option<ScaledDesktopLayout> {
+        use crate::native_mode_preview::OutputOrientation::Normal;
+        if !self.kept_software {return self.reconcile_verified_projection(fresh);}
+        let prior=ordered_installed_horizontal_cohort(self.original.projections()).ok()?;
+        let actual=ordered_installed_horizontal_cohort(fresh.projections()).ok()?;
+        if fresh.logical().revision()>=self.next_revision || prior.len()!=actual.len() ||
+            actual.iter().any(|head|head.orientation()!=Normal || head.native_head().scale.numerator()!=120) ||
+            prior.iter().zip(&actual).any(|(old,new)|{
+                let (a,b)=(old.native_head(),new.native_head());
+                (a.id,a.physical_width,a.physical_height)!=(b.id,b.physical_width,b.physical_height)
+            }) {return None;}
+        self.reconcile_verified_projection(&self.original)
     }
     /// Both old and freshly acquired projections must match exactly.
     /// No new mode, DPI, origin, connector or orientation is inferred.
@@ -254,6 +290,47 @@ fn installed_scale_plan_protected_resume_rejects_old_choice_and_changed_projecti
         ScanoutProjection::new(right,crate::native_mode_preview::OutputOrientation::Degrees180).unwrap(),
     ]).unwrap();
     assert!(seed.reconcile_verified_projection(&rotated).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn installed_scale_plan_protected_resume_software_requires_exact_fresh_raw_cohort() {
+    use crate::native_mode_preview::OutputOrientation::{Normal,Degrees90};
+    let left=ScaledOutput{id:36,logical_x:0,logical_y:0,physical_width:1280,physical_height:800,
+        scale:OutputScale120::new(120).unwrap()};
+    let raw_right=ScaledOutput{id:43,logical_x:1280,logical_y:0,physical_width:1024,physical_height:768,
+        scale:OutputScale120::new(120).unwrap()};
+    let mut raw=ScaledDesktopLayout::default();
+    raw.reconfigure(vec![left,raw_right]).unwrap();
+    let mut kept=raw.clone();
+    kept.reconfigure_projected(vec![ScanoutProjection::new(left,Normal).unwrap(),
+        ScanoutProjection::new(ScaledOutput{scale:OutputScale120::new(150).unwrap(),..raw_right},Degrees90).unwrap()]).unwrap();
+    let mut generations=InstalledScaleGenerations::default();
+    generations.advance().unwrap();
+    assert!(InstalledDisplayResumeSeed::prepare_settled_original(&kept,generations,true).is_none());
+    assert!(InstalledDisplayResumeSeed::prepare_settled_software(&kept,generations,false).is_none());
+    let seed=InstalledDisplayResumeSeed::prepare_settled_software(&kept,generations,true).unwrap();
+    let restored=seed.reconcile_verified_raw_acquisition(&raw).unwrap();
+    assert_eq!(restored.projections(),kept.projections());
+    assert_eq!(restored.logical().outputs(),kept.logical().outputs());
+    assert_eq!(restored.logical().revision(),kept.logical().revision()+1);
+    assert_eq!(seed.next_generations(),generations);
+    assert!(seed.reconcile_verified_raw_acquisition(&kept).is_none());
+    assert!(seed.reconcile_verified_raw_acquisition(&restored).is_none());
+    let mut different=ScaledDesktopLayout::default();
+    different.reconfigure(vec![left,ScaledOutput{physical_width:800,..raw_right}]).unwrap();
+    assert!(seed.reconcile_verified_raw_acquisition(&different).is_none());
+    different=ScaledDesktopLayout::default();
+    different.reconfigure(vec![left,ScaledOutput{id:44,..raw_right}]).unwrap();
+    assert!(seed.reconcile_verified_raw_acquisition(&different).is_none());
+    different=ScaledDesktopLayout::default();
+    different.reconfigure(vec![ScaledOutput{logical_x:1024,..left},ScaledOutput{logical_x:0,..raw_right}]).unwrap();
+    assert!(seed.reconcile_verified_raw_acquisition(&different).is_none());
+    different=ScaledDesktopLayout::default();
+    different.reconfigure(vec![left]).unwrap();
+    assert!(seed.reconcile_verified_raw_acquisition(&different).is_none());
+    assert!(seed.reconcile_verified_projection(&raw).is_none());
+    assert_eq!(seed.reconcile_verified_projection(&kept).unwrap().projections(),kept.projections());
 }
 
 /// A blocked confirmation must not keep an expired layout alive. A

@@ -979,16 +979,29 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
     pub fn scaled_layout(&self)->&crate::output_scale::ScaledDesktopLayout { &self.scaled_layout }
 
     // Only the protected wake owner may transfer the monotonic catalog
-    // revision onto the newly verified, identical physical projection.
-    // No geometry or kernel write is implied by the revision handoff.
+    // revision onto the newly verified physical route. For an explicitly
+    // pinned kept-software seed, re-stage the same logical projection;
+    // no kernel modeset or authentication is implied by this handoff.
     pub(crate) fn adopt_verified_display_resume(
         &mut self,seed:&crate::output_scale::InstalledDisplayResumeSeed,
     )->Result<(),String> {
         if self.revoked || !self.verify_quiescent_topology()? {
             return Err("display resume revision requires a live quiescent fresh route".into());
         }
-        let next=seed.reconcile_verified_projection(&self.scaled_layout)
-            .ok_or("display resume projection differs from its settled original")?;
+        let next=seed.reconcile_verified_raw_acquisition(&self.scaled_layout)
+            .ok_or("display resume projection differs from its settled original raw cohort")?;
+        // A kept software projection may differ from the newly acquired
+        // normal 100% raw layout. Install it through the ordinary verified
+        // projection path while the fresh protected epoch is still fenced.
+        // No raw mode writes, client pixels or input authority are granted.
+        if self.scaled_layout.projections()!=next.projections() &&
+            !self.reconfigure_projected_layout(next.projections().to_vec())? {
+            return Err("display resume could not stage its exact kept projection".into());
+        }
+        if self.scaled_layout.projections()!=next.projections() ||
+            self.scaled_layout.logical().outputs()!=next.logical().outputs() {
+            return Err("display resume staged a foreign projection".into());
+        }
         self.scaled_layout=next;
         Ok(())
     }
