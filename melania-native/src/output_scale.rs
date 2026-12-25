@@ -193,13 +193,8 @@ impl InstalledDisplayResumeSeed {
         settled:bool,
     )->Option<Self> {
         use crate::native_mode_preview::OutputOrientation::Normal;
-        let mut heads=current.projections().iter().collect::<Vec<_>>();
-        heads.sort_unstable_by_key(|head|head.desktop_head().logical_x);
-        let [left,right]=heads.as_slice() else {return None;};
-        let primary=left.desktop_head(); let secondary=right.desktop_head();
-        if !settled || primary.id==secondary.id ||
-            primary.logical_x!=0 || primary.logical_y!=0 || secondary.logical_y!=0 ||
-            i64::from(secondary.logical_x)!=i64::from(primary.logical_rect()?.width) ||
+        let heads=ordered_installed_horizontal_cohort(current.projections()).ok()?;
+        if !settled ||
             heads.iter().any(|head|head.orientation()!=Normal || head.native_head().scale.numerator()!=120) ||
             next_generations.candidate()<(1u64<<63)+2 ||
             next_generations.candidate().checked_add(1).is_none() {
@@ -404,33 +399,58 @@ fn installed_scale_plan_withdrawal_raw_restore_requires_exact_prior_extent_and_s
     assert!(!installed_withdrawal_survivor_raw_restore_matches(live,live,live));
 }
 
+/// Validate a complete, bounded horizontal cohort from actual projections.
+/// Sorting never infers a missing head. Reflow may move following origins
+/// but may not introduce gaps, overlap, duplicate connectors or overflow.
+fn ordered_installed_horizontal_cohort(projections:&[ScanoutProjection])
+    ->Result<Vec<ScanoutProjection>,crate::output_layout::LayoutError> {
+    use crate::output_layout::{LayoutError,MAX_LAYOUT_OUTPUTS};
+    if projections.is_empty() || projections.len()>MAX_LAYOUT_OUTPUTS {
+        return Err(LayoutError::InvalidOutput);
+    }
+    let mut ordered=projections.to_vec();
+    ordered.sort_unstable_by_key(|head|(head.native_head().logical_x,head.native_head().id));
+    let mut seen=std::collections::BTreeSet::new();
+    let mut edge=0i32;
+    for projection in &ordered {
+        let rect=projection.desktop_head().logical_rect().ok_or(LayoutError::InvalidOutput)?;
+        if rect.id==0 || !seen.insert(rect.id) || (rect.x,rect.y)!=(edge,0) {
+            return Err(LayoutError::InvalidOutput);
+        }
+        edge=edge.checked_add(i32::try_from(rect.width).map_err(|_|LayoutError::InvalidOutput)?)
+            .ok_or(LayoutError::InvalidOutput)?;
+    }
+    Ok(ordered)
+}
+
 pub fn installed_horizontal_scale_placements(
     current:&ScaledDesktopLayout,connector:u32,scale120:u32,
 )->Result<Vec<InstalledScalePlacement>,crate::output_layout::LayoutError> {
     use crate::output_layout::LayoutError;
-    let [a,b]=current.outputs() else {return Err(LayoutError::InvalidOutput);};
-    let (left,right)=if a.logical_x<b.logical_x {(a,b)}else{(b,a)};
-    let left_rect=current.logical().get(left.id).ok_or(LayoutError::InvalidOutput)?;
-    if left.logical_x!=0 || left.logical_y!=0 || right.logical_y!=0 ||
-        i64::from(right.logical_x)!=i64::from(left_rect.width) ||
-        (connector!=left.id && connector!=right.id) ||
-        !melania_control::display_catalog::SCALE_OPTIONS.contains(&scale120) {
+    if !melania_control::display_catalog::SCALE_OPTIONS.contains(&scale120) {
         return Err(LayoutError::InvalidOutput);
     }
-    let chosen=current.projections().iter().find(|p|p.native_head().id==connector)
-        .copied().ok_or(LayoutError::InvalidOutput)?;
+    let ordered=ordered_installed_horizontal_cohort(current.projections())?;
     let scale=OutputScale120::new(scale120).map_err(|_|LayoutError::InvalidOutput)?;
-    if chosen.native_head().scale==scale {return Err(LayoutError::InvalidOutput);}
-    let seam=if connector==left.id {
-        let projected=ScanoutProjection::new(ScaledOutput{scale,..chosen.native_head()},chosen.orientation())
+    if ordered.iter().find(|projection|projection.native_head().id==connector)
+        .is_none_or(|chosen|chosen.native_head().scale==scale) {
+        return Err(LayoutError::InvalidOutput);
+    }
+    let mut edge=0i32;
+    let mut placements=Vec::with_capacity(ordered.len());
+    for old in ordered {
+        let raw=old.native_head();
+        let scale=if raw.id==connector {scale}else{raw.scale};
+        let projected=ScanoutProjection::new(ScaledOutput{logical_x:edge,logical_y:0,scale,..raw},old.orientation())
             .ok_or(LayoutError::InvalidOutput)?;
-        i32::try_from(projected.desktop_head().logical_rect().ok_or(LayoutError::InvalidOutput)?.width)
-            .map_err(|_|LayoutError::InvalidOutput)?
-    } else {right.logical_x};
-    Ok(current.outputs().iter().map(|head|InstalledScalePlacement{
-        connector:head.id,logical_x:if head.id==right.id {seam}else{0},logical_y:0,
-        scale:if head.id==connector {scale}else{head.scale},
-    }).collect())
+        placements.push(InstalledScalePlacement{connector:raw.id,logical_x:edge,logical_y:0,scale});
+        let rect=projected.desktop_head().logical_rect().ok_or(LayoutError::InvalidOutput)?;
+        edge=edge.checked_add(i32::try_from(rect.width).map_err(|_|LayoutError::InvalidOutput)?)
+            .ok_or(LayoutError::InvalidOutput)?;
+    }
+    // Preserve the established request ordering of the original layout.
+    current.outputs().iter().map(|head|placements.iter().copied()
+        .find(|placement|placement.connector==head.id).ok_or(LayoutError::InvalidOutput)).collect()
 }
 
 /// One selected same-raw-mode change. All render and publication code
@@ -456,18 +476,9 @@ pub fn installed_same_mode_updates(
     kind:InstalledSameModeChange,
 )->Result<Vec<InstalledSameModeUpdate>,crate::output_layout::LayoutError> {
     use crate::{output_layout::LayoutError,native_mode_preview::OutputOrientation};
-    let order=|projections:&[ScanoutProjection]|->Result<[ScanoutProjection;2],LayoutError> {
-        let [a,b]=projections else {return Err(LayoutError::InvalidOutput);};
-        let heads=if a.native_head().logical_x<b.native_head().logical_x {[*a,*b]} else {[*b,*a]};
-        let l=heads[0].desktop_head().logical_rect().ok_or(LayoutError::InvalidOutput)?;
-        let r=heads[1].desktop_head().logical_rect().ok_or(LayoutError::InvalidOutput)?;
-        if l.id==r.id || (l.x,l.y,r.y)!=(0,0,0) || i64::from(r.x)!=i64::from(l.width) {
-            return Err(LayoutError::InvalidOutput);
-        }
-        Ok(heads)
-    };
-    let before=order(before)?;
-    let after=order(after)?;
+    let before=ordered_installed_horizontal_cohort(before)?;
+    let after=ordered_installed_horizontal_cohort(after)?;
+    if before.len()!=after.len() {return Err(LayoutError::InvalidOutput);}
     let mut updates=Vec::new();
     let mut found=false;
     for (old,new) in before.into_iter().zip(after) {
@@ -513,19 +524,12 @@ pub fn installed_resolution_updates(
     before:&[ScanoutProjection],after:&[ScanoutProjection],selected:u32,
 )->Result<Vec<InstalledResolutionUpdate>,crate::output_layout::LayoutError> {
     use crate::output_layout::LayoutError;
-    let order=|projections:&[ScanoutProjection]|->Result<[ScanoutProjection;2],LayoutError>{
-        let [a,b]=projections else {return Err(LayoutError::InvalidOutput);};
-        let heads=if a.native_head().logical_x<b.native_head().logical_x {[*a,*b]} else {[*b,*a]};
-        let l=heads[0].desktop_head().logical_rect().ok_or(LayoutError::InvalidOutput)?;
-        let r=heads[1].desktop_head().logical_rect().ok_or(LayoutError::InvalidOutput)?;
-        if l.id==r.id || (l.x,l.y,r.y)!=(0,0,0) || i64::from(r.x)!=i64::from(l.width) {
-            return Err(LayoutError::InvalidOutput);
-        }
-        Ok(heads)
-    };
+    let before=ordered_installed_horizontal_cohort(before)?;
+    let after=ordered_installed_horizontal_cohort(after)?;
+    if before.len()!=after.len() {return Err(LayoutError::InvalidOutput);}
     let mut updates=Vec::new();
     let mut found=false;
-    for (old,new) in order(before)?.into_iter().zip(order(after)?) {
+    for (old,new) in before.into_iter().zip(after) {
         let a=old.native_head();let b=new.native_head();
         if (a.id,a.scale,old.orientation())!=(b.id,b.scale,new.orientation()) {
             return Err(LayoutError::InvalidOutput);
@@ -674,13 +678,12 @@ impl PreparedInstalledScaleLayout {
         use crate::native_mode_preview::PreviewError;
         if current.logical().revision()!=expected_revision {return Err(PreviewError::StaleRequest);}
         let original=current.projections().to_vec();
-        if original.len()!=2 || acquired.len()!=original.len() {return Err(PreviewError::InvalidPlan);}
-        let mut ordered=original.clone();
-        ordered.sort_unstable_by_key(|p|(p.native_head().logical_x,p.native_head().id));
+        if acquired.len()!=original.len() {return Err(PreviewError::InvalidPlan);}
+        let ordered=ordered_installed_horizontal_cohort(&original).map_err(|_|PreviewError::InvalidPlan)?;
         let mut old_edge=0i32;
         let mut new_edge=0i32;
-        let mut candidate=Vec::with_capacity(2);
-        let mut proposed=Vec::with_capacity(2);
+        let mut candidate=Vec::with_capacity(original.len());
+        let mut proposed=Vec::with_capacity(original.len());
         let mut found=false;
         for projection in ordered {
             let raw=projection.native_head();
@@ -968,6 +971,38 @@ mod installed_scale_layout_tests {
         let mut exhausted=InstalledScaleGenerations(u64::MAX-1);
         assert_eq!(exhausted.advance(),None);
         assert_eq!(exhausted.candidate(),u64::MAX-1);
+    }
+    #[test]
+    fn installed_scale_plan_single_and_three_head_cohorts_validate_every_origin() {
+        let mut single=ScaledDesktopLayout::default();
+        single.reconfigure(vec![head(36,0,1200,1920)]).unwrap();
+        let req=installed_horizontal_scale_placements(&single,36,150).unwrap();
+        assert_eq!(req,vec![choice(36,0,150)]);
+        let scaled=PreparedInstalledScaleLayout::prepare(&single,single.logical().revision(),&req).unwrap();
+        let next=scaled.candidate_if_current(&single).unwrap();
+        assert_eq!(installed_same_mode_updates(single.projections(),next,36,InstalledSameModeChange::Scale).unwrap(),
+            vec![InstalledSameModeUpdate{connector:36,scale:Some(OutputScale120::new(150).unwrap()),orientation:None,origin:None}]);
+        let rotated=PreparedInstalledScaleLayout::prepare_orientation(&single,single.logical().revision(),36,
+            OutputOrientation::Degrees90).unwrap();
+        assert_eq!(installed_same_mode_updates(single.projections(),rotated.candidate_if_current(&single).unwrap(),36,
+            InstalledSameModeChange::Orientation).unwrap().len(),1);
+        assert!(InstalledDisplayResumeSeed::prepare_settled_original(&single,InstalledScaleGenerations::default(),true).is_some());
+        let mut three=ScaledDesktopLayout::default();
+        three.reconfigure(vec![head(43,1200,1024,768),head(99,2224,800,600),head(36,0,1200,1920)]).unwrap();
+        let placements=installed_horizontal_scale_placements(&three,43,240).unwrap();
+        assert_eq!(placements.iter().find(|p|p.connector==99).unwrap().logical_x,1712);
+        let prepared=PreparedInstalledScaleLayout::prepare(&three,three.logical().revision(),&placements).unwrap();
+        let after=prepared.candidate_if_current(&three).unwrap();
+        assert_eq!(installed_same_mode_updates(three.projections(),after,43,InstalledSameModeChange::Scale).unwrap().len(),2);
+        assert!(installed_same_mode_updates(three.projections(),&after[..2],43,InstalledSameModeChange::Scale).is_err());
+        let mut raw=after.to_vec();
+        let p=raw.iter_mut().find(|head|head.native_head().id==99).unwrap();
+        *p=ScanoutProjection::new(ScaledOutput{logical_x:1713,..p.native_head()},p.orientation()).unwrap();
+        assert!(ordered_installed_horizontal_cohort(&raw).is_err());
+        assert!(installed_resolution_updates(three.projections(),single.projections(),36).is_err());
+        let one=ScanoutProjection::new(head(36,0,800,600),OutputOrientation::Normal).unwrap();
+        assert_eq!(installed_resolution_updates(single.projections(),&[one],36).unwrap(),
+            vec![InstalledResolutionUpdate{connector:36,raw_extent:Some((800,600)),origin:None}]);
     }
     #[test]
     fn installed_scale_plan_primary_recalculates_neighbor_seam_without_overlap() {
