@@ -175,6 +175,92 @@ impl InstalledScaleGenerations {
     }
 }
 
+/// A narrow first protected-display wake handoff. The compositor must
+/// call it only at a settled normal boundary, before retiring KMS. It
+/// retains no GBM object or authentication authority. A fresh worker
+/// must independently acquire and verify the same raw route/geometry;
+/// only then may the bridge and worker advance the catalog revision and
+/// reuse the *next unused* repaint generation, never a pre-sleep choice.
+#[derive(Clone,Debug)]
+pub struct InstalledDisplayResumeSeed {
+    original:ScaledDesktopLayout,
+    next_revision:u64,
+    next_generations:InstalledScaleGenerations,
+}
+impl InstalledDisplayResumeSeed {
+    pub fn prepare_settled_original(
+        current:&ScaledDesktopLayout,next_generations:InstalledScaleGenerations,
+        settled:bool,
+    )->Option<Self> {
+        use crate::native_mode_preview::OutputOrientation::Normal;
+        let mut heads=current.projections().iter().collect::<Vec<_>>();
+        heads.sort_unstable_by_key(|head|head.desktop_head().logical_x);
+        let [left,right]=heads.as_slice() else {return None;};
+        let primary=left.desktop_head(); let secondary=right.desktop_head();
+        if !settled || primary.id==secondary.id ||
+            primary.logical_x!=0 || primary.logical_y!=0 || secondary.logical_y!=0 ||
+            i64::from(secondary.logical_x)!=i64::from(primary.logical_rect()?.width) ||
+            heads.iter().any(|head|head.orientation()!=Normal || head.native_head().scale.numerator()!=120) ||
+            next_generations.candidate()<(1u64<<63)+2 ||
+            next_generations.candidate().checked_add(1).is_none() {
+            return None;
+        }
+        let next_revision=current.logical().revision().checked_add(1)?;
+        Some(Self{original:current.clone(),next_revision,next_generations})
+    }
+    /// Both old and freshly acquired projections must match exactly.
+    /// No new mode, DPI, origin, connector or orientation is inferred.
+    pub fn reconcile_verified_projection(&self,fresh:&ScaledDesktopLayout)->Option<ScaledDesktopLayout> {
+        if fresh.projections()!=self.original.projections() ||
+            fresh.logical().outputs()!=self.original.logical().outputs() ||
+            fresh.logical().revision()>=self.next_revision {
+            return None;
+        }
+        let mut next=self.original.clone();
+        next.invalidate_timing_revision();
+        (next.logical().revision()==self.next_revision).then_some(next)
+    }
+    pub fn next_generations(&self)->InstalledScaleGenerations { self.next_generations }
+}
+
+#[cfg(test)]
+#[test]
+fn installed_scale_plan_protected_resume_rejects_old_choice_and_changed_projection() {
+    use crate::native_mode_preview::OutputOrientation::Normal;
+    let left=ScaledOutput{id:36,logical_x:0,logical_y:0,physical_width:1280,physical_height:800,
+        scale:OutputScale120::new(120).unwrap()};
+    let right=ScaledOutput{id:43,logical_x:1280,logical_y:0,physical_width:1024,physical_height:768,
+        scale:OutputScale120::new(120).unwrap()};
+    let mut previous=ScaledDesktopLayout::default();
+    previous.reconfigure(vec![left,right]).unwrap();
+    // Two actual transactions would already have consumed generations
+    // and catalog revisions, even after returning to the same geometry.
+    previous.invalidate_timing_revision();
+    previous.invalidate_timing_revision();
+    let mut generation=InstalledScaleGenerations::default();
+    generation.advance().unwrap();
+    let mut fresh=ScaledDesktopLayout::default();
+    fresh.reconfigure(vec![left,right]).unwrap();
+    let seed=InstalledDisplayResumeSeed::prepare_settled_original(&previous,generation,true).unwrap();
+    let restored=seed.reconcile_verified_projection(&fresh).unwrap();
+    assert_eq!(restored.projections(),previous.projections());
+    assert_eq!(restored.logical().revision(),previous.logical().revision()+1);
+    assert_eq!(seed.next_generations().candidate(),(1u64<<63)+4);
+    assert!(seed.reconcile_verified_projection(&restored).is_none());
+    assert!(InstalledDisplayResumeSeed::prepare_settled_original(&previous,generation,false).is_none());
+    let mut changed=ScaledDesktopLayout::default();
+    changed.reconfigure(vec![left,ScaledOutput{physical_width:800,..right}]).unwrap();
+    assert!(seed.reconcile_verified_projection(&changed).is_none());
+    changed.reconfigure(vec![left,ScaledOutput{scale:OutputScale120::new(150).unwrap(),..right}]).unwrap();
+    assert!(InstalledDisplayResumeSeed::prepare_settled_original(&changed,generation,true).is_none());
+    let mut rotated=ScaledDesktopLayout::default();
+    rotated.reconfigure_projected(vec![
+        ScanoutProjection::new(left,Normal).unwrap(),
+        ScanoutProjection::new(right,crate::native_mode_preview::OutputOrientation::Degrees180).unwrap(),
+    ]).unwrap();
+    assert!(seed.reconcile_verified_projection(&rotated).is_none());
+}
+
 /// A blocked confirmation must not keep an expired layout alive. A
 /// previously authenticated transaction can drain an already submitted
 /// ordinary frame, but an unacknowledged changed shell extent requires
