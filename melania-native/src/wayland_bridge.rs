@@ -14394,7 +14394,19 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         // restored wl_output before allowing that frame callback to be sent.
         let waiting_for_mode_restore=mode_roundtrip &&
             state.continuous_frame_count==1 && !restored_mode_seen;
-        if state.continuous_kms_mode && state.continuous_worker.is_some() && !waiting_for_mode_restore {
+        // Withdrawal and reconnect quarantine both intentionally retire
+        // their predecessor normal token. The ordinary ACK lane is empty
+        // and must stay closed until the independent new scanout receipt.
+        let topology_quarantined=(installed_withdrawal_plan.is_some() || installed_reconnect_plan.is_some()) &&
+            state.installed_withdrawal_parked && state.gpu_watch.connector_reprobe_pending().is_some();
+        if topology_quarantined &&
+            (state.continuous_inflight.is_some() || state.continuous_pending.is_some() ||
+             state.continuous_presentation_token.is_some() || state.retained_ticket.is_some() ||
+             state.direct_gpu_pending.is_some() || state.native_presentation_guard.ticket(state.lifecycle.seat_active()).is_some()) {
+            return Err("ordinary frame or presentation token crossed connector quarantine".into());
+        }
+        if state.continuous_kms_mode && state.continuous_worker.is_some() &&
+            !waiting_for_mode_restore && !topology_quarantined {
             state.poll_continuous_kms()?;
         }
         // The mixed-scale worker may start ONLY from this settled
