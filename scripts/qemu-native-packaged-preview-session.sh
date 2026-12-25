@@ -70,6 +70,7 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-resolution-right-reject-retry) scale_decision=revert; resolution_trial=right-resolution-reject-retry; scene_roles=4 ;;
     mixed-scale-generic-display-revert) scale_decision=revert; generic_display=yes; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal) scale_decision=revert; generic_display=yes; installed_withdrawal=yes; scene_roles=4 ;;
+    mixed-scale-generic-display-withdrawal-preview) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; scene_roles=4 ;;
     *) fail untrusted_packaged_scale_decision ;;
   esac
   [[ "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]] ||
@@ -228,6 +229,8 @@ if [[ "$expected_outputs" == 2 ]]; then
       "MELANIA_QEMU_PACKAGED_ORIENTATION=$orientation_trial" "MELANIA_QEMU_PACKAGED_REFRESH=$refresh_trial" "MELANIA_QEMU_PACKAGED_RESOLUTION=$resolution_trial")
     if [[ "$installed_withdrawal" == yes ]]; then
       client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=YES_DISPOSABLE_QEMU)
+    elif [[ "$installed_withdrawal" == preview ]]; then
+      client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=ACTIVE_PREVIEW_DISPOSABLE_QEMU)
     fi
     # Only the root-owned, digest-checked witness chooses the test.
     scale_socket="$(sed -n 's/^MELANIA_NATIVE_QEMU_MODE_PREVIEW_SOCKET=//p' "$work/render.log")"
@@ -395,19 +398,38 @@ if [[ "$expected_outputs" == 2 ]]; then
 
     fi
     if [[ "$refresh_trial" == no && "$resolution_trial" == no ]]; then
-    awk -v decision="$scale_decision" '
+    repaint_decision="$scale_decision"
+    if [[ "$installed_withdrawal" == preview ]]; then repaint_decision=withdraw; fi
+    awk -v decision="$repaint_decision" '
       /^MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_KMS generation=922337203685477581[01] connector=[0-9]+ crtc=[0-9]+ fb=[0-9]+$/ {
         generation=$2; connector=$3; crtc=$4;
         if (++counts[generation SUBSEP connector]>1 || ++crtcs[generation SUBSEP crtc]>1) bad=1;
         if (generation=="generation=9223372036854775810") trial++;
         else restored++;
       }
-      END {exit !(trial==2 && restored==(decision=="keep"?0:2) && !bad)}
+      END {exit !(trial==2 && restored==((decision=="keep" || decision=="withdraw")?0:2) && !bad)}
     ' "$work/render.log" || fail packaged_mixed_scale_missing_scene_repaint_receipts
     fi
     if [[ "$generic_display" == yes ]]; then
       selected="$(sed -n 's/^MELANIA_NATIVE_INSTALLED_SCALE_SELECTED //p' "$work/render.log")"
       target_connector="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=\([0-9][0-9]*\) size=1024x768 refresh_millihz=74993$/\1/p' "$work/render.log")"
+      if [[ "$installed_withdrawal" == preview ]]; then
+        [[ "$target_connector" =~ ^[1-9][0-9]*$ &&
+           "$selected" =~ ^revision=[1-9][0-9]*\ connector=$target_connector\ scale120=150$ &&
+           "$(grep -c '^MELANIA_NATIVE_INSTALLED_SCALE_SELECTED ' "$work/render.log")" == 1 ]] &&
+        grep -Fxq "MELANIA_QEMU_PACKAGED_SCALE_SELECTION_ACCEPTED $selected" "$work/client.log" &&
+        grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=4' "$work/render.log" &&
+        grep -Fxq 'MELANIA_NATIVE_INSTALLED_SCALE_WAYLAND_PUBLISHED=candidate viewport=2100x800' "$work/render.log" &&
+        grep -Fxq 'MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=120,150' "$work/client.log" &&
+        grep -Fxq 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,120' "$work/client.log" &&
+        grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_STALE_TRIAL_REJECTED=true' "$work/client.log" &&
+        grep -Fxq 'MELANIA_NATIVE_INSTALLED_WITHDRAWAL_PREVIEW_RETIRED generation=9223372036854775810' "$work/render.log" &&
+        grep -Fxq 'MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_PREVIEW_RETIRED generation=9223372036854775810' "$work/render.log" &&
+        [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_MIXED_SCALE_SHM_LOGICAL=360x224 raster=450x280' "$work/render.log")" == 1 ]] &&
+        ! grep -Eq '^MELANIA_NATIVE_INSTALLED_SCALE_(SCENE_RESTORED=|REVERT_ACCEPTED |KEEP_ACCEPTED )' "$work/render.log" &&
+        ! grep -Eq '^MELANIA_QEMU_PACKAGED_SCALE_(WIRE_ROUNDTRIP=|IPC_REVERT_ACCEPTED |IPC_KEEP_SETTLED )' "$work/client.log" ||
+          fail installed_active_trial_withdrawal_not_verified
+      else
       [[ "$target_connector" =~ ^[1-9][0-9]*$ &&
          "$selected" =~ ^revision=[1-9][0-9]*\ connector=$target_connector\ scale120=150$ &&
          "$(grep -c '^MELANIA_NATIVE_INSTALLED_SCALE_SELECTED ' "$work/render.log")" == 1 ]] &&
@@ -425,12 +447,15 @@ if [[ "$expected_outputs" == 2 ]]; then
       ! grep -q '^MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_CONFIRMED=' "$work/render.log" ||
         fail packaged_generic_display_roundtrip_not_verified
       printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_GENERIC_DISPLAY_PASS=true' >> "$work/render.log"
-      if [[ "$installed_withdrawal" == yes ]]; then
+      fi
+      if [[ "$installed_withdrawal" != no ]]; then
+        withdrawal_generation=9223372036854775812
+        if [[ "$installed_withdrawal" == preview ]]; then withdrawal_generation=9223372036854775811; fi
         survivor="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=\([0-9][0-9]*\) size=1280x800 refresh_millihz=74994$/\1/p' "$work/render.log")"
         [[ "$survivor" =~ ^[1-9][0-9]*$ && "$survivor" != "$target_connector" &&
            "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_ADMITTED survivor=$survivor removed=$target_connector" "$work/render.log")" == 1 &&
-           "$(grep -Ec "^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_DETACHED generation=9223372036854775812 survivor=$survivor removed=$target_connector written=(true|false)$" "$work/render.log")" == 1 &&
-           "$(grep -Ec "^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SURVIVOR_REPAINT generation=9223372036854775812 connector=$survivor crtc=[1-9][0-9]* fb=[1-9][0-9]*$" "$work/render.log")" == 1 &&
+           "$(grep -Ec "^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_DETACHED generation=$withdrawal_generation survivor=$survivor removed=$target_connector written=(true|false)$" "$work/render.log")" == 1 &&
+           "$(grep -Ec "^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SURVIVOR_REPAINT generation=$withdrawal_generation connector=$survivor crtc=[1-9][0-9]* fb=[1-9][0-9]*$" "$work/render.log")" == 1 &&
            "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_PUBLISHED survivor=$survivor removed=$target_connector roles=4" "$work/render.log")" == 1 &&
            "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_WITHDRAWAL_RENDERER_REJOINED survivor=$survivor removed=$target_connector" "$work/render.log")" == 1 ]] ||
           fail installed_withdrawal_missing_actual_kernel_and_bridge_repaint
@@ -927,7 +952,11 @@ if [[ "$expected_outputs" == 2 ]]; then
       printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_PRIMARY_LAYER_REFLOW_VERIFIED=true' >> "$work/render.log"
     fi
     fi
-    printf 'MELANIA_QEMU_DM_PACKAGED_SCALE_DECISION_PASS=%s\n' "$scale_decision" >> "$work/render.log"
+    if [[ "$installed_withdrawal" == preview ]]; then
+      printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_SCALE_DECISION_PASS=withdrawal' >> "$work/render.log"
+    else
+      printf 'MELANIA_QEMU_DM_PACKAGED_SCALE_DECISION_PASS=%s\n' "$scale_decision" >> "$work/render.log"
+    fi
     printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_MIXED_SCALE_PASS=true' >> "$work/render.log"
   else
     awk -F= '
@@ -974,7 +1003,7 @@ fi
 printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_PORTAL_EXACT_CHILDREN_CONTINUED=true' >> "$work/render.log"
 kill -TERM "$child"
 wait "$child" || fail packaged_preview_did_not_restore_console
-if [[ "$installed_withdrawal" == yes ]]; then
+if [[ "$installed_withdrawal" != no ]]; then
   [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_WITHDRAWAL_CONSOLE_SURVIVOR_RESTORED=true' "$work/render.log")" == 1 ]] ||
     fail installed_withdrawal_survivor_console_not_restored
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_INSTALLED_WITHDRAWAL_PASS=true' >> "$work/render.log"

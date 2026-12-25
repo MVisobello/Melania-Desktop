@@ -358,6 +358,7 @@ struct Client {
     output_enter_error:bool,
     preview_withdrawal:bool,
     installed_withdrawal_fixture:bool,
+    installed_withdrawal_active:bool,
     withdrawal_armed:bool,
     withdrawal_wire_failed:bool,
     original_output_names:Vec<(u32,wl_output::WlOutput)>,
@@ -1005,11 +1006,14 @@ fn main()->Result<(),Box<dyn Error>> {
     };
     state.installed_withdrawal_fixture=match std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU") if !state.preview_withdrawal && state.multihead_mixed_scale &&
+        Ok("YES_DISPOSABLE_QEMU"|"ACTIVE_PREVIEW_DISPOSABLE_QEMU") if !state.preview_withdrawal && state.multihead_mixed_scale &&
             std::env::var("MELANIA_QEMU_PACKAGED_GENERIC_DISPLAY").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             std::env::var("MELANIA_QEMU_PACKAGED_APP_MIXED_SCALE").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
         _=>return Err("withdrawal wire fixture requires the ordinary authenticated generic controller".into()),
     };
+    state.installed_withdrawal_active=state.installed_withdrawal_fixture &&
+        std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref()==Ok("ACTIVE_PREVIEW_DISPOSABLE_QEMU");
+    let withdraw_at=if state.installed_withdrawal_active {4}else{10};
     let dense_left=match std::env::var("MELANIA_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if state.preview_withdrawal && state.multihead_mixed_scale=>true,
@@ -1468,7 +1472,7 @@ fn main()->Result<(),Box<dyn Error>> {
         Some([find((0,0))?,find((1280,0))?])
     } else {None};
     for index in 1..=12u32 {
-        if state.installed_withdrawal_fixture && index==11 {
+        if state.installed_withdrawal_fixture && index==withdraw_at+1 {
             // The original two windows remain mapped. No more frame is
             // submitted until the independently unplugged right global
             // vanishes and B enters the exact original primary proxy.
@@ -1476,7 +1480,7 @@ fn main()->Result<(),Box<dyn Error>> {
             let deadline=Instant::now()+Duration::from_secs(22);
             loop {
                 queue.roundtrip(&mut state)?;
-                if state.withdrawal_wire_failed || state.frame_done_count!=10 ||
+                if state.withdrawal_wire_failed || state.frame_done_count!=withdraw_at ||
                     state.first_surface.as_ref()!=Some(&first) || state.second_surface.as_ref()!=Some(&second) ||
                     !first.is_alive() || !second.is_alive() {
                     return Err("installed withdrawal created a false callback or replaced an original role".into());
@@ -1485,6 +1489,18 @@ fn main()->Result<(),Box<dyn Error>> {
                     state.fractions==[120,120] &&
                     state.paired_done.iter().any(|(proxy,mode,origin,_)|
                         proxy==&left && *mode==(1280,800,74994) && *origin==(0,0)) {
+                    if state.installed_withdrawal_active {
+                        use melania_control::display_mode::{request,ModeCommand,ModeReply};
+                        let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET")
+                            .ok_or("withdrawal lost authenticated mode endpoint")?);
+                        let old=(1u64<<63)+2;
+                        if request(&path,ModeCommand::Status)?!=ModeReply::Idle ||
+                            request(&path,ModeCommand::Keep(old))?!=ModeReply::Rejected ||
+                            request(&path,ModeCommand::Revert(old))?!=ModeReply::Rejected {
+                            return Err("unplugged preview still accepted a stale decision".into());
+                        }
+                        println!("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_STALE_TRIAL_REJECTED=true");
+                    }
                     println!("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_WIRE_VERIFIED role_a={} role_b={} removed_global={}",
                         first.id().protocol_id(),second.id().protocol_id(),state.withdrawn_global.unwrap());
                     std::io::stdout().flush()?;
@@ -2004,18 +2020,31 @@ fn main()->Result<(),Box<dyn Error>> {
         println!("MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED={index} window={}",
                  if index%2==1 {"A"} else {"B"});
         if state.installed_withdrawal_fixture {
-            if state.withdrawal_wire_failed || (index>10 && state.relocated_membership!=2) {
+            if state.withdrawal_wire_failed || (index>withdraw_at && state.relocated_membership!=2) {
                 return Err("installed withdrawal lost original wire membership".into());
             }
-            if index==10 {
-                if state.fractions!=[120,120] || state.frame_done_count!=10 ||
+            if index==withdraw_at {
+                let expected=if state.installed_withdrawal_active {[120,150]}else{[120,120]};
+                if state.fractions!=expected || state.frame_done_count!=withdraw_at ||
                     state.original_output_names.len()!=2 || state.withdrawn_global.is_some() {
-                    return Err("withdrawal baseline did not retain both original 100% outputs".into());
+                    return Err("withdrawal baseline did not retain both original outputs".into());
+                }
+                if state.installed_withdrawal_active {
+                    use melania_control::display_mode::{request,ModeCommand,ModeReply};
+                    let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET")
+                        .ok_or("missing authenticated withdrawal trial endpoint")?);
+                    match request(&path,ModeCommand::Status)? {
+                        ModeReply::Preview{generation,remaining_ms} if generation==(1u64<<63)+2 &&
+                            (1..=50000).contains(&remaining_ms)=>{
+                            println!("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ACTIVE_TRIAL generation={generation} remaining_ms={remaining_ms}");
+                        },
+                        _=>return Err("withdrawal could not prove an active unfinished geometry preview".into()),
+                    }
                 }
                 state.withdrawal_armed=true;
                 println!("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true");
             }
-            if index>10 {
+            if index>withdraw_at {
                 println!("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_FRESH_CALLBACK={index} role={}",surface.id().protocol_id());
             }
         }
@@ -2027,7 +2056,7 @@ fn main()->Result<(),Box<dyn Error>> {
         std::io::stdout().flush()?;
         buffer.destroy();
         pool.destroy();
-        if installed_mixed && (index==4 && !repeat_keep && !resolution_reject_retry || (repeat_scale || resolution_reject_retry) && index==8) {
+        if installed_mixed && !state.installed_withdrawal_active && (index==4 && !repeat_keep && !resolution_reject_retry || (repeat_scale || resolution_reject_retry) && index==8) {
             if let Some(path)=std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET") {
                 use melania_control::display_mode::{request,ModeCommand,ModeReply};
                 let path=std::path::PathBuf::from(path);
@@ -2702,7 +2731,7 @@ fn main()->Result<(),Box<dyn Error>> {
             previous_scale_choice=Some(choice);
             println!("MELANIA_QEMU_PACKAGED_SCALE_SELECTION_ACCEPTED revision={revision} connector={connector} scale120={selected_scale}");
         }
-        if installed_mixed && !installed_orientation && !installed_refresh && !installed_resolution && (index==2 || (index==4 && !installed_keep) || repeat_scale && matches!(index,6|8)) {
+        if installed_mixed && !installed_orientation && !installed_refresh && !installed_resolution && (index==2 || (index==4 && !installed_keep && !state.installed_withdrawal_active) || repeat_scale && matches!(index,6|8)) {
             // Draw fresh original-role frames 3 and 4 during the actual
             // confirmation interval, then hold the next commit for expiry.
             use rustix::event::{poll,PollFd,PollFlags};

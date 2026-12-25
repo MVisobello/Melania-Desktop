@@ -76,7 +76,8 @@ installed_withdrawal=no
 withdrawal_armed=no
 withdrawal_disconnected=no
 if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-preview-mixed-scale" &&
-      "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal ]]; then
+      ( "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal ||
+        "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-preview ) ]]; then
   [[ "$(stat -c '%u:%a:%F' "$payload/packaged-preview-mixed-scale")" == '0:444:regular file' &&
      "$(cat "$payload/login-workload")" == packaged-preview &&
      "$(cat "$payload/packaged-preview-outputs")" == 2 &&
@@ -85,6 +86,9 @@ if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-prev
      "$(grep -E '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS" | cut -d' ' -f1)" ]] ||
     die installed_withdrawal_untrusted_payload
   installed_withdrawal=yes
+  if [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-preview ]]; then
+    installed_withdrawal=preview
+  fi
 fi
 ordinary_lock=no
 if [[ -f "$payload/packaged-preview-lock" && ! -L "$payload/packaged-preview-lock" &&
@@ -759,7 +763,7 @@ window=210
 deadline=$((SECONDS+window))
 until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>/dev/null; do
   (( SECONDS < deadline )) || die two_login_sessions_did_not_return_to_greeter
-  if [[ "$installed_withdrawal" == yes ]]; then
+  if [[ "$installed_withdrawal" != no ]]; then
     log="$base/user/client.log"
     render="$base/user/render.log"
     first=/sys/class/drm/card0-Virtual-1
@@ -767,8 +771,16 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
     if [[ "$withdrawal_armed" == no && -f "$log" && ! -L "$log" &&
           -f "$render" && ! -L "$render" ]] &&
           grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log"; then
+      if [[ "$installed_withdrawal" == preview ]]; then
+        [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=4' "$render")" == 1 &&
+           "$(grep -Ec '^MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ACTIVE_TRIAL generation=9223372036854775810 remaining_ms=[1-9][0-9]*$' "$log")" == 1 ]] &&
+          ! grep -Fq 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=4' "$render" ||
+          die installed_active_withdrawal_already_decided
+      else
+        [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=4' "$render")" == 1 ]] ||
+          die installed_idle_withdrawal_not_settled
+      fi
       [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log")" == 1 &&
-         "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=4' "$render")" == 1 &&
          "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
          "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == enabled &&
          "$(cat /sys/class/tty/tty0/active)" == tty1 ]] ||
@@ -794,7 +806,7 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
   fi
   sleep .2
 done
-if [[ "$installed_withdrawal" == yes ]]; then
+if [[ "$installed_withdrawal" != no ]]; then
   [[ "$withdrawal_armed" == yes && "$withdrawal_disconnected" == yes &&
      "$(cat /sys/class/drm/card0-Virtual-2/status)" == disconnected ]] ||
     die installed_withdrawal_root_disconnect_not_retained
