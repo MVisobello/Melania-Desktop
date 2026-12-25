@@ -2598,10 +2598,10 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
     }
     match bootstrap.as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,None,ActiveScanoutProfile::DisposableQemu,None,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,None,ActiveScanoutProfile::DisposableQemu,None,None,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{
             crate::native_atomic_output_test::with_qemu_secondary_output(
-                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,None,ActiveScanoutProfile::DisposableQemu,None,guard))?;
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,None,ActiveScanoutProfile::DisposableQemu,None,None,guard))?;
             if let Some(retirement)=retirement {
                 // Both the inner renderer and the outer secondary plane
                 // have restored their own baselines. Prove the original
@@ -2719,7 +2719,7 @@ pub(crate) fn run_installed_shm_with_lock(
     // No synthetic output bootstrap, privileged fixture lock channel,
     // disposable display previews or QEMU wake transactions.
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,installed_lock,None,
-        ActiveScanoutProfile::InstalledSeat,None,seat_guard)
+        ActiveScanoutProfile::InstalledSeat,None,None,seat_guard)
 }
 
 /// Explicit, VM-only typed boot-scale proof. This does not expose a
@@ -2739,7 +2739,7 @@ pub fn run_verified_installed_mixed_scale_worker(
         return Err("installed mixed-scale proof requires the isolated QEMU kernel renderer".into());
     }
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,None,None,
-        ActiveScanoutProfile::InstalledSeat,Some((true,requests,None,None)),seat_guard)
+        ActiveScanoutProfile::InstalledSeat,Some((true,requests,None,None)),None,seat_guard)
 }
 
 /// Display-control renderer using the ordinary actual acquired modes and
@@ -2764,7 +2764,7 @@ pub fn run_verified_installed_generic_display_worker(
         return Err("installed display controller requires the original authenticated renderer".into());
     }
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,None,None,
-        ActiveScanoutProfile::InstalledSeat,Some((false,requests,Some(connector_reprobe),None)),seat_guard)
+        ActiveScanoutProfile::InstalledSeat,Some((false,requests,Some(connector_reprobe),None)),None,seat_guard)
 }
 
 /// Only a root-controlled, disposable VM may combine these two currently
@@ -2840,7 +2840,134 @@ pub fn run_verified_installed_generic_display_worker_with_lock(
         return Err("display/lock composition requires the explicit authenticated disposable VM witness".into());
     }
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,Some(endpoint.0),None,
-        ActiveScanoutProfile::InstalledSeat,Some((false,requests,Some(connector_reprobe),None)),seat_guard)
+        ActiveScanoutProfile::InstalledSeat,Some((false,requests,Some(connector_reprobe),None)),None,seat_guard)
+}
+
+#[doc(hidden)]
+pub fn run_verified_physical_generic_display_worker_with_lock(
+    stream:UnixStream,card:DrmDeviceFd,
+    gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
+    ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
+    mode_lane:QemuLiveModeLane,
+    requests:std::sync::mpsc::Receiver<InstalledScaleRequest>,
+    connector_reprobe:std::sync::Arc<std::sync::atomic::AtomicU64>,
+    endpoint:crate::session_lock::InstalledRendererLockEndpoint,
+    physical:PhysicalInstalledDisplayAuthority,
+    seat_guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
+    if mode_lane.0.normal_generation().is_none() ||
+         !installed_renderer_environment_isolated(names.iter().map(|key|key.as_os_str())) {
+        return Err("physical display/lock requires the authenticated normal epoch".into());
+    }
+    physical.recheck(&card)?;
+    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,Some(endpoint.0),None,
+        ActiveScanoutProfile::InstalledSeat,Some((false,requests,Some(connector_reprobe),None)),Some(physical),seat_guard)
+}
+
+/// Physical installed display authority is separate from disposable VM
+/// witnesses. It binds the actual installed package, local login, VT, card
+/// identity and driver. Callers must also retain the original libseat owner.
+#[doc(hidden)]
+pub struct PhysicalInstalledDisplayAuthority {
+    login:std::sync::Arc<crate::native_logind_session::NativeLoginSnapshot>,
+    permit:crate::physical_preview_permit::PhysicalPreviewPermit,
+    path:std::path::PathBuf,
+    identity:crate::native_drm_node_identity::DrmNodeIdentity,
+    driver:String,
+}
+
+fn physical_installed_driver(name:&str)->bool {
+    let name=name.to_ascii_lowercase();
+    !name.is_empty() && name.len()<=64 &&
+        name.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'_' || c==b'-') &&
+        !matches!(name.as_str(),"vkms"|"virtio_gpu"|"virtio-gpu"|"qxl"|
+            "vmwgfx"|"bochs"|"bochs-drm"|"vboxvideo"|"hyperv_drm"|
+            "simpledrm"|"vgem"|"udl"|"evdi")
+}
+
+impl PhysicalInstalledDisplayAuthority {
+    pub fn observe(login:std::sync::Arc<crate::native_logind_session::NativeLoginSnapshot>,
+        acquired_seat:&str,path:&std::path::Path,
+        identity:crate::native_drm_node_identity::DrmNodeIdentity,card:&DrmDeviceFd)
+        ->Result<Self,Box<dyn Error>> {
+        if !cfg!(feature="installed-session-preview") || login.identity().seat()!=acquired_seat {
+            return Err("physical display authority requires the authenticated acquired seat".into());
+        }
+        let permit=crate::physical_preview_permit::PhysicalPreviewPermit::
+            read_for_verified_installed_login(login.identity().uid(),acquired_seat)?;
+        let info=drm::Device::get_driver(card)?;
+        let driver=info.name().to_str().filter(|name|physical_installed_driver(name))
+            .ok_or("physical display authority refuses virtual or non-rendering DRM")?.to_owned();
+        let authority=Self{login,permit,path:path.to_owned(),identity,driver};
+        authority.recheck(card)?;
+        Ok(authority)
+    }
+
+    fn recheck(&self,card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
+        use std::{fs,sync::mpsc};
+        if !cfg!(feature="installed-session-preview") ||
+            std::env::var("LIBSEAT_BACKEND").as_deref()!=Ok("logind") ||
+            std::env::vars_os().any(|(name,_)|{
+                let name=name.as_encoded_bytes();
+                name.starts_with(b"MELANIA_NATIVE_") || name.starts_with(b"MELANIA_QEMU_") ||
+                    name==b"DISPLAY" || name==b"WAYLAND_DISPLAY"
+            }) || !crate::session_lock::InstalledSessionLockController::policy_ready() {
+            return Err("physical protected display requires isolated installed login and PAM".into());
+        }
+        let vendor=fs::read_to_string("/sys/class/dmi/id/sys_vendor")?.to_ascii_lowercase();
+        let model=fs::read_to_string("/sys/class/dmi/id/product_name")?.to_ascii_lowercase();
+        if vendor.trim().is_empty() || model.trim().is_empty() ||
+            ["qemu","bochs","kvm","vmware","virtualbox","xen","hyper-v","virtual machine"]
+                .iter().any(|name|vendor.contains(name)||model.contains(name)) {
+            return Err("physical protected display refuses a recognized VM".into());
+        }
+        let check_console=||->Result<(),Box<dyn Error>>{
+            if fs::read_to_string("/sys/class/tty/tty0/active")?.trim()!=
+                format!("tty{}",self.login.identity().vt()) {
+                return Err("physical protected display lost the original console VT".into());
+            }
+            Ok(())
+        };
+        let check_card=||->Result<(),Box<dyn Error>>{
+            let fd=card.as_fd().try_clone_to_owned()?;
+            crate::native_drm_node_identity::verify_libseat_drm_primary_card(
+                &self.path,&fd,Some(self.identity))?;
+            crate::native_drm_master::verify_drm_master(card.as_fd())?;
+            if drm::Device::get_driver(card)?.name().to_str()!=Some(self.driver.as_str()) ||
+                !physical_installed_driver(&self.driver) || installed_preview_uses_vm_counter(card) {
+                return Err("physical protected display changed the acquired DRM driver".into());
+            }
+            Ok(())
+        };
+        self.permit.recheck_verified_installed_login()?;
+        check_console()?;
+        check_card()?;
+        let login=self.login.clone();
+        let (tx,rx)=mpsc::sync_channel(1);
+        std::thread::Builder::new().name("melania-physical-authority".into()).spawn(move||{
+            let _=tx.send(futures_lite::future::block_on(login.check_current()).is_ok());
+        })?;
+        if rx.recv_timeout(Duration::from_secs(2))!=Ok(true) {
+            return Err("physical protected display lost authenticated logind identity".into());
+        }
+        self.permit.recheck_verified_installed_login()?;
+        check_console()?;
+        check_card()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn physical_installed_driver_excludes_test_and_framebuffer_only_devices() {
+    for name in ["virtio_gpu","VKMS","qxl","vmwgfx","bochs-drm","vboxvideo","hyperv_drm",
+        "simpledrm","vgem","udl","evdi","","fake path"] {
+        assert!(!physical_installed_driver(name));
+    }
+    for name in ["i915","xe","amdgpu","nouveau","nvidia-drm","msm","panfrost"] {
+        assert!(physical_installed_driver(name));
+    }
 }
 
 type InstalledWakeRoute=(
@@ -2868,7 +2995,7 @@ pub fn run_installed_protected_wake(
         return Err("installed protected wake requires an isolated protected epoch".into());
     }
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,Some(endpoint.0),Some(expected),
-        ActiveScanoutProfile::InstalledSeat,None,seat_guard)
+        ActiveScanoutProfile::InstalledSeat,None,None,seat_guard)
 }
 
 /// Only the exact settled original VM display cohort may be restored
@@ -2906,7 +3033,30 @@ pub fn run_installed_protected_wake_with_display(
         return Err("display wake requires an authenticated isolated protected VM epoch".into());
     }
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,Some(endpoint.0),Some(expected),
-        ActiveScanoutProfile::InstalledSeat,Some((false,requests,Some(connector_reprobe),Some(wake))),seat_guard)
+        ActiveScanoutProfile::InstalledSeat,Some((false,requests,Some(connector_reprobe),Some(wake))),None,seat_guard)
+}
+
+#[doc(hidden)]
+pub fn run_physical_protected_wake_with_display(
+    stream:UnixStream,card:DrmDeviceFd,
+    gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
+    ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
+    mode_lane:QemuLiveModeLane,expected:InstalledWakeRoute,
+    endpoint:crate::session_lock::InstalledRendererLockEndpoint,
+    requests:std::sync::mpsc::Receiver<InstalledScaleRequest>,
+    connector_reprobe:std::sync::Arc<std::sync::atomic::AtomicU64>,
+    wake:InstalledDisplayWakeLane,
+    physical:PhysicalInstalledDisplayAuthority,
+    seat_guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
+    if mode_lane.0.normal_generation().is_some() ||
+         !installed_renderer_environment_isolated(names.iter().map(|key|key.as_os_str())) {
+        return Err("physical display wake requires authenticated protected epoch".into());
+    }
+    physical.recheck(&card)?;
+    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,Some(endpoint.0),Some(expected),
+        ActiveScanoutProfile::InstalledSeat,Some((false,requests,Some(connector_reprobe),Some(wake))),Some(physical),seat_guard)
 }
 
 /// One exact ordinary SHM repaint may rebuild only the lost GLES context,
@@ -2989,6 +3139,7 @@ fn run_active_multi_shm(
     profile:ActiveScanoutProfile,
     installed_scale_control:Option<(bool,std::sync::mpsc::Receiver<InstalledScaleRequest>,
         Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,Option<InstalledDisplayWakeLane>)>,
+    physical:Option<PhysicalInstalledDisplayAuthority>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let (mixed_scale_fixture,installed_scale_requests,connector_reprobe,display_wake)=match installed_scale_control {
@@ -3020,6 +3171,12 @@ fn run_active_multi_shm(
         crate::native_drm_master::verify_drm_master(card.as_fd()).map_err(|error|error.to_string())
     };
     guard()?;
+    if let Some(authority)=physical.as_ref() {
+        if profile!=ActiveScanoutProfile::InstalledSeat || !installed_mixed_scale || mixed_scale_fixture || installed_lock.is_none() {
+            return Err("physical display authority cannot share diagnostic or unprotected renderer".into());
+        }
+        authority.recheck(&card)?;
+    }
     if installed_lock.is_some() && (profile!=ActiveScanoutProfile::InstalledSeat || live_lock.is_some()) {
         return Err("installed protection cannot share a diagnostic renderer".into());
     }
@@ -3108,8 +3265,8 @@ fn run_active_multi_shm(
     if installed_mixed_scale && !mixed_scale_fixture &&
         (profile!=ActiveScanoutProfile::InstalledSeat || topology.active.len()!=2 ||
          wake_route.is_some()!=display_wake.is_some() || installed_lock.is_some() &&
-            (!installed_preview_uses_vm_counter(&card) || !installed_display_lock_vm_opt_in()) ||
-         display_wake.is_some() && (!installed_display_sleep_vm_opt_in() || installed_lock.is_none())) {
+            (physical.is_none() && (!installed_preview_uses_vm_counter(&card) || !installed_display_lock_vm_opt_in())) ||
+         display_wake.is_some() && ((physical.is_none() && !installed_display_sleep_vm_opt_in()) || installed_lock.is_none())) {
         return Err("installed display controller requires an independently acquired two-head cohort and explicit protection policy".into());
     }
     if let Some((expected,expected_timings,_,_,_))=wake_route.as_ref() {
@@ -5177,7 +5334,7 @@ fn run_active_multi_shm(
                 ReadEvent::Control(LiveBoundary::Installed(
                     crate::session_lock::InstalledRendererRequest::RetireAwake{lease,primary,snapshot}
                 ))=>{
-                    if installed_mixed_scale && (!installed_display_sleep_vm_opt_in() ||
+                    if installed_mixed_scale && ((physical.is_none() && !installed_display_sleep_vm_opt_in()) ||
                         installed_scale_original.is_some() || installed_refresh_original.is_some() ||
                         installed_resolution_original.is_some() || installed_scale_admitted.is_some() ||
                         installed_withdrawn.is_some()) ||
@@ -5185,6 +5342,7 @@ fn run_active_multi_shm(
                         lease.normal_generation().is_none() || scene.windows().is_empty() {
                         return Err("awake sleep retirement has no confirmed installed desktop".into());
                     }
+                    if let Some(authority)=physical.as_ref() {authority.recheck(&card)?;}
                     guard()?;
                     let (epoch,fronts)=flips.checked_current_fronts()?;
                     use crate::native_lock_prompt::{PromptLanguage,PromptState};
@@ -5214,8 +5372,9 @@ fn run_active_multi_shm(
                         (installed_scale_original.is_some() || installed_refresh_original.is_some() ||
                          installed_resolution_original.is_some() || installed_scale_admitted.is_some() ||
                          installed_withdrawn.is_some()) {
-                        return Err("combined VM lock requires a completely settled display transaction".into());
+                        return Err("combined installed lock requires a completely settled display transaction".into());
                     }
+                    if let Some(authority)=physical.as_ref() {authority.recheck(&card)?;}
                     let crate::session_lock::InstalledRenderLock{
                         protection,primary,language,prompt,commands,
                     }=request;
@@ -5230,13 +5389,14 @@ fn run_active_multi_shm(
                         match commands.recv_timeout(Duration::from_millis(100)) {
                             Ok(InstalledProtectedCommand::Restore(request))=>break request,
                             Ok(InstalledProtectedCommand::RetireForSleep(snapshot))=>{
-                                if installed_mixed_scale && (!installed_display_sleep_vm_opt_in() ||
+                                if installed_mixed_scale && ((physical.is_none() && !installed_display_sleep_vm_opt_in()) ||
                                     installed_scale_original.is_some() || installed_refresh_original.is_some() ||
                                     installed_resolution_original.is_some() || installed_scale_admitted.is_some() ||
                                     installed_withdrawn.is_some()) {
-                                    return Err("combined VM protected sleep requires a settled original cohort".into());
+                                    return Err("combined installed protected sleep requires a settled original cohort".into());
                                 }
-                                // Only copy the immutable CPU scene from the
+                                if let Some(authority)=physical.as_ref() {authority.recheck(&card)?;}
+                                 // Only copy the immutable CPU scene from the
                                 // last confirmed desktop, not lock pixels,
                                 // old GBM/EGL objects or a restore permit.
                                 guard()?;
