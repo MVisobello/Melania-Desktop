@@ -152,6 +152,12 @@ Revisione `596885206793e4974d2564047e7972d47ac84bb5`, run 51852628367, job 16030
 
 Le revisioni di preparazione singolo monitor protetto c22df765 e b6d4b5eb hanno entrambe superato la compilazione (run 51852962221 e 51853263005). Nessuna verifica runtime di PAM/S3 singola ancora effettuata.
 
+## Scollegamento del monitor non selezionato durante variazione di scala: collaudo completato (25 dicembre, 23:15 CET)
+
+**PASS completo in QEMU**, revisione `9d42c3a7115eca1b7693cca279df5b573c8ada3e`, run 51854162900 job 160313759203 artifact 17875941324 (92728 byte; SHA-256 `a0f2ea1c75421db65237730a4958b4d551b73113fa292546b3af5e951638e0db`, checkout e log verificati indipendentemente). Due KMS candidate gen5810, prima CRTC35 fb50, seconda CRTC42 fb53, preview scala125% con49,047s residui. Host ha veramente scollegato il primario36; root conferma, repaint reale superstite43 CRTC42 gen5811 fb53. Ripristino del superstite al raw originale1024×768@74,993Hz, origine0,0 scala100% e normale sul wire effettivo; quattro ruoli, ritiro anteprima precedente, entrambe le vecchie decisioni respinte, stato Idle. Barra e desktop originali slot1/2 automatici al connettore43; ACK KMS effettivi gen5811 rispettivamente1024×60 serial6 seq8 e1024×768 serial7 seq7. Tutti i 12 callback originari, console superstite ripristinata, portali exact ritirati, Labwc autenticato, guest exit0. Nessun errore di scope e prova effettiva completa, **non è comparso il marker specifico del repaint tardivo parcheggiato**, per cui la prova di quel ramo resta distinta.
+
+Variante orientamento con stesso monitor superstite ded29d42c3a7 run 51855966850 in corso. Revisione isolata `70b15c5b52eb21ebdc23e7bf71134f2fdef6c2a0` (compile run 51856336278) aggiunge profilo deda per forzare un repaint effettivo GTK soltanto DOPO quarantena già acquisita del medesimo dispositivo, con marker root immutabile e scollegamento reale. Attesa del buffer unsampled del pannello originario massimo3s e mai fuori test QEMU. Sessione richiede richiesta CSS, parcheggio effettivo slot1 prima dell'ammissione KMS, niente frame ordinari durante quarantena, nuovo repaint superstite e ACK reale barra. Nessun risultato runtime di questa variante finché non collaudata.
+
 ## Collaudi da concludere
 
 - Ripetere scollegamento/ricollegamento sul pacchetto unico con tutte le integrazioni, anche dopo una modifica confermata.
