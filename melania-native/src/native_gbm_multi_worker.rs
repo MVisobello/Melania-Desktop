@@ -4327,6 +4327,9 @@ fn run_active_multi_shm(
                             return Err(io::Error::other("withdrawal disappeared before admission")),
                         Ok(None)=>return Ok(FrameAdmission::Ready),
                         Err(error)=>{
+                            if withdrawal.borrow().is_some() {
+                                return Err(io::Error::other(format!("pinned withdrawal changed during admission: {error}")));
+                            }
                             if !withdrawal_suspected.replace(true) {
                                 eprintln!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BOUNDARY_UNCERTAIN={error}");
                             }
