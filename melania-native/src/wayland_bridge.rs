@@ -8779,6 +8779,7 @@ fn installed_same_console_modes(before:&VtRoute,after:&VtRoute)->bool {
 fn stage_installed_protected_wake(
     owner:&OwnedSeatCard,path:&Path,epoch:PresentationToken,baseline:VtRoute,primary:u32,
     display:Option<(melania_native::output_scale::InstalledDisplayResumeSeed,
+        Option<melania_native::native_output_topology::InstalledKeptRawResumeCohort<drm::control::Mode>>,
         std::sync::Arc<std::sync::atomic::AtomicU64>)>,
     physical:Option<melania_native::native_gbm_scanout::PhysicalInstalledDisplayAuthority>,
 )->Result<(StagedEmbeddedKms,usize,InstalledWakeReview,InstalledWakeController,
@@ -8810,13 +8811,13 @@ fn stage_installed_protected_wake(
                 run_installed_protected_wake,run_installed_protected_wake_with_display,run_physical_protected_wake_with_display,InstalledDisplayWakeLane,
             };
             let expected=(baseline.0,baseline.1,primary,wake_tx,review_rx);
-            let result=if let Some((seed,reprobe))=display {
+            let result=if let Some((seed,raw,reprobe))=display {
                 if let Some(authority)=physical {
                     run_physical_protected_wake_with_display(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),
-                        expected,endpoint,request_rx,reprobe,InstalledDisplayWakeLane{seed,published:publication_tx},authority,guard)
+                        expected,endpoint,request_rx,reprobe,InstalledDisplayWakeLane{seed,raw,published:publication_tx},authority,guard)
                 } else {
                     run_installed_protected_wake_with_display(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),
-                        expected,endpoint,request_rx,reprobe,InstalledDisplayWakeLane{seed,published:publication_tx},guard)
+                        expected,endpoint,request_rx,reprobe,InstalledDisplayWakeLane{seed,raw,published:publication_tx},guard)
                 }
             } else {
                 run_installed_protected_wake(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),expected,endpoint,guard)
@@ -13305,6 +13306,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     let mut installed_sleep_scene=None;
     let mut installed_sleep_roles=None;
     let mut installed_sleep_display_seed=None;
+    let mut installed_sleep_raw_seed=None::<melania_native::native_output_topology::InstalledKeptRawResumeCohort<drm::control::Mode>>;
     let installed_sleep_focus=std::rc::Rc::new(std::cell::RefCell::new(None::<WlSurface>));
     // The packaged compositor uses the real logind authority independently
     // of the diagnostic S3 loop. Retire the old lease before sleep; reopen
@@ -13646,20 +13648,43 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         installed_scale_requested || installed_scale_pinned_roles.is_some() ||
                         installed_refresh_control.is_some() || state.gpu_watch.connector_reprobe_pending().is_some() ||
                         installed_connector_reprobe.load(std::sync::atomic::Ordering::Acquire)!=0 ||
-                        installed_sleep_display_seed.is_some() || !state.lock_input.input_blocked() {
+                        installed_sleep_display_seed.is_some() || installed_sleep_raw_seed.is_some() || !state.lock_input.input_blocked() {
                         return Err("display sleep lost its settled original transaction boundary".into());
                     }
                     let (identity,baseline)=installed_wake_baseline.as_ref()
                         .ok_or("display sleep lost original console route")?;
                     let owner=integrated_drm.as_ref().ok_or("display sleep lacks active DRM owner")?;
-                    if owner.identity()!=*identity || !installed_same_console_modes(baseline,&read_seat_route(owner)?) {
+                    let live=read_seat_route(owner)?;
+                    if owner.identity()!=*identity {
+                        return Err("display sleep lost original physical device identity".into());
+                    }
+                    let raw_fixture=!state.installed_physical_display &&
+                        melania_native::native_gbm_scanout::installed_display_kept_raw_sleep_vm_opt_in();
+                    if raw_fixture {
+                        // This explicit VM profile carries actual, settled
+                        // raw timing observations, not the old preview
+                        // commands or a borrowed framebuffer.
+                        installed_sleep_raw_seed=Some(melania_native::native_output_topology::InstalledKeptRawResumeCohort::prepare_settled(
+                            &baseline.0,&baseline.1,&live.0,&live.1,
+                            |mode|melania_native::outputs::exact_mode_key(&mode),true)?);
+                        println!("MELANIA_NATIVE_INSTALLED_SLEEP_KEPT_RAW_SEED_PINNED=true");
+                    } else if !installed_same_console_modes(baseline,&live) {
                         return Err("display sleep does not admit a kept raw mode or changed topology yet".into());
                     }
                     let layout=&state.verified_shm_outputs.as_ref()
                         .ok_or("display sleep lost original live projections")?.layout;
                     let kept_fixture=!state.installed_physical_display &&
                         melania_native::native_gbm_scanout::installed_display_kept_sleep_vm_opt_in();
-                    let seed=if kept_fixture {
+                    let seed=if raw_fixture {
+                        if layout.outputs().len()!=live.0.active.len() ||
+                            layout.outputs().iter().any(|head|live.0.active.iter().filter(|route|
+                                u32::from(route.connector)==head.id &&
+                                (u32::from(route.width),u32::from(route.height))==(head.physical_width,head.physical_height)).count()!=1) {
+                            return Err("kept raw seed differs from the original verified published geometry".into());
+                        }
+                        melania_native::output_scale::InstalledDisplayResumeSeed::prepare_settled_software(
+                            layout,installed_scale_generations,true)
+                    } else if kept_fixture {
                         use melania_native::native_mode_preview::OutputOrientation::Normal;
                         let heads=layout.outputs();
                         let left=heads.iter().min_by_key(|head|head.logical_x);
@@ -13800,11 +13825,18 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 let epoch=protected.ticket(true).ok_or("installed protected token missing")?;
                 let primary=state.installed_lock_primary.ok_or("installed wake lacks an admitted primary")?;
                 let display_resume=installed_sleep_display_seed.as_ref()
-                    .map(|seed|(seed.clone(),installed_connector_reprobe.clone()));
+                    .map(|seed|(seed.clone(),installed_sleep_raw_seed.clone(),installed_connector_reprobe.clone()));
                 let (staged,outputs,review,controller,wake_display)=stage_installed_protected_wake(
                     owner,path,epoch,baseline.clone(),primary,display_resume,physical_authority)?;
                 integrated_thread=Some(staged.presenter);
                 state.continuous_worker=Some(staged.worker);
+                if let Some(raw)=installed_sleep_raw_seed.as_ref() {
+                    // Verification occurs while the new presentation
+                    // lease is still protected, before the editor binds.
+                    let live=read_seat_route(owner)?;
+                    raw.verify_restored_kept(&live.0,&live.1,|mode|melania_native::outputs::exact_mode_key(&mode))?;
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_KEPT_RAW_BRIDGE_PROTECTED_VERIFIED=true");
+                }
                 package.check_renderer_seat(&seat_name)?;
                 installed_wake_protected=true;
                 if let Some(snapshot)=installed_sleep_scene.as_ref() {
@@ -13900,6 +13932,11 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                                     return Err("display wake lost monotonic catalog or fresh repaint cohort".into());
                                 }
                                 publication.proof.verify_live_scanout(owner.live_fd()?.as_fd(),token,next.projections())?;
+                                if let Some(raw)=installed_sleep_raw_seed.take() {
+                                    let live=read_seat_route(owner)?;
+                                    raw.verify_restored_kept(&live.0,&live.1,|mode|melania_native::outputs::exact_mode_key(&mode))?;
+                                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_KEPT_RAW_BRIDGE_NORMAL_VERIFIED=true");
+                                }
                                 let bindings=state.retained_panel_probe.iter().enumerate()
                                     .filter_map(|(index,role)|role.as_ref().map(|role|(index,role)))
                                     .map(|(index,role)|Ok::<_,Box<dyn Error>>((index,role.binding.stage_unchanged_output_revision(

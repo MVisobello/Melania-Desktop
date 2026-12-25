@@ -2860,6 +2860,7 @@ pub fn installed_display_lock_vm_opt_in()->bool {
              flag(&marker,"mixed-scale-generic-display-single-lock-active-revert\n")) ||
          (flag(&marker,"mixed-scale-generic-display-lock-s3-revert\n") ||
           flag(&marker,"mixed-scale-generic-display-kept-lock-s3-revert\n") ||
+          flag(&marker,"mixed-scale-generic-display-kept-raw-lock-s3-revert\n") ||
            single_count && flag(&marker,"mixed-scale-generic-display-single-lock-s3-revert\n") ||
           flag(&marker,"mixed-scale-generic-display-xwayland-lock-s3-revert\n")) &&
              flag(&payload.join("packaged-preview-s3"),"deep\n")) &&
@@ -2883,7 +2884,8 @@ pub fn installed_display_sleep_vm_opt_in()->bool {
     installed_display_lock_vm_opt_in() &&
         fs::symlink_metadata(path).is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
         matches!(fs::read_to_string(path).ok().as_deref(),
-            Some("mixed-scale-generic-display-lock-s3-revert\n"|"mixed-scale-generic-display-kept-lock-s3-revert\n"|"mixed-scale-generic-display-xwayland-lock-s3-revert\n"|"mixed-scale-generic-display-single-lock-s3-revert\n"))
+            Some("mixed-scale-generic-display-lock-s3-revert\n"|"mixed-scale-generic-display-kept-lock-s3-revert\n"|"mixed-scale-generic-display-xwayland-lock-s3-revert\n"|"mixed-scale-generic-display-single-lock-s3-revert\n"|
+                "mixed-scale-generic-display-kept-raw-lock-s3-revert\n"))
 }
 
 /// Scoped protected wake test from an already kept software projection.
@@ -2894,6 +2896,17 @@ pub fn installed_display_kept_sleep_vm_opt_in()->bool {
     installed_display_sleep_vm_opt_in() &&
         fs::symlink_metadata(path).is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
         fs::read_to_string(path).ok().as_deref()==Some("mixed-scale-generic-display-kept-lock-s3-revert\n")
+}
+
+/// Explicit raw-kept protected sleep experiment. No physical or
+/// ordinary wake path may use this marker.
+#[doc(hidden)]
+pub fn installed_display_kept_raw_sleep_vm_opt_in()->bool {
+    use std::{fs,os::unix::fs::MetadataExt,path::Path};
+    let path=Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
+    installed_display_sleep_vm_opt_in() &&
+        fs::symlink_metadata(path).is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+        fs::read_to_string(path).ok().as_deref()==Some("mixed-scale-generic-display-kept-raw-lock-s3-revert\n")
 }
 
 /// Initial, explicitly isolated X11 + protected-display sleep test.
@@ -3139,6 +3152,7 @@ pub struct InstalledDisplayWakePublication {
 #[doc(hidden)]
 pub struct InstalledDisplayWakeLane {
     pub seed:crate::output_scale::InstalledDisplayResumeSeed,
+    pub raw:Option<crate::native_output_topology::InstalledKeptRawResumeCohort<drm::control::Mode>>,
     pub published:std::sync::mpsc::SyncSender<InstalledDisplayWakePublication>,
 }
 
@@ -3157,6 +3171,7 @@ pub fn run_installed_protected_wake_with_display(
     let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
     if mode_lane.0.normal_generation().is_some() ||
         !installed_preview_uses_vm_counter(&card) || !installed_display_sleep_vm_opt_in() ||
+        wake.raw.is_some()!=installed_display_kept_raw_sleep_vm_opt_in() ||
         !installed_renderer_environment_isolated(names.iter().map(|key|key.as_os_str())) {
         return Err("display wake requires an authenticated isolated protected VM epoch".into());
     }
@@ -3178,9 +3193,9 @@ pub fn run_physical_protected_wake_with_display(
     seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
-    if mode_lane.0.normal_generation().is_some() ||
+    if mode_lane.0.normal_generation().is_some() || wake.raw.is_some() ||
          !installed_renderer_environment_isolated(names.iter().map(|key|key.as_os_str())) {
-        return Err("physical display wake requires authenticated protected epoch".into());
+        return Err("physical display wake requires authenticated protected epoch; raw kept wake is still an isolated fixture".into());
     }
     physical.recheck(&card)?;
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,Some(endpoint.0),Some(expected),
@@ -3479,7 +3494,11 @@ fn run_active_multi_shm(
         // The freshly acquired real raw cohort has already been checked
         // against the original console. Transfer only the software
         // revision on the identical verified initial projection.
-        flips.adopt_verified_display_resume(&wake.seed)?;
+        // A kept raw fixture first has to independently restore the
+        // physical timing while the ordinary presentation lane is closed.
+        // Transfer its revision/software projection only after the actual
+        // protected modeset and dispatcher adoption below.
+        if wake.raw.is_none(){flips.adopt_verified_display_resume(&wake.seed)?;}
     }
     if let Some(clock)=startup_clock {
         println!("MELANIA_NATIVE_QEMU_STARTUP_SWAPCHAINS_READY_MS={}",clock.elapsed().as_millis());
@@ -3639,8 +3658,8 @@ fn run_active_multi_shm(
         Ok("YES_DISPOSABLE_QEMU") if paint_failure_probe=>true,
         _=>return Err("EGL retry proof requires isolated mixed-density portrait preview".into()),
     };
-    let outputs=flips.scaled_layout().outputs().to_vec();
-    let modes=flips.active_output_modes()?;
+    let mut outputs=flips.scaled_layout().outputs().to_vec();
+    let mut modes=flips.active_output_modes()?;
     let logical:Vec<_>=outputs.iter().map(|output|output.logical_rect().ok_or("invalid live logical extent"))
         .collect::<Result<_,_>>()?;
     if logical.iter().any(|head|head.x<0||head.y!=0) {
@@ -3648,7 +3667,7 @@ fn run_active_multi_shm(
     }
     // The installed mixed desktop needs the full primary head's work
     // area. Other diagnostic lanes keep their original rectangular bounds.
-    let viewport=if installed_mixed_scale {
+    let mut viewport=if installed_mixed_scale {
         if mixed_scale_fixture {GpuViewport::for_installed_horizontal_heads(&logical)?}
         else {GpuViewport::for_verified_installed_horizontal_cohort(&logical)?}
     } else {
@@ -3720,6 +3739,9 @@ fn run_active_multi_shm(
                     let mut owned_buffers=buffers.borrow_mut();
                     let (_,buffer,_)=owned_buffers.iter_mut().find(|(id,_,_)|*id==fb)
                         .ok_or("unknown multihead blackout buffer")?;
+                    let raw_opaque_stage=matches!(&protected,RenderPass::ProtectedOpaque) &&
+                        display_wake.as_ref().is_some_and(|wake|wake.raw.is_some()) &&
+                        staged_resolution_pair.get().is_some_and(|(id,pair)|id==output.id && pair.contains(&fb));
                     if let RenderPass::ProtectedPrompt(plan)=protected {
                         draw_verified_private_prompt(renderer,buffer,size,plan)?;
                     } else {
@@ -3728,7 +3750,8 @@ fn run_active_multi_shm(
                     // Once the callback succeeds, the dispatcher can queue
                     // this buffer. Keep protected and desktop frames on the
                     // same ownership-checked console restoration path.
-                    rollback.borrow_mut().iter_mut().find(|item|item.owned_fbs.contains(&fb))
+                    rollback.borrow_mut().iter_mut().find(|item|
+                        item.owned_fbs.contains(&fb) || raw_opaque_stage && u32::from(item.connector)==output.id)
                         .ok_or("missing multihead blackout rollback owner")?.submitted=true;
                     Ok(())
                 })().map_err(|error|error.to_string()),
@@ -4025,6 +4048,144 @@ fn run_active_multi_shm(
                     return Err("installed protected wake reactivation invalidated a black front".into());
                 }
                 println!("MELANIA_NATIVE_INSTALLED_SLEEP_REACTIVATED={}",reactivated_fronts.len());
+                if let Some((wake,raw))=display_wake.as_ref().and_then(|wake|wake.raw.as_ref().map(|raw|(wake,raw))) {
+                    use smithay::backend::allocator::Buffer as _;
+                    use crate::native_output_topology::inspect_stable_active_outputs_with_timings;
+                    use crate::native_atomic_output_test::{ActiveTarget,apply_installed_protected_raw_wake};
+                    if !installed_display_kept_raw_sleep_vm_opt_in() || physical.is_some() ||
+                        mode_lane.0.protected_generation().is_none() {
+                        return Err("kept raw wake requires explicit protected disposable fixture".into());
+                    }
+                    guard()?;
+                    let (before,before_timings)=inspect_stable_active_outputs_with_timings(&card)?;
+                    let (connector,wanted)=raw.target_after_verified_console(&before,&before_timings,
+                        |mode|crate::outputs::exact_mode_key(&mode))?;
+                    let selected=u32::from(connector);
+                    let route=before.active.iter().find(|route|route.connector==connector)
+                        .ok_or("raw wake lost selected original connector")?;
+                    let mut next_pairs=swapchains.clone();
+                    let mut retired_pair=None;
+                    if (route.width,route.height)!=wanted.size() {
+                        let (width,height)=wanted.size();
+                        let bytes=buffers.borrow().iter().try_fold(0u64,|sum,(_,buffer,_)|{
+                            let size=buffer.size();
+                            sum.checked_add(u64::try_from(size.w).ok()?.checked_mul(u64::try_from(size.h).ok()?)?.checked_mul(4)?)
+                        }).ok_or("protected raw wake allocation inventory overflow")?;
+                        let extra=u64::from(width).checked_mul(u64::from(height))
+                            .and_then(|p|p.checked_mul(8)).ok_or("protected raw wake pair overflow")?;
+                        if bytes.checked_add(extra).is_none_or(|total|total>profile.max_buffer_bytes() as u64) {
+                            return Err("protected raw wake retained and new pair exceed allocation budget".into());
+                        }
+                        let mut staged=Vec::new();
+                        for _ in 0..2 {
+                            guard()?;
+                            let buffer=allocator.create_buffer(u32::from(width),u32::from(height),Fourcc::Argb8888,&[Modifier::Linear])?;
+                            let fb=framebuffer_from_dmabuf(&card,&gbm,&buffer,true,true)?;
+                            staged.push((*fb.as_ref(),buffer,fb));
+                        }
+                        let pair=[staged[0].0,staged[1].0];
+                        if pair[0]==pair[1] || buffers.borrow().iter().any(|(fb,_,_)|pair.contains(fb)) {
+                            return Err("protected raw wake allocated duplicate framebuffer".into());
+                        }
+                        let previous=next_pairs.iter_mut().find(|(head,_)|*head==connector)
+                            .ok_or("protected raw wake lost original selected pair")?;
+                        retired_pair=Some(previous.1);previous.1=pair;
+                        buffers.borrow_mut().extend(staged);
+                        staged_resolution_pair.set(Some((selected,pair)));
+                    }
+                    let mut targets=Vec::new();
+                    for old in &before.active {
+                        let id=u32::from(old.connector);
+                        let pair=next_pairs.iter().find(|(head,_)|*head==old.connector)
+                            .ok_or("protected raw wake lost a target swapchain")?.1;
+                        let back=pair.into_iter().find(|fb|*fb!=old.original_fb)
+                            .ok_or("protected raw wake no inactive owned target")?;
+                        let original=flips.scaled_layout().projections().iter().find(|head|head.native_head().id==id)
+                            .copied().ok_or("protected raw wake lost a projected connector")?;
+                        let mapping=if id==selected {
+                            let head=original.native_head();
+                            let (w,h)=wanted.size();
+                            ScanoutProjection::new(crate::output_scale::ScaledOutput{
+                                physical_width:u32::from(w),physical_height:u32::from(h),..head},
+                                crate::native_mode_preview::OutputOrientation::Normal)
+                                .ok_or("protected raw wake target has invalid raw extent")?
+                        }else{original};
+                        // Real renderer only paints opaque black, never
+                        // the pinned desktop or any old client source.
+                        draw(&mut renderer,RenderPass::ProtectedOpaque,mapping,back)?;
+                        targets.push(ActiveTarget{route:*old,owned_framebuffer:back});
+                    }
+                    let raw_receipt=apply_installed_protected_raw_wake(&card,raw,mode_lane.0,current,
+                        &receipts,&targets,&resolution_uncertain,&mut guard)?;
+                    for (crtc,sequence) in &raw_receipt.events {
+                        println!("MELANIA_NATIVE_INSTALLED_SLEEP_KEPT_RAW_KMS crtc={} sequence={sequence}",u32::from(*crtc));
+                    }
+                    flips.adopt_installed_protected_raw_wake(&raw_receipt,mode_lane.0,&next_pairs,&wake.seed,&mut guard)?;
+                    {
+                        let mut owners=rollback.borrow_mut();
+                        let owner=owners.iter_mut().find(|owner|owner.connector==connector)
+                            .ok_or("protected raw wake missing original console owner")?;
+                        owner.owned_fbs=next_pairs.iter().find(|(head,_)|*head==connector)
+                            .ok_or("protected raw wake missing adopted owned pair")?.1;
+                        owner.submitted=true;
+                    }
+                    staged_resolution_pair.set(None);
+                    swapchains=next_pairs;
+                    // Repaint the complete restored raw cohort black again,
+                    // under its real protected-only epoch, before exposing
+                    // the ready mailbox or any authentication prompt.
+                    let repaint_generation=boot_generation+1;
+                    let (epoch,routes)=flips.prepare_protected_repaint()?;
+                    let mut proof=crate::native_protected_scanout::ProtectedScanoutSet::new(repaint_generation,routes)?;
+                    if flips.render_projected_dirty_outputs(repaint_generation,Duration::from_secs(3),|out,fb,_|{
+                        guard()?;
+                        let id=out.native_head().id;
+                        let active=raw_receipt.after.active.iter().find(|route|u32::from(route.connector)==id)
+                            .ok_or("raw wake repaint lost an exact adopted CRTC")?;
+                        draw(&mut renderer,RenderPass::ProtectedOpaque,out,fb)?;
+                        proof.stage(id,u32::from(active.crtc),u32::from(fb))?;
+                        guard()
+                    })?!=raw_receipt.after.active.len() {
+                        return Err("protected raw wake did not queue the complete new black cohort".into());
+                    }
+                    while !flips.pending_generations().is_empty(){
+                        guard()?;
+                        flips.check_deadlines(Instant::now())?;
+                        if !drm_readable(&card)? {continue;}
+                        for receipt in flips.receive_ready()?{proof.record(receipt)?;}
+                    }
+                    let black=proof.finish()?;
+                    let (live_epoch,fronts)=flips.checked_current_fronts()?;
+                    if live_epoch!=epoch || live_epoch!=current {
+                        return Err("protected raw wake changed the original protected acquisition epoch".into());
+                    }
+                    crate::native_protected_scanout::check_current_protected_fronts(&black,&fronts)?;
+                    let (live,live_timings)=inspect_stable_active_outputs_with_timings(&card)?;
+                    raw.verify_restored_kept(&live,&live_timings,|mode|crate::outputs::exact_mode_key(&mode))?;
+                    let live_route=live.active.iter().find(|route|route.connector==connector)
+                        .ok_or("protected raw wake lost adopted connector")?;
+                    let crtc=card.get_crtc(live_route.crtc)?;
+                    let current_pair=swapchains.iter().find(|(head,_)|*head==connector)
+                        .ok_or("protected raw wake lost adopted pair for console rollback")?.1;
+                    if !crate::native_kms_scanout::verify_rollback_route(&card,&crtc,connector,live_route.original_encoder,&current_pair)? {
+                        return Err("protected raw wake cannot retain a verified original console rollback witness".into());
+                    }
+                    installed_adopted_refresh.insert(selected,crtc);
+                    if let Some(retired)=retired_pair {
+                        if fronts.iter().any(|(_,_,fb)|retired.iter().any(|old|u32::from(*old)==*fb)) ||
+                            swapchains.iter().any(|(_,pair)|pair.iter().any(|fb|retired.contains(fb))) {
+                            return Err("protected raw wake cannot retire a potentially scanned old pair".into());
+                        }
+                        buffers.borrow_mut().retain(|(fb,_,_)|!retired.contains(fb));
+                    }
+                    outputs=flips.scaled_layout().outputs().to_vec();
+                    modes=flips.active_output_modes()?;
+                    viewport=GpuViewport::for_verified_installed_horizontal_cohort(flips.scaled_layout().logical().outputs())?;
+                    guard()?;
+                    resolution_uncertain.store(false,std::sync::atomic::Ordering::Release);
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_KEPT_RAW_BLACK_FRONTS={} connector={selected} width={} height={}",
+                        black.len(),wanted.size().0,wanted.size().1);
+                }
             } else {
             println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_LIVE_FRONTS_VERIFIED=true");
             for receipt in receipts {
