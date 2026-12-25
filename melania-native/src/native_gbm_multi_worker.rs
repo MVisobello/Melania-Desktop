@@ -4302,6 +4302,7 @@ fn run_active_multi_shm(
                         role.visible && role.band()==NativeSceneBand::Top && role.layer_output()==Some(connector))
             } else {eligible};
             let withdrawal=std::cell::RefCell::new(None::<crate::native_output_dispatch::InstalledIdleWithdrawal>);
+            let withdrawal_suspected=std::cell::Cell::new(false);
             // Initially support only the generic installed idle desktop,
             // never a protected session or a still-live modeset preview.
             let can_withdraw=installed_mixed_scale && !mixed_scale_fixture && prior.is_some() &&
@@ -4310,8 +4311,11 @@ fn run_active_multi_shm(
             let event=read_frame_event_parkable(&mut stream,&gpu,prior,|phase| {
                 guard().map_err(io::Error::other)?;
                 if can_withdraw && phase==FrameReadPhase::Boundary {
-                    match flips.installed_idle_withdrawal().map_err(io::Error::other)? {
-                        Some(candidate)=>{
+                    match flips.installed_idle_withdrawal() {
+                        Ok(Some(candidate))=>{
+                            if !withdrawal_suspected.replace(true) {
+                                println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_WORKER_OBSERVED=true");
+                            }
                             let mut pinned=withdrawal.borrow_mut();
                             if pinned.as_ref().is_some_and(|before|before!=&candidate) {
                                 return Err(io::Error::other("withdrawal candidate changed during admission"));
@@ -4319,9 +4323,18 @@ fn run_active_multi_shm(
                             *pinned=Some(candidate);
                             return Ok(FrameAdmission::Parked);
                         },
-                        None if withdrawal.borrow().is_some()=>
+                        Ok(None) if withdrawal_suspected.get()=>
                             return Err(io::Error::other("withdrawal disappeared before admission")),
-                        None=>return Ok(FrameAdmission::Ready),
+                        Ok(None)=>return Ok(FrameAdmission::Ready),
+                        Err(error)=>{
+                            if !withdrawal_suspected.replace(true) {
+                                eprintln!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BOUNDARY_UNCERTAIN={error}");
+                            }
+                            // A real connector change can race separate DRM
+                            // ioctls. No ordinary byte is admitted while
+                            // resampling the original read-only cohort.
+                            return Ok(FrameAdmission::Parked);
+                        },
                     }
                 }
                 if !flips.verify_quiescent_topology().map_err(io::Error::other)? {
@@ -4329,7 +4342,9 @@ fn run_active_multi_shm(
                 }
                 Ok(FrameAdmission::Ready)
             },|admission_state| {
-                if admission_state==FrameAdmission::Parked {return Ok(Some(LiveBoundary::InstalledWithdrawal));}
+                if admission_state==FrameAdmission::Parked {
+                    return Ok(withdrawal.borrow().is_some().then_some(LiveBoundary::InstalledWithdrawal));
+                }
                 if let Some(lock)=installed_lock.as_ref() {
                     use std::sync::mpsc::TryRecvError;
                     match lock.try_recv() {
@@ -4360,7 +4375,12 @@ fn run_active_multi_shm(
                     Some(endpoint)=>endpoint.poll(eligible).map(|choice|choice.map(LiveBoundary::Geometry)),
                     None=>Ok(None),
                 }
-            })?;
+            });
+            if event.is_err() && withdrawal_suspected.get() {
+                // No legacy two-head restore after uncertain connector loss.
+                installed_withdrawal_attempted=true;
+            }
+            let event=event?;
             let (identity,job,admitted)=match event {
                 ReadEvent::Closed if live_lock.is_some() && !live_lock_completed=>
                     return Err("isolated renderer stopped before verified live lock hold".into()),
@@ -5105,6 +5125,9 @@ fn run_active_multi_shm(
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEARDOWN_CRTCS=2");
         Ok(())
     });
+    if let Err(error)=&work {
+        eprintln!("MELANIA_NATIVE_MULTIHEAD_WORKER_FAILURE={error}");
+    }
     // On a clean exit from the isolated preview session, return
     // both heads to the independently pinned console atomically.
     // The usual non-preview path retains its existing per-CRTC rollback.

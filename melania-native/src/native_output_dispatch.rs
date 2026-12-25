@@ -860,7 +860,9 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
                 pairs:self.outputs.iter().map(|output|(output.route.connector,output.buffers)).collect(),
                 removed,survivor:survivor.connector}))
         })();
-        if result.is_err() {self.revoke();}
+        // This is a read-only boundary observation. The caller must park
+        // on uncertainty (never read a frame or submit a KMS change), then
+        // either obtain a stable candidate or abandon the entire lease.
         result
     }
 
