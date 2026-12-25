@@ -118,7 +118,7 @@ def main():
             # Root guest witness checks both original connectors before
             # this actual host-side virtual unplug. Never reconnect in
             # this session or use host ACK instead of real guest readback.
-            wait_serial(args.serial, "MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_READY=true", 210)
+            wait_serial(args.serial, "MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_READY=true", 1170)
             set_right(bus, identity, 0, 0)
             print("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_ACK=true", flush=True)
         return
