@@ -4713,6 +4713,14 @@ fn run_active_multi_shm(
                         }
                         match info.state() {
                             connector::State::Connected=>{
+                                // A cached connector read may observe the return before the
+                                // bridge services its udev notification. Do not publish a
+                                // dual-head layout ahead of that independently fenced event:
+                                // a late notification would otherwise be mistaken for a new
+                                // withdrawal on the just-restored topology.
+                                if !reconnect_suspected.get() {
+                                    return Ok(FrameAdmission::Parked);
+                                }
                                 let (epoch,fronts)=flips.checked_current_fronts().map_err(io::Error::other)?;
                                 let [(id,crtc,fb)]=fronts.as_slice() else {
                                     return Err(io::Error::other("reconnect lost exact single surviving front"));

@@ -624,7 +624,19 @@ if [[ -n "$display_observer" ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_HOST_ACK=true' "$report/second-display-host.log")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_HOST_READY=true' "$report/serial.normalized.log")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_ROOT_CONNECTED=true' "$report/serial.normalized.log")" == 1 &&
-       "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_INSTALLED_RECONNECT_PASS=true' "$report/serial.normalized.log")" == 1 ]] ||
+       "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_INSTALLED_RECONNECT_PASS=true' "$report/serial.normalized.log")" == 1 ]] &&
+       awk '
+         /MELANIA_NATIVE_INSTALLED_WITHDRAWAL_WORKER_REPROBED sequence=/ {
+           n=$NF; sub(/^sequence=/,"",n); withdrawn=n+0
+         }
+         /MELANIA_NATIVE_INSTALLED_RECONNECT_WORKER_REPROBED sequence=/ && !published {
+           for(i=1;i<=NF;i++) if($i ~ /^sequence=[0-9]+$/) {
+             n=$i; sub(/^sequence=/,"",n); if(n+0>withdrawn && withdrawn>0) fenced=1
+           }
+         }
+         /MELANIA_NATIVE_INSTALLED_RECONNECT_BRIDGE_PUBLISHED / { published=1 }
+         END { exit !(fenced && published) }
+       ' "$report/serial.normalized.log" ||
       die 'No independently verified real reconnect and original retained client lifecycle'
     if [[ "$preview_scale_decision" == generic-display-xwayland-reconnect ]]; then
       [[ "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_GENERIC_X11_TOPOLOGY_PASS=true' "$report/serial.normalized.log")" == 1 ]] ||
