@@ -1535,6 +1535,94 @@ impl PhysicalPreviewAdmission {
     }
 }
 
+/// Capture a physical renderer's exact ORIGINAL kernel console cohort.
+/// This capability is never supplied by a VM marker, path or caller
+/// string. It only accepts an already-acquired libseat OwnedSeatCard
+/// with the same seat as the authenticated login. No KMS write occurs.
+/// The eventual renderer must still prove its newly presented fronts.
+#[cfg(feature="installed-session-preview")]
+#[allow(dead_code)]
+struct PhysicalRendererBaseline {
+    identity:melania_native::native_drm_node_identity::DrmNodeIdentity,
+    driver:String,
+    route:melania_native::native_output_topology::NativeOutputTopology,
+    timings:Vec<melania_native::native_output_topology::ActiveOutputTiming<drm::control::Mode>>,
+}
+
+#[cfg(feature="installed-session-preview")]
+fn physical_scanout_driver(name:&str)->bool {
+    let lowercase=name.to_ascii_lowercase();
+    !lowercase.is_empty() && lowercase.len()<=64 &&
+        lowercase.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'_' || c==b'-') &&
+        !matches!(lowercase.as_str(),"vkms"|"virtio_gpu"|"virtio-gpu"|"qxl"|
+            "vmwgfx"|"bochs"|"bochs-drm"|"vboxvideo"|"hyperv_drm"|
+            "simpledrm"|"vgem"|"udl"|"evdi")
+}
+
+#[cfg(feature="installed-session-preview")]
+#[allow(dead_code)]
+impl PhysicalRendererBaseline {
+    fn capture(authority:&PhysicalPreviewAdmission,owner:&OwnedSeatCard)
+        ->Result<Self,Box<dyn Error>> {
+        use std::os::fd::AsFd;
+        use melania_native::native_output_topology::{
+            inspect_stable_active_outputs_with_timings,observe_startup_outputs,
+            verify_unchanged_scanout_epoch};
+        authority.recheck(Some(&owner.acquired_seat()))?;
+        let identity=owner.identity();
+        let card=DrmDeviceFd::new(DeviceFd::from(owner.duplicate_live_fd()?));
+        melania_native::native_drm_master::verify_drm_master(card.as_fd())?;
+        let driver=drm::Device::get_driver(&card)?;
+        let name=driver.name().to_str().filter(|name|physical_scanout_driver(name))
+            .ok_or("physical preview refuses virtual, framebuffer-only or unsupported DRM driver")?
+            .to_owned();
+        let (route,timings)=inspect_stable_active_outputs_with_timings(&card)?;
+        let observed=observe_startup_outputs(&route,&timings,
+            |mode|melania_native::outputs::exact_mode_key(&mode))?;
+        if observed.is_empty() {
+            return Err("physical preview needs a stable actual active console cohort".into());
+        }
+        // Reobserve the same immutable login, explicit permit, actual
+        // live descriptor and routes after the bounded authority check.
+        authority.recheck(Some(&owner.acquired_seat()))?;
+        owner.live_fd()?;
+        melania_native::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (after,timing_after)=inspect_stable_active_outputs_with_timings(&card)?;
+        verify_unchanged_scanout_epoch(&route,&timings,&after,&timing_after)?;
+        melania_native::native_drm_master::verify_drm_master(card.as_fd())?;
+        Ok(Self{identity,driver:name,route,timings})
+    }
+
+    /// The original console snapshot only authorizes the immediate
+    /// start boundary; after the first real modeset use its own new
+    /// frame receipts rather than pretending the console is unchanged.
+    fn recheck_before_start(&self,authority:&PhysicalPreviewAdmission,
+        owner:&OwnedSeatCard)->Result<(),Box<dyn Error>> {
+        use melania_native::native_output_topology::verify_unchanged_scanout_epoch;
+        if self.identity!=owner.identity() {
+            return Err("physical renderer replaced the original seat descriptor".into());
+        }
+        let current=Self::capture(authority,owner)?;
+        if self.identity!=current.identity || self.driver!=current.driver {
+            return Err("physical renderer changed the original GPU authority".into());
+        }
+        verify_unchanged_scanout_epoch(&self.route,&self.timings,&current.route,&current.timings)?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test,feature="installed-session-preview"))]
+#[test]
+fn physical_scanout_driver_rejects_virtual_and_nonrendering_names() {
+    for name in ["virtio_gpu","VKMS","qxl","vmwgfx","bochs-drm","vboxvideo",
+        "hyperv_drm","simpledrm","vgem","udl","evdi","","fake path","a/driver"] {
+        assert!(!physical_scanout_driver(name));
+    }
+    for name in ["i915","xe","amdgpu","nouveau","nvidia-drm","msm","panfrost"] {
+        assert!(physical_scanout_driver(name));
+    }
+}
+
 /// Read-only prospective physical admission; no renderer, libseat, DRM,
 /// PAM verification, client or display-manager session is started.
 #[cfg(feature="installed-session-preview")]

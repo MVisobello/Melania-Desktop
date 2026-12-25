@@ -52,6 +52,13 @@ impl OwnedSeatCard {
         })
     }
 
+    /// Seat observed from the actual libseat session, not a caller label.
+    #[cfg(feature="installed-session-preview")]
+    #[allow(dead_code)]
+    pub(crate) fn acquired_seat(&self) -> String {
+        self.session.seat()
+    }
+
     pub(crate) fn identity(&self) -> DrmNodeIdentity {
         self.identity
     }
