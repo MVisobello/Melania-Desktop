@@ -1585,10 +1585,27 @@ fn main()->Result<(),Box<dyn Error>> {
                         let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET")
                             .ok_or("withdrawal lost authenticated mode endpoint")?);
                         let old=(1u64<<63)+2;
-                        if request(&path,ModeCommand::Status)?!=ModeReply::Idle ||
-                            request(&path,ModeCommand::Keep(old))?!=ModeReply::Rejected ||
-                            request(&path,ModeCommand::Revert(old))?!=ModeReply::Rejected {
-                            return Err("unplugged preview still accepted a stale decision".into());
+                        // A verified surviving wl_output batch can arrive
+                        // before the managed shell finishes acknowledging its
+                        // new geometry. Pending is not a stale decision grant.
+                        // Both old commands MUST be rejected immediately and
+                        // on every bounded poll; do not send a new app frame
+                        // until the original transaction actually becomes Idle.
+                        let status=request(&path,ModeCommand::Status)?;
+                        let keep=request(&path,ModeCommand::Keep(old))?;
+                        let revert=request(&path,ModeCommand::Revert(old))?;
+                        if keep!=ModeReply::Rejected || revert!=ModeReply::Rejected {
+                            return Err(format!("unplugged preview accepted stale decision: keep={keep:?} revert={revert:?} status={status:?}").into());
+                        }
+                        if status==ModeReply::Pending {
+                            if Instant::now()>=deadline {
+                                return Err("unplugged preview never settled after rejecting both stale decisions".into());
+                            }
+                            thread::sleep(Duration::from_millis(40));
+                            continue;
+                        }
+                        if status!=ModeReply::Idle {
+                            return Err(format!("unplugged preview did not retire old confirmation: {status:?}").into());
                         }
                         println!("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_STALE_TRIAL_REJECTED=true");
                         if state.installed_withdrawal_primary {
