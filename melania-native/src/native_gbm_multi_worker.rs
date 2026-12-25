@@ -718,6 +718,13 @@ pub enum QemuLiveModeEvent {
         observed:std::sync::mpsc::SyncSender<Vec<crate::layer_surface_layout::LayerReflowRole>>,
     },
     InstalledWithdrawalScene(InstalledWithdrawalSceneNotice),
+    InstalledReconnectAdmission{
+        before:crate::native_presentation_guard::PresentationToken,
+        key:crate::native_presentation_guard::InstalledReconnectKey,
+        last:FrameIdentity,returning:ScanoutProjection,
+        observed:std::sync::mpsc::SyncSender<()>,
+    },
+    InstalledReconnectScene(InstalledReconnectSceneNotice),
     InstalledRefresh(InstalledRefreshNotice),
     InstalledRefreshReady{control:std::sync::Arc<crate::InstalledRefreshControl>,generation:u64},
     InstalledRefreshSettled{control:std::sync::Arc<crate::InstalledRefreshControl>,generation:u64,restored:bool},
@@ -1509,6 +1516,7 @@ enum LiveBoundary {
     Installed(crate::session_lock::InstalledRendererRequest),
     InstalledScale(InstalledScaleRequest),
     InstalledWithdrawal,
+    InstalledReconnect,
 }
 
 impl LiveRefresh {
@@ -3156,6 +3164,8 @@ fn run_active_multi_shm(
     let mut adopted_session=None;
     let mut withdrawn_session=None;
     let mut installed_withdrawn:Option<crate::native_atomic_output_test::InstalledWithdrawalReceipt>=None;
+    let mut installed_returning_projection:Option<ScanoutProjection>=None;
+    let installed_reconnect_uncertain=std::sync::atomic::AtomicBool::new(false);
     let installed_withdrawal_uncertain=std::sync::atomic::AtomicBool::new(false);
     let mut installed_withdrawal_attempted=false;
     let mut installed_withdrawal_published=false;
@@ -4470,6 +4480,7 @@ fn run_active_multi_shm(
                         role.visible && role.band()==NativeSceneBand::Top && role.layer_output()==Some(connector))
             } else {eligible};
             let withdrawal=std::cell::RefCell::new(None::<crate::native_output_dispatch::InstalledIdleWithdrawal>);
+            let reconnect=std::cell::RefCell::new(None::<crate::native_atomic_output_test::InstalledReconnectPlan>);
             // The first active-trial scope supports scale or software
             // orientation on the *disappearing* head only. The original
             // survivor must still have its exact unchanged projection.
@@ -4482,6 +4493,40 @@ fn run_active_multi_shm(
                     matches!(choice,InstalledGeometrySelection::Scale(_)|InstalledGeometrySelection::Orientation{..}));
             let event=read_frame_event_parkable(&mut stream,&gpu,prior,|phase| {
                 guard().map_err(io::Error::other)?;
+                if installed_mixed_scale && !mixed_scale_fixture && phase==FrameReadPhase::Boundary {
+                    if let Some(withdrawn)=installed_withdrawn.as_ref() {
+                        if !installed_withdrawal_published || installed_returning_projection.is_none() ||
+                            installed_scale_original.is_some() || installed_refresh_original.is_some() ||
+                            installed_resolution_original.is_some() {
+                            return Err(io::Error::other("reconnect has no verified settled single-head desktop"));
+                        }
+                        let info=card.get_connector(withdrawn.removed.connector,false).map_err(io::Error::other)?;
+                        match info.state() {
+                            connector::State::Connected=>{
+                                let (epoch,fronts)=flips.checked_current_fronts().map_err(io::Error::other)?;
+                                let [(id,crtc,fb)]=fronts.as_slice() else {
+                                    return Err(io::Error::other("reconnect lost exact single surviving front"));
+                                };
+                                if *id!=u32::from(withdrawn.survivor.connector) || *crtc!=u32::from(withdrawn.survivor.crtc) {
+                                    return Err(io::Error::other("reconnect lost original surviving CRTC"));
+                                }
+                                let scope=crate::native_mode_preview::ModePreviewEpoch{
+                                    presentation:mode_lane.0,routing_revision:epoch.generation().get()};
+                                let front=drm::control::from_u32(*fb).ok_or_else(||io::Error::other("invalid reconnect original front"))?;
+                                let candidate=crate::native_atomic_output_test::prepare_installed_reconnect(
+                                    &card,withdrawn,front,scope,&mut guard).map_err(|error|io::Error::other(error.to_string()))?;
+                                let mut pinned=reconnect.borrow_mut();
+                                if pinned.as_ref().is_some_and(|before|before!=&candidate) {
+                                    return Err(io::Error::other("reconnect candidate changed during admission"));
+                                }
+                                *pinned=Some(candidate);
+                                return Ok(FrameAdmission::Parked);
+                            },
+                            connector::State::Disconnected if reconnect.borrow().is_none()=>{},
+                            _=>return Err(io::Error::other("returning connector state changed before admission")),
+                        }
+                    }
+                }
                 if can_withdraw && phase==FrameReadPhase::Boundary {
                     match flips.installed_idle_withdrawal().map_err(io::Error::other)? {
                         Some(candidate)=>{
@@ -4502,7 +4547,9 @@ fn run_active_multi_shm(
                 }
                 Ok(FrameAdmission::Ready)
             },|admission_state| {
-                if admission_state==FrameAdmission::Parked {return Ok(Some(LiveBoundary::InstalledWithdrawal));}
+                if admission_state==FrameAdmission::Parked {
+                    return Ok(Some(if reconnect.borrow().is_some(){LiveBoundary::InstalledReconnect}else{LiveBoundary::InstalledWithdrawal}));
+                }
                 if let Some(lock)=installed_lock.as_ref() {
                     use std::sync::mpsc::TryRecvError;
                     match lock.try_recv() {
@@ -4580,6 +4627,9 @@ fn run_active_multi_shm(
                     let observed=flips.installed_idle_withdrawal()?.ok_or("withdrawal disappeared after bridge admission")?;
                     if observed!=original {return Err("withdrawal observed cohort changed after bridge admission".into());}
                     let from=flips.scaled_layout().clone();
+                    let returning_template=installed_scale_original.as_ref().map(|(before,_,_,_,_)|before.as_slice())
+                        .unwrap_or_else(||from.projections()).iter().find(|projection|projection.native_head().id==key.removed)
+                        .copied().ok_or("withdrawal lost original reconnect template")?;
                     let old=from.projections().iter().find(|projection|projection.native_head().id==key.survivor)
                         .copied().ok_or("withdrawal lost surviving projection")?;
                     let projection=ScanoutProjection::new(crate::output_scale::ScaledOutput{
@@ -4622,6 +4672,7 @@ fn run_active_multi_shm(
                     receipt.verify_survivor_front(&card,drm::control::from_u32(actual)
                         .ok_or("withdrawal survivor has invalid final FB")?,&mut guard)?;
                     installed_withdrawal_published=true;
+                    installed_returning_projection=Some(returning_template);
                     if let Some(discarded)=discarded_trial {
                         installed_scale_original.take().ok_or("withdrawal lost retired preview")?;
                         println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_PREVIEW_RETIRED generation={discarded}");
@@ -4633,6 +4684,114 @@ fn run_active_multi_shm(
                     swapchains.retain(|(id,_)|*id==original.survivor);
                     installed_scale_generations.advance().ok_or("withdrawal generation exhausted")?;
                     println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_RENDERER_REJOINED survivor={} removed={}",key.survivor,key.removed);
+                    continue 'present;
+                },
+                ReadEvent::Control(LiveBoundary::InstalledReconnect)=>{
+                    use crate::native_presentation_guard::InstalledReconnectKey;
+                    use smithay::backend::allocator::Buffer as _;
+                    let plan=reconnect.into_inner().ok_or("reconnect lost independently prepared actual route")?;
+                    let last=prior.ok_or("reconnect lacks original ordinary frame")?;
+                    let withdrawn=installed_withdrawn.as_ref().ok_or("reconnect lacks actual original withdrawal receipt")?;
+                    let returning_template=installed_returning_projection.ok_or("reconnect lacks original returning projection")?;
+                    let key=InstalledReconnectKey{previous_routing:plan.scope.routing_revision,
+                        generation:installed_scale_generations.candidate(),
+                        survivor:u32::from(plan.survivor.connector),returning:u32::from(plan.returning.connector)};
+                    if plan.scope.presentation!=mode_lane.0 || returning_template.native_head().id!=key.returning ||
+                        installed_reconnect_uncertain.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err("reconnect rejected an unrelated or uncertain original lease".into());
+                    }
+                    // If any subsequent stage fails, do not pretend the
+                    // disconnected one-head console can still be restored.
+                    installed_withdrawal_published=false;
+                    let (observed,ack)=std::sync::mpsc::sync_channel(1);
+                    mode_lane.1.try_send(QemuLiveModeEvent::InstalledReconnectAdmission{
+                        before:mode_lane.0,key,last,returning:returning_template,observed,
+                    }).map_err(|_|"reconnect bridge admission unavailable")?;
+                    let admitted=Instant::now()+Duration::from_secs(5);
+                    loop {
+                        guard()?;
+                        if Instant::now()>=admitted {return Err("reconnect bridge did not quarantine original one-head scene".into());}
+                        match ack.recv_timeout(Duration::from_millis(100)) {
+                            Ok(())=>break,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{},
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>return Err("reconnect bridge admission abandoned".into()),
+                        }
+                    }
+                    let from=flips.scaled_layout().clone();
+                    let (to,candidate_viewport)=crate::retained_gpu_layout::stage_installed_reconnect_layout(&from,returning_template)?;
+                    let trial=scene.stage_installed_reconnect(&from,&to,candidate_viewport)?;
+                    let raw=returning_template.native_head();
+                    if (raw.physical_width,raw.physical_height)!=(u32::from(plan.returning.width),u32::from(plan.returning.height)) {
+                        return Err("reconnect retained projection differs from actual advertised timing".into());
+                    }
+                    let bytes=buffers.borrow().iter().try_fold(0u64,|sum,(_,buffer,_)|{
+                        let size=buffer.size();
+                        sum.checked_add(u64::try_from(size.w).ok()?.checked_mul(u64::try_from(size.h).ok()?)?.checked_mul(4)?)
+                    }).ok_or("reconnect allocation inventory overflow")?;
+                    let extra=u64::from(raw.physical_width).checked_mul(u64::from(raw.physical_height))
+                        .and_then(|pixels|pixels.checked_mul(8)).ok_or("reconnect allocation overflow")?;
+                    if bytes.checked_add(extra).is_none_or(|total|total>profile.max_buffer_bytes() as u64) {
+                        return Err("reconnect retained and new pairs exceed allocation budget".into());
+                    }
+                    let mut staged=Vec::new();
+                    for _ in 0..2 {
+                        guard()?;
+                        let buffer=allocator.create_buffer(raw.physical_width,raw.physical_height,
+                            Fourcc::Argb8888,&[Modifier::Linear])?;
+                        let fb=framebuffer_from_dmabuf(&card,&gbm,&buffer,true,true)?;
+                        staged.push((*fb.as_ref(),buffer,fb));
+                    }
+                    let pair=[staged[0].0,staged[1].0];
+                    if pair[0]==pair[1] || buffers.borrow().iter().any(|(fb,_,_)|pair.contains(fb)) {
+                        return Err("reconnect allocated a duplicate framebuffer".into());
+                    }
+                    buffers.borrow_mut().extend(staged);
+                    staged_resolution_pair.set(Some((key.returning,pair)));
+                    let projection=to.projections().iter().find(|projection|projection.native_head().id==key.returning)
+                        .copied().ok_or("reconnect lost new projected head")?;
+                    let receipt=crate::native_atomic_output_test::activate_installed_reconnect(
+                        &card,withdrawn,&plan,pair,&installed_reconnect_uncertain,
+                        |fb|draw(&mut renderer,RenderPass::Desktop(&trial,None,false),projection,fb),&mut guard)?;
+                    {
+                        let mut owners=rollback.borrow_mut();
+                        let owner=owners.iter_mut().find(|entry|entry.connector==plan.returning.connector)
+                            .ok_or("reconnect lost original returning console rollback owner")?;
+                        owner.owned_fbs=pair;owner.submitted=true;
+                    }
+                    staged_resolution_pair.set(None);
+                    let (scanout,proof)=repaint_installed_reconnect(&card,&mut flips,&receipt,&to,mode_lane.0,key.generation,
+                        |out,fb|draw(&mut renderer,RenderPass::Desktop(&trial,None,false),out,fb),&mut guard)?;
+                    let (observed,ack)=std::sync::mpsc::sync_channel(1);
+                    let mut rects=trial.windows().iter().map(|role|(role.id,role.rect)).collect::<Vec<_>>();
+                    rects.sort_unstable_by_key(|(slot,_)|*slot);
+                    mode_lane.1.try_send(QemuLiveModeEvent::InstalledReconnectScene(InstalledReconnectSceneNotice{
+                        key,before:mode_lane.0,proof,scanout,viewport:candidate_viewport,rects,observed,receipt:receipt.clone(),
+                    })).map_err(|_|"reconnect publication unavailable")?;
+                    let token=ack.recv_timeout(Duration::from_secs(5)).map_err(|_|"reconnect new presentation token was not acknowledged")?;
+                    guard()?;
+                    if token==mode_lane.0 || token.normal_generation().is_none() {
+                        return Err("reconnect received a stale or protected presentation token".into());
+                    }
+                    let (_,fronts)=flips.checked_current_fronts()?;
+                    let owned_fronts=fronts.iter().map(|(id,_,fb)|Ok((
+                        drm::control::from_u32(*id).ok_or("invalid reconnect current connector")?,
+                        drm::control::from_u32(*fb).ok_or("invalid reconnect current framebuffer")?
+                    ))).collect::<Result<Vec<_>,&str>>()?;
+                    receipt.verify_repaint_fronts(&card,&owned_fronts,&mut guard)?;
+                    // Old detached pair has no plane binding; retire it
+                    // only after independent actual successor publication.
+                    let retired=withdrawn.removed_owned;
+                    buffers.borrow_mut().retain(|(fb,_,_)|!retired.contains(fb));
+                    swapchains.push((plan.returning.connector,pair));
+                    installed_withdrawn=None;
+                    installed_returning_projection=None;
+                    installed_withdrawal_attempted=false;
+                    installed_reconnect_uncertain.store(false,std::sync::atomic::Ordering::Release);
+                    mode_lane.0=token;
+                    scene=trial;
+                    active_viewport=candidate_viewport;
+                    installed_scale_generations.advance().ok_or("reconnect generation exhausted")?;
+                    println!("MELANIA_NATIVE_INSTALLED_RECONNECT_RENDERER_REJOINED survivor={} returning={}",key.survivor,key.returning);
                     continue 'present;
                 },
                 ReadEvent::Control(LiveBoundary::InstalledScale(request))=>{

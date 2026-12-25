@@ -559,6 +559,7 @@ struct BridgeState {
     installed_renderer_transport:bool,
     installed_scale_frame_fence:bool,
     installed_withdrawal_parked:bool,
+    installed_reconnect_eligible:bool,
     installed_scale_last_frame:Option<melania_native::native_frame_order::FrameIdentity>,
     persistent_shutdown_requested:bool,
     persistent_shutdown_signal:Arc<AtomicBool>,
@@ -11263,7 +11264,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         persistent_kms_mode:installed_renderer || std::env::var("MELANIA_NATIVE_PERSISTENT_KMS")
             .as_deref()==Ok("YES_DISPOSABLE_QEMU"),
         installed_renderer_transport:installed_renderer,
-        installed_scale_frame_fence:false,installed_withdrawal_parked:false,installed_scale_last_frame:None,
+        installed_scale_frame_fence:false,installed_withdrawal_parked:false,installed_reconnect_eligible:false,installed_scale_last_frame:None,
         persistent_shutdown_requested:false,
         persistent_shutdown_signal:Arc::clone(&shutdown_flag),
         continuous_worker:None,continuous_inflight:None,
@@ -11620,7 +11621,9 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         // withdrawal. All other card loss and unsettled frames remain
         // on the irreversible strict path.
         let candidate=display_preview && !mixed_scale_fixture && !xwayland &&
-            state.verified_shm_outputs.as_ref().is_some_and(|layout|layout.layout.projections().len()==2) &&
+            state.verified_shm_outputs.as_ref().is_some_and(|layout|
+                layout.layout.projections().len()==2 ||
+                layout.layout.projections().len()==1 && state.installed_reconnect_eligible) &&
             (!state.installed_scale_frame_fence || state.installed_withdrawal_parked || state.gpu_watch.connector_reprobe_pending().is_some()) &&
             state.installed_scale_last_frame.is_some() && state.continuous_inflight.is_none() &&
             state.continuous_pending.is_none() && state.direct_gpu_pending.is_none() &&
@@ -12262,6 +12265,12 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         std::sync::mpsc::SyncSender<Vec<melania_native::layer_surface_layout::LayerReflowRole>>,
         Instant)>=None;
     let mut installed_withdrawal_pending_since:Option<Instant>=None;
+    let mut installed_reconnect_seed:Option<InstalledReconnectBridgeSeed>=None;
+    let mut installed_reconnect_plan:Option<InstalledReconnectBridgePlan>=None;
+    let mut installed_reconnect_admission:Option<(PresentationToken,
+        melania_native::native_presentation_guard::InstalledReconnectKey,
+        melania_native::native_frame_order::FrameIdentity,
+        melania_native::output_scale::ScanoutProjection,std::sync::mpsc::SyncSender<()>,Instant)>=None;
     // Explicit isolated installed mixed VM only. Reuse the existing
     // Settings MODE protocol and authenticated same-user private socket.
     // Normal packaged sessions do not expose this diagnostic endpoint.
@@ -13846,7 +13855,30 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     let plan=installed_withdrawal_plan.take().ok_or("withdrawal scene has no quarantined admission")?;
                     let owner=integrated_drm.as_ref().ok_or("installed withdrawal lost original owned card")?;
                     let card_path=selected_kms_card.as_deref().ok_or("installed withdrawal has no known original card path")?;
+                    let returning_template=installed_scale_pinned_roles.as_ref().map(|saved|saved.original.layout.projections())
+                        .unwrap_or_else(||plan.original.layout.projections()).iter()
+                        .find(|projection|projection.native_head().id==plan.key.removed).copied()
+                        .ok_or("withdrawal lost original reconnect projection")?;
+                    let old_mode=state.presented_output_membership.registered_output(plan.key.removed)
+                        .and_then(|output|output.current_mode()).ok_or("withdrawal lost original returning wl_output mode")?;
+                    let returning_mode=melania_native::outputs::ExactModeKey{
+                        width:u16::try_from(old_mode.size.w)?,height:u16::try_from(old_mode.size.h)?,
+                        refresh_millihz:u32::try_from(old_mode.refresh)?,
+                    };
                     let token=publish_installed_withdrawal_bridge(&mut state,&mut multi_mode_bridge,&notice,owner,card_path,plan)?;
+                    let (routes,timings)=read_seat_route(owner)?;
+                    let survivor=routes.single_active()?;
+                    let [survivor_timing]=timings.as_slice() else {return Err("withdrawal lost actual survivor timing".into());};
+                    if u32::from(survivor.connector)!=notice.key.survivor || survivor.crtc!=survivor_timing.crtc ||
+                        state.presented_output_membership.registered_output(notice.key.removed).is_some() ||
+                        installed_reconnect_seed.is_some() {
+                        return Err("withdrawal did not establish exact original reconnect seed".into());
+                    }
+                    installed_reconnect_seed=Some(InstalledReconnectBridgeSeed{
+                        before:token,routing:notice.proof.routing_revision(),returning:returning_template,
+                        returning_mode,survivor,survivor_timing:*survivor_timing,
+                    });
+                    state.installed_reconnect_eligible=true;
                     display.flush_clients()?;
                     notice.observed.try_send(token).map_err(|_|"withdrawal survivor token was not consumed")?;
                     if let Some(discarded)=installed_withdrawal_discarded_trial.take() {
@@ -13862,6 +13894,51 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     }
                     installed_scale_generations.advance().ok_or("withdrawal bridge generation exhausted")?;
                     installed_orientation_epoch=None;
+                    installed_orientation_catalog=None;
+                    installed_withdrawal_pending_since=None;
+                    state.installed_withdrawal_parked=false;
+                    state.installed_scale_frame_fence=false;
+                    state.installed_scale_last_frame=None;
+                    state.submit_continuous_frame()?;
+                }
+                Ok(LiveMultiModeEvent::InstalledReconnectAdmission{before,key,last,returning,observed})=>{
+                    if !display_preview || mixed_scale_fixture || xwayland ||
+                        !state.installed_reconnect_eligible || installed_reconnect_plan.is_some() ||
+                        installed_reconnect_admission.is_some() || installed_withdrawal_plan.is_some() ||
+                        installed_withdrawal_admission.is_some() ||
+                        installed_scale_requested || installed_scale_choice.is_some() ||
+                        installed_scale_pinned_roles.is_some() || installed_refresh_control.is_some() ||
+                        installed_scale_pending_notice.is_some() || key.generation!=installed_scale_generations.candidate() ||
+                        installed_reconnect_seed.as_ref().is_none_or(|seed|seed.before!=before ||
+                            seed.routing!=key.previous_routing || seed.returning!=returning ||
+                            key.returning!=seed.returning.native_head().id || key.survivor!=u32::from(seed.survivor.connector)) ||
+                        state.installed_scale_last_frame!=Some(last) ||
+                        state.continuous_inflight.is_some() || state.continuous_pending.is_some() ||
+                        state.direct_gpu_pending.is_some() || !state.direct_gpu_clients.is_idle() {
+                        return Err("unsettled, foreign or unsolicited installed reconnect admission".into());
+                    }
+                    state.installed_scale_frame_fence=true;
+                    state.installed_withdrawal_parked=true;
+                    installed_reconnect_admission=Some((before,key,last,returning,observed,Instant::now()));
+                }
+                Ok(LiveMultiModeEvent::InstalledReconnectScene(notice))=>{
+                    if !display_preview || mixed_scale_fixture || xwayland || !state.installed_reconnect_eligible ||
+                        installed_reconnect_admission.is_some() || installed_withdrawal_admission.is_some() ||
+                        installed_reconnect_seed.as_ref().is_none_or(|seed|seed.before!=notice.before ||
+                            seed.routing!=notice.key.previous_routing || seed.returning.native_head().id!=notice.key.returning) {
+                        return Err("installed reconnect scene arrived on an unrelated display controller".into());
+                    }
+                    let plan=installed_reconnect_plan.take().ok_or("reconnect scene has no quarantined admission")?;
+                    let owner=integrated_drm.as_ref().ok_or("reconnect lost original owned card")?;
+                    let card_path=selected_kms_card.as_deref().ok_or("reconnect lacks original known card path")?;
+                    let token=publish_installed_reconnect_bridge(&mut state,&mut multi_mode_bridge,&notice,owner,card_path,plan)?;
+                    display.flush_clients()?;
+                    notice.observed.try_send(token).map_err(|_|"reconnect successor token was not consumed")?;
+                    installed_reconnect_seed.take();
+                    state.installed_reconnect_eligible=false;
+                    installed_scale_generations.advance().ok_or("reconnect bridge generation exhausted")?;
+                    installed_orientation_epoch=Some(melania_native::native_mode_preview::ModePreviewEpoch{
+                        presentation:token,routing_revision:notice.proof.routing_revision()});
                     installed_orientation_catalog=None;
                     installed_withdrawal_pending_since=None;
                     state.installed_withdrawal_parked=false;
@@ -13982,6 +14059,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) if multi_mode_bridge.saved.is_some() ||
                     installed_scale_requested || installed_scale_pinned_roles.is_some() || installed_scale_pending_notice.is_some() ||
                     installed_withdrawal_plan.is_some() || installed_withdrawal_admission.is_some() ||
+                    installed_reconnect_plan.is_some() || installed_reconnect_admission.is_some() ||
                     state.gpu_watch.connector_reprobe_pending().is_some()=>{
                     return Err("native multihead mode worker vanished before Wayland restore".into());
                 }
@@ -14016,8 +14094,30 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 observed.try_send(roles).map_err(|_|"withdrawal renderer did not receive admitted original layer plan")?;
                 println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_ADMITTED survivor={} removed={}",key.survivor,key.removed);
             }
+            if let Some((before,key,last,returning,observed,received))=installed_reconnect_admission.take() {
+                let seed=installed_reconnect_seed.as_ref().ok_or("reconnect lost original returning template")?;
+                if received.elapsed()>=Duration::from_secs(4) ||
+                    state.installed_scale_last_frame!=Some(last) ||
+                    installed_scale_requested || installed_scale_choice.is_some() ||
+                    installed_withdrawal_plan.is_some() || installed_withdrawal_admission.is_some() ||
+                    installed_scale_pinned_roles.is_some() || installed_refresh_control.is_some() ||
+                    seed.returning!=returning {
+                    return Err("reconnect admission lost the settled surviving frame".into());
+                }
+                let owner=integrated_drm.as_ref().ok_or("reconnect admission lost original owned card")?;
+                let card_path=selected_kms_card.as_deref().ok_or("reconnect admission lost original card path")?;
+                melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+                    card_path,owner.live_fd()?,Some(owner.identity()))?;
+                let plan=prepare_installed_reconnect_bridge(&mut state,owner,seed,before,key,udev)?;
+                if installed_reconnect_plan.replace(plan).is_some() {
+                    return Err("overlapping installed reconnect quarantines".into());
+                }
+                observed.try_send(()).map_err(|_|"reconnect renderer did not receive admitted original scene")?;
+                println!("MELANIA_NATIVE_INSTALLED_RECONNECT_BRIDGE_ADMITTED survivor={} returning={}",key.survivor,key.returning);
+            }
         } else if installed_withdrawal_admission.as_ref().is_some_and(|(_,_,_,_,_,received)|
-            received.elapsed()>=Duration::from_secs(4)) {
+            received.elapsed()>=Duration::from_secs(4)) || installed_reconnect_admission.as_ref().is_some_and(|(_,_,_,_,_,received)|
+                received.elapsed()>=Duration::from_secs(4)) {
             return Err("installed withdrawal lacked real same-card udev notification".into());
         }
         if let Some((rx,route,initial_timing))=mode_roundtrip_rx.as_ref() {
@@ -14158,7 +14258,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             use melania_native::native_mode_preview_ipc::{DisplayRequest,InstalledDisplayReply};
             endpoint.pump_installed_request(|request|match request {
                 DisplayRequest::Mode(command)=>InstalledDisplayReply::Mode((||{
-                if state.gpu_watch.connector_reprobe_pending().is_some() || installed_withdrawal_admission.is_some() || installed_withdrawal_plan.is_some() {
+                if state.gpu_watch.connector_reprobe_pending().is_some() || installed_withdrawal_admission.is_some() || installed_withdrawal_plan.is_some() ||
+                    installed_reconnect_admission.is_some() || installed_reconnect_plan.is_some() {
                     return if command==ModeCommand::Status {ModeReply::Pending}else{ModeReply::Rejected};
                 }
                 if let Some(control)=installed_refresh_control.as_ref() {
@@ -14356,7 +14457,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         // trial is retained until actual survivor publication, then
         // explicitly retired. A failed reprobe never revives it.
         if state.gpu_watch.connector_reprobe_pending().is_none() &&
-            installed_withdrawal_admission.is_none() && installed_withdrawal_plan.is_none() {
+            installed_withdrawal_admission.is_none() && installed_withdrawal_plan.is_none() &&
+            installed_reconnect_admission.is_none() && installed_reconnect_plan.is_none() {
         let refresh_decision=installed_refresh_control.as_ref().and_then(|control|
             control.decision(installed_orientation_epoch.filter(|epoch|
                 state.native_presentation_guard.ticket(state.lifecycle.seat_active())==Some(epoch.presentation)),Instant::now()));

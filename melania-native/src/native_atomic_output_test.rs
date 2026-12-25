@@ -968,6 +968,7 @@ pub(crate) fn prepare_installed_reconnect(
 /// is not a new presentation permit: a newly bound dispatcher must
 /// still perform full retained-scene repaints and bridge publication.
 #[allow(dead_code)]
+#[derive(Clone)]
 pub(crate) struct InstalledReconnectReceipt {
     pub(crate) plan:InstalledReconnectPlan,
     pub(crate) new_pair:[framebuffer::Handle;2],
