@@ -13873,7 +13873,20 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         // restored wl_output before allowing that frame callback to be sent.
         let waiting_for_mode_restore=mode_roundtrip &&
             state.continuous_frame_count==1 && !restored_mode_seen;
-        if state.continuous_kms_mode && state.continuous_worker.is_some() && !waiting_for_mode_restore {
+        // Connector admission deliberately removes the old normal
+        // presentation ticket until the independent survivor receipt.
+        // Do not call the ordinary ACK poll on an empty quarantined lane:
+        // it correctly rejects a revoked token and would abort recovery.
+        let withdrawal_quarantined=installed_withdrawal_plan.is_some() &&
+            state.installed_withdrawal_parked && state.gpu_watch.connector_reprobe_pending().is_some();
+        if withdrawal_quarantined &&
+            (state.continuous_inflight.is_some() || state.continuous_pending.is_some() ||
+             state.continuous_presentation_token.is_some() || state.retained_ticket.is_some() ||
+             state.direct_gpu_pending.is_some() || state.native_presentation_guard.ticket(state.lifecycle.seat_active()).is_some()) {
+            return Err("ordinary frame or presentation token crossed connector quarantine".into());
+        }
+        if state.continuous_kms_mode && state.continuous_worker.is_some() &&
+            !waiting_for_mode_restore && !withdrawal_quarantined {
             state.poll_continuous_kms()?;
         }
         // Disposable-only exact idle-host witness. Shell repaints may follow
