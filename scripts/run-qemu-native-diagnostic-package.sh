@@ -610,7 +610,8 @@ if [[ -n "$display_observer" ]]; then
       generic-display-withdrawal-resolution-preview)
         [[ "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_ACTIVE_GEOMETRY_WITHDRAWAL_VERIFIED=resolution' "$report/serial.normalized.log")" == 1 ]] || die 'Missing actual active raw resolution proof' ;;
       generic-display-withdrawal-primary)
-        [[ "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_PRIMARY_WITHDRAWAL_PASS=true' "$report/serial.normalized.log")" == 1 ]] || die 'Missing actual primary loss and automatic shell reflow proof' ;;
+        [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_PRIMARY_HOST_ARMED=true' "$report/second-display-host.log")" == 1 &&
+           "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_PRIMARY_WITHDRAWAL_PASS=true' "$report/serial.normalized.log")" == 1 ]] || die 'Missing actual primary loss and automatic shell reflow proof' ;;
     esac
   fi
   if [[ "$preview_scale_decision" == generic-display-egl-retry ]]; then

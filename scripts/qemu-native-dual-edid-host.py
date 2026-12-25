@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Private QEMU Console_1 fixture; host D-Bus ACK is not guest EDID proof."""
+"""Private QEMU console fixture; host D-Bus ACK is not guest EDID proof."""
 import argparse
 import os
 from pathlib import Path
@@ -36,12 +36,11 @@ def console_identities(address, call=gdbus):
 
 
 def set_right(address, expected_device, width, height, call=gdbus, console=1):
-    if (width,height) not in {(1024,768),(0,0)}:
-        raise ValueError("unapproved diagnostic UI dimensions")
+    allowed = {0: {(1280,800),(0,0)}, 1: {(1024,768),(0,0)}}
+    if console not in allowed or (width,height) not in allowed[console]:
+        raise ValueError("unapproved diagnostic console action")
     if console_identities(address,call) != expected_device:
         raise ValueError("QEMU D-Bus console identity changed")
-    if console not in (0,1) or (console==0 and (width,height)!=(0,0)):
-        raise ValueError("unapproved diagnostic console action")
     path = f"/org/qemu/Display1/Console_{console}"
     if call(address,path,CONSOLE+".SetUIInfo",0,0,0,0,width,height) != "()":
         raise ValueError("QEMU rejected or malformed the Virtual-2 UI-info response")
@@ -77,7 +76,7 @@ def request_then_restore(bus,identity,serial,*,terminal_disposable=False):
             print("MELANIA_QEMU_VIRTUAL_EDID_HOST_RESET_ACK=true",flush=True)
 
 
-def connect_for_boot(bus, timeout):
+def connect_for_boot(bus, timeout, *, arm_primary=False):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -85,6 +84,13 @@ def connect_for_boot(bus, timeout):
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             time.sleep(0.1)
             continue
+        if arm_primary:
+            # The first virtio scanout is enabled by default, but QEMU caches
+            # zero UI dimensions initially. A zero-to-zero SetUIInfo is a
+            # no-op. Pin the original 1280x800 host request before any guest
+            # user session so the later zero request is an actual transition.
+            set_right(bus, identity, 1280, 800, console=0)
+            print("MELANIA_QEMU_PACKAGED_PRIMARY_HOST_ARMED=true", flush=True)
         set_right(bus, identity, 1024, 768)
         print("MELANIA_QEMU_PACKAGED_SECOND_DISPLAY_HOST_CONNECTED=true", flush=True)
         return identity
@@ -124,7 +130,7 @@ def main():
         # Guest connector readback, not this ACK, determines the outcome.
         if args.terminal_disposable_on_failure or args.before > 90:
             parser.error("startup attach requires a dedicated short host deadline")
-        identity = connect_for_boot(bus, args.before)
+        identity = connect_for_boot(bus, args.before, arm_primary=args.withdraw_primary)
         if args.withdraw_after_installed_idle:
             # Root guest witness checks both original connectors before
             # this actual host-side virtual unplug. Never reconnect in
