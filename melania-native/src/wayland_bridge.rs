@@ -9182,11 +9182,54 @@ impl LiveMultiModeBridge {
     }
 }
 
+/// Pinned original role identity for display transactions. A managed X11
+/// window is not interchangeable with another XID sharing a Wayland
+/// connection, nor with an ordinary XDG surface.
+#[derive(Clone,PartialEq)]
+struct InstalledDisplayAppX11 {
+    window:X11Surface,
+    xwm:XwmId,
+    xid:u32,
+}
+#[derive(Clone,PartialEq)]
+struct InstalledDisplayRole {
+    slot:u64,
+    surface:WlSurface,
+    x11:Option<InstalledDisplayAppX11>,
+}
+fn installed_display_app_role(state:&BridgeState,slot:u64,surface:&WlSurface)
+    ->Result<InstalledDisplayRole,Box<dyn Error>> {
+    if slot<=2 || !surface.is_alive() || state.known_window_surfaces.get(slot)!=Some(surface) ||
+        state.retained_shell_index(surface).is_some() || state.direct_gpu_layout.is_visible(slot)!=Some(true) ||
+        state.gpu_resize_pending.is_some() || state.native_x11_resize.is_some() ||
+        state.native_x11_mode_pending.is_some() || state.native_x11_mode_inflight.is_some() {
+        return Err("display transaction lost a visible settled app role".into());
+    }
+    let xdg=state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface);
+    let mut matching=state.native_x11_roles.iter().filter(|(role,_)|role==surface);
+    let x11=if let Some((_,window))=matching.next() {
+        let xwm=state.native_xwm.as_ref().map(|wm|wm.id()).ok_or("display transaction lost active XWM")?;
+        let geometry=state.direct_gpu_layout.geometry(slot).ok_or("display transaction lost settled X11 geometry")?;
+        let current=window.geometry();
+        if xdg || matching.next().is_some() || !state.native_x11_admitted(surface) ||
+            window.xwm_id()!=Some(xwm) || window.wl_surface().as_ref()!=Some(surface) ||
+            state.native_x11_slot(xwm,window)!=Some(slot) ||
+            (current.size.w,current.size.h)!=(geometry.width,geometry.height) {
+            return Err("display transaction requires the original settled X11 root and buffer extent".into());
+        }
+        Some(InstalledDisplayAppX11{window:window.clone(),xwm,xid:window.window_id()})
+    } else {
+        if !xdg {return Err("display transaction found no original managed app family".into());}
+        None
+    };
+    Ok(InstalledDisplayRole{slot,surface:surface.clone(),x11})
+}
+
 struct PublishedInstalledScaleScene {
     original:DirectOutputLayout,
     original_scene:RetainedGpuLayout,
     candidate_scene:RetainedGpuLayout,
-    roles:Vec<(u64,WlSurface)>,
+    roles:Vec<InstalledDisplayRole>,
     policy:melania_native::output_scale::InstalledScalePreview<(drm::control::Mode,(u32,u32))>,
     epoch:melania_native::native_mode_preview::ModePreviewEpoch,
     published_at:Instant,
@@ -9195,9 +9238,9 @@ struct PublishedInstalledScaleScene {
 struct InstalledRefreshBridgeScene {
     prepared:melania_native::PreparedInstalledRefresh,
     layout:RetainedGpuLayout,
-    roles:Vec<(u64,WlSurface)>,
+    roles:Vec<InstalledDisplayRole>,
 }
-fn installed_refresh_roles(state:&BridgeState)->Result<Vec<(u64,WlSurface)>,Box<dyn Error>> {
+fn installed_refresh_roles(state:&BridgeState)->Result<Vec<InstalledDisplayRole>,Box<dyn Error>> {
     let current=state.verified_shm_outputs.as_ref().ok_or("missing installed refresh layout")?;
     let primary=current.layout.outputs().iter().min_by_key(|head|head.logical_x)
         .ok_or("missing refresh shell output")?.id;
@@ -9206,19 +9249,18 @@ fn installed_refresh_roles(state:&BridgeState)->Result<Vec<(u64,WlSurface)>,Box<
     for layer in layers {
         let surface=state.known_window_surfaces.get(layer.slot).filter(|surface|surface.is_alive())
             .ok_or("installed refresh lost original visible shell surface")?;
-        roles.push((layer.slot,surface.clone()));
+        roles.push(InstalledDisplayRole{slot:layer.slot,surface:surface.clone(),x11:None});
     }
     for (slot,rect) in state.direct_gpu_layout.bottom_to_top().filter(|(slot,_)|*slot>2) {
         let surface=state.known_window_surfaces.get(slot).filter(|surface|surface.is_alive())
             .ok_or("installed refresh lost original application")?;
         if state.direct_gpu_layout.is_visible(slot)!=Some(true) ||
-            !state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) ||
             state.presented_output_membership.assignment(surface)!=Some(&current.assignment(rect,None)?) {
             return Err("installed refresh lost original app membership".into());
         }
-        roles.push((slot,surface.clone()));
+        roles.push(installed_display_app_role(state,slot,surface)?);
     }
-    roles.sort_unstable_by_key(|(slot,_)|*slot);
+    roles.sort_unstable_by_key(|role|role.slot);
     if roles.len()!=state.known_window_surfaces.live_count() ||
         roles.len()<3 || state.known_window_surfaces.retiring_count()!=0 ||
         roles.len()!=state.presented_output_membership.mapped_count() {
@@ -9359,11 +9401,14 @@ fn installed_display_candidate_supported(
         for (slot,old) in state.direct_gpu_layout.bottom_to_top().filter(|(slot,_)|*slot>2) {
             let surface=state.known_window_surfaces.get(slot).filter(|s|s.is_alive())
                 .ok_or("scale catalog lost application")?;
-            if !state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) ||
-                state.retained_shell_index(surface).is_some() || staged.is_visible(slot)!=Some(true) {
-                return Err("scale catalog cannot stage non-XDG or hidden role".into());
+            let role=installed_display_app_role(state,slot,surface)?;
+            if staged.is_visible(slot)!=Some(true) {
+                return Err("scale catalog cannot stage hidden role".into());
             }
             let new=staged.geometry(slot).ok_or("scale catalog missing staged app")?;
+            if role.x11.is_some() && (old.width,old.height)!=(new.width,new.height) {
+                return Err("display catalog must not resize an X11 client from a retained buffer".into());
+            }
             let before=current.assignment(old,None)?;
             let after=next.assignment(new,before.preferred.map(|(id,_)|id))?;
             if before.entered!=after.entered || state.presented_output_membership.assignment(surface)!=Some(&before) {
@@ -9457,11 +9502,13 @@ fn verify_installed_scale_scene(
     let mut layer_bindings=Vec::new();
     let mut expected=Vec::new();
     let mut roles=Vec::new();
+    let mut x11_moves=Vec::new();
     for (slot,_) in &notice.rects {
         let slot=*slot;
         let surface=state.known_window_surfaces.get(slot)
             .filter(|surface|surface.is_alive()).ok_or("scale scene lost original surface")?;
         let rect=if slot<=2 {
+            roles.push(InstalledDisplayRole{slot,surface:surface.clone(),x11:None});
             let index=state.retained_shell_index(surface).ok_or("scale scene lost original layer")?;
             let role=state.retained_panel_probe[index].as_ref().ok_or("scale scene lost layer binding")?;
             let band=if slot==1 {NativeSceneBand::Top} else {NativeSceneBand::Background};
@@ -9489,13 +9536,22 @@ fn verify_installed_scale_scene(
                 role.pointer_area.ok_or("scale scene lacks confirmed layer rectangle")?.rect
             }
         } else {
-            if state.retained_shell_index(surface).is_some() ||
-                !state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) ||
-                staged.is_visible(slot)!=Some(true) {
-                return Err("scale scene lost its original XDG role".into());
+            let role=installed_display_app_role(state,slot,surface)?;
+            if staged.is_visible(slot)!=Some(true) {
+                return Err("scale scene lost its original visible app role".into());
             }
-            let old=state.direct_gpu_layout.geometry(slot).ok_or("missing original XDG geometry")?;
-            let new=staged.geometry(slot).ok_or("missing staged XDG geometry")?;
+            let old=state.direct_gpu_layout.geometry(slot).ok_or("missing original app geometry")?;
+            let new=staged.geometry(slot).ok_or("missing staged app geometry")?;
+            if let Some(x11)=role.x11.as_ref() {
+                if (old.width,old.height)!=(new.width,new.height) {
+                    return Err("display scene cannot resize an original X11 retained buffer".into());
+                }
+                let geo=x11.window.geometry();
+                if (geo.loc.x,geo.loc.y)!=(new.x,new.y) {
+                    x11_moves.push((slot,x11.clone(),new));
+                }
+            }
+            roles.push(role);
             let before=current.assignment(old,None)?;
             let after=next.assignment(new,before.preferred.map(|(id,_)|id))?;
             if before.entered!=after.entered || state.presented_output_membership.assignment(surface)!=Some(&before) {
@@ -9504,7 +9560,6 @@ fn verify_installed_scale_scene(
             assignments.push((surface.clone(),after));
             new
         };
-        roles.push((slot,surface.clone()));
         expected.push((slot,rect));
     }
     if expected!=notice.rects || pinned.as_ref().is_some_and(|old|old.roles!=roles) {
@@ -9652,6 +9707,18 @@ fn verify_installed_scale_scene(
         }
     }
     let before_scene=std::mem::replace(&mut state.direct_gpu_layout,staged.clone());
+    // KMS already presented exactly this staged scene. Synchronize managed
+    // X11 root positions without a client resize, before admitting fresh
+    // ordinary commits or sending any frame callback.
+    for (slot,x11,rect) in x11_moves {
+        if x11.window.xwm_id()!=Some(x11.xwm) || x11.window.window_id()!=x11.xid ||
+            state.native_x11_slot(x11.xwm,&x11.window)!=Some(slot) {
+            return Err("display publication lost original X11 identity".into());
+        }
+        x11.window.configure(Rectangle::from_loc_and_size((rect.x,rect.y),(rect.width,rect.height)))?;
+        println!("MELANIA_NATIVE_INSTALLED_DISPLAY_X11_MOVE_VERIFIED slot={slot} x={} y={} width={} height={}",
+            rect.x,rect.y,rect.width,rect.height);
+    }
     for (output,mode,scale,transform,origin) in updates {
         output.change_current_state(mode,transform,scale,origin.map(Into::into));
         if mode.is_some() && output.current_mode()!=mode {
@@ -9766,9 +9833,7 @@ fn verify_installed_resolution_rejection(
             }
             role.pointer_area.ok_or("rejected resolution lost shell geometry")?.rect
         } else {
-            if !state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) {
-                return Err("rejected resolution replaced an original XDG role".into());
-            }
+            installed_display_app_role(state,*slot,surface)?;
             state.direct_gpu_layout.geometry(*slot).ok_or("rejected resolution lost XDG geometry")?
         };
         if &verified!=rect {return Err("rejected resolution changed original scene geometry".into());}
@@ -9815,7 +9880,8 @@ fn installed_withdrawal_scope_matches(
                             } else {false}
                         })
                 } else {false};
-            valid && saved.roles.iter().all(|(slot,surface)|surface.is_alive() && state.known_window_surfaces.get(*slot)==Some(surface))
+            valid && saved.roles.iter().all(|role|role.x11.is_none() &&
+                role.surface.is_alive() && state.known_window_surfaces.get(role.slot)==Some(&role.surface))
         },
         _=>false,
     }
@@ -10354,7 +10420,9 @@ fn confirm_installed_scale_scene(
     }
     let current=&state.verified_shm_outputs.as_ref().ok_or("Keep lost published layout")?.layout;
     let mut rects=Vec::new();
-    for (slot,surface) in &saved.roles {
+    for role in &saved.roles {
+        let slot=&role.slot;
+        let surface=&role.surface;
         if !surface.is_alive() || state.known_window_surfaces.get(*slot)!=Some(surface) {
             return Err("scale Keep replaced an original Wayland resource".into());
         }
@@ -10366,7 +10434,12 @@ fn confirm_installed_scale_scene(
                 return Err("Keep changed the original layer scope".into());
             }
             role.pointer_area.ok_or("Keep lost shell geometry")?.rect
-        } else {state.direct_gpu_layout.geometry(*slot).ok_or("Keep lost XDG geometry")?};
+        } else {
+            if installed_display_app_role(state,*slot,surface)?!=*role {
+                return Err("Keep replaced the original managed app identity".into());
+            }
+            state.direct_gpu_layout.geometry(*slot).ok_or("Keep lost app geometry")?
+        };
         rects.push((*slot,rect));
     }
     if rects!=notice.rects {return Err("Keep failed the complete scene geometry check".into());}
@@ -11176,7 +11249,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     xwayland:bool,
     display_preview:bool,mixed_scale_fixture:bool,
 )->Result<(),Box<dyn Error>> {
-    if mixed_scale_fixture && !display_preview || display_preview && (package.is_none() || xwayland) {
+    if mixed_scale_fixture && (!display_preview || xwayland) || display_preview && package.is_none() {
         return Err("typed mixed-scale preview requires its own authenticated VM session".into());
     }
     if xwayland && (!cfg!(all(feature="installed-session-preview",melania_staged_xwayland)) || package.is_none()) {
