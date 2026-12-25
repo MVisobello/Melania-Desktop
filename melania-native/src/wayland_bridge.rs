@@ -11613,7 +11613,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         return Err("XWayland preview requires the explicit authenticated package entry".into());
     }
     let installed_renderer=package.is_some();
-    if xwayland && display_preview && melania_native::native_gbm_scanout::installed_display_lock_vm_opt_in() {
+    if xwayland && display_preview && melania_native::native_gbm_scanout::installed_display_lock_vm_opt_in() &&
+        !melania_native::native_gbm_scanout::installed_display_x11_sleep_vm_opt_in() {
         return Err("combined disposable display/lock proof has no XWayland admission yet".into());
     }
     // Only the explicit root-owned disposable VM path admits the
@@ -13548,6 +13549,11 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     .map(|snapshot|installed_sleep_live_shm_roles(&state,snapshot)).transpose()?;
                 if let Some(roles)=installed_sleep_roles.as_ref() {
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_RETAINED_SHM_ROLES={}",roles.len());
+                    if melania_native::native_gbm_scanout::installed_display_x11_sleep_vm_opt_in() {
+                        let x11=roles.iter().filter_map(|role|role.x11.as_ref().map(|x11|(role.slot,x11))).collect::<Vec<_>>();
+                        let [(slot,window)]=x11.as_slice() else {return Err("protected X11 sleep requires exactly one retained X11 app".into());};
+                        println!("MELANIA_NATIVE_INSTALLED_SLEEP_X11_ROLE_VERIFIED phase=before slot={slot} xid={}",window.xid);
+                    }
                 }
                 if installed_sleep_display_seed.is_some() {
                     // The retired worker's mode mailbox and presentation
@@ -13720,6 +13726,13 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                             },
                             (None,None)=>{},
                             _=>return Err("unexpected installed protected display channel handoff".into()),
+                        }
+                        if melania_native::native_gbm_scanout::installed_display_x11_sleep_vm_opt_in() {
+                            let after=installed_sleep_live_shm_roles(&state,snapshot)?;
+                            if after!=roles {return Err("protected X11 wake lost its original role set".into());}
+                            let x11=after.iter().filter_map(|role|role.x11.as_ref().map(|x11|(role.slot,x11))).collect::<Vec<_>>();
+                            let [(slot,window)]=x11.as_slice() else {return Err("protected X11 wake lost its retained X11 app".into());};
+                            println!("MELANIA_NATIVE_INSTALLED_SLEEP_X11_ROLE_VERIFIED phase=after slot={slot} xid={}",window.xid);
                         }
                         state.native_presentation_guard=normal;
                         state.direct_gpu_sender=staged.gpu_sender;

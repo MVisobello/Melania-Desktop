@@ -21,6 +21,7 @@ if [[ -e "$payload/packaged-preview-lock" ]]; then
 fi
 mixed_scale_preview=no
 combined_display_lock=no
+combined_display_x11=no
 combined_display_sleep=no
 combined_display_active_lock=no
 generic_display=no
@@ -92,6 +93,11 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
       [[ "$continuity" == YES_DISPOSABLE_QEMU && ! -e "$payload/packaged-preview-s3" ]] ||
         fail combined_lock_requires_the_ordinary_PAM_fixture
       scale_decision=revert; generic_display=yes; combined_display_lock=yes; combined_display_active_lock=yes; scene_roles=3 ;;
+    mixed-scale-generic-display-xwayland-lock-s3-revert)
+      [[ "$continuity" == YES_DISPOSABLE_QEMU && -f "$payload/packaged-preview-s3" &&
+         "$(cat "$payload/packaged-preview-s3")" == deep && ! -e "$payload/packaged-preview-s3-awake" ]] ||
+        fail combined_lock_requires_the_protected_S3_PAM_fixture
+      scale_decision=revert; generic_display=yes; generic_x11=yes; combined_display_lock=yes; combined_display_sleep=yes; combined_display_x11=yes; scene_roles=4 ;;
     mixed-scale-generic-display-lock-s3-revert)
       [[ "$continuity" == YES_DISPOSABLE_QEMU && -f "$payload/packaged-preview-s3" &&
          "$(cat "$payload/packaged-preview-s3")" == deep && ! -e "$payload/packaged-preview-s3-awake" ]] ||
@@ -319,6 +325,10 @@ if [[ "$expected_outputs" == 2 ]]; then
   if [[ "$continuity" == YES_DISPOSABLE_QEMU ]]; then
     client_fixture=(MELANIA_QEMU_PACKAGED_APP_CONTINUITY=YES_DISPOSABLE_QEMU)
     client_budget=125s
+    if [[ "$combined_display_x11" == yes ]]; then
+      client_fixture+=(MELANIA_QEMU_PACKAGED_APP_X11_SLEEP=YES_DISPOSABLE_QEMU)
+      client_budget=185s
+    fi
     if [[ "$combined_display_lock" == yes ]]; then
       scale_socket="$(sed -n 's/^MELANIA_NATIVE_QEMU_MODE_PREVIEW_SOCKET=//p' "$work/render.log")"
       [[ "$scale_socket" == "$XDG_RUNTIME_DIR/melania-$child-display-preview.sock" &&
@@ -463,6 +473,42 @@ if [[ "$expected_outputs" == 2 ]]; then
     [[ "$original_xid" =~ ^0x[0-9a-f]+$ ]] || fail packaged_generic_x11_window_identity_missing
     printf '%s\n' 'MELANIA_QEMU_PACKAGED_GENERIC_X11_ORIGINAL_PAINT=true' >> "$work/render.log"
     publish_stage ready
+    if [[ "$combined_display_x11" == yes ]]; then
+      xid_decimal=$((16#${original_xid#0x}))
+      wait_client_line 'MELANIA_QEMU_PACKAGED_APP_X11_SLEEP_DISPLAY_SETTLED frame=3' ||
+        fail packaged_x11_sleep_initial_display_missing
+      base_ticket="$(ticket_count)"
+      printf '%s\n' 'Original X11 before protected sleep' >&"$x11_fd"
+      wait_ticket_after "$base_ticket" && [[ "$(x11_id)" == "$original_xid" ]] ||
+        fail packaged_x11_sleep_presleep_paint_missing
+      printf '%s\n' 'MELANIA_QEMU_PACKAGED_X11_SLEEP_PRESLEEP_PAINT=true' >> "$work/render.log"
+      publish_stage presleep-painted
+      # Real host-driven S3, PAM rejection/success and original Wayland
+      # F9+pointer remain required by the existing independent fixture.
+      end=$((SECONDS+100))
+      while ((SECONDS < end)); do
+        grep -Fxq 'MELANIA_QEMU_PACKAGED_APP_X11_SLEEP_WAKE_READY=true' "$work/client.log" && break
+        kill -0 "$client_pid" || fail packaged_x11_sleep_client_exited
+        sleep .1
+      done
+      grep -Fxq 'MELANIA_QEMU_PACKAGED_APP_X11_SLEEP_WAKE_READY=true' "$work/client.log" &&
+        grep -Fxq 'MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_SESSION_RESTORED=true' "$work/render.log" ||
+        fail packaged_x11_sleep_original_session_not_resumed
+      base_ticket="$(ticket_count)"
+      printf '%s\n' 'Original X11 after protected wake' >&"$x11_fd"
+      wait_ticket_after "$base_ticket" && [[ "$(x11_id)" == "$original_xid" ]] ||
+        fail packaged_x11_sleep_wake_paint_missing
+      printf '%s\n' 'MELANIA_QEMU_PACKAGED_X11_SLEEP_WAKE_PAINT=true' >> "$work/render.log"
+      publish_stage wake-painted
+      wait_client_line 'MELANIA_QEMU_PACKAGED_APP_X11_SLEEP_DISPLAY_SETTLED frame=9' ||
+        fail packaged_x11_sleep_postwake_display_missing
+      base_ticket="$(ticket_count)"
+      printf '%s\n' 'Original X11 after new display transaction' >&"$x11_fd"
+      wait_ticket_after "$base_ticket" && [[ "$(x11_id)" == "$original_xid" ]] ||
+        fail packaged_x11_sleep_postdisplay_paint_missing
+      printf '%s\n' 'MELANIA_QEMU_PACKAGED_X11_SLEEP_POSTDISPLAY_PAINT=true' >> "$work/render.log"
+      publish_stage postdisplay-painted
+    else
     wait_client_line 'MELANIA_QEMU_PACKAGED_SCALE_WIRE_CANDIDATE=120,150' || fail packaged_generic_x11_candidate_missing
     base_ticket="$(ticket_count)"
     printf '%s\n' 'Melania X11 during scale' >&"$x11_fd"
@@ -512,6 +558,7 @@ if [[ "$expected_outputs" == 2 ]]; then
       fail packaged_generic_x11_reconnect_paint_missing
     printf '%s\n' 'MELANIA_QEMU_PACKAGED_GENERIC_X11_RECONNECT_PAINT=true' >> "$work/render.log"
     publish_stage reconnect-painted
+    fi
     wait "$client_pid" || client_status=$?
     client_pid=
     [[ "$(x11_id)" == "$original_xid" ]] || fail packaged_generic_x11_original_app_replaced
@@ -561,9 +608,9 @@ if [[ "$expected_outputs" == 2 ]]; then
         END {exit !(f==1 && s==1 && first<held && held<returned && returned<second &&
             (active=="yes"?a==1 && t==1 && first<ready && ready<held && returned<stale && stale<second:a==0 && t==0) && !bad)}
       ' "$work/client.log" || fail combined_lock_original_display_roundtrips_missing
-      awk -v sleep="$combined_display_sleep" '
-        /^MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=3$/ {c[++nc]=NR}
-        /^MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=3$/ {r[++nr]=NR}
+      awk -v sleep="$combined_display_sleep" -v roles="$scene_roles" '
+        $0=="MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=" roles {c[++nc]=NR}
+        $0=="MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=" roles {r[++nr]=NR}
         /^MELANIA_NATIVE_INSTALLED_LOCK_PROMPT_PRESENTED=true$/ {lock=NR; l++}
         /^MELANIA_NATIVE_INSTALLED_LOCK_REJECTED_REARMED=true$/ {if(sleep=="no"){deny=NR; d++}else bad=1}
         /^MELANIA_NATIVE_INSTALLED_LOCK_DESKTOP_RESTORED=true$/ {if(sleep=="no"){unlock=NR; u++}else bad=1}
@@ -619,6 +666,24 @@ if [[ "$expected_outputs" == 2 ]]; then
           END {exit !(sc==1 && cc==1 && seed<retired && retired<protected && protected<channel && channel<normal && !bad)}
         ' "$work/render.log" || fail combined_protected_display_channel_not_fresh
         printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_DISPLAY_WAKE_STALE_REJECTED=true' >> "$work/render.log"
+        if [[ "$combined_display_x11" == yes ]]; then
+          awk -v xid="$xid_decimal" '
+            /^MELANIA_NATIVE_INSTALLED_SLEEP_X11_ROLE_VERIFIED phase=before slot=[1-9][0-9]* xid=[1-9][0-9]*$/ {
+              before=NR; b++; slot=$3; if ($4!="xid=" xid) bad=1
+            }
+            /^MELANIA_NATIVE_INSTALLED_SLEEP_X11_ROLE_VERIFIED phase=after slot=[1-9][0-9]* xid=[1-9][0-9]*$/ {
+              after=NR; a++; if ($3!=slot || $4!="xid=" xid) bad=1
+            }
+            /^MELANIA_QEMU_PACKAGED_X11_SLEEP_PRESLEEP_PAINT=true$/ {pre=NR; p++}
+            /^MELANIA_NATIVE_INSTALLED_SLEEP_DRM_RETIRED=true$/ {retired=NR}
+            /^MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_SESSION_RESTORED=true$/ {normal=NR}
+            /^MELANIA_QEMU_PACKAGED_X11_SLEEP_WAKE_PAINT=true$/ {wake=NR; w++}
+            /^MELANIA_QEMU_PACKAGED_X11_SLEEP_POSTDISPLAY_PAINT=true$/ {post=NR; d++}
+            END {exit !(b==1 && a==1 && p==1 && w==1 && d==1 && pre<before && before<retired &&
+                        retired<after && after<normal && normal<wake && wake<post && !bad)}
+          ' "$work/render.log" || fail protected_x11_sleep_original_role_or_paint_missing
+          printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_DISPLAY_X11_SLEEP_VERIFIED=true' >> "$work/render.log"
+        fi
       fi
     fi
   fi
@@ -1406,7 +1471,7 @@ if [[ "$installed_withdrawal" != no ]]; then
        "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_SHELL_OUTPUT_PINNED slot=2 connector=[1-9][0-9]*$' "$work/render.log")" == 1 ]] ||
       fail installed_withdrawal_shell_monitor_pin_not_verified
   fi
-  if [[ "$generic_x11" == yes ]]; then
+  if [[ "$generic_x11" == yes && "$combined_display_x11" == no ]]; then
     for phase in ORIGINAL CANDIDATE RESTORED WITHDRAWAL RECONNECT; do
       [[ "$(grep -Fxc "MELANIA_QEMU_PACKAGED_GENERIC_X11_${phase}_PAINT=true" "$work/render.log")" == 1 ]] ||
         fail packaged_generic_x11_paint_receipt_missing

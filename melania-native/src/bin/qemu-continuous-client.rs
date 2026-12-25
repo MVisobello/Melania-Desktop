@@ -1171,6 +1171,30 @@ fn main()->Result<(),Box<dyn Error>> {
         surface.set_buffer_scale(2);
         println!("MELANIA_QEMU_PACKAGED_APP_INTEGER_SCALE=2");
     }
+    let installed_x11_sleep=match std::env::var("MELANIA_QEMU_PACKAGED_APP_X11_SLEEP").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if installed_continuity && installed_lock_display.is_some() && installed_wake_pointer=>true,
+        _=>return Err("X11 protected wake witness requires the exact display sleep client".into()),
+    };
+    let wait_x11_stage=|expected:&str|->Result<(),Box<dyn Error>> {
+        use std::{fs,os::unix::fs::MetadataExt};
+        let runtime=std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR")?);
+        let owner=fs::symlink_metadata(&runtime)?;
+        if !runtime.is_absolute() || !owner.is_dir() || owner.mode()&0o777!=0o700 {
+            return Err("untrusted generic X11 display runtime".into());
+        }
+        let path=runtime.join("melania-display-x11-stage");
+        let deadline=Instant::now()+Duration::from_secs(18);
+        loop {
+            if fs::symlink_metadata(&path).is_ok_and(|meta|meta.is_file() &&
+                meta.uid()==owner.uid() && meta.mode()&0o777==0o600) &&
+                fs::read_to_string(&path).ok().as_deref()==Some(expected) {
+                return Ok(());
+            }
+            if Instant::now()>=deadline {return Err(format!("X11 display stage not verified: {expected}").into());}
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
     let mut display_first_generation=None;
     let mut display_sleep_choice=None;
     for index in 1..=total {
@@ -1296,6 +1320,11 @@ fn main()->Result<(),Box<dyn Error>> {
         std::io::stdout().flush()?;
         buffer.destroy();
         pool.destroy();
+        if installed_x11_sleep && index==2 {
+            println!("MELANIA_QEMU_PACKAGED_GENERIC_X11_WAITING=true");
+            std::io::stdout().flush()?;
+            wait_x11_stage("ready\n")?;
+        }
         if let Some(path)=installed_lock_display.as_ref().filter(|_|matches!(index,3|9)) {
             let stale=if index==9 && installed_wake_pointer {
                 Some((display_sleep_choice.take().ok_or("missing actual pre-sleep catalog")?,
@@ -1305,6 +1334,11 @@ fn main()->Result<(),Box<dyn Error>> {
             let generation=installed_lock_display_roundtrip(&mut state,&mut queue,&surface,path,index,stale,
                 installed_lock_active && index==3,prior_confirmation)?;
             if index==3 {display_first_generation=Some(generation);}
+            if installed_x11_sleep {
+                println!("MELANIA_QEMU_PACKAGED_APP_X11_SLEEP_DISPLAY_SETTLED frame={index}");
+                std::io::stdout().flush()?;
+                wait_x11_stage(if index==3 {"presleep-painted\n"} else {"postdisplay-painted\n"})?;
+            }
         }
         if installed_continuity && index==6 {
             if let Some(path)=installed_lock_display.as_ref().filter(|_|installed_lock_active) {
@@ -1415,6 +1449,11 @@ fn main()->Result<(),Box<dyn Error>> {
                     break 'input;
                 }
                 thread::sleep(Duration::from_millis(12));
+            }
+            if installed_x11_sleep {
+                println!("MELANIA_QEMU_PACKAGED_APP_X11_SLEEP_WAKE_READY=true");
+                std::io::stdout().flush()?;
+                wait_x11_stage("wake-painted\n")?;
             }
         }
         if vt_pause_after==Some(index) {
