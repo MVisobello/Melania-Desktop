@@ -446,6 +446,22 @@ enum RetainedPanelFlight {
     Remove,
 }
 
+// A natural same-card change may race a same-geometry redraw of the
+// existing primary shell. Retire only a verified old kernel receipt into
+// private retained state; never release its callback or client buffer
+// until a newly verified surviving CRTC has presented that retained scene.
+struct InstalledWithdrawalShellDrain {
+    index:usize,slot:u64,planned:PlannedSceneFrame,connector:u32,
+    surface:WlSurface,area:ConfirmedShellPointerArea,
+    rendered:Option<(wl_buffer::WlBuffer,Vec<WlCallback>)>,
+}
+impl InstalledWithdrawalShellDrain {
+    fn identity(&self)->melania_native::native_frame_order::FrameIdentity {
+        melania_native::native_frame_order::FrameIdentity::new(
+            self.planned.ticket.epoch,self.planned.ticket.sequence,self.planned.generation)
+    }
+}
+
 struct DirectOutputFlight {
     membership:Option<DirectOutputMembershipUpdate>,
     multihead_geometry:Option<PendingPointerScene>,
@@ -559,6 +575,7 @@ struct BridgeState {
     installed_renderer_transport:bool,
     installed_scale_frame_fence:bool,
     installed_withdrawal_parked:bool,
+    installed_withdrawal_shell_drain:Option<InstalledWithdrawalShellDrain>,
     installed_scale_last_frame:Option<melania_native::native_frame_order::FrameIdentity>,
     persistent_shutdown_requested:bool,
     persistent_shutdown_signal:Arc<AtomicBool>,
@@ -6333,6 +6350,27 @@ impl BridgeState {
             return Err("retained panel ACK no longer targets its bound output".into());
         }
         let role=panel.surface.wl_surface();
+        if let Some(drain)=self.installed_withdrawal_shell_drain.as_mut() {
+            if drain.index!=index || drain.slot!=slot || drain.planned!=frame ||
+                drain.surface!=*role || drain.rendered.is_some() ||
+                self.gpu_watch.connector_reprobe_pending().is_none() ||
+                !self.installed_scale_frame_fence || panel.binding.connector()!=drain.connector ||
+                !panel.mapped || panel.destroyed || panel.reflow_pending.is_some() {
+                return Err("unrelated shell receipt during connector quarantine".into());
+            }
+            let RetainedPanelFlight::Pixels(buffer,callbacks,area)=flight else {
+                return Err("connector quarantine cannot retire shell removal".into());
+            };
+            if !buffer.is_alive() || !role.is_alive() || area.rect!=drain.area.rect ||
+                area.clipped!=drain.area.clipped {
+                return Err("connector quarantine shell redraw changed geometry or identity".into());
+            }
+            // The original worker ACK has already been checked. Retain the
+            // callback/buffer without completing either on the old topology.
+            drain.rendered=Some((buffer,callbacks));
+            println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SHELL_DRAIN_RETAINED sequence={} slot={}",frame.ticket.sequence,slot);
+            return Ok(());
+        }
         let visible=matches!(&flight,RetainedPanelFlight::Pixels(..));
         panel.mapped=visible;
         panel.pointer_area=match &flight {
@@ -9791,6 +9829,40 @@ struct InstalledWithdrawalBridgePlan {
     next:DirectOutputLayout,
     candidate_scene:RetainedGpuLayout,
 }
+// This deliberately does not cover an in-flight app resize, foreign
+// buffer, removal, move, protected frame, or a changing shell extent.
+// The only admitted old frame is an exact already mapped primary shell
+// pixel update. Its callback is quarantined separately until publication.
+fn installed_withdrawal_shell_candidate(state:&BridgeState)->Option<InstalledWithdrawalShellDrain> {
+    let (planned,clients,output)=state.continuous_inflight.as_ref()?;
+    let (index,slot,ticket)=state.retained_ticket?;
+    if *planned!=ticket || !clients.is_empty() ||
+        output.as_ref().is_some_and(|flight|flight.membership.is_some()) ||
+        state.continuous_client_ledger.waiting_len()!=0 ||
+        !state.direct_gpu_clients.is_idle() || !state.direct_gpu_shm_waiting.is_empty() ||
+        !state.direct_gpu_removal_queue.is_empty() || state.known_window_surfaces.retiring_count()!=0 ||
+        state.presented_output_membership.mapped_count()!=state.known_window_surfaces.live_count() {
+        return None;
+    }
+    let layer=state.retained_panel_probe.get(index)?.as_ref()?;
+    let live=&state.verified_shm_outputs.as_ref()?.layout;
+    let primary=live.outputs().iter().min_by_key(|head|head.logical_x)?.id;
+    let old=layer.pointer_area?;
+    let RetainedPanelFlight::Pixels(source,_,area)=layer.inflight.as_ref()? else {return None;};
+    if slot>2 || layer.slot!=slot || !layer.mapped || layer.destroyed ||
+        !source.is_alive() || old.rect!=area.rect || old.clipped!=area.clipped ||
+        layer.pending.is_some() || layer.deferred.is_some() || layer.reflow_pending.is_some() ||
+        layer.binding.connector()!=primary ||
+        !layer.binding.still_current(&state.presented_output_membership,live) ||
+        layer.configure.is_none_or(|(_,extent)|extent!=(old.rect.width,old.rect.height)) ||
+        layer.acknowledged!=Some((old.rect.width,old.rect.height)) ||
+        state.known_window_surfaces.get(slot)!=Some(layer.surface.wl_surface()) {
+        return None;
+    }
+    Some(InstalledWithdrawalShellDrain{index,slot,planned:*planned,connector:primary,
+        surface:layer.surface.wl_surface().clone(),area:old,rendered:None})
+}
+
 #[allow(dead_code)]
 fn prepare_installed_withdrawal_bridge(
     state:&mut BridgeState,before:PresentationToken,
@@ -9825,7 +9897,15 @@ fn prepare_installed_withdrawal_bridge(
     layout.reconfigure_projected(vec![projection]).map_err(|e|format!("withdrawal geometry: {e:?}"))?;
     let primary=current.layout.outputs().iter().min_by_key(|head|head.logical_x)
         .ok_or("withdrawal lost pinned primary layer output")?.id;
-    let layer_roles=installed_scale_layer_roles(state,primary,ScaleLayerCheck::Boundary)?;
+    if state.installed_withdrawal_shell_drain.as_ref().is_some_and(|drain|
+        drain.rendered.is_none() || drain.connector!=key.survivor ||
+        state.installed_scale_last_frame!=Some(drain.identity())) {
+        return Err("connector quarantine has no verified same-geometry surviving shell receipt".into());
+    }
+    let layer_check=if state.installed_withdrawal_shell_drain.is_some() {
+        ScaleLayerCheck::Publication
+    } else {ScaleLayerCheck::Boundary};
+    let layer_roles=installed_scale_layer_roles(state,primary,layer_check)?;
     let layers=PreparedLayerWithdrawal::prepare(&current.layout,&layout,key.removed,&layer_roles)
         .map_err(|e|format!("withdrawal layer anchor plan: {e:?}"))?;
     let mut roles=Vec::new();
@@ -9989,9 +10069,31 @@ fn publish_installed_withdrawal_bridge(
         state.native_presentation_guard.revoke();
         return Err("withdrawal lost latest same-card reprobe".into());
     }
+    // Only the fresh independently verified survivor repaint can release
+    // the previously quarantined same-size shell pixels and callbacks.
+    let callback_time=(state.continuous_frame_count as u32).saturating_mul(16);
+    if let Some(drain)=state.installed_withdrawal_shell_drain.take() {
+        let role=state.retained_panel_probe.get(drain.index).and_then(|entry|entry.as_ref())
+            .ok_or("withdrawal lost quarantined shell role")?;
+        if role.slot!=drain.slot || role.surface.wl_surface()!=&drain.surface ||
+            !drain.surface.is_alive() || !role.mapped || role.destroyed ||
+            role.binding.connector()!=plan.key.survivor || role.reflow_pending.is_some() ||
+            role.pointer_area.is_none_or(|area|area.rect!=drain.area.rect || area.clipped!=drain.area.clipped) ||
+            !role.binding.still_current(&state.presented_output_membership,
+                &state.verified_shm_outputs.as_ref().ok_or("missing surviving shell layout")?.layout) {
+            state.native_presentation_guard.revoke();
+            return Err("survivor publication changed quarantined shell identity or geometry".into());
+        }
+        let (buffer,callbacks)=drain.rendered.ok_or("shell redraw has no verified retained receipt")?;
+        let same_pending=role.pending.as_ref().is_some_and(|(_,job)|
+            matches!(job,RetainedPanelFlight::Pixels(next,_,_) if *next==buffer));
+        let same_deferred=role.deferred.as_ref().is_some_and(|candidate|candidate.source==buffer);
+        for callback in callbacks {if callback.is_alive(){callback.done(callback_time);}}
+        if buffer.is_alive() && !same_pending && !same_deferred {buffer.release();}
+        println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SHELL_DRAIN_PRESENTED sequence={} slot={}",drain.planned.ticket.sequence,drain.slot);
+    }
     // A redraw hint is not presentation feedback; newly configured shell
     // pixels still require their own real subsequent KMS receipt.
-    let callback_time=(state.continuous_frame_count as u32).saturating_mul(16);
     for callback in redraws {if callback.is_alive(){callback.done(callback_time);}}
     println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_PUBLISHED survivor={} removed={} roles={}",
         plan.key.survivor,plan.key.removed,plan.roles.len());
@@ -10982,7 +11084,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         persistent_kms_mode:installed_renderer || std::env::var("MELANIA_NATIVE_PERSISTENT_KMS")
             .as_deref()==Ok("YES_DISPOSABLE_QEMU"),
         installed_renderer_transport:installed_renderer,
-        installed_scale_frame_fence:false,installed_withdrawal_parked:false,installed_scale_last_frame:None,
+        installed_scale_frame_fence:false,installed_withdrawal_parked:false,installed_withdrawal_shell_drain:None,installed_scale_last_frame:None,
         persistent_shutdown_requested:false,
         persistent_shutdown_signal:Arc::clone(&shutdown_flag),
         continuous_worker:None,continuous_inflight:None,
@@ -11340,10 +11442,16 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         // the worker and bridge must prove a genuine original connector
         // withdrawal. All other card loss and unsettled frames remain
         // on the irreversible strict path.
+        let shell_drain=if display_preview && !mixed_scale_fixture && !xwayland &&
+            state.installed_withdrawal_shell_drain.is_none() && !state.installed_scale_frame_fence {
+            installed_withdrawal_shell_candidate(state)
+        } else {None};
         let candidate=display_preview && !mixed_scale_fixture && !xwayland &&
             state.verified_shm_outputs.as_ref().is_some_and(|layout|layout.layout.projections().len()==2) &&
             (!state.installed_scale_frame_fence || state.installed_withdrawal_parked || state.gpu_watch.connector_reprobe_pending().is_some()) &&
-            state.installed_scale_last_frame.is_some() && state.continuous_inflight.is_none() &&
+            state.installed_scale_last_frame.is_some() &&
+            (state.continuous_inflight.is_none() || shell_drain.is_some() ||
+                state.installed_withdrawal_shell_drain.as_ref().is_some_and(|drain|drain.rendered.is_none())) &&
             state.continuous_pending.is_none() && state.direct_gpu_pending.is_none() &&
             state.direct_gpu_shm_inflight.is_none() && state.direct_gpu_removal_inflight.is_none() &&
             state.direct_gpu_move_inflight.is_none() && state.direct_gpu_raise_inflight.is_none() &&
@@ -11354,6 +11462,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             match state.gpu_watch.observe_connector_candidate(&change) {
                 ConnectorChangeDecision::Deferred(reprobe)=>{
                     state.installed_scale_frame_fence=true;
+                    if let Some(drain)=shell_drain {
+                        println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SHELL_DRAIN_PARKED sequence={} slot={}",drain.planned.ticket.sequence,drain.slot);
+                        state.installed_withdrawal_shell_drain=Some(drain);
+                    }
                     installed_connector_notification.store(reprobe.sequence(),std::sync::atomic::Ordering::Release);
                     state.lifecycle.on_udev(event);
                     println!("MELANIA_NATIVE_INSTALLED_CONNECTOR_REPROBE_PARKED=true");
@@ -13550,8 +13662,13 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         installed_refresh_control.is_some() || key.generation!=installed_scale_generations.candidate() ||
                         installed_orientation_epoch!=Some(melania_native::native_mode_preview::ModePreviewEpoch{
                             presentation:before,routing_revision:key.previous_routing}) ||
-                        state.installed_scale_last_frame!=Some(last) ||
-                        state.continuous_inflight.is_some() || state.continuous_pending.is_some() ||
+                        (state.installed_scale_last_frame!=Some(last) &&
+                            !state.installed_withdrawal_shell_drain.as_ref().is_some_and(|drain|
+                                drain.identity()==last && drain.rendered.is_none())) ||
+                        (state.continuous_inflight.is_some() &&
+                            !state.installed_withdrawal_shell_drain.as_ref().is_some_and(|drain|
+                                drain.identity()==last && drain.rendered.is_none())) ||
+                        state.continuous_pending.is_some() ||
                         state.direct_gpu_pending.is_some() || !state.direct_gpu_clients.is_idle() {
                         return Err("unsettled, foreign or unsolicited installed withdrawal admission".into());
                     }
@@ -13710,6 +13827,14 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 return Err("installed connector reprobe did not publish its verified survivor before deadline".into());
             }
             if let Some((before,key,last,observed,received))=installed_withdrawal_admission.take() {
+                if received.elapsed()<Duration::from_secs(4) &&
+                    state.installed_withdrawal_shell_drain.as_ref().is_some_and(|drain|
+                        drain.identity()==last && drain.rendered.is_none()) {
+                    // The mode event and ordinary ACK use distinct mailboxes.
+                    // Keep the worker parked while the main loop polls its
+                    // already submitted transport receipt; no new frame.
+                    installed_withdrawal_admission=Some((before,key,last,observed,received));
+                } else {
                 if received.elapsed()>=Duration::from_secs(4) ||
                     state.installed_scale_last_frame!=Some(last) ||
                     installed_scale_requested || installed_scale_choice.is_some() ||
@@ -13726,6 +13851,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 }
                 observed.try_send(roles).map_err(|_|"withdrawal renderer did not receive admitted original layer plan")?;
                 println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_ADMITTED survivor={} removed={}",key.survivor,key.removed);
+                }
             }
         } else if installed_withdrawal_admission.as_ref().is_some_and(|(_,_,_,_,received)|
             received.elapsed()>=Duration::from_secs(4)) {
