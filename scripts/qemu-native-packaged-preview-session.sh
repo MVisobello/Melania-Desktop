@@ -173,17 +173,26 @@ record_drm_inventory before > "$work/render.log"
 # deliberately no fixture variable, fake HOME, or redirected console input.
 env -i PATH=/usr/bin:/bin TERM="${TERM:-linux}"   HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME"   XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_ID="$XDG_SESSION_ID"   LIBSEAT_BACKEND=logind "$holder" "$packaged_entry" >> "$work/render.log" 2>&1 &
 child=$!
+# Keep the real first-frame gate, but give each independently
+# verified shell bootstrap phase its own bounded budget. Slow TCG
+# portal startup can leave almost no time for the desktop's first
+# SHM commit under the old aggregate 45-second clock.
 end=$((SECONDS+45))
+while ((SECONDS < end)); do
+  if grep -Fq 'MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME=true' "$work/render.log"; then break; fi
+  kill -0 "$child" || fail installed_packaged_compositor_exited
+  sleep .1
+done
+grep -Fq 'MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME=true' "$work/render.log" ||
+  fail packaged_panel_first_scanout_timeout
+end=$((SECONDS+25))
 while ((SECONDS < end)); do
   if grep -Fq 'MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true' "$work/render.log"; then break; fi
   kill -0 "$child" || fail installed_packaged_compositor_exited
   sleep .1
 done
-if ! grep -Fq 'MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true' "$work/render.log"; then
-  grep -Fq 'MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME=true' "$work/render.log" ||
-    fail packaged_panel_first_scanout_timeout
+grep -Fq 'MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true' "$work/render.log" ||
   fail packaged_desktop_first_scanout_timeout
-fi
 read_pid() { sed -n "s/^$1=//p" "$work/render.log"; }
 panel="$(read_pid MELANIA_NATIVE_SHELL_BOOTSTRAP_CHILD_PID)"
 desktop="$(read_pid MELANIA_NATIVE_DESKTOP_BOOTSTRAP_CHILD_PID)"
