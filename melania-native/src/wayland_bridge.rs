@@ -9901,6 +9901,22 @@ struct InstalledWithdrawalBridgePlan {
     candidate_scene:RetainedGpuLayout,
     restore_raw:Option<melania_native::InstalledRawMode>,
 }
+// A fixture can hold only an already settled actual bridge frame. Its
+// root witness is never presentation or a connector-state substitute.
+fn fixture_topology_boundary_settled(state:&BridgeState)->bool {
+    state.installed_scale_last_frame.is_some() &&
+    state.continuous_inflight.is_none() && state.continuous_pending.is_none() &&
+    state.continuous_client_ledger.waiting_len()==0 &&
+    state.direct_gpu_pending.is_none() && state.direct_gpu_clients.is_idle() &&
+    state.direct_gpu_shm_waiting.is_empty() && state.direct_gpu_shm_inflight.is_none() &&
+    state.direct_gpu_removal_queue.is_empty() && state.direct_gpu_removal_inflight.is_none() &&
+    state.direct_gpu_move_inflight.is_none() && state.direct_gpu_raise_inflight.is_none() &&
+    state.direct_gpu_visibility_inflight.is_none() && state.known_window_surfaces.retiring_count()==0 &&
+    state.presented_output_membership.mapped_count()==state.known_window_surfaces.live_count() &&
+    state.window_interaction.active_key().is_none() && state.pointer_buttons_held.is_empty() &&
+    !state.lock_input.input_blocked() &&
+    state.native_presentation_guard.ticket(state.lifecycle.seat_active()).is_some()
+}
 #[allow(dead_code)]
 fn prepare_installed_withdrawal_bridge(
     state:&mut BridgeState,before:PresentationToken,
@@ -12391,6 +12407,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         std::sync::mpsc::SyncSender<Vec<melania_native::layer_surface_layout::LayerReflowRole>>,
         Instant)>=None;
     let mut installed_withdrawal_pending_since:Option<Instant>=None;
+    let mut installed_fixture_withdrawal_fenced=None::<Instant>;
+    let mut installed_fixture_reconnect_fenced=None::<Instant>;
     let mut installed_reconnect_seed:Option<InstalledReconnectBridgeSeed>=None;
     let mut installed_reconnect_plan:Option<InstalledReconnectBridgePlan>=None;
     let mut installed_reconnect_admission:Option<(PresentationToken,
@@ -14412,6 +14430,59 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         if state.continuous_kms_mode && state.continuous_worker.is_some() &&
             !waiting_for_mode_restore && !topology_quarantined {
             state.poll_continuous_kms()?;
+        }
+        // Exact disposable root witness for a settled ordinary or
+        // live-preview boundary. This does not authorize a topology
+        // mutation and is absent on normal sessions. The host must still
+        // perform the actual unplug/replug and prove real connector state.
+        if display_preview && !mixed_scale_fixture && !xwayland &&
+            !state.installed_scale_frame_fence && fixture_topology_boundary_settled(&state) &&
+            installed_withdrawal_admission.is_none() && installed_withdrawal_plan.is_none() &&
+            installed_reconnect_admission.is_none() && installed_reconnect_plan.is_none() &&
+            state.gpu_watch.connector_reprobe_pending().is_none() {
+            use std::os::unix::fs::MetadataExt;
+            let root=std::path::Path::new("/run/melania-native-login");
+            let profile=std::path::Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
+            let trusted_file=|path:&std::path::Path|path.symlink_metadata().is_ok_and(|m|
+                m.is_file() && m.uid()==0 && m.mode()&0o777==0o444);
+            let mode=if root.symlink_metadata().is_ok_and(|m|m.is_dir() && m.uid()==0 && m.mode()&0o022==0) &&
+                root.join("DISPOSABLE").symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o022==0) &&
+                trusted_file(profile) {std::fs::read_to_string(profile).ok()}else{None};
+            let idle=!installed_scale_requested && installed_scale_choice.is_none() &&
+                installed_scale_pinned_roles.is_none() && installed_refresh_control.is_none();
+            let active=installed_scale_requested && installed_scale_choice.is_some() &&
+                installed_refresh_control.is_none() && !installed_scale_restore_requested &&
+                !installed_scale_keep_sent && installed_scale_keep.is_none() &&
+                installed_scale_pinned_roles.as_ref().is_some_and(|saved|
+                    saved.policy.confirmation_window(Some(saved.epoch),Instant::now())
+                        .is_some_and(|(generation,remaining)|generation==installed_scale_generations.candidate() &&
+                            remaining>=Duration::from_secs(8)));
+            let heads=state.verified_shm_outputs.as_ref().map(|layout|layout.layout.projections().len()).unwrap_or(0);
+            let withdrawal=root.join("withdrawal-fence");
+            let reconnect=root.join("reconnect-fence");
+            if installed_fixture_withdrawal_fenced.is_none() && heads==2 &&
+                ((matches!(mode.as_deref(),Some("mixed-scale-generic-display-withdrawal\n"|"mixed-scale-generic-display-reconnect\n")) && idle) ||
+                    (mode.as_deref()==Some("mixed-scale-generic-display-withdrawal-preview\n") && active)) &&
+                trusted_file(&withdrawal) &&
+                std::fs::read_to_string(&withdrawal).ok().as_deref()==Some("installed-topology-withdrawal\n") {
+                state.installed_scale_frame_fence=true;
+                state.installed_withdrawal_parked=true;
+                installed_fixture_withdrawal_fenced=Some(Instant::now());
+                println!("MELANIA_NATIVE_INSTALLED_TOPOLOGY_WITHDRAWAL_SETTLED_FENCE=true");
+            } else if installed_fixture_withdrawal_fenced.is_some() && installed_fixture_reconnect_fenced.is_none() &&
+                heads==1 && idle && state.installed_reconnect_eligible && installed_reconnect_seed.is_some() &&
+                mode.as_deref()==Some("mixed-scale-generic-display-reconnect\n") && trusted_file(&reconnect) &&
+                std::fs::read_to_string(&reconnect).ok().as_deref()==Some("installed-topology-reconnect\n") {
+                state.installed_scale_frame_fence=true;
+                state.installed_withdrawal_parked=true;
+                installed_fixture_reconnect_fenced=Some(Instant::now());
+                println!("MELANIA_NATIVE_INSTALLED_TOPOLOGY_RECONNECT_SETTLED_FENCE=true");
+            }
+        }
+        if installed_fixture_reconnect_fenced.or(installed_fixture_withdrawal_fenced)
+            .is_some_and(|start|start.elapsed()>=Duration::from_secs(8)) &&
+            state.installed_withdrawal_parked && state.gpu_watch.connector_reprobe_pending().is_none() {
+            return Err("disposable topology fence did not observe a real same-card change".into());
         }
         // The mixed-scale worker may start ONLY from this settled
         // bridge boundary. A GTK shell redraw may have been submitted
