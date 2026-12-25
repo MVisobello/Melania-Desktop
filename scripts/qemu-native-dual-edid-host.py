@@ -35,12 +35,14 @@ def console_identities(address, call=gdbus):
     return identities[0]
 
 
-def set_right(address, expected_device, width, height, call=gdbus):
+def set_right(address, expected_device, width, height, call=gdbus, console=1):
     if (width,height) not in {(1024,768),(0,0)}:
         raise ValueError("unapproved diagnostic UI dimensions")
     if console_identities(address,call) != expected_device:
         raise ValueError("QEMU D-Bus console identity changed")
-    path = "/org/qemu/Display1/Console_1"
+    if console not in (0,1) or (console==0 and (width,height)!=(0,0)):
+        raise ValueError("unapproved diagnostic console action")
+    path = f"/org/qemu/Display1/Console_{console}"
     if call(address,path,CONSOLE+".SetUIInfo",0,0,0,0,width,height) != "()":
         raise ValueError("QEMU rejected or malformed the Virtual-2 UI-info response")
 
@@ -98,6 +100,7 @@ def main():
     parser.add_argument("--connect-for-boot", action="store_true")
     parser.add_argument("--withdraw-after-installed-idle", action="store_true")
     parser.add_argument("--reconnect-after-installed-idle", action="store_true")
+    parser.add_argument("--withdraw-primary", action="store_true")
     args = parser.parse_args()
     if os.environ.get("MELANIA_QEMU_VIRTUAL_EDID_HOST") != "YES_DISPOSABLE_QEMU":
         parser.error("explicit stock disposable QEMU EDID host scope required")
@@ -112,6 +115,8 @@ def main():
     bus = f"unix:path={args.private_socket}"
     if args.reconnect_after_installed_idle and not args.withdraw_after_installed_idle:
         parser.error("reconnect requires the actual earlier withdrawal")
+    if args.withdraw_primary and (not args.withdraw_after_installed_idle or args.reconnect_after_installed_idle):
+        parser.error("primary loss fixture requires one independently observed terminal withdrawal")
     if args.withdraw_after_installed_idle and not args.connect_for_boot:
         parser.error("installed withdrawal requires the independently connected startup head")
     if args.connect_for_boot:
@@ -125,7 +130,7 @@ def main():
             # this actual host-side virtual unplug. Never reconnect in
             # this session or use host ACK instead of real guest readback.
             wait_serial(args.serial, "MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_READY=true", 1170)
-            set_right(bus, identity, 0, 0)
+            set_right(bus, identity, 0, 0, console=0 if args.withdraw_primary else 1)
             print("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_ACK=true", flush=True)
             if args.reconnect_after_installed_idle:
                 wait_serial(args.serial, "MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_HOST_READY=true", 60)

@@ -82,6 +82,7 @@ reconnect_fence_requested=no
 reconnect_connected=no
 if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-preview-mixed-scale" &&
       ( "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal ||
+        "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-primary ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-preview ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-orientation-preview ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-resolution-preview ||
@@ -96,7 +97,9 @@ if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-prev
      "$(grep -E '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS" | cut -d' ' -f1)" ]] ||
     die installed_withdrawal_untrusted_payload
   installed_withdrawal=yes
-  if [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-preview ]]; then
+  if [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-primary ]]; then
+    installed_withdrawal=primary
+  elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-preview ]]; then
     installed_withdrawal=preview
   elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-orientation-preview ]]; then
     installed_withdrawal=preview
@@ -790,6 +793,10 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
     render="$base/user/render.log"
     first=/sys/class/drm/card0-Virtual-1
     second=/sys/class/drm/card0-Virtual-2
+    if [[ "$installed_withdrawal" == primary ]]; then
+      first=/sys/class/drm/card0-Virtual-2
+      second=/sys/class/drm/card0-Virtual-1
+    fi
     if [[ "$withdrawal_fence_requested" == no && -f "$log" && ! -L "$log" ]] &&
           grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log"; then
       witness=withdrawal-fence
@@ -900,6 +907,11 @@ done
 if [[ "$installed_withdrawal" != no ]]; then
   [[ "$withdrawal_armed" == yes && "$withdrawal_disconnected" == yes ]] ||
     die installed_withdrawal_root_disconnect_not_retained
+  if [[ "$installed_withdrawal" == primary ]]; then
+    [[ "$(cat /sys/class/drm/card0-Virtual-1/status)" == disconnected &&
+       "$(cat /sys/class/drm/card0-Virtual-2/status)" == connected ]] ||
+      die installed_primary_withdrawal_root_readback_not_retained
+  fi
   if [[ "$installed_withdrawal" == reconnect ]]; then
     [[ "$reconnect_armed" == yes && "$reconnect_connected" == yes &&
        "$(cat /sys/class/drm/card0-Virtual-2/status)" == connected ]] ||

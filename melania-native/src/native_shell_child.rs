@@ -392,6 +392,18 @@ impl PackagedShell {
                 return Err("invalid compositor-owned Settings endpoint".into());
             }
             command.env(melania_control::display_mode::MODE_SOCKET_ENV,path);
+            // The patched library is private to the disposable installed
+            // profile. The ordinary pinned-shell path remains the
+            // default until the actual primary-loss fixture passes.
+            use std::os::unix::fs::MetadataExt;
+            let root=std::path::Path::new("/run/melania-native-login");
+            let profile=std::path::Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
+            if root.symlink_metadata().is_ok_and(|m|m.is_dir() && m.uid()==0 && m.mode()&0o022==0) &&
+                root.join("DISPOSABLE").symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o022==0) &&
+                profile.symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+                std::fs::read_to_string(profile).ok().as_deref()==Some("mixed-scale-generic-display-withdrawal-primary\n") {
+                command.env("MELANIA_NATIVE_LAYER_OUTPUTS_MANAGED","1");
+            }
         }
         let before = socket_stamp(uid, socket)?;
         let (login, bus) = (self.login.clone(), self.bus.clone());

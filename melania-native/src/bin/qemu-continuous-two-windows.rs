@@ -376,6 +376,7 @@ struct Client {
     installed_withdrawal_fixture:bool,
     installed_withdrawal_active:bool,
     installed_withdrawal_app_race:bool,
+    installed_withdrawal_primary:bool,
     installed_reconnect_fixture:bool,
     reconnect_armed:bool,
     returned_global:Option<(u32,wl_output::WlOutput)>,
@@ -411,8 +412,9 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
             if let Some(wire)=state.translated_preview.as_mut() {wire.remove(name);}
             if (state.preview_withdrawal || state.installed_withdrawal_fixture) &&
                 state.original_output_names.iter().any(|(id,_)|*id==name) {
-                let retired=state.original_membership_outputs[1].as_ref().is_some_and(|right|
-                    state.original_output_names.iter().any(|(id,output)|*id==name && output==right));
+                let removed=if state.installed_withdrawal_primary {0}else{1};
+                let retired=state.original_membership_outputs[removed].as_ref().is_some_and(|original|
+                    state.original_output_names.iter().any(|(id,output)|*id==name && output==original));
                 if !state.withdrawal_armed || !retired || state.withdrawn_global.replace(name).is_some() {
                     state.withdrawal_wire_failed=true;
                 }
@@ -770,14 +772,17 @@ impl Dispatch<wl_surface::WlSurface,()> for Client {
              _:&(),_:&Connection,_:&QueueHandle<Self>){
         if (state.preview_withdrawal || state.installed_withdrawal_fixture) && state.withdrawal_armed {
             if let wl_surface::Event::Enter{output}|wl_surface::Event::Leave{output}=&event {
-                if state.second_surface.as_ref()!=Some(surface) {
+                let removed=if state.installed_withdrawal_primary {0}else{1};
+                let survivor=1-removed;
+                let relocating=if removed==0 {&state.first_surface}else{&state.second_surface};
+                if relocating.as_ref()!=Some(surface) {
                     state.withdrawal_wire_failed=true;
                 } else if matches!(&event,wl_surface::Event::Leave{..}) &&
-                    state.original_membership_outputs[1].as_ref()==Some(output) &&
+                    state.original_membership_outputs[removed].as_ref()==Some(output) &&
                     state.relocated_membership==0 {
                     state.relocated_membership=1;
                 } else if matches!(&event,wl_surface::Event::Enter{..}) &&
-                    state.original_membership_outputs[0].as_ref()==Some(output) &&
+                    state.original_membership_outputs[survivor].as_ref()==Some(output) &&
                     state.relocated_membership==1 {
                     state.relocated_membership=2;
                 } else {
@@ -1041,7 +1046,7 @@ fn main()->Result<(),Box<dyn Error>> {
     };
     state.installed_withdrawal_fixture=match std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU"|"ACTIVE_PREVIEW_DISPOSABLE_QEMU"|"RECONNECT_DISPOSABLE_QEMU"|"APP_RACE_DISPOSABLE_QEMU"|"ACTIVE_ORIENTATION_DISPOSABLE_QEMU"|"ACTIVE_RESOLUTION_DISPOSABLE_QEMU") if !state.preview_withdrawal && state.multihead_mixed_scale &&
+        Ok("YES_DISPOSABLE_QEMU"|"ACTIVE_PREVIEW_DISPOSABLE_QEMU"|"RECONNECT_DISPOSABLE_QEMU"|"APP_RACE_DISPOSABLE_QEMU"|"ACTIVE_ORIENTATION_DISPOSABLE_QEMU"|"ACTIVE_RESOLUTION_DISPOSABLE_QEMU"|"PRIMARY_DISPOSABLE_QEMU") if !state.preview_withdrawal && state.multihead_mixed_scale &&
             std::env::var("MELANIA_QEMU_PACKAGED_GENERIC_DISPLAY").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             std::env::var("MELANIA_QEMU_PACKAGED_APP_MIXED_SCALE").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
         _=>return Err("withdrawal wire fixture requires the ordinary authenticated generic controller".into()),
@@ -1056,6 +1061,8 @@ fn main()->Result<(),Box<dyn Error>> {
          active_geometry.is_some());
     state.installed_withdrawal_app_race=state.installed_withdrawal_fixture &&
         std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref()==Ok("APP_RACE_DISPOSABLE_QEMU");
+    state.installed_withdrawal_primary=state.installed_withdrawal_fixture &&
+        std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref()==Ok("PRIMARY_DISPOSABLE_QEMU");
     state.installed_reconnect_fixture=state.installed_withdrawal_fixture &&
         std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref()==Ok("RECONNECT_DISPOSABLE_QEMU");
     let withdraw_at=if state.installed_withdrawal_active {4}else if state.installed_reconnect_fixture {6}else{10};
@@ -1521,7 +1528,9 @@ fn main()->Result<(),Box<dyn Error>> {
             // The original two windows remain mapped. No more frame is
             // submitted until the independently unplugged right global
             // vanishes and B enters the exact original primary proxy.
-            let left=state.original_membership_outputs[0].clone().ok_or("lost original surviving output")?;
+            let surviving_index=if state.installed_withdrawal_primary {1}else{0};
+            let surviving_mode=if state.installed_withdrawal_primary {(1024,768,74993)}else{(1280,800,74994)};
+            let surviving=state.original_membership_outputs[surviving_index].clone().ok_or("lost original surviving output")?;
             let deadline=Instant::now()+Duration::from_secs(22);
             loop {
                 queue.roundtrip(&mut state)?;
@@ -1533,7 +1542,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 if state.withdrawn_global.is_some() && state.relocated_membership==2 &&
                     state.fractions==[120,120] &&
                     state.paired_done.iter().any(|(proxy,mode,origin,_)|
-                        proxy==&left && *mode==(1280,800,74994) && *origin==(0,0)) {
+                        proxy==&surviving && *mode==surviving_mode && *origin==(0,0)) {
                     if state.installed_withdrawal_active {
                         use melania_control::display_mode::{request,ModeCommand,ModeReply};
                         let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET")

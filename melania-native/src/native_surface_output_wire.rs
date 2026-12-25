@@ -7,7 +7,59 @@ use smithay::{
     reexports::wayland_server::{protocol::{wl_surface::WlSurface,wl_output::WlOutput},Resource},
     wayland::{compositor::with_states,fractional_scale::with_fractional_scale},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap,VecDeque};
+
+/// A disabled wl_registry global stays bindable for a short grace
+/// period so an already-sent bind cannot collide with immediate removal.
+/// It is no longer advertised, nor present in current output membership.
+/// This does not claim that every stalled client acknowledged removal;
+/// the existing Wayland backend does not expose a per-client ack here.
+pub struct DeferredOutputGlobalRetirement<T> {
+    entries:VecDeque<(T,std::time::Instant)>,
+}
+impl<T> Default for DeferredOutputGlobalRetirement<T> {
+    fn default()->Self {Self{entries:VecDeque::new()}}
+}
+impl<T:PartialEq> DeferredOutputGlobalRetirement<T> {
+    const LIMIT:usize=16;
+    const GRACE:std::time::Duration=std::time::Duration::from_secs(5);
+    pub fn schedule(&mut self,global:T,now:std::time::Instant)->Result<(),&'static str>{
+        if self.entries.len()>=Self::LIMIT || self.entries.iter().any(|(old,_)|old==&global) {
+            return Err("retiring output global queue is full or duplicated");
+        }
+        let deadline=now.checked_add(Self::GRACE).ok_or("retiring output global clock overflow")?;
+        if self.entries.back().is_some_and(|(_,prior)|deadline<*prior) {
+            return Err("retiring output global clock went backwards");
+        }
+        self.entries.push_back((global,deadline));
+        Ok(())
+    }
+    pub fn due(&mut self,now:std::time::Instant)->Vec<T> {
+        let mut due=Vec::new();
+        while self.entries.front().is_some_and(|(_,deadline)|now>=*deadline) {
+            due.push(self.entries.pop_front().expect("checked retirement").0);
+        }
+        due
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn retired_output_global_grace_is_bounded_and_non_repeating() {
+    use std::time::{Instant,Duration};
+    let now=Instant::now();
+    let mut q=DeferredOutputGlobalRetirement::default();
+    q.schedule(10,now).unwrap();
+    assert!(q.schedule(10,now).is_err());
+    q.schedule(11,now+Duration::from_secs(1)).unwrap();
+    assert!(q.due(now+Duration::from_secs(4)).is_empty());
+    assert_eq!(q.due(now+Duration::from_secs(5)),vec![10]);
+    assert!(q.due(now+Duration::from_secs(5)).is_empty());
+    assert_eq!(q.due(now+Duration::from_secs(6)),vec![11]);
+    for name in 0..16 {q.schedule(name,now+Duration::from_secs(6)).unwrap();}
+    assert!(q.schedule(17,now+Duration::from_secs(6)).is_err());
+    assert_eq!(q.due(now+Duration::from_secs(11)).len(),16);
+}
 
 #[derive(Default)]
 struct NativeSurfaceOutputs {
@@ -1011,6 +1063,135 @@ mod probe {
 
     // Wire test, not a graphics test. The enclosing native KMS fixture
     // separately proves that these two scales can be drawn and presented.
+    #[derive(Default)]
+    struct LateBindClient {
+        globals:Vec<u32>,
+        removed:Vec<u32>,
+        modes:Vec<(u32,i32,i32)>,
+    }
+    impl Dispatch<wl_registry::WlRegistry,()> for LateBindClient {
+        fn event(s:&mut Self,_:&wl_registry::WlRegistry,e:wl_registry::Event,
+            _:&(),_:&Connection,_:&QueueHandle<Self>) {
+            match e {
+                wl_registry::Event::Global{name,interface,..} if interface=="wl_output"=>s.globals.push(name),
+                wl_registry::Event::GlobalRemove{name}=>s.removed.push(name),
+                _=>{},
+            }
+        }
+    }
+    impl Dispatch<wl_output::WlOutput,()> for LateBindClient {
+        fn event(s:&mut Self,proxy:&wl_output::WlOutput,event:wl_output::Event,
+            _:&(),_:&Connection,_:&QueueHandle<Self>) {
+            if let wl_output::Event::Mode{width,height,..}=event {
+                s.modes.push((proxy.id().protocol_id(),width,height));
+            }
+        }
+    }
+    #[test]
+    fn retired_output_global_grace_accepts_real_late_bind_without_new_advertisement() {
+        let (a_socket,a_client)=UnixStream::pair().unwrap();
+        let (b_socket,b_client)=UnixStream::pair().unwrap();
+        let (commands,rx)=mpsc::channel::<u8>();
+        let (response,replies)=mpsc::channel::<u8>();
+        let worker=thread::spawn(move || {
+            let mut display=Display::<Server>::new().unwrap();
+            let mut handle=display.handle();
+            let _output_manager=OutputManagerState::new_with_xdg_output::<Server>(&handle);
+            let mut state=Server {
+                compositor:CompositorState::new::<Server>(&handle),
+                _manager:FractionalScaleManagerState::new::<Server>(&handle),
+                _viewporter:ViewporterState::new::<Server>(&handle),
+                shm:ShmState::new::<Server>(&handle,Vec::new()),
+                surface:None,commits:Vec::new(),capture:false,captured:None,failed:false,
+            };
+            let make=|name:&str,width:i32,height:i32|{
+                let output=Output::new(name.into(),PhysicalProperties{
+                    size:(0,0).into(),subpixel:Subpixel::Unknown,
+                    make:"Melania".into(),model:"retirement test".into(),
+                });
+                let mode=Mode{size:(width,height).into(),refresh:60_000};
+                output.change_current_state(Some(mode),None,Some(Scale::Integer(1)),Some((0,0).into()));
+                output.set_preferred(mode);
+                output
+            };
+            let old=make("original",800,600);
+            let global=old.create_global::<Server>(&handle);
+            handle.insert_client(a_socket,Arc::new(ClientState::default())).unwrap();
+            handle.insert_client(b_socket,Arc::new(ClientState::default())).unwrap();
+            let mut retiring=DeferredOutputGlobalRetirement::default();
+            let mut disabled_at=None;
+            let mut fresh=None;
+            let deadline=Instant::now()+Duration::from_secs(10);
+            while Instant::now()<deadline {
+                display.dispatch_clients(&mut state).unwrap();
+                match rx.try_recv(){
+                    Ok(1)=>{
+                        let now=Instant::now();
+                        retiring.schedule(global.clone(),now).unwrap();
+                        handle.disable_global::<Server>(global.clone());
+                        disabled_at=Some(now);
+                    },
+                    Ok(2)=>{
+                        let returned=make("returned",1024,768);
+                        let _new=returned.create_global::<Server>(&handle);
+                        fresh=Some(returned);
+                    },
+                    Ok(3)=>{
+                        let now=disabled_at.expect("disabled original");
+                        assert!(retiring.due(now+Duration::from_secs(4)).is_empty());
+                        let removals=retiring.due(now+Duration::from_secs(5));
+                        assert_eq!(removals.len(),1);
+                        for id in removals {handle.remove_global::<Server>(id);}
+                    },
+                    Ok(4)=>{assert!(fresh.is_some());return;},
+                    Ok(_)=>panic!("unexpected retirement test command"),
+                    Err(mpsc::TryRecvError::Empty)=>{
+                        display.flush_clients().unwrap();
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    },
+                    Err(mpsc::TryRecvError::Disconnected)=>return,
+                }
+                display.flush_clients().unwrap();
+                response.send(1).unwrap();
+            }
+            panic!("retirement test server timed out");
+        });
+        let a=Connection::from_socket(a_client).unwrap();
+        let mut qa=a.new_event_queue::<LateBindClient>();
+        let ar=a.display().get_registry(&qa.handle(),());
+        let mut ca=LateBindClient::default();
+        qa.roundtrip(&mut ca).unwrap();
+        let old=*ca.globals.first().unwrap();
+        commands.send(1).unwrap();replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        // The global_remove is sent, but this client has deliberately not
+        // dispatched it yet. Bind the previously advertised name now.
+        let old_proxy:wl_output::WlOutput=ar.bind(old,3,&qa.handle(),());
+        qa.roundtrip(&mut ca).unwrap();
+        assert_eq!(ca.removed,vec![old]);
+        assert!(old_proxy.is_alive());
+        assert!(ca.modes.contains(&(old_proxy.id().protocol_id(),800,600)));
+        // A newly enumerating registry must not receive the disabled output.
+        let b=Connection::from_socket(b_client).unwrap();
+        let mut qb=b.new_event_queue::<LateBindClient>();
+        let br=b.display().get_registry(&qb.handle(),());
+        let mut cb=LateBindClient::default();
+        qb.roundtrip(&mut cb).unwrap();
+        assert!(cb.globals.is_empty());
+        commands.send(2).unwrap();replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        qa.roundtrip(&mut ca).unwrap();qb.roundtrip(&mut cb).unwrap();
+        let next=*cb.globals.first().unwrap();
+        assert_ne!(old,next);
+        assert!(ca.globals.contains(&next));
+        let new_proxy:wl_output::WlOutput=br.bind(next,3,&qb.handle(),());
+        qb.roundtrip(&mut cb).unwrap();
+        assert!(cb.modes.contains(&(new_proxy.id().protocol_id(),1024,768)));
+        commands.send(3).unwrap();replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        qa.roundtrip(&mut ca).unwrap();qb.roundtrip(&mut cb).unwrap();
+        assert!(old_proxy.is_alive() && new_proxy.is_alive());
+        commands.send(4).unwrap();worker.join().unwrap();
+    }
+
     #[test]
     fn native_fractional_scale_wire_switches_outputs_and_commits_shm_viewport() {
         let (socket,client_socket)=UnixStream::pair().unwrap();

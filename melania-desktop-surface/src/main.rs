@@ -238,6 +238,11 @@ fn context_page(stack:&gtk::Stack, name:&str, title:&str, content:&GtkBox) {
 // so removal of an unrelated secondary does not destroy the live role.
 // Ordinary Labwc and non-preview shell behavior is unchanged.
 fn native_preview_primary_monitor()->Option<gdk::Monitor> {
+    // In the explicitly managed private GTK library path, the
+    // compositor owns automatic layer reflow across primary changes.
+    if std::env::var("MELANIA_NATIVE_LAYER_OUTPUTS_MANAGED").as_deref()==Ok("1") {
+        return None;
+    }
     if std::env::var("XDG_CURRENT_DESKTOP").as_deref()!=Ok("Melania-Native") ||
         std::env::var_os("MELANIA_DISPLAY_PREVIEW_SOCKET").is_none() {
         return None;
