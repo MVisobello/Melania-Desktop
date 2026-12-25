@@ -144,6 +144,14 @@ Revisione `596885206793e4974d2564047e7972d47ac84bb5`, run 51852628367, job 16030
 
 `c22df765a9b0d780aa739b39f309e8d894096de3` (run 51852962221) prepara il client Wayland e l'osservatore root/host: stesso ruolo XDG durante i 12 frame, eventi F7/F9 e focus revocato/ripristinato, rifiuto F8 protetto, catalogo effettivo prima/dopo S3, seconda variazione e reale puntatore. `b6d4b5ebc33e2b00e1bacdd8d675ea4163d61aaa` (run 51853263005) integra selettori ded8 blocco e ded9 sospensione protetta, verifica indipendentemente quattro effettive presentazioni KMS sulla stessa CRTC, reflow barra/desktop, PAM e ritorno Labwc. Il testimone host deve acquisire esattamente il singolo scanout originale e non simulare un secondo monitor; root attesta il connettore attivo e il marker originale. Sintassi Bash/Python/YAML e selettori verificati. **Collaudo QEMU interattivo ancora da fare**, non prova di sospensione fisica. Profilo con blocco durante modifica attiva singola non ancora collaudato. 
 
+## Seconda prova di scollegamento del monitor non selezionato (25 dicembre, 22:57 CET)
+
+**Esito parziale, NON PASS complessivo.** `48a581827ffeb4c0c7d5469b6c1329456dc9c825`, run 51852273276, job 160307674397, artifact 17875650116 (90504 byte; SHA-256 `7d4b4a915a4264801f8a6a5f88261fd31df588b573ba2f93b11a3986e8782473`, checkout e log verificati indipendentemente). Host primario armato e scollegato realmente, candidati KMS entrambi, preview gen5810 residuo49,036s. Survivor43/Crtc42 reale repaint gen5811 fb53. Bridge ha pubblicato la geometria originaria, ritirato global e preview, riconosciuto i due binding automatici originali della shell al connettore43, quattro ruoli, renderer riagganciato. Nessun errore precedente di commit senza scope; non è comparso il marker specifico repaint tardivo parcheggiato. Il client è uscito prima della fine: il controllo aggregato chiamava Status e se diverso da Idle abortiva **prima** di verificare Keep/Revert, con messaggio ambiguo “unplugged preview still accepted a stale decision”. Nessun log di accettazione di Revert/Keep obsoleta; non si attribuisce un'accettazione non osservata. Guest exit1, no Labwc conclusivo.
+
+`9d42c3a7115eca1b7693cca279df5b573c8ada3e` integra il controllo separato e rigoroso: immediata verifica che i due comandi obsoleti siano rifiutati ad ogni polling, solo Status Pending può attendere entro stesso limite originale22s, Preview o accettazione sono errori distinti; richiede Idle prima di altri frame. Non rilassa obblighi, richiede ancora tutto il ciclo. Nuovo QEMU ramo ded19d42c3a7 in corso. 
+
+Le revisioni di preparazione singolo monitor protetto c22df765 e b6d4b5eb hanno entrambe superato la compilazione (run 51852962221 e 51853263005). Nessuna verifica runtime di PAM/S3 singola ancora effettuata.
+
 ## Collaudi da concludere
 
 - Ripetere scollegamento/ricollegamento sul pacchetto unico con tutte le integrazioni, anche dopo una modifica confermata.
