@@ -934,6 +934,14 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
          "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == enabled &&
          "$(cat /sys/class/tty/tty0/active)" == tty1 ]] ||
         die installed_withdrawal_original_real_connectors_not_verified
+      if [[ "$installed_withdrawal" == shell-race ]]; then
+        # The real shell flight and actual old KMS receipt are already
+        # independently verified. Stop the bounded GTK redraw trigger
+        # before asking the host to unplug; do not make a new frame.
+        printf '%s\n' 'installed-withdrawal-shell-race-stop' > "$base/.withdrawal-shell-race-stop"
+        chmod 0444 "$base/.withdrawal-shell-race-stop"
+        mv -T -- "$base/.withdrawal-shell-race-stop" "$base/withdrawal-shell-race-stop"
+      fi
       withdrawal_armed=yes
       withdrawal_deadline=$((SECONDS+22))
       printf '%s\n' 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_READY=true'

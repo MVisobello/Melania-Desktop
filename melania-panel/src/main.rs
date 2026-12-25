@@ -2336,6 +2336,66 @@ fn install_start_hotkey_listener(
     });
 }
 
+/// Make the disposable late-shell regression independent of clock ticks.
+/// Only root's exact VM fixture witness can request a bounded real GTK
+/// CSS redraw of the already-mapped taskbar. No client buffer is invented
+/// and no production or ordinary Labwc path can start this timer.
+fn install_disposable_withdrawal_redraw(bar:&ApplicationWindow) {
+    use std::{fs,os::unix::fs::MetadataExt,path::Path};
+    if std::env::var("XDG_CURRENT_DESKTOP").as_deref()!=Ok("Melania-Native") ||
+        std::env::var("MELANIA_NATIVE_LAYER_OUTPUTS_MANAGED").as_deref()!=Ok("1") ||
+        std::env::var_os(melania_control::display_mode::MODE_SOCKET_ENV).is_none() ||
+        !fs::read_to_string("/sys/class/dmi/id/sys_vendor").is_ok_and(|s|s.trim()=="QEMU") {
+        return;
+    }
+    let root=Path::new("/run/melania-native-login");
+    let profile=Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
+    let exact=|path:&Path,value:&str|fs::symlink_metadata(path).is_ok_and(|m|
+        m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+        fs::read_to_string(path).ok().as_deref()==Some(value);
+    if !root.symlink_metadata().is_ok_and(|m|m.is_dir() && m.uid()==0 && m.mode()&0o022==0) ||
+        !root.join("DISPOSABLE").symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o022==0) ||
+        !exact(profile,"mixed-scale-generic-display-withdrawal-shell-race\n") {
+        return;
+    }
+    let weak=bar.downgrade();
+    let mut css=None::<gtk::CssProvider>;
+    let mut count=0u32;
+    let mut next=Instant::now();
+    glib::timeout_add_local(Duration::from_millis(100),move || {
+        let Some(bar)=weak.upgrade() else {return glib::ControlFlow::Break;};
+        if exact(&root.join("withdrawal-shell-race-stop"),"installed-withdrawal-shell-race-stop\n") ||
+            !exact(profile,"mixed-scale-generic-display-withdrawal-shell-race\n") ||
+            count>=8 {
+            return glib::ControlFlow::Break;
+        }
+        if !exact(&root.join("withdrawal-shell-race"),"installed-withdrawal-shell-race\n") ||
+            Instant::now()<next {
+            return glib::ControlFlow::Continue;
+        }
+        let Some(content)=bar.child() else {return glib::ControlFlow::Break;};
+        if css.is_none() {
+            let provider=gtk::CssProvider::new();
+            provider.load_from_data(".melania-bar.melania-qemu-withdrawal-a { background: #346ba2; }\n.melania-bar.melania-qemu-withdrawal-b { background: #315d8c; }");
+            let Some(display)=gdk::Display::default() else {return glib::ControlFlow::Break;};
+            gtk::style_context_add_provider_for_display(&display,&provider,gtk::STYLE_PROVIDER_PRIORITY_APPLICATION+1);
+            css=Some(provider);
+        }
+        if count%2==0 {
+            content.remove_css_class("melania-qemu-withdrawal-b");
+            content.add_css_class("melania-qemu-withdrawal-a");
+        } else {
+            content.remove_css_class("melania-qemu-withdrawal-a");
+            content.add_css_class("melania-qemu-withdrawal-b");
+        }
+        content.queue_draw();
+        count+=1;
+        next=Instant::now()+Duration::from_millis(1250);
+        eprintln!("MELANIA_QEMU_GTK_WITHDRAWAL_REAL_REDRAW_REQUESTED={count}");
+        glib::ControlFlow::Continue
+    });
+}
+
 fn build(app:&Application){
     // Measure actual GTK construction costs to guide further startup work.
     // Measurements refer to activation, not total compositor boot time.
@@ -2384,6 +2444,7 @@ fn build(app:&Application){
     }
     bar.present();
     eprintln!("MELANIA_PANEL_STAGE=taskbar_presented ms={}",startup.elapsed().as_millis());
+    install_disposable_withdrawal_redraw(&bar);
     // Disposable QEMU-only second real GTK frame: modify the already-real
     // bar's GTK CSS after the first surface was committed. This deliberately
     // uses GTK rendering/Wayland wl_shm again, never synthesizes a pixel buffer.
