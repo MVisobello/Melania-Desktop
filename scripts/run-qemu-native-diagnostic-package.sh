@@ -132,7 +132,7 @@ if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
   esac
 fi
 if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
-      "${GITHUB_REF_NAME:-}" =~ ^probe/packaging/native-greetd-packaged-preview-mixed-scale/ded([123456789a])[0-9a-f]{7,36}$ ]]; then
+      "${GITHUB_REF_NAME:-}" =~ ^probe/packaging/native-greetd-packaged-preview-mixed-scale/ded([123456789ab])[0-9a-f]{7,36}$ ]]; then
   case "${BASH_REMATCH[1]}" in
     1) preview_scale_decision=generic-display-withdrawal-survivor-scale ;;
     2) preview_scale_decision=generic-display-withdrawal-survivor-orientation ;;
@@ -144,11 +144,12 @@ if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
     8) preview_scale_decision=generic-display-single-lock-revert ;;
     9) preview_scale_decision=generic-display-single-lock-s3-revert ;;
     a) preview_scale_decision=generic-display-withdrawal-survivor-scale-shell-repaint ;;
+    b) preview_scale_decision=generic-display-kept-raw-lock-s3-revert ;;
   esac
 fi
 preview_scale_decision="${preview_scale_decision:-expire}"
 case "$preview_scale_decision:$preview_mixed_scale" in
-  expire:no|expire:YES_DISPOSABLE_QEMU|revert:YES_DISPOSABLE_QEMU|keep:YES_DISPOSABLE_QEMU|gui-revert:YES_DISPOSABLE_QEMU|gui-keep:YES_DISPOSABLE_QEMU|gui-expire:YES_DISPOSABLE_QEMU|gui-revert-175:YES_DISPOSABLE_QEMU|revert-175:YES_DISPOSABLE_QEMU|repeat-revert:YES_DISPOSABLE_QEMU|repeat-keep-revert:YES_DISPOSABLE_QEMU|primary-revert:YES_DISPOSABLE_QEMU|gui-revert-primary:YES_DISPOSABLE_QEMU|gui-keep-primary:YES_DISPOSABLE_QEMU|gui-expire-primary:YES_DISPOSABLE_QEMU|orientation-right90-revert:YES_DISPOSABLE_QEMU|orientation-primary90-revert:YES_DISPOSABLE_QEMU|orientation-gui-right90-revert:YES_DISPOSABLE_QEMU|orientation-right90-keep:YES_DISPOSABLE_QEMU|orientation-right90-expire:YES_DISPOSABLE_QEMU|orientation-right90-keep-scale-revert:YES_DISPOSABLE_QEMU|refresh-right-revert:YES_DISPOSABLE_QEMU|refresh-right-keep:YES_DISPOSABLE_QEMU|refresh-right-expire:YES_DISPOSABLE_QEMU|resolution-right-revert:YES_DISPOSABLE_QEMU|resolution-right-keep:YES_DISPOSABLE_QEMU|resolution-right-expire:YES_DISPOSABLE_QEMU|resolution-gui-right-revert:YES_DISPOSABLE_QEMU|resolution-right-reject-retry:YES_DISPOSABLE_QEMU|generic-display-revert:YES_DISPOSABLE_QEMU|generic-display-single-revert:YES_DISPOSABLE_QEMU|generic-display-single-orientation-revert:YES_DISPOSABLE_QEMU|generic-display-single-resolution-revert:YES_DISPOSABLE_QEMU|generic-display-single-refresh-revert:YES_DISPOSABLE_QEMU|generic-display-single-lock-revert:YES_DISPOSABLE_QEMU|generic-display-single-lock-s3-revert:YES_DISPOSABLE_QEMU|generic-display-egl-retry:YES_DISPOSABLE_QEMU|generic-display-withdrawal:YES_DISPOSABLE_QEMU|generic-display-withdrawal-preview:YES_DISPOSABLE_QEMU|generic-display-reconnect:YES_DISPOSABLE_QEMU|generic-display-xwayland-reconnect:YES_DISPOSABLE_QEMU|generic-display-withdrawal-app-race:YES_DISPOSABLE_QEMU|generic-display-withdrawal-shell-race:YES_DISPOSABLE_QEMU|generic-display-withdrawal-orientation-preview:YES_DISPOSABLE_QEMU|generic-display-withdrawal-resolution-preview:YES_DISPOSABLE_QEMU|generic-display-withdrawal-primary:YES_DISPOSABLE_QEMU|generic-display-withdrawal-survivor-scale:YES_DISPOSABLE_QEMU|generic-display-withdrawal-survivor-scale-shell-repaint:YES_DISPOSABLE_QEMU|generic-display-withdrawal-survivor-orientation:YES_DISPOSABLE_QEMU|generic-display-withdrawal-survivor-resolution:YES_DISPOSABLE_QEMU|generic-display-lock-revert:YES_DISPOSABLE_QEMU|generic-display-lock-active-revert:YES_DISPOSABLE_QEMU|generic-display-lock-s3-revert:YES_DISPOSABLE_QEMU|generic-display-kept-lock-s3-revert:YES_DISPOSABLE_QEMU|generic-display-xwayland-lock-s3-revert:YES_DISPOSABLE_QEMU) ;;
+  expire:no|expire:YES_DISPOSABLE_QEMU|revert:YES_DISPOSABLE_QEMU|keep:YES_DISPOSABLE_QEMU|gui-revert:YES_DISPOSABLE_QEMU|gui-keep:YES_DISPOSABLE_QEMU|gui-expire:YES_DISPOSABLE_QEMU|gui-revert-175:YES_DISPOSABLE_QEMU|revert-175:YES_DISPOSABLE_QEMU|repeat-revert:YES_DISPOSABLE_QEMU|repeat-keep-revert:YES_DISPOSABLE_QEMU|primary-revert:YES_DISPOSABLE_QEMU|gui-revert-primary:YES_DISPOSABLE_QEMU|gui-keep-primary:YES_DISPOSABLE_QEMU|gui-expire-primary:YES_DISPOSABLE_QEMU|orientation-right90-revert:YES_DISPOSABLE_QEMU|orientation-primary90-revert:YES_DISPOSABLE_QEMU|orientation-gui-right90-revert:YES_DISPOSABLE_QEMU|orientation-right90-keep:YES_DISPOSABLE_QEMU|orientation-right90-expire:YES_DISPOSABLE_QEMU|orientation-right90-keep-scale-revert:YES_DISPOSABLE_QEMU|refresh-right-revert:YES_DISPOSABLE_QEMU|refresh-right-keep:YES_DISPOSABLE_QEMU|refresh-right-expire:YES_DISPOSABLE_QEMU|resolution-right-revert:YES_DISPOSABLE_QEMU|resolution-right-keep:YES_DISPOSABLE_QEMU|resolution-right-expire:YES_DISPOSABLE_QEMU|resolution-gui-right-revert:YES_DISPOSABLE_QEMU|resolution-right-reject-retry:YES_DISPOSABLE_QEMU|generic-display-revert:YES_DISPOSABLE_QEMU|generic-display-single-revert:YES_DISPOSABLE_QEMU|generic-display-single-orientation-revert:YES_DISPOSABLE_QEMU|generic-display-single-resolution-revert:YES_DISPOSABLE_QEMU|generic-display-single-refresh-revert:YES_DISPOSABLE_QEMU|generic-display-single-lock-revert:YES_DISPOSABLE_QEMU|generic-display-single-lock-s3-revert:YES_DISPOSABLE_QEMU|generic-display-egl-retry:YES_DISPOSABLE_QEMU|generic-display-withdrawal:YES_DISPOSABLE_QEMU|generic-display-withdrawal-preview:YES_DISPOSABLE_QEMU|generic-display-reconnect:YES_DISPOSABLE_QEMU|generic-display-xwayland-reconnect:YES_DISPOSABLE_QEMU|generic-display-withdrawal-app-race:YES_DISPOSABLE_QEMU|generic-display-withdrawal-shell-race:YES_DISPOSABLE_QEMU|generic-display-withdrawal-orientation-preview:YES_DISPOSABLE_QEMU|generic-display-withdrawal-resolution-preview:YES_DISPOSABLE_QEMU|generic-display-withdrawal-primary:YES_DISPOSABLE_QEMU|generic-display-withdrawal-survivor-scale:YES_DISPOSABLE_QEMU|generic-display-withdrawal-survivor-scale-shell-repaint:YES_DISPOSABLE_QEMU|generic-display-withdrawal-survivor-orientation:YES_DISPOSABLE_QEMU|generic-display-withdrawal-survivor-resolution:YES_DISPOSABLE_QEMU|generic-display-lock-revert:YES_DISPOSABLE_QEMU|generic-display-lock-active-revert:YES_DISPOSABLE_QEMU|generic-display-lock-s3-revert:YES_DISPOSABLE_QEMU|generic-display-kept-lock-s3-revert:YES_DISPOSABLE_QEMU|generic-display-kept-raw-lock-s3-revert:YES_DISPOSABLE_QEMU|generic-display-xwayland-lock-s3-revert:YES_DISPOSABLE_QEMU) ;;
   *) die 'Invalid packaged scale decision or non-mixed decision scope' ;;
 esac
 case "$preview_mixed_scale" in
@@ -161,7 +162,7 @@ case "$preview_mixed_scale" in
       generic-display-lock-revert|generic-display-lock-active-revert|generic-display-single-lock-revert)
         [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU && "$ordinary_s3" == no && -n "$lock_support" ]] ||
           die 'Combined preview requires the real installed PAM package';;
-      generic-display-lock-s3-revert|generic-display-kept-lock-s3-revert|generic-display-xwayland-lock-s3-revert|generic-display-single-lock-s3-revert)
+      generic-display-lock-s3-revert|generic-display-kept-lock-s3-revert|generic-display-kept-raw-lock-s3-revert|generic-display-xwayland-lock-s3-revert|generic-display-single-lock-s3-revert)
         [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU && "$ordinary_s3" == YES_DISPOSABLE_QEMU &&
            "$ordinary_s3_awake" == no && -n "$lock_support" ]] ||
           die 'Combined protected display wake requires real locked S3/PAM support';;
@@ -546,6 +547,7 @@ elif [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
     # the host can finish checking scanout. Use a separate legacy UART.
     ordinary_observer+=(--ordinary-s3 --wake-credential-socket "$work/wake-credential.sock")
     [[ "$ordinary_s3_awake" != YES_DISPOSABLE_QEMU ]] || ordinary_observer+=(--ordinary-s3-awake)
+    if [[ "$preview_scale_decision" == generic-display-kept-raw-lock-s3-revert ]]; then ordinary_observer+=(--ordinary-kept-raw); fi
     lock_device=(-qmp "unix:$work/melania-qmp.sock,server=on,wait=off"
       -chardev "socket,id=lockphase,path=$work/lock-phase.sock,server=on,wait=off"
       -device virtio-serial-pci,id=lockbus
@@ -737,6 +739,11 @@ if [[ -n "$observer" ]]; then
           die 'Missing protected S3 display channel and stale-catalog proof'
         if [[ "$preview_scale_decision" == generic-display-kept-lock-s3-revert ]]; then
           [[ "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_DISPLAY_KEPT_SLEEP_VERIFIED=true' "$report/serial.normalized.log")" == 1 ]] || die 'Missing original kept-scale protected wake proof'
+        fi
+        if [[ "$preview_scale_decision" == generic-display-kept-raw-lock-s3-revert ]]; then
+          [[ "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_DISPLAY_KEPT_RAW_SLEEP_VERIFIED=true' "$report/serial.normalized.log")" == 1 &&
+             "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_KEPT_RAW_PIXELS=true' "$report/qmp-ordinary-lock.log")" == 1 ]] ||
+            die 'Missing original kept-raw protected mode and pixel witness'
         fi
         if [[ "$preview_scale_decision" == generic-display-xwayland-lock-s3-revert ]]; then
           [[ "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_DISPLAY_X11_SLEEP_VERIFIED=true' "$report/serial.normalized.log")" == 1 ]] ||

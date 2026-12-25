@@ -499,15 +499,18 @@ def run_ordinary_packaged_lock(args):
     private_parent(args.qmp.parent)
     deadline = time.monotonic() + args.timeout
     original_count = args.ordinary_output_count
-    expected_modes = [(1280, 800)] if original_count == 1 else [(1280, 800), (1024, 768)]
+    console_modes = [(1280, 800)] if original_count == 1 else [(1280, 800), (1024, 768)]
+    expected_modes = [(1280, 800), (800, 600)] if args.ordinary_kept_raw else console_modes
 
     def wait(step):
         wait_marker(args.serial, f"MELANIA_QEMU_ORDINARY_LOCK_{step}=true", deadline)
 
-    def capture(label):
+    def capture(label, allow_console_seed=False):
         images = [dump(args.qmp, args.report / f"ordinary-{label}-{head}.ppm", head)
                   for head in range(original_count)]
-        if [image[0] for image in images] != expected_modes:
+        actual_modes = [image[0] for image in images]
+        if actual_modes != expected_modes and not (
+                allow_console_seed and args.ordinary_kept_raw and actual_modes == console_modes):
             raise RuntimeError("ordinary lock changed the original verified monitor modes")
         return images
 
@@ -583,7 +586,20 @@ def run_ordinary_packaged_lock(args):
             black_pair_seen = False
             try:
                 while True:
-                    primary, *secondary = capture("woke-protected")
+                    primary, *secondary = capture("woke-protected", allow_console_seed=True)
+                    if args.ordinary_kept_raw and [image[0] for image in [primary, *secondary]] == console_modes:
+                        # During explicit raw restoration a freshly acquired
+                        # console may briefly have its original raw modes.
+                        # Wait only for all-black or already known inactive
+                        # transport placeholders: no client or prompt pixels
+                        # and no credential entry on the predecessor geometry.
+                        if not all(not any(pixels) or hashlib.sha256(pixels).hexdigest() == inactive[i]
+                                   for i, (_, pixels) in enumerate([primary, *secondary])):
+                            raise RuntimeError("kept raw wake exposed pixels before restored mode")
+                        if time.monotonic() >= resume_deadline:
+                            raise RuntimeError("kept raw wake never restored confirmed timing")
+                        time.sleep(0.35)
+                        continue
                     secondary_inactive = any(hashlib.sha256(pixels).hexdigest() == inactive[1]
                                              for _, pixels in secondary)
                     # Independent partial evidence only: both screenshot
@@ -608,6 +624,8 @@ def run_ordinary_packaged_lock(args):
                             verify_graphical_primary(*primary)
                             if primary == initial_prompt or any(any(pixels) for _, pixels in secondary):
                                 raise RuntimeError("installed wake did not keep its distinct protected prompt")
+                            if args.ordinary_kept_raw:
+                                print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_KEPT_RAW_PIXELS=true", flush=True)
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_LOCKED_FRAME=true", flush=True)
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_INPUT_FENCED=true", flush=True)
                             time.sleep(10)
@@ -762,6 +780,8 @@ def main():
                         help="Verify actual Start keyboard search and Escape retirement")
     parser.add_argument("--installed-start-settings", action="store_true",
                         help="Verify actual installed Settings launched by Start search")
+    parser.add_argument("--ordinary-kept-raw", action="store_true",
+                        help="Require actual kept secondary 800x600 timing before and after protected S3")
     parser.add_argument("--ordinary-output-count", type=int, choices=(1, 2), default=2,
                         help="Expected independently verified ordinary lock output cohort")
     parser.add_argument("--ordinary-s3", action="store_true")
@@ -776,6 +796,9 @@ def main():
         parser.error("--ordinary-s3 requires --ordinary-packaged")
     if args.ordinary_output_count == 1 and (not args.ordinary_packaged or args.ordinary_s3_awake):
         parser.error("single-output witness requires the exact ordinary protected fixture")
+    if args.ordinary_kept_raw and (not args.ordinary_packaged or not args.ordinary_s3 or
+            args.ordinary_s3_awake or args.ordinary_output_count != 2):
+        parser.error("kept raw wake witness requires the exact dual protected S3 fixture")
     if args.ordinary_packaged:
         run_ordinary_packaged_lock(args)
         return

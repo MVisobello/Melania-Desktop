@@ -13826,8 +13826,17 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 let primary=state.installed_lock_primary.ok_or("installed wake lacks an admitted primary")?;
                 let display_resume=installed_sleep_display_seed.as_ref()
                     .map(|seed|(seed.clone(),installed_sleep_raw_seed.clone(),installed_connector_reprobe.clone()));
+                // Across independent DRM seat acquisitions the kernel may
+                // have another console FB_ID. Verify the complete immutable
+                // original connector/encoder/CRTC/full mode and source
+                // positions, then require the freshly observed FB_ID
+                // exactly within this new worker epoch.
+                let fresh_console=read_seat_route(owner)?;
+                melania_native::native_output_topology::verify_installed_protected_console_cohort(
+                    &baseline.0,&baseline.1,&fresh_console.0,&fresh_console.1)?;
+                println!("MELANIA_NATIVE_INSTALLED_SLEEP_FRESH_CONSOLE_COHORT_VERIFIED=true");
                 let (staged,outputs,review,controller,wake_display)=stage_installed_protected_wake(
-                    owner,path,epoch,baseline.clone(),primary,display_resume,physical_authority)?;
+                    owner,path,epoch,fresh_console,primary,display_resume,physical_authority)?;
                 integrated_thread=Some(staged.presenter);
                 state.continuous_worker=Some(staged.worker);
                 if let Some(raw)=installed_sleep_raw_seed.as_ref() {
