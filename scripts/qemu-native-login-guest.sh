@@ -568,10 +568,22 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
     fi
   fi
   if [[ "$ordinary_lock" == yes ]]; then
+    ordinary_single=no
     cgroup="$(systemctl show "$old_scope" -p ControlGroup --value)" || die ordinary_lock_no_scope
     if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-preview-mixed-scale" ]]; then
       case "$(cat "$payload/packaged-preview-mixed-scale")" in
-        mixed-scale-generic-display-lock-revert|mixed-scale-generic-display-lock-active-revert)
+        mixed-scale-generic-display-single-lock-revert|mixed-scale-generic-display-single-lock-active-revert|mixed-scale-generic-display-single-lock-s3-revert)
+          [[ "$(stat -c '%u:%a' "$payload/packaged-preview-mixed-scale")" == 0:444 &&
+             -f "$payload/packaged-preview-outputs" && ! -L "$payload/packaged-preview-outputs" &&
+             "$(stat -c '%u:%a' "$payload/packaged-preview-outputs")" == 0:444 &&
+             "$(cat "$payload/packaged-preview-outputs")" == 1 &&
+             "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-outputs$' "$payload/SHA256SUMS")" == 1 &&
+             "$(sha256sum < "$payload/packaged-preview-outputs" | cut -d' ' -f1)" == \
+               "$(grep -E '^[a-f0-9]{64}  packaged-preview-outputs$' "$payload/SHA256SUMS" | cut -d' ' -f1)" ]] ||
+            die ordinary_single_untrusted_output_count
+          ordinary_single=yes
+          ;;&
+        mixed-scale-generic-display-lock-revert|mixed-scale-generic-display-lock-active-revert|mixed-scale-generic-display-single-lock-revert|mixed-scale-generic-display-single-lock-active-revert)
           virtual_keyboards=0
           for keyboard in /sys/class/input/event*/device; do
             [[ -f "$keyboard/name" && -f "$keyboard/id/bustype" ]] || continue
@@ -610,6 +622,21 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       [[ "$(cat "/proc/$pid/cgroup")" == "0::$cgroup" ]] || die ordinary_lock_wrong_cgroup
       [[ "$(loginctl show-session "$old_id" -p Active --value)" == yes ]] || die ordinary_lock_inactive_session
       [[ "$(cat /sys/class/tty/tty0/active)" == tty1 ]] || die ordinary_lock_wrong_vt
+    }
+    ordinary_check_original_single() {
+      [[ "$ordinary_single" == yes ]] || return 0
+      ordinary_live
+      local connector total=0
+      for connector in /sys/class/drm/card0-*; do
+        [[ -f "$connector/status" && -f "$connector/enabled" ]] || continue
+        if [[ "$(cat "$connector/status")" == connected && "$(cat "$connector/enabled")" == enabled ]]; then
+          [[ "${connector##*/}" == card0-Virtual-1 ]] || die ordinary_single_foreign_active_connector
+          total=$((total+1))
+        fi
+      done
+      [[ "$total" == 1 && ! -L "$log" ]] &&
+        grep -Fxq MELANIA_NATIVE_INSTALLED_ORIGINAL_DISPLAY_COUNT=1 "$log" ||
+        die ordinary_single_live_cohort_not_verified
     }
     # Diagnostic only: this child has no route to a compositor receipt.
     # Run the installed verifier as the same UID/GID and with the process's
@@ -704,6 +731,10 @@ PYAUTH
     # This first stage includes GTK startup and six actual KMS frames under TCG.
     # Keep the interactive phase budgets and required receipts unchanged.
     ordinary_wait "$base/user/client.log" MELANIA_QEMU_PACKAGED_APP_HELD_AFTER_6=true 80
+    if [[ "$ordinary_single" == yes ]]; then
+      ordinary_check_original_single
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_ORIGINAL_OUTPUT_COUNT=1
+    fi
     printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_APP_READY=true
     ordinary_wait "$base/user/client.log" MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F7=true
     printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_APP_FOCUSED=true
@@ -721,6 +752,7 @@ PYAUTH
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_AWAKE_READY=true
     else
       ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_PROMPT_PRESENTED=true
+      ordinary_check_original_single
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_PROMPT_READY=true
     fi
     if [[ -e "$payload/packaged-preview-s3" ]]; then
@@ -800,6 +832,7 @@ PYAUTH
     fi
     if [[ -f "$payload/packaged-preview-s3" ]]; then
       ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_SESSION_RESTORED=true
+      ordinary_check_original_single
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_NORMAL_READY=true
       [[ "$(timeout 20 head -c 1 <&"$phase")" == R ]] ||
         die ordinary_s3_original_scanouts_not_observed
@@ -832,6 +865,7 @@ PYAUTH
       [[ "$(timeout 60 head -c 1 <&"$phase")" == R ]] && ordinary_live ||
         die ordinary_lock_correct_key_delivery_not_observed
       ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_DESKTOP_RESTORED=true
+      ordinary_check_original_single
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_RESTORED_READY=true
     fi
     exec {phase}>&-
@@ -843,7 +877,7 @@ PYAUTH
     if [[ -f "$payload/packaged-preview-mixed-scale" &&
           ! -L "$payload/packaged-preview-mixed-scale" ]]; then
       case "$(cat "$payload/packaged-preview-mixed-scale")" in
-        mixed-scale-generic-display-lock-revert|mixed-scale-generic-display-lock-active-revert|mixed-scale-generic-display-lock-s3-revert|mixed-scale-generic-display-kept-lock-s3-revert|mixed-scale-generic-display-xwayland-lock-s3-revert)
+        mixed-scale-generic-display-lock-revert|mixed-scale-generic-display-lock-active-revert|mixed-scale-generic-display-lock-s3-revert|mixed-scale-generic-display-kept-lock-s3-revert|mixed-scale-generic-display-xwayland-lock-s3-revert|mixed-scale-generic-display-single-lock-revert|mixed-scale-generic-display-single-lock-active-revert|mixed-scale-generic-display-single-lock-s3-revert)
           post_unlock_deadline=$((SECONDS+85))
           until [[ ! -L "$base/user/native.log" ]] &&
                 grep -Fxq MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true "$base/user/native.log"; do

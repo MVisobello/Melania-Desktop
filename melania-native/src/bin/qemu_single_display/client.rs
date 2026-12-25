@@ -7,7 +7,7 @@ use super::{Connection,Dispatch,QueueHandle,Proxy,wl_registry,wl_compositor,wl_s
     fraction_manager,fraction,wp_viewport,wp_viewporter,installed_mixed_would_block};
 use std::{error::Error,fs::OpenOptions,io::Write,os::{fd::AsFd,unix::fs::MetadataExt},
     path::Path,time::{Duration,Instant}};
-use wayland_client::{EventQueue,WEnum};
+use wayland_client::{EventQueue,WEnum,protocol::{wl_seat,wl_keyboard,wl_pointer}};
 use melania_control::{display_catalog::{self,ScaleChoice,ScaleCommand,ScaleReply},
     display_mode::{self,ModeCommand,ModeReply}};
 type Result<T>=std::result::Result<T,Box<dyn Error>>;
@@ -26,6 +26,9 @@ struct Single {
     scale_manager:Option<fraction_manager::WpFractionalScaleManagerV1>,viewporter:Option<wp_viewporter::WpViewporter>,
     output:Option<(u32,wl_output::WlOutput)>,pending:OutputBatch,committed:OutputBatch,done:u32,
     surface:Option<wl_surface::WlSurface>,enters:u32,scale:u32,configured:bool,frame:u32,released:u32,
+    protected:bool,held:bool,seat:Option<wl_seat::WlSeat>,
+    keyboard_focus:bool,keyboard_revoked:bool,f7_down:bool,f7_done:bool,f9_down:bool,f9_done:bool,
+    pointer_focus:bool,wake_pointer_enter:bool,wake_pointer_down:bool,wake_pointer_done:bool,
     failed:bool,
 }
 
@@ -36,6 +39,8 @@ impl Dispatch<wl_registry::WlRegistry,()> for Single {
                 "wl_compositor"=>s.comp=Some(r.bind(name,version.min(4),q,())),
                 "xdg_wm_base"=>s.wm=Some(r.bind(name,version.min(1),q,())),
                 "wl_shm"=>s.shm=Some(r.bind(name,1,q,())),
+                "wl_seat" if s.protected=>{if s.seat.is_some(){s.failed=true;}
+                    else{s.seat=Some(r.bind(name,version.min(5),q,()));}},
                 "wp_fractional_scale_manager_v1"=>s.scale_manager=Some(r.bind(name,1,q,())),
                 "wp_viewporter"=>s.viewporter=Some(r.bind(name,1,q,())),
                 "wl_output"=>{if s.output.is_some() || version<2 {s.failed=true;}
@@ -54,6 +59,71 @@ wayland_client::delegate_noop!(Single: ignore wl_shm_pool::WlShmPool);
 wayland_client::delegate_noop!(Single: ignore fraction_manager::WpFractionalScaleManagerV1);
 wayland_client::delegate_noop!(Single: ignore wp_viewport::WpViewport);
 wayland_client::delegate_noop!(Single: ignore wp_viewporter::WpViewporter);
+wayland_client::delegate_noop!(Single: ignore wl_seat::WlSeat);
+
+impl Dispatch<wl_keyboard::WlKeyboard,()> for Single {
+    fn event(s:&mut Self,_:&wl_keyboard::WlKeyboard,e:wl_keyboard::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {
+        match e {
+            wl_keyboard::Event::Enter{surface,..}=>{
+                if s.surface.as_ref()!=Some(&surface){s.failed=true;return;}
+                s.keyboard_focus=true;
+            },
+            wl_keyboard::Event::Leave{surface,..}=>{
+                if s.surface.as_ref()!=Some(&surface){s.failed=true;return;}
+                s.keyboard_focus=false;
+                if s.held && s.f7_done {s.keyboard_revoked=true;}
+            },
+            wl_keyboard::Event::Key{key,state,..} if s.held=>{
+                if key==66 {s.failed=true;return;} // protected-only F8
+                if !matches!(key,65|67){return;} // never retain or log ordinary key content
+                if !s.keyboard_focus {s.failed=true;return;}
+                let Some(down)=(match state {WEnum::Value(wl_keyboard::KeyState::Pressed)=>Some(true),
+                    WEnum::Value(wl_keyboard::KeyState::Released)=>Some(false),_=>None})
+                    else{s.failed=true;return;};
+                if key==65 {
+                    if s.f7_done || down==s.f7_down {s.failed=true;return;}
+                    s.f7_down=down;
+                    if !down{s.f7_done=true;}
+                } else {
+                    if !s.f7_done || !s.keyboard_revoked || s.f9_done || down==s.f9_down {
+                        s.failed=true;return;}
+                    s.f9_down=down;
+                    if !down{s.f9_done=true;s.wake_pointer_enter=false;s.wake_pointer_down=false;}
+                }
+            },
+            _=>{}
+        }
+    }
+}
+impl Dispatch<wl_pointer::WlPointer,()> for Single {
+    fn event(s:&mut Self,_:&wl_pointer::WlPointer,e:wl_pointer::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {
+        match e {
+            wl_pointer::Event::Enter{surface,surface_x,surface_y,..}=>{
+                if s.surface.as_ref()!=Some(&surface){s.failed=true;return;}
+                s.pointer_focus=true;
+                if s.held && s.f9_done {
+                    if !(0.0..360.0).contains(&surface_x) || !(0.0..224.0).contains(&surface_y) {
+                        s.failed=true;return;}
+                    s.wake_pointer_enter=true;
+                }
+            },
+            wl_pointer::Event::Leave{surface,..}=>{
+                if s.surface.as_ref()!=Some(&surface){s.failed=true;return;}
+                s.pointer_focus=false;
+            },
+            wl_pointer::Event::Button{button:0x110,state,..} if s.held && s.f9_done=>{
+                if !s.pointer_focus || !s.wake_pointer_enter || s.wake_pointer_done {s.failed=true;return;}
+                match state {
+                    WEnum::Value(wl_pointer::ButtonState::Pressed) if !s.wake_pointer_down=>s.wake_pointer_down=true,
+                    WEnum::Value(wl_pointer::ButtonState::Released) if s.wake_pointer_down=>{
+                        s.wake_pointer_down=false;s.wake_pointer_done=true;},
+                    _=>s.failed=true,
+                }
+            },
+            _=>{}
+        }
+    }
+}
 
 impl Dispatch<wl_output::WlOutput,()> for Single {
     fn event(s:&mut Self,o:&wl_output::WlOutput,e:wl_output::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {
@@ -150,7 +220,9 @@ fn paint(q:&mut EventQueue<Single>,s:&mut Single,shm:&wl_shm::WlShm,surface:&wl_
     let path=std::env::temp_dir().join(format!("melania-single-{}-{index}",std::process::id()));
     let mut file=OpenOptions::new().create_new(true).read(true).write(true).open(&path)?;
     std::fs::remove_file(path)?;
-    let color=[index as u8*11,151,219,0];
+    // The host discovers a unique actual interior pixel patch at the
+    // held sixth frame; only the protected fixture uses this test color.
+    let color=if s.protected && index==6 {[73,226,132,0]}else{[index as u8*11,151,219,0]};
     let pixels=color.repeat((width*height) as usize);
     file.write_all(&pixels)?;
     let pool=shm.create_pool(file.as_fd(),pixels.len() as i32,&qh,());
@@ -182,8 +254,25 @@ pub(super) fn run()->Result<()> {
     if !std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").is_ok_and(|s|s.trim()=="QEMU") ||
         !marker.symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444){
         return Err("untrusted single-display disposable client witness".into());}
-    let geometry=match std::fs::read_to_string(marker)?.as_str() {
-        "mixed-scale-generic-display-single-revert\n"=>"scale",
+    let profile=std::fs::read_to_string(marker)?;
+    let protected=matches!(profile.as_str(),"mixed-scale-generic-display-single-lock-revert\n"|
+        "mixed-scale-generic-display-single-lock-s3-revert\n");
+    let sleep=profile=="mixed-scale-generic-display-single-lock-s3-revert\n";
+    if protected {
+        let root=Path::new("/mnt/melania-native-package");
+        let exact=|name:&str,value:&str| {
+            let f=root.join(name);
+            f.symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+                std::fs::read_to_string(&f).ok().as_deref()==Some(value)
+        };
+        if !exact("packaged-preview-outputs","1\n") || !exact("packaged-preview-lock","ordinary-lock\n") ||
+            sleep!=exact("packaged-preview-s3","deep\n") {
+            return Err("untrusted single protected fixture scope".into());
+        }
+    }
+    let geometry=match profile.as_str() {
+        "mixed-scale-generic-display-single-revert\n"|"mixed-scale-generic-display-single-lock-revert\n"|
+        "mixed-scale-generic-display-single-lock-s3-revert\n"=>"scale",
         "mixed-scale-generic-display-single-orientation-revert\n"=>"orientation",
         "mixed-scale-generic-display-single-resolution-revert\n"=>"resolution",
         "mixed-scale-generic-display-single-refresh-revert\n"=>"refresh",
@@ -193,11 +282,15 @@ pub(super) fn run()->Result<()> {
         .ok_or("single fixture missing installed control endpoint")?);
     let connection=Connection::connect_to_env()?;let mut q=connection.new_event_queue::<Single>();let qh=q.handle();
     let _registry=connection.display().get_registry(&qh,());
-    let mut s=Single::default();
+    let mut s=Single{protected,..Single::default()};
     await_state(&mut q,&mut s,|s|Ok(s.comp.is_some() && s.wm.is_some() && s.shm.is_some() &&
         s.scale_manager.is_some() && s.viewporter.is_some() && s.done>0 && s.committed.mode.is_some() &&
         s.committed.origin==Some((0,0)) && s.committed.transform==Some(wl_output::Transform::Normal) &&
-        s.committed.integer_scale==Some(1)))?;
+        s.committed.integer_scale==Some(1) && (!s.protected || s.seat.is_some())))?;
+    let (_keyboard,_pointer)=if protected {
+        let seat=s.seat.as_ref().ok_or("protected single fixture missing original seat")?;
+        (Some(seat.get_keyboard(&qh,())),Some(seat.get_pointer(&qh,())))
+    }else{(None,None)};
     let original=s.committed.mode.ok_or("single original raw mode missing")?;
     println!("MELANIA_QEMU_SINGLE_ORIGINAL_RAW={}x{}@{}",original.0,original.1,original.2);
     let comp=s.comp.clone().unwrap();let wm=s.wm.clone().unwrap();let shm=s.shm.clone().unwrap();
@@ -216,6 +309,7 @@ pub(super) fn run()->Result<()> {
         .checked_mul(120).ok_or("original wl_output scale overflow")?;
     println!("MELANIA_QEMU_SINGLE_BOOTSTRAP_INTEGER_SCALE={initial}");
     paint(&mut q,&mut s,&shm,&surface,1,initial)?;paint(&mut q,&mut s,&shm,&surface,2,initial)?;
+    let mut first_scale_choice=None;
     if geometry=="scale" {
     let mut selected=None;
     await_state(&mut q,&mut s,|_|{
@@ -225,6 +319,7 @@ pub(super) fn run()->Result<()> {
         }Ok(false)
     })?;
     let selected=selected.ok_or("no verified single scale choice")?;
+    first_scale_choice=Some(selected);
     if display_catalog::request_scale(&control,ScaleCommand::Try(ScaleChoice{revision:selected.revision+1,..selected}))?!=ScaleReply::Rejected ||
         display_catalog::request_scale(&control,ScaleCommand::Try(selected))?!=ScaleReply::Queued ||
         display_catalog::request_scale(&control,ScaleCommand::Try(selected))?!=ScaleReply::Rejected{return Err("single scale stale or duplicate accepted".into());}
@@ -294,7 +389,92 @@ pub(super) fn run()->Result<()> {
         if s.done<=before{return Err("single geometry restore did not receive a fresh Wayland batch".into());}
         println!("MELANIA_QEMU_SINGLE_GEOMETRY_ROUNDTRIP={geometry} raw={}x{}@{} transform=0",original.0,original.1,original.2);
     }
-    for index in 4..=12 {paint(&mut q,&mut s,&shm,&surface,index,120)?;}
+    for index in 4..=6 {paint(&mut q,&mut s,&shm,&surface,index,120)?;}
+    let mut settled_before_protection=None;
+    if protected {
+        let old=first_scale_choice.ok_or("missing original protected scale choice")?;
+        await_state(&mut q,&mut s,|_|{
+            match display_catalog::request_scale(&control,ScaleCommand::Options)? {
+                ScaleReply::Options{revision,connector,current120,mask}=>{
+                    if revision<=old.revision || connector!=old.connector || current120!=120 ||
+                        !display_catalog::scale_options(mask).any(|s|s==150) {return Err("single settled scale catalog mismatch".into());}
+                    settled_before_protection=Some(ScaleChoice{revision,connector,scale120:150});Ok(true)
+                },
+                ScaleReply::Rejected=>Ok(false),_=>Err("unexpected single settled scale reply".into()),
+            }
+        })?;
+        let seed=settled_before_protection.ok_or("missing original settled scale")?;
+        println!("MELANIA_QEMU_SINGLE_PROTECTED_CATALOG_BEFORE revision={} connector={}",seed.revision,seed.connector);
+        s.held=true;
+        println!("MELANIA_QEMU_PACKAGED_APP_HELD_AFTER_6=true");
+        std::io::stdout().flush()?;
+        let deadline=Instant::now()+Duration::from_secs(if sleep{240}else{145});
+        let mut f7_reported=false;let mut f9_reported=false;
+        loop {
+            if Instant::now()>=deadline{return Err("single protected original input continuation timed out".into());}
+            pump(&mut q,&mut s)?;
+            if s.failed || s.frame!=6 || s.released!=6 || s.enters!=1{
+                return Err("single protected fixture lost its held original role".into());}
+            if s.f7_done && !f7_reported {
+                f7_reported=true;
+                println!("MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F7=true");
+                std::io::stdout().flush()?;
+            }
+            if s.f9_done && !f9_reported {
+                f9_reported=true;
+                println!("MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F9=true");
+                std::io::stdout().flush()?;
+                if !sleep{break;}
+            }
+            if f9_reported && sleep && s.wake_pointer_done {
+                println!("MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_WAKE_POINTER=true");
+                std::io::stdout().flush()?;break;
+            }
+        }
+        s.held=false;
+        if !f7_reported || !f9_reported || !s.keyboard_revoked{
+            return Err("single protected original input was not fenced and restored".into());}
+    }
+    for index in 7..=8 {paint(&mut q,&mut s,&shm,&surface,index,120)?;}
+    if protected {
+        let old=first_scale_choice.ok_or("missing original protected scale choice")?;
+        let mut choice=None;
+        await_state(&mut q,&mut s,|_|{
+            match display_catalog::request_scale(&control,ScaleCommand::Options)? {
+                ScaleReply::Options{revision,connector,current120,mask}=>{
+                    let seed=settled_before_protection.ok_or("protected single catalog seed missing")?;
+                    if revision<=old.revision || connector!=old.connector || current120!=120 ||
+                        (sleep && revision!=seed.revision+1) || (!sleep && revision!=seed.revision) ||
+                        !display_catalog::scale_options(mask).any(|s|s==150) {
+                        return Err("protected single scale lost its fresh original connector catalog".into());}
+                    choice=Some(ScaleChoice{revision,connector,scale120:150});Ok(true)
+                },
+                ScaleReply::Rejected=>Ok(false),_=>Err("unexpected protected single scale reply".into()),
+            }
+        })?;
+        let choice=choice.ok_or("missing fresh protected single scale choice")?;
+        let seed=settled_before_protection.ok_or("protected single catalog seed missing")?;
+        if sleep && display_catalog::request_scale(&control,ScaleCommand::Try(seed))?!=ScaleReply::Rejected {
+            return Err("single wake accepted a stale pre-suspend catalog choice".into());
+        }
+        if display_catalog::request_scale(&control,ScaleCommand::Try(old))?!=ScaleReply::Rejected ||
+            display_catalog::request_scale(&control,ScaleCommand::Try(choice))?!=ScaleReply::Queued ||
+            display_catalog::request_scale(&control,ScaleCommand::Try(choice))?!=ScaleReply::Rejected {
+            return Err("single protected display accepted stale or duplicate choice".into());
+        }
+        let gen=(1u64<<63)+4;
+        wait_preview(&mut q,&mut s,&control,150,original,wl_output::Transform::Normal,Some(gen))?;
+        paint(&mut q,&mut s,&shm,&surface,9,150)?;
+        if display_mode::request(&control,ModeCommand::Revert(gen-2))?!=ModeReply::Rejected ||
+            display_mode::request(&control,ModeCommand::Revert(gen))?!=ModeReply::Accepted ||
+            display_mode::request(&control,ModeCommand::Revert(gen))?!=ModeReply::Rejected {
+            return Err("protected single display accepted stale decision".into());
+        }
+        wait_preview(&mut q,&mut s,&control,120,original,wl_output::Transform::Normal,None)?;
+        println!("MELANIA_QEMU_SINGLE_PROTECTED_SCALE_ROUNDTRIP=120,150,120");
+        println!("MELANIA_QEMU_SINGLE_PROTECTED_FRESH_CATALOG={} old={}",choice.revision,seed.revision);
+    }else{paint(&mut q,&mut s,&shm,&surface,9,120)?;}
+    for index in 10..=12 {paint(&mut q,&mut s,&shm,&surface,index,120)?;}
     if s.frame!=12 || s.released!=12 || s.enters!=1 || s.failed {return Err("single display retained role not proved".into());}
     println!("MELANIA_QEMU_SINGLE_CLIENT_PASS=true");
     Ok(())

@@ -498,21 +498,28 @@ def run_ordinary_packaged_lock(args):
     private_parent(args.phase.parent)
     private_parent(args.qmp.parent)
     deadline = time.monotonic() + args.timeout
+    original_count = args.ordinary_output_count
+    expected_modes = [(1280, 800)] if original_count == 1 else [(1280, 800), (1024, 768)]
 
     def wait(step):
         wait_marker(args.serial, f"MELANIA_QEMU_ORDINARY_LOCK_{step}=true", deadline)
 
     def capture(label):
         images = [dump(args.qmp, args.report / f"ordinary-{label}-{head}.ppm", head)
-                  for head in range(2)]
-        if [image[0] for image in images] != [(1280, 800), (1024, 768)]:
-            raise RuntimeError("ordinary lock changed the original two monitor modes")
+                  for head in range(original_count)]
+        if [image[0] for image in images] != expected_modes:
+            raise RuntimeError("ordinary lock changed the original verified monitor modes")
         return images
 
     with socket.socket(socket.AF_UNIX) as phase:
         phase.settimeout(25)
         connect_phase(phase, args.phase, deadline)
         wait("APP_READY")
+        if original_count == 1:
+            # The root observer has to independently verify the live DRM
+            # connector count and immutable one-output profile. A missing
+            # second screenshot is not evidence that the scene has one head.
+            wait_marker(args.serial, "MELANIA_QEMU_ORDINARY_LOCK_ORIGINAL_OUTPUT_COUNT=1", deadline)
         before = capture("before")
         point = ordinary_app_point(before)
         # Separate USB tablet reports from button and keyboard edges under TCG.
@@ -530,17 +537,17 @@ def run_ordinary_packaged_lock(args):
         if args.ordinary_s3_awake:
             wait("S3_AWAKE_READY")
             still_open = capture("awake-before-suspend")
-            if ordinary_app_point(still_open) != point or still_open[1] != before[1]:
+            if ordinary_app_point(still_open) != point or still_open[1:] != before[1:]:
                 raise RuntimeError("awake suspend did not begin with the original desktop")
         else:
             for key, down in (("meta_l", True), ("l", True), ("l", False), ("meta_l", False)):
                 key_edge(args.qmp, key, down)
                 time.sleep(0.08)
             wait("PROMPT_READY")
-            primary, secondary = capture("prompt")
+            primary, *secondary = capture("prompt")
             initial_prompt = primary
             verify_graphical_primary(*primary)
-            if any(secondary[1]):
+            if any(any(pixels) for _, pixels in secondary):
                 raise RuntimeError("ordinary lock exposed secondary monitor pixels")
         if args.ordinary_s3:
             # Fetch over the private phase socket before S3; retain it
@@ -576,16 +583,19 @@ def run_ordinary_packaged_lock(args):
             black_pair_seen = False
             try:
                 while True:
-                    primary, secondary = capture("woke-protected")
-                    secondary_inactive = (hashlib.sha256(secondary[1]).hexdigest()
-                                          == inactive[1])
+                    primary, *secondary = capture("woke-protected")
+                    secondary_inactive = any(hashlib.sha256(pixels).hexdigest() == inactive[1]
+                                             for _, pixels in secondary)
                     # Independent partial evidence only: both screenshot
                     # pixel arrays are black, not QEMU's inactive placeholder.
                     # Never send credentials on the strength of black alone.
-                    if not black_pair_seen and not any(primary[1]) and not any(secondary[1]):
+                    secondary_black = not any(any(pixels) for _, pixels in secondary)
+                    if not black_pair_seen and not any(primary[1]) and secondary_black:
                         black_pair_seen = True
-                        print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_BLACK_PAIR=true", flush=True)
-                    if any(secondary[1]) and not secondary_inactive:
+                        # Never label one real screenshot a verified pair.
+                        black_marker = "BLACK_SINGLE" if original_count == 1 else "BLACK_PAIR"
+                        print(f"MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_{black_marker}=true", flush=True)
+                    if not secondary_black and not secondary_inactive:
                         raise RuntimeError("installed S3 wake exposed secondary monitor pixels")
                     primary_pending = (not any(primary[1]) or
                                        hashlib.sha256(primary[1]).hexdigest() == inactive[0])
@@ -594,37 +604,37 @@ def run_ordinary_packaged_lock(args):
                         if not secondary_inactive:
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_PROTECTED_NOTICE=true", flush=True)
                             wait("S3_INPUT_FENCED")
-                            primary, secondary = capture("woke-locked")
+                            primary, *secondary = capture("woke-locked")
                             verify_graphical_primary(*primary)
-                            if primary == initial_prompt or any(secondary[1]):
+                            if primary == initial_prompt or any(any(pixels) for _, pixels in secondary):
                                 raise RuntimeError("installed wake did not keep its distinct protected prompt")
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_LOCKED_FRAME=true", flush=True)
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_INPUT_FENCED=true", flush=True)
                             time.sleep(10)
-                            idle_primary, idle_secondary = capture("woke-protected-idle")
+                            idle_primary, *idle_secondary = capture("woke-protected-idle")
                             if idle_primary != primary or idle_secondary != secondary:
                                 raise RuntimeError("installed wake lost protected scanouts while idle")
                             press_key(args.qmp, "f8", edge_delay=0.25)
                             wait("S3_PROTECTED_KEY")
                             wait("S3_AUTH_READY")
-                            ready, secondary = capture("woke-auth-ready")
+                            ready, *secondary = capture("woke-auth-ready")
                             verify_graphical_primary(*ready)
-                            if any(secondary[1]):
+                            if any(any(pixels) for _, pixels in secondary):
                                 raise RuntimeError("installed wake Ready exposed secondary pixels")
                             # Actual fixture account passwords are 24 hex digits.
                             # No real credential is fetched or passed on this path.
                             type_credential(args.qmp, b"wrong")
                             wait("S3_AUTH_DENIED")
-                            denied, secondary = capture("woke-auth-denied")
+                            denied, *secondary = capture("woke-auth-denied")
                             verify_graphical_primary(*denied, rejected=True)
-                            if any(secondary[1]) or denied == ready:
+                            if any(any(pixels) for _, pixels in secondary) or denied == ready:
                                 raise RuntimeError("installed wake denial did not preserve protected outputs")
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_PAM_DENIAL_PROTECTED=true", flush=True)
                             press_key(args.qmp, "ret", edge_delay=0.25)
                             wait("S3_AUTH_RETRY_READY")
-                            retry, secondary = capture("woke-auth-retry")
+                            retry, *secondary = capture("woke-auth-retry")
                             verify_graphical_primary(*retry)
-                            if any(secondary[1]):
+                            if any(any(pixels) for _, pixels in secondary):
                                 raise RuntimeError("installed wake retry exposed secondary pixels")
                             try:
                                 # The wake loop checks retained identities between
@@ -637,8 +647,8 @@ def run_ordinary_packaged_lock(args):
                                   flush=True)
                             wait("S3_NORMAL_READY")
                             restored = capture("woke-normal-session")
-                            if ordinary_app_point(restored) != point or restored[1] != before[1]:
-                                raise RuntimeError("installed wake did not replay the original two-head scene")
+                            if ordinary_app_point(restored) != point or restored[1:] != before[1:]:
+                                raise RuntimeError("installed wake did not replay the original verified scene")
                             phase.sendall(b"R")
                             press_key(args.qmp, "f9", edge_delay=0.25)
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_RESTORE_F9_SENT=true", flush=True)
@@ -693,9 +703,9 @@ def run_ordinary_packaged_lock(args):
             phase.sendall(b"W")
             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_WRONG_INPUT_DELIVERED=true", flush=True)
             wait("REJECTED_READY")
-            primary, secondary = capture("rejected")
+            primary, *secondary = capture("rejected")
             verify_graphical_primary(*primary, rejected=True)
-            if any(secondary[1]):
+            if any(any(pixels) for _, pixels in secondary):
                 raise RuntimeError("ordinary rejection exposed secondary monitor pixels")
             # Retry binds a fresh editor. Let the neutral key and its
             # release settle fully before beginning the next entry.
@@ -714,7 +724,7 @@ def run_ordinary_packaged_lock(args):
             del secret
         wait("RESTORED_READY")
         restored = capture("restored")
-        if ordinary_app_point(restored) != point or restored[1] != before[1]:
+        if ordinary_app_point(restored) != point or restored[1:] != before[1:]:
             raise RuntimeError("original ordinary app or secondary desktop did not return")
         press_key(args.qmp, "f9", edge_delay=0.08)
     print("MELANIA_QEMU_ORDINARY_LOCK_HOST_PIXELS_AND_KEYS_PASS=true", flush=True)
@@ -752,6 +762,8 @@ def main():
                         help="Verify actual Start keyboard search and Escape retirement")
     parser.add_argument("--installed-start-settings", action="store_true",
                         help="Verify actual installed Settings launched by Start search")
+    parser.add_argument("--ordinary-output-count", type=int, choices=(1, 2), default=2,
+                        help="Expected independently verified ordinary lock output cohort")
     parser.add_argument("--ordinary-s3", action="store_true")
     parser.add_argument("--ordinary-s3-awake", action="store_true")
     parser.add_argument("--wake-credential-socket", type=Path)
@@ -762,6 +774,8 @@ def main():
         parser.error("--ordinary-s3-awake requires --ordinary-s3")
     if args.ordinary_s3 and not args.ordinary_packaged:
         parser.error("--ordinary-s3 requires --ordinary-packaged")
+    if args.ordinary_output_count == 1 and (not args.ordinary_packaged or args.ordinary_s3_awake):
+        parser.error("single-output witness requires the exact ordinary protected fixture")
     if args.ordinary_packaged:
         run_ordinary_packaged_lock(args)
         return
