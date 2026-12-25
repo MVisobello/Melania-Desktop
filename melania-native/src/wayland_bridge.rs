@@ -8590,6 +8590,7 @@ fn stage_installed_shm_backend<'a>(
         return Err("physical renderer lacks ordinary display control or installed PAM protection".into());
     }
     let physical_profile=physical.is_some();
+    let physical_connectors=physical.as_ref().map(|authority|authority.original_connector_ids());
     let combined=display_preview && !mixed_scale_fixture &&
         (physical_profile || melania_native::native_gbm_scanout::installed_display_lock_vm_opt_in());
     if combined && lock_layout.is_none() {
@@ -8684,7 +8685,14 @@ fn stage_installed_shm_backend<'a>(
             println!("MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_CONFIRMED=120,180");
             println!("MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_VIEWPORT={}x{}",expected_viewport.size().0,expected_viewport.size().1);
         } else if display_preview {
-            let expected_count=if !physical_profile && ((!combined && melania_native::native_gbm_scanout::installed_single_display_vm_opt_in()) ||
+            let expected_count=if let Some(connectors)=physical_connectors.as_ref() {
+                let mut actual=heads.iter().map(|head|head.id).collect::<Vec<_>>();
+                actual.sort_unstable();
+                if &actual!=connectors {
+                    return Err("physical boot receipts do not describe the independently acquired original connectors".into());
+                }
+                connectors.len()
+            }else if !physical_profile && ((!combined && melania_native::native_gbm_scanout::installed_single_display_vm_opt_in()) ||
                 (combined && melania_native::native_gbm_scanout::installed_single_display_protected_vm_opt_in())) {1}else{2};
             let logical=heads.iter().map(|head|head.logical_rect().ok_or("invalid ordinary display rectangle"))
                 .collect::<Result<Vec<_>,_>>()?;

@@ -2959,6 +2959,40 @@ pub struct PhysicalInstalledDisplayAuthority {
     path:std::path::PathBuf,
     identity:crate::native_drm_node_identity::DrmNodeIdentity,
     driver:String,
+    original_routes:Vec<(u32,u32)>,
+}
+
+// The physically admitted protected cohort is taken from the acquired
+// DRM card, never from a CLI count, user environment or VM marker.
+// Scope the first physical trial to the independently validated one-
+// and two-output paths. Do not equate an unplugged two-head layout with
+// a boot-time single-output cohort.
+fn checked_physical_original_routes(mut routes:Vec<(u32,u32)>)->Option<Vec<(u32,u32)>> {
+    if !matches!(routes.len(),1|2) || routes.iter().any(|&(connector,crtc)|connector==0 || crtc==0) {
+        return None;
+    }
+    routes.sort_unstable();
+    if routes.windows(2).any(|pair|pair[0].0==pair[1].0 || pair[0].1==pair[1].1) {
+        return None;
+    }
+    Some(routes)
+}
+fn physical_route_cohort(card:&DrmDeviceFd)->Result<Vec<(u32,u32)>,Box<dyn Error>> {
+    let (topology,_)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+    checked_physical_original_routes(topology.active.iter().map(|r|
+        (u32::from(r.connector),u32::from(r.crtc))).collect())
+        .ok_or("physical protected display requires one or two distinct actual active routes".into())
+}
+
+#[cfg(test)]
+#[test]
+fn installed_physical_cohort_bounds_require_original_distinct_routes() {
+    assert_eq!(checked_physical_original_routes(vec![(43,42)]),Some(vec![(43,42)]));
+    assert_eq!(checked_physical_original_routes(vec![(43,42),(36,35)]),Some(vec![(36,35),(43,42)]));
+    for rejected in [vec![],vec![(0,42)],vec![(43,0)],vec![(43,35),(43,42)],
+        vec![(36,42),(43,42)],vec![(36,35),(43,42),(44,48)]] {
+        assert!(checked_physical_original_routes(rejected).is_none());
+    }
 }
 
 fn physical_installed_driver(name:&str)->bool {
@@ -2983,11 +3017,18 @@ impl PhysicalInstalledDisplayAuthority {
         let info=drm::Device::get_driver(card)?;
         let driver=info.name().to_str().filter(|name|physical_installed_driver(name))
             .ok_or("physical display authority refuses virtual or non-rendering DRM")?.to_owned();
-        let authority=Self{login,permit,path:path.to_owned(),identity,driver};
+        let original_routes=physical_route_cohort(card)?;
+        let authority=Self{login,permit,path:path.to_owned(),identity,driver,original_routes};
         authority.recheck(card)?;
         Ok(authority)
     }
 
+    #[doc(hidden)]
+    pub fn original_output_count(&self)->usize {self.original_routes.len()}
+    #[doc(hidden)]
+    pub fn original_connector_ids(&self)->Vec<u32> {
+        self.original_routes.iter().map(|&(connector,_)|connector).collect()
+    }
     fn recheck(&self,card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
         use std::{fs,sync::mpsc};
         if !cfg!(feature="installed-session-preview") ||
@@ -3021,6 +3062,9 @@ impl PhysicalInstalledDisplayAuthority {
             if drm::Device::get_driver(card)?.name().to_str()!=Some(self.driver.as_str()) ||
                 !physical_installed_driver(&self.driver) || installed_preview_uses_vm_counter(card) {
                 return Err("physical protected display changed the acquired DRM driver".into());
+            }
+            if physical_route_cohort(card)?!=self.original_routes {
+                return Err("physical protected display lost the original acquired route cohort".into());
             }
             Ok(())
         };
@@ -3352,8 +3396,17 @@ fn run_active_multi_shm(
         installed_lock.is_none() && wake_route.is_none();
     let single_protected=installed_single_display_protected_vm_opt_in() &&
         installed_lock.is_some() && (wake_route.is_none() || installed_display_sleep_vm_opt_in());
-    let original_display_count=if physical.is_none() && installed_preview_uses_vm_counter(&card) &&
-        (single_unprotected || single_protected) {1}else{2};
+    let original_display_count=if let Some(authority)=physical.as_ref() {
+        // Reobserve the exact real connector/CRTC identities independently
+        // before any allocation. The physical entry is still private.
+        let current=checked_physical_original_routes(topology.active.iter().map(|r|
+            (u32::from(r.connector),u32::from(r.crtc))).collect())
+            .ok_or("physical display lost its original route cohort")?;
+        if current!=authority.original_routes {
+            return Err("physical renderer observed different routes from typed authority".into());
+        }
+        authority.original_output_count()
+    }else if installed_preview_uses_vm_counter(&card) && (single_unprotected || single_protected) {1}else{2};
     if installed_mixed_scale && !mixed_scale_fixture &&
         (profile!=ActiveScanoutProfile::InstalledSeat || topology.active.len()!=original_display_count ||
          wake_route.is_some()!=display_wake.is_some() || installed_lock.is_some() &&
