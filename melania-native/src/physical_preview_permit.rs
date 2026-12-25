@@ -41,6 +41,77 @@ fn file_trusted(uid: u32, mode: u32, links: u64) -> bool {
     uid == 0 && mode & 0o7777 == 0o444 && links == 1
 }
 
+const INSTALLED_DIR: &str = "/usr/lib/melania-native-diagnostic";
+const INSTALLED_EXE: &str = "/usr/lib/melania-native-diagnostic/melania-native";
+
+fn package_file_trusted(uid: u32, mode: u32, links: u64, expected_mode: u32) -> bool {
+    uid == 0 && mode & 0o7777 == expected_mode && links == 1
+}
+
+fn parse_installed_commit(bytes: &[u8]) -> Result<String, &'static str> {
+    let commit = std::str::from_utf8(bytes).map_err(|_| "invalid installed commit encoding")?
+        .strip_suffix('\n').ok_or("missing installed commit terminator")?;
+    if !lower_hex(commit, 40) { return Err("invalid installed package commit"); }
+    Ok(commit.to_owned())
+}
+
+fn open_pinned_regular(root: &File, name: &'static [u8]) -> std::io::Result<File> {
+    let fd = unsafe {
+        libc::openat(root.as_raw_fd(), name.as_ptr().cast(),
+                     libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+    };
+    if fd < 0 { return Err(std::io::Error::last_os_error()); }
+    Ok(unsafe {File::from_raw_fd(fd)})
+}
+
+/// Read only the root-owned installed package and pin the actual running
+/// executable's inode. A command-line or environment-supplied commit is
+/// not trusted, and a process left running across package replacement is
+/// not admitted. No DRM access or session launch occurs here.
+fn read_verified_installed_commit() -> Result<String, Box<dyn std::error::Error>> {
+    let root = OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(Path::new(INSTALLED_DIR))?;
+    let dir = root.metadata()?;
+    if !dir.is_dir() || !directory_trusted(dir.uid(), dir.mode()) {
+        return Err("untrusted installed diagnostic package directory".into());
+    }
+    let exe = open_pinned_regular(&root, b"melania-native\0")?;
+    let installed = exe.metadata()?;
+    if !installed.is_file() || !package_file_trusted(installed.uid(), installed.mode(), installed.nlink(), 0o755) ||
+        fs::read_link("/proc/self/exe")? != Path::new(INSTALLED_EXE) {
+        return Err("untrusted installed native executable".into());
+    }
+    let running = File::open("/proc/self/exe")?.metadata()?;
+    if running.dev() != installed.dev() || running.ino() != installed.ino() {
+        return Err("running native executable is no longer the installed package".into());
+    }
+    let file = open_pinned_regular(&root, b"COMMIT\0")?;
+    let before = file.metadata()?;
+    if !before.is_file() || !package_file_trusted(before.uid(), before.mode(), before.nlink(), 0o644) || before.len() != 41 {
+        return Err("untrusted installed commit file".into());
+    }
+    let mut bytes=Vec::new();
+    (&file).take(42).read_to_end(&mut bytes)?;
+    let after = file.metadata()?;
+    if before.dev()!=after.dev() || before.ino()!=after.ino() ||
+        before.len()!=bytes.len() as u64 || before.len()!=after.len() ||
+        before.mtime()!=after.mtime() || before.mtime_nsec()!=after.mtime_nsec() ||
+        !package_file_trusted(after.uid(), after.mode(), after.nlink(), 0o644) {
+        return Err("installed commit changed while being read".into());
+    }
+    let current_exe = open_pinned_regular(&root, b"melania-native\0")?.metadata()?;
+    let current_commit = open_pinned_regular(&root, b"COMMIT\0")?.metadata()?;
+    let current_dir = fs::symlink_metadata(INSTALLED_DIR)?;
+    if current_exe.dev()!=installed.dev() || current_exe.ino()!=installed.ino() ||
+        current_commit.dev()!=before.dev() || current_commit.ino()!=before.ino() ||
+        current_dir.dev()!=dir.dev() || current_dir.ino()!=dir.ino() ||
+        !current_dir.is_dir() || !directory_trusted(current_dir.uid(),current_dir.mode()) {
+        return Err("installed package replaced during admission".into());
+    }
+    Ok(parse_installed_commit(&bytes)?)
+}
+
 impl PhysicalPreviewPermit {
     fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
         if bytes.is_empty() || bytes.len() > MAX_PERMIT || !bytes.ends_with(b"\n") {
@@ -124,6 +195,24 @@ impl PhysicalPreviewPermit {
         Ok(permit)
     }
 
+    /// Future installer admission: bind to the exact running root-owned
+    /// package rather than a caller-supplied revision, before any device
+    /// is opened. Still requires verified login, PAM and DRM authority.
+    pub fn read_for_verified_installed_login(uid: u32, seat: &str)
+        -> Result<Self, Box<dyn std::error::Error>> {
+        let commit=read_verified_installed_commit()?;
+        let permit=Self::read_for_verified_login(uid,seat,&commit)?;
+        permit.recheck_verified_installed_login()?;
+        Ok(permit)
+    }
+
+    pub fn recheck_verified_installed_login(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if read_verified_installed_commit()?!=self.package_commit {
+            return Err("installed native package changed since admission".into());
+        }
+        self.recheck()
+    }
+
     /// Allow a launcher to revalidate the original admission after a
     /// potentially blocking setup step. Does not grant frame authority.
     pub fn recheck(&self) -> Result<(), Box<dyn std::error::Error>> {
@@ -162,6 +251,21 @@ mod tests {
             assert!(PhysicalPreviewPermit::parse(invalid.as_bytes()).is_err());
         }
         assert!(PhysicalPreviewPermit::parse(&[0xff;MAX_PERMIT+1]).is_err());
+    }
+
+    #[test]
+    fn physical_preview_permit_requires_pinned_installed_commit() {
+        assert_eq!(parse_installed_commit(format!("{COMMIT}\n").as_bytes()).unwrap(), COMMIT);
+        for invalid in [COMMIT.to_owned(), format!("{}\n",COMMIT.to_uppercase()),
+            format!("{COMMIT}\n\n"), format!(" {COMMIT}\n"), "other\n".to_owned()] {
+            assert!(parse_installed_commit(invalid.as_bytes()).is_err());
+        }
+        assert!(package_file_trusted(0,0o644,1,0o644));
+        assert!(package_file_trusted(0,0o755,1,0o755));
+        assert!(!package_file_trusted(1000,0o644,1,0o644));
+        assert!(!package_file_trusted(0,0o664,1,0o644));
+        assert!(!package_file_trusted(0,0o4755,1,0o755));
+        assert!(!package_file_trusted(0,0o644,2,0o644));
     }
 
     #[test]
