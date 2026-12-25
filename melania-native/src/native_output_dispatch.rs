@@ -582,6 +582,7 @@ pub(crate) enum SelectedRefreshSettlement {
 /// cohort before its normal topology gate can revoke it. This is NOT a
 /// detach receipt, a KMS write permit or a new presentation epoch.
 #[allow(dead_code)]
+#[derive(Clone,Debug,PartialEq,Eq)]
 pub(crate) struct InstalledIdleWithdrawal {
     pub(crate) epoch:MultiOutputScanoutEpoch,
     pub(crate) previous:crate::native_output_topology::NativeOutputTopology,

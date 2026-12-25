@@ -558,6 +558,7 @@ struct BridgeState {
     persistent_kms_mode:bool,
     installed_renderer_transport:bool,
     installed_scale_frame_fence:bool,
+    installed_withdrawal_parked:bool,
     installed_scale_last_frame:Option<melania_native::native_frame_order::FrameIdentity>,
     persistent_shutdown_requested:bool,
     persistent_shutdown_signal:Arc<AtomicBool>,
@@ -6745,7 +6746,7 @@ fn installed_lock_clock_us()->Result<u64,Box<dyn Error>>{
 fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
     // Continue dispatching seat/udev events during shutdown, not user input.
     // No new WM action or pixel request may race the final KMS receipt.
-    if state.persistent_stop_pending() {return;}
+    if state.persistent_stop_pending() || state.installed_withdrawal_parked || state.gpu_watch.connector_reprobe_pending().is_some() {return;}
     if state.prepared_vt.blocks_input() {return;}
     // No physical input reaches a Wayland client after a VT/seat pause.
     let seat_ticket=state.native_presentation_guard.ticket(state.lifecycle.seat_active());
@@ -10980,7 +10981,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         persistent_kms_mode:installed_renderer || std::env::var("MELANIA_NATIVE_PERSISTENT_KMS")
             .as_deref()==Ok("YES_DISPOSABLE_QEMU"),
         installed_renderer_transport:installed_renderer,
-        installed_scale_frame_fence:false,installed_scale_last_frame:None,
+        installed_scale_frame_fence:false,installed_withdrawal_parked:false,installed_scale_last_frame:None,
         persistent_shutdown_requested:false,
         persistent_shutdown_signal:Arc::clone(&shutdown_flag),
         continuous_worker:None,continuous_inflight:None,
@@ -11331,7 +11332,33 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             UdevEvent::Removed{device_id}=>DeviceChange::Removed{
                 id:*device_id as u64},
         };
-        let reason=state.gpu_watch.observe(&change);
+        // Only the explicit installed generic two-head controller may
+        // park a same-card Changed. It never authorizes a KMS change;
+        // the worker and bridge must prove a genuine original connector
+        // withdrawal. All other card loss and unsettled frames remain
+        // on the irreversible strict path.
+        let candidate=display_preview && !mixed_scale_fixture && !xwayland &&
+            state.verified_shm_outputs.as_ref().is_some_and(|layout|layout.layout.projections().len()==2) &&
+            (!state.installed_scale_frame_fence || state.installed_withdrawal_parked || state.gpu_watch.connector_reprobe_pending().is_some()) &&
+            state.installed_scale_last_frame.is_some() && state.continuous_inflight.is_none() &&
+            state.continuous_pending.is_none() && state.direct_gpu_pending.is_none() &&
+            state.direct_gpu_shm_inflight.is_none() && state.direct_gpu_removal_inflight.is_none() &&
+            state.direct_gpu_move_inflight.is_none() && state.direct_gpu_raise_inflight.is_none() &&
+            state.direct_gpu_visibility_inflight.is_none() && !state.lock_input.input_blocked() &&
+            state.window_interaction.active_key().is_none() && state.pointer_buttons_held.is_empty();
+        let reason=if candidate {
+            use melania_native::native_gpu_watch::ConnectorChangeDecision;
+            match state.gpu_watch.observe_connector_candidate(&change) {
+                ConnectorChangeDecision::Deferred(_)=>{
+                    state.installed_scale_frame_fence=true;
+                    state.lifecycle.on_udev(event);
+                    println!("MELANIA_NATIVE_INSTALLED_CONNECTOR_REPROBE_PARKED=true");
+                    return;
+                },
+                ConnectorChangeDecision::Revoked(reason)=>Some(reason),
+                ConnectorChangeDecision::Ignored=>None,
+            }
+        } else {state.gpu_watch.observe(&change)};
         state.lifecycle.on_udev(event);
         if let Some(reason)=reason {
             if state.prepared_vt!=PreparedVt::Off {
@@ -11945,6 +11972,13 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     let mut multi_retire_rx:Option<(QemuSleepRoute,std::sync::mpsc::Receiver<QemuSleepRoute>)>=None;
     let mut multi_mode_bridge=LiveMultiModeBridge::default();
     let mut installed_scale_pinned_roles:Option<PublishedInstalledScaleScene>=None;
+    let mut installed_withdrawal_plan:Option<InstalledWithdrawalBridgePlan>=None;
+    let mut installed_withdrawal_admission:Option<(PresentationToken,
+        melania_native::native_presentation_guard::InstalledTopologyKey,
+        melania_native::native_frame_order::FrameIdentity,
+        std::sync::mpsc::SyncSender<Vec<melania_native::layer_surface_layout::LayerReflowRole>>,
+        Instant)>=None;
+    let mut installed_withdrawal_pending_since:Option<Instant>=None;
     // Explicit isolated installed mixed VM only. Reuse the existing
     // Settings MODE protocol and authenticated same-user private socket.
     // Normal packaged sessions do not expose this diagnostic endpoint.
@@ -13497,6 +13531,47 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     display.flush_clients()?;
                     notice.observed.try_send(ack).map_err(|_|"selected refresh publication acknowledgment expired")?;
                 }
+                Ok(LiveMultiModeEvent::InstalledWithdrawalAdmission{before,key,last,observed})=>{
+                    if !display_preview || mixed_scale_fixture || xwayland ||
+                        installed_withdrawal_plan.is_some() || installed_withdrawal_admission.is_some() ||
+                        installed_scale_requested || installed_scale_choice.is_some() ||
+                        installed_scale_pinned_roles.is_some() || installed_scale_pending_notice.is_some() ||
+                        installed_refresh_control.is_some() || key.generation!=installed_scale_generations.candidate() ||
+                        installed_orientation_epoch!=Some(melania_native::native_mode_preview::ModePreviewEpoch{
+                            presentation:before,routing_revision:key.previous_routing}) ||
+                        state.installed_scale_last_frame!=Some(last) ||
+                        state.continuous_inflight.is_some() || state.continuous_pending.is_some() ||
+                        state.direct_gpu_pending.is_some() || !state.direct_gpu_clients.is_idle() {
+                        return Err("unsettled, foreign or unsolicited installed withdrawal admission".into());
+                    }
+                    // If the renderer observed the physical disconnect first,
+                    // park immediately, but wait for the real same-card udev
+                    // notification before granting the quarantined admission.
+                    state.installed_scale_frame_fence=true;
+                    state.installed_withdrawal_parked=true;
+                    installed_withdrawal_admission=Some((before,key,last,observed,Instant::now()));
+                }
+                Ok(LiveMultiModeEvent::InstalledWithdrawalScene(notice))=>{
+                    if !display_preview || mixed_scale_fixture || xwayland ||
+                        installed_withdrawal_admission.is_some() ||
+                        installed_orientation_epoch.is_none_or(|epoch|epoch.presentation!=notice.before) {
+                        return Err("installed survivor arrived on an unrelated display controller".into());
+                    }
+                    let plan=installed_withdrawal_plan.take().ok_or("withdrawal scene has no quarantined admission")?;
+                    let owner=integrated_drm.as_ref().ok_or("installed withdrawal lost original owned card")?;
+                    let card_path=selected_kms_card.as_deref().ok_or("installed withdrawal has no known original card path")?;
+                    let token=publish_installed_withdrawal_bridge(&mut state,&mut multi_mode_bridge,&notice,owner,card_path,plan)?;
+                    display.flush_clients()?;
+                    notice.observed.try_send(token).map_err(|_|"withdrawal survivor token was not consumed")?;
+                    installed_scale_generations.advance().ok_or("withdrawal bridge generation exhausted")?;
+                    installed_orientation_epoch=None;
+                    installed_orientation_catalog=None;
+                    installed_withdrawal_pending_since=None;
+                    state.installed_withdrawal_parked=false;
+                    state.installed_scale_frame_fence=false;
+                    state.installed_scale_last_frame=None;
+                    state.submit_continuous_frame()?;
+                }
                 Ok(LiveMultiModeEvent::InstalledRefresh(notice))=>{
                     use std::os::fd::AsFd;
                     let expected_generation=if notice.restored {installed_scale_generations.restoration()}else{installed_scale_generations.candidate()};
@@ -13608,11 +13683,42 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) if multi_mode_bridge.saved.is_some() ||
-                    installed_scale_requested || installed_scale_pinned_roles.is_some() || installed_scale_pending_notice.is_some()=>{
+                    installed_scale_requested || installed_scale_pinned_roles.is_some() || installed_scale_pending_notice.is_some() ||
+                    installed_withdrawal_plan.is_some() || installed_withdrawal_admission.is_some() ||
+                    state.gpu_watch.connector_reprobe_pending().is_some()=>{
                     return Err("native multihead mode worker vanished before Wayland restore".into());
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty|std::sync::mpsc::TryRecvError::Disconnected)=>{},
             }
+        }
+        if let Some(udev)=state.gpu_watch.connector_reprobe_pending() {
+            let since=*installed_withdrawal_pending_since.get_or_insert_with(Instant::now);
+            if since.elapsed()>=Duration::from_secs(8) {
+                state.gpu_watch.fail_connector_reprobe(udev);
+                state.native_presentation_guard.revoke();
+                return Err("installed connector reprobe did not publish its verified survivor before deadline".into());
+            }
+            if let Some((before,key,last,observed,received))=installed_withdrawal_admission.take() {
+                if received.elapsed()>=Duration::from_secs(4) ||
+                    state.installed_scale_last_frame!=Some(last) ||
+                    installed_scale_requested || installed_scale_choice.is_some() ||
+                    installed_scale_pinned_roles.is_some() || installed_refresh_control.is_some() {
+                    return Err("installed connector admission lost its original settled frame".into());
+                }
+                let owner=integrated_drm.as_ref().ok_or("withdrawal admission lost original owned card")?;
+                let card_path=selected_kms_card.as_deref().ok_or("withdrawal admission lost original card path")?;
+                melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+                    card_path,owner.live_fd()?,Some(owner.identity()))?;
+                let (plan,roles)=prepare_installed_withdrawal_bridge(&mut state,before,key,udev)?;
+                if installed_withdrawal_plan.replace(plan).is_some() {
+                    return Err("overlapping installed connector quarantines".into());
+                }
+                observed.try_send(roles).map_err(|_|"withdrawal renderer did not receive admitted original layer plan")?;
+                println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_ADMITTED survivor={} removed={}",key.survivor,key.removed);
+            }
+        } else if installed_withdrawal_admission.as_ref().is_some_and(|(_,_,_,_,received)|
+            received.elapsed()>=Duration::from_secs(4)) {
+            return Err("installed withdrawal lacked real same-card udev notification".into());
         }
         if let Some((rx,route,initial_timing))=mode_roundtrip_rx.as_ref() {
             use melania_native::native_mode_preview::{ModeTransitionNotice,OutputOrientation};
@@ -13752,6 +13858,9 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             use melania_native::native_mode_preview_ipc::{DisplayRequest,InstalledDisplayReply};
             endpoint.pump_installed_request(|request|match request {
                 DisplayRequest::Mode(command)=>InstalledDisplayReply::Mode((||{
+                if state.gpu_watch.connector_reprobe_pending().is_some() || installed_withdrawal_admission.is_some() || installed_withdrawal_plan.is_some() {
+                    return if command==ModeCommand::Status {ModeReply::Pending}else{ModeReply::Rejected};
+                }
                 if let Some(control)=installed_refresh_control.as_ref() {
                     if command!=ModeCommand::Status && state.lock_input.input_blocked() {return ModeReply::Rejected;}
                     let active=installed_orientation_epoch.filter(|epoch|
@@ -13805,7 +13914,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
 
                 })()),
                 DisplayRequest::Scale(command)=>InstalledDisplayReply::Scale((||{
-                if installed_scale_requested || installed_scale_choice.is_some() ||
+                if installed_scale_requested || installed_scale_choice.is_some() || state.installed_scale_frame_fence ||
                     state.installed_scale_last_frame.is_none() || installed_layer_reflow_pending(&state) || state.lock_input.input_blocked() ||
                     state.native_presentation_guard.ticket(state.lifecycle.seat_active()).is_none() {
                     if matches!(command,ScaleCommand::Try(_)) {
@@ -13860,7 +13969,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 DisplayRequest::Catalog(command)=>InstalledDisplayReply::Catalog((||{
                 use std::os::fd::AsFd;
                 use melania_control::display_catalog::{CatalogCommand,CatalogReply};
-                if installed_scale_requested || installed_scale_choice.is_some() ||
+                if installed_scale_requested || installed_scale_choice.is_some() || state.installed_scale_frame_fence ||
                     state.installed_scale_last_frame.is_none() || installed_layer_reflow_pending(&state) ||
                     state.lock_input.input_blocked() ||
                     state.known_window_surfaces.live_count()<3 ||
@@ -15107,7 +15216,7 @@ fn x11_clipboard_mimes(mimes:Vec<String>)->Vec<String> {
 impl BridgeState {
     fn native_clipboard_epoch(&self)->Option<PresentationToken> {
         self.native_presentation_guard.ticket(self.lifecycle.seat_active() &&
-            !self.lock_input.input_blocked())
+            !self.lock_input.input_blocked() && !self.installed_withdrawal_parked && self.gpu_watch.connector_reprobe_pending().is_none())
     }
 
     fn native_x11_clipboard_focused(&self,xwm:XwmId)->bool {

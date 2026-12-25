@@ -6,7 +6,7 @@ use crate::{
     continuous_kms_stream::{DirectGpuFrame,DirectGpuUpdate},
     native_frame_order::FrameIdentity,
     native_output_dispatch::NativeMultiOutputFlips,
-    native_persistent_frame_receive::{FrameBoundary,FrameReadPhase,PersistentFrameRead,MAX_PARTIAL_FRAME_TIME},
+    native_persistent_frame_receive::{FrameAdmission,FrameBoundary,FrameReadPhase,PersistentFrameRead,MAX_PARTIAL_FRAME_TIME},
     native_shm_multi_presenter::NativeShmMultiPresenter,
     output_scale::{ScaledOutput,ScanoutProjection},
     outputs::ActiveOutputModes,
@@ -579,6 +579,13 @@ pub enum QemuLiveModeEvent {
     Withdrawal(QemuLiveWithdrawalNotice),
     SelectedRefresh(QemuSelectedRefreshNotice),
     InstalledScale(InstalledScaleSceneNotice),
+    InstalledWithdrawalAdmission{
+        before:crate::native_presentation_guard::PresentationToken,
+        key:crate::native_presentation_guard::InstalledTopologyKey,
+        last:FrameIdentity,
+        observed:std::sync::mpsc::SyncSender<Vec<crate::layer_surface_layout::LayerReflowRole>>,
+    },
+    InstalledWithdrawalScene(InstalledWithdrawalSceneNotice),
     InstalledRefresh(InstalledRefreshNotice),
     InstalledRefreshReady{control:std::sync::Arc<crate::InstalledRefreshControl>,generation:u64},
     InstalledRefreshSettled{control:std::sync::Arc<crate::InstalledRefreshControl>,generation:u64,restored:bool},
@@ -868,10 +875,19 @@ fn read_frame_event<C>(
 fn read_frame_event_phase<C>(
     stream:&mut UnixStream,gpu:&std::sync::mpsc::Receiver<DirectGpuFrame>,
     previous:Option<FrameIdentity>,mut guard:impl FnMut(FrameReadPhase)->io::Result<()>,
-    control:impl FnMut()->io::Result<Option<C>>,
+    mut control:impl FnMut()->io::Result<Option<C>>,
+)->Result<ReadEvent<C>,Box<dyn Error>> {
+    read_frame_event_parkable(stream,gpu,previous,
+        |phase|guard(phase).map(|_|FrameAdmission::Ready),|_|control())
+}
+
+fn read_frame_event_parkable<C>(
+    stream:&mut UnixStream,gpu:&std::sync::mpsc::Receiver<DirectGpuFrame>,
+    previous:Option<FrameIdentity>,mut guard:impl FnMut(FrameReadPhase)->io::Result<FrameAdmission>,
+    control:impl FnMut(FrameAdmission)->io::Result<Option<C>>,
 )->Result<ReadEvent<C>,Box<dyn Error>> {
     let mut header=[0u8;32];
-    let read=match PersistentFrameRead::begin_or_control_phase(
+    let read=match PersistentFrameRead::begin_or_control_phase_parked(
         stream,&mut header,MAX_PARTIAL_FRAME_TIME,&mut guard,control,
     )? {
         FrameBoundary::Started(read)=>read,
@@ -879,9 +895,15 @@ fn read_frame_event_phase<C>(
         FrameBoundary::Closed=>return Ok(ReadEvent::Closed),
     };
     let identity=frame_identity(&header,previous)?;
-    read.read_payload_guarded(stream,&mut [],||guard(FrameReadPhase::InFlight))?;
+    let mut inflight=|| {
+        if guard(FrameReadPhase::InFlight)?!=FrameAdmission::Ready {
+            return Err(io::Error::other("parked connector boundary cannot complete ordinary frame"));
+        }
+        Ok(())
+    };
+    read.read_payload_guarded(stream,&mut [],&mut inflight)?;
     let limit=Instant::now().checked_add(Duration::from_secs(2)).ok_or("direct channel deadline overflow")?;
-    let frame=receive_gpu_update_guarded(gpu,limit,||guard(FrameReadPhase::InFlight))?;
+    let frame=receive_gpu_update_guarded(gpu,limit,&mut inflight)?;
     let ticket=frame.0;
     if (ticket.ticket.epoch,ticket.ticket.sequence,ticket.generation)!=
         (identity.epoch,identity.sequence,identity.generation) {
@@ -1354,6 +1376,7 @@ enum LiveBoundary {
     Protect(crate::session_lock::QemuLockReviewRequest),
     Installed(crate::session_lock::InstalledRendererRequest),
     InstalledScale(InstalledScaleRequest),
+    InstalledWithdrawal,
 }
 
 impl LiveRefresh {
@@ -2975,6 +2998,10 @@ fn run_active_multi_shm(
     let egl_retry_head=std::cell::Cell::new(None::<u32>);
     let mut adopted_session=None;
     let mut withdrawn_session=None;
+    let mut installed_withdrawn:Option<crate::native_atomic_output_test::InstalledWithdrawalReceipt>=None;
+    let installed_withdrawal_uncertain=std::sync::atomic::AtomicBool::new(false);
+    let mut installed_withdrawal_attempted=false;
+    let mut installed_withdrawal_published=false;
     // Keep an exact adopted timing witness ONLY after a successful
     // renderer-owned refresh Keep. The immutable console baseline is
     // still restored on native logout, including a sequence of Keeps.
@@ -4274,13 +4301,35 @@ fn run_active_multi_shm(
                     scene.get(panel_slot).is_some_and(|role|
                         role.visible && role.band()==NativeSceneBand::Top && role.layer_output()==Some(connector))
             } else {eligible};
-            let event=read_frame_event(&mut stream,&gpu,prior,|| {
+            let withdrawal=std::cell::RefCell::new(None::<crate::native_output_dispatch::InstalledIdleWithdrawal>);
+            // Initially support only the generic installed idle desktop,
+            // never a protected session or a still-live modeset preview.
+            let can_withdraw=installed_mixed_scale && !mixed_scale_fixture && prior.is_some() &&
+                installed_withdrawn.is_none() && installed_scale_original.is_none() &&
+                installed_refresh_original.is_none() && installed_resolution_original.is_none();
+            let event=read_frame_event_parkable(&mut stream,&gpu,prior,|phase| {
                 guard().map_err(io::Error::other)?;
+                if can_withdraw && phase==FrameReadPhase::Boundary {
+                    match flips.installed_idle_withdrawal().map_err(io::Error::other)? {
+                        Some(candidate)=>{
+                            let mut pinned=withdrawal.borrow_mut();
+                            if pinned.as_ref().is_some_and(|before|before!=&candidate) {
+                                return Err(io::Error::other("withdrawal candidate changed during admission"));
+                            }
+                            *pinned=Some(candidate);
+                            return Ok(FrameAdmission::Parked);
+                        },
+                        None if withdrawal.borrow().is_some()=>
+                            return Err(io::Error::other("withdrawal disappeared before admission")),
+                        None=>return Ok(FrameAdmission::Ready),
+                    }
+                }
                 if !flips.verify_quiescent_topology().map_err(io::Error::other)? {
                     return Err(io::Error::other("direct read attempted with pending multihead flip"));
                 }
-                Ok(())
-            },|| {
+                Ok(FrameAdmission::Ready)
+            },|admission_state| {
+                if admission_state==FrameAdmission::Parked {return Ok(Some(LiveBoundary::InstalledWithdrawal));}
                 if let Some(lock)=installed_lock.as_ref() {
                     use std::sync::mpsc::TryRecvError;
                     match lock.try_recv() {
@@ -4319,6 +4368,85 @@ fn run_active_multi_shm(
                     return Err("installed scale renderer stopped before verified restore".into()),
                 ReadEvent::Closed=>break,
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
+                ReadEvent::Control(LiveBoundary::InstalledWithdrawal)=>{
+                    use crate::native_presentation_guard::InstalledTopologyKey;
+                    use crate::native_mode_preview::ModePreviewEpoch;
+                    use crate::layer_surface_layout::PreparedLayerWithdrawal;
+                    let original=withdrawal.into_inner().ok_or("withdrawal lost exact idle cohort")?;
+                    installed_withdrawal_attempted=true;
+                    let last=prior.ok_or("withdrawal has no original ordinary frame")?;
+                    let key=InstalledTopologyKey{previous_routing:original.epoch.generation().get(),
+                        generation:installed_scale_generations.candidate(),
+                        survivor:u32::from(original.survivor),removed:u32::from(original.removed)};
+                    let scope=ModePreviewEpoch{presentation:mode_lane.0,routing_revision:key.previous_routing};
+                    let (observed,ack)=std::sync::mpsc::sync_channel(1);
+                    mode_lane.1.try_send(QemuLiveModeEvent::InstalledWithdrawalAdmission{
+                        before:mode_lane.0,key,last,observed,
+                    }).map_err(|_|"withdrawal bridge admission unavailable")?;
+                    let admitted=Instant::now()+Duration::from_secs(5);
+                    let roles=loop {
+                        guard()?;
+                        if Instant::now()>=admitted {return Err("withdrawal bridge did not authorize quarantined original scene".into());}
+                        match ack.recv_timeout(Duration::from_millis(100)) {
+                            Ok(roles)=>break roles,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{},
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>return Err("withdrawal bridge admission abandoned".into()),
+                        }
+                    };
+                    let observed=flips.installed_idle_withdrawal()?.ok_or("withdrawal disappeared after bridge admission")?;
+                    if observed!=original {return Err("withdrawal observed cohort changed after bridge admission".into());}
+                    let from=flips.scaled_layout().clone();
+                    let old=from.projections().iter().find(|projection|projection.native_head().id==key.survivor)
+                        .copied().ok_or("withdrawal lost surviving projection")?;
+                    let projection=ScanoutProjection::new(crate::output_scale::ScaledOutput{
+                        logical_x:0,logical_y:0,..old.native_head()},old.orientation())
+                        .ok_or("withdrawal cannot normalize surviving head")?;
+                    let candidate_viewport=GpuViewport::for_single_origin_projection(projection,key.survivor)?;
+                    let mut to=from.clone();
+                    to.reconfigure_projected(vec![projection]).map_err(|e|format!("withdrawal projection: {e:?}"))?;
+                    let layer_plan=PreparedLayerWithdrawal::prepare(&from,&to,key.removed,&roles)
+                        .map_err(|e|format!("withdrawal layer plan: {e:?}"))?;
+                    let trial=scene.stage_installed_withdrawal(&from,&to,candidate_viewport,&layer_plan)?;
+                    let receipt=crate::native_atomic_output_test::detach_installed_withdrawn_scanout(
+                        &card,&original.previous,&original.timings,&original.pairs,scope,key.generation,
+                        &installed_withdrawal_uncertain,&mut guard)?;
+                    // Once the detach has happened retain the receipt until
+                    // cleanup; a failed repaint/publication cannot resume
+                    // a predecessor two-head restore or release live BOs.
+                    installed_withdrawn=Some(receipt);
+                    let receipt=installed_withdrawn.as_ref().expect("pinned actual detached scanout");
+                    let (scanout,proof)=repaint_installed_withdrawal(&card,&mut flips,receipt,&to,mode_lane.0,
+                        |out,fb|draw(&mut renderer,RenderPass::Desktop(&trial,None,false),out,fb),&mut guard)?;
+                    let (observed,ack)=std::sync::mpsc::sync_channel(1);
+                    let mut rects=trial.windows().iter().map(|role|(role.id,role.rect)).collect::<Vec<_>>();
+                    rects.sort_unstable_by_key(|(slot,_)|*slot);
+                    mode_lane.1.try_send(QemuLiveModeEvent::InstalledWithdrawalScene(InstalledWithdrawalSceneNotice{
+                        key,before:mode_lane.0,proof,scanout,viewport:candidate_viewport,rects,observed,
+                        receipt:receipt.clone(),
+                    })).map_err(|_|"withdrawal publication unavailable")?;
+                    // Keep the original private receipt until independent
+                    // bridge publication and actual surviving route agree.
+                    let token=ack.recv_timeout(Duration::from_secs(5))
+                        .map_err(|_|"withdrawal survivor publication was not acknowledged")?;
+                    guard()?;
+                    if token==mode_lane.0 || token.normal_generation().is_none() {
+                        return Err("withdrawal received a stale or protected presentation token".into());
+                    }
+                    let (_,fronts)=flips.checked_current_fronts()?;
+                    let actual=fronts.first().filter(|(id,_,_)|*id==key.survivor)
+                        .ok_or("withdrawal lost actual survivor front after publication")?.2;
+                    receipt.verify_survivor_front(&card,drm::control::from_u32(actual)
+                        .ok_or("withdrawal survivor has invalid final FB")?,&mut guard)?;
+                    installed_withdrawal_published=true;
+                    installed_withdrawal_uncertain.store(false,std::sync::atomic::Ordering::Release);
+                    mode_lane.0=token;
+                    scene=trial;
+                    active_viewport=candidate_viewport;
+                    swapchains.retain(|(id,_)|*id==original.survivor);
+                    installed_scale_generations.advance().ok_or("withdrawal generation exhausted")?;
+                    println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_RENDERER_REJOINED survivor={} removed={}",key.survivor,key.removed);
+                    continue 'present;
+                },
                 ReadEvent::Control(LiveBoundary::InstalledScale(request))=>{
                     installed_scale_admitted=Some(request);
                     continue 'present;
@@ -4980,7 +5108,7 @@ fn run_active_multi_shm(
     // On a clean exit from the isolated preview session, return
     // both heads to the independently pinned console atomically.
     // The usual non-preview path retains its existing per-CRTC rollback.
-    let atomic=withdrawn_session.is_none() && pinned_console.is_some() &&
+    let atomic=!installed_withdrawal_attempted && withdrawn_session.is_none() && pinned_console.is_some() &&
         (work.is_ok() || adopted_session.is_some());
     let mut cleanup=None;
     let mut retain_owned_buffers=false;
@@ -5010,9 +5138,42 @@ fn run_active_multi_shm(
             for entry in &mut rollback {entry.restored=true;}
         }
     }
+    if installed_withdrawal_attempted {
+        let settled=(||->Result<(),Box<dyn Error>>{
+            if work.is_err() || !installed_withdrawal_published ||
+                installed_withdrawal_uncertain.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("unpublished or uncertain installed withdrawal; retire unproven scanout ownership".into());
+            }
+            let receipt=installed_withdrawn.as_ref().ok_or("installed withdrawal lost cleanup receipt")?;
+            guard()?;
+            let (_,fronts)=flips.checked_current_fronts()?;
+            let [(id,crtc,fb)]=fronts.as_slice() else {return Err("withdrawal cleanup has foreign CRTC".into());};
+            if *id!=u32::from(receipt.survivor.connector) || *crtc!=u32::from(receipt.survivor.crtc) {
+                return Err("withdrawal cleanup lost survivor route".into());
+            }
+            receipt.verify_survivor_front(&card,drm::control::from_u32(*fb)
+                .ok_or("invalid survivor cleanup FB")?,&mut guard)?;
+            let index=rollback.iter().position(|entry|entry.connector==receipt.survivor.connector)
+                .ok_or("withdrawal survivor lacks original console owner")?;
+            match installed_adopted_refresh.get(id) {
+                Some(expected)=>rollback[index].restore_adopted_mode(*expected)?,
+                None=>rollback[index].restore()?,
+            };
+            crate::native_atomic_output_test::verify_installed_removed_scanout(&card,receipt.removed,receipt.removed_owned)?;
+            guard()?;
+            for entry in &mut rollback {entry.restored=true;}
+            println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_CONSOLE_SURVIVOR_RESTORED=true");
+            Ok(())
+        })();
+        if let Err(error)=settled {
+            for entry in &mut rollback {entry.ownership_lost=true;}
+            retain_owned_buffers=true;
+            cleanup=Some(error);
+        }
+    }
     flips.revoke();
     drop(flips);
-    let withdrawn=withdrawn_session.is_some();
+    let withdrawn=withdrawn_session.is_some() || installed_withdrawal_attempted;
     if let Some(mut survivor)=withdrawn_session.take() {
         let settled=(||->Result<(),Box<dyn Error>>{
             guard()?;

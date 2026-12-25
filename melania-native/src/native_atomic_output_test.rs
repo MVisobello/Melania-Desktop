@@ -607,6 +607,7 @@ impl InstalledResolutionReceipt {
 /// surviving Wayland output. Those require an independently staged and
 /// freshly painted survivor scene under a new routing revision.
 #[allow(dead_code)]
+#[derive(Clone)]
 pub(crate) struct InstalledWithdrawalReceipt {
     pub(crate) scope:crate::native_mode_preview::ModePreviewEpoch,
     pub(crate) generation:u64,
@@ -655,7 +656,7 @@ fn installed_scale_plan_withdrawal_cannot_borrow_old_or_foreign_scanout_pairs() 
 /// Strict independent scanout readback after a connector has genuinely
 /// disconnected. A detached CRTC must have no plane on either of the
 /// old owned framebuffers, including planes outside the active inventory.
-fn verify_installed_removed_scanout(
+pub(crate) fn verify_installed_removed_scanout(
     card:&impl ControlDevice,removed:ActiveOutputRoute,pair:[framebuffer::Handle;2],
 )->Result<(),Box<dyn Error>> {
     let descriptor=card.get_connector(removed.connector,false)?;
