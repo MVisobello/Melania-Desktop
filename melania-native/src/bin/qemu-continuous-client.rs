@@ -814,7 +814,9 @@ fn submit_gpu_resize_buffer(state:&mut Client,queue:&mut wayland_client::EventQu
 /// independent physical-key/PAM lock witness; no compositor test callback.
 fn installed_lock_display_roundtrip(state:&mut Client,queue:&mut wayland_client::EventQueue<Client>,
     surface:&wl_surface::WlSurface,path:&std::path::Path,index:u32,
-)->Result<(),Box<dyn Error>> {
+    stale:Option<(melania_control::display_catalog::ScaleChoice,u64)>,
+    leave_pending:bool,stale_confirmation:Option<u64>,
+)->Result<u64,Box<dyn Error>> {
     use melania_control::display_catalog::{request_scale,scale_options,ScaleChoice,ScaleCommand,ScaleReply};
     use melania_control::display_mode::{request,ModeCommand,ModeReply};
     let deadline=Instant::now()+Duration::from_secs(12);
@@ -830,6 +832,14 @@ fn installed_lock_display_roundtrip(state:&mut Client,queue:&mut wayland_client:
         queue.roundtrip(state)?;
         thread::sleep(Duration::from_millis(40));
     };
+    if let Some((old,_))=stale {
+        if choice.connector!=old.connector || choice.revision<=old.revision ||
+            request_scale(path,ScaleCommand::Try(old))?!=ScaleReply::Rejected {
+            return Err("display wake accepted a stale pre-sleep catalog choice".into());
+        }
+        println!("MELANIA_QEMU_PACKAGED_APP_DISPLAY_WAKE_STALE_CATALOG_REJECTED old_revision={} new_revision={}",
+            old.revision,choice.revision);
+    }
     if request_scale(path,ScaleCommand::Try(choice))?!=ScaleReply::Queued {
         return Err("combined lock client could not request actual right-head preview".into());
     }
@@ -843,6 +853,23 @@ fn installed_lock_display_roundtrip(state:&mut Client,queue:&mut wayland_client:
         queue.roundtrip(state)?;
         thread::sleep(Duration::from_millis(40));
     };
+    if let Some(old_generation)=stale.map(|(_,old)|old).or(stale_confirmation) {
+        if generation<=old_generation ||
+            request(path,ModeCommand::Keep(old_generation))?!=ModeReply::Rejected ||
+            request(path,ModeCommand::Revert(old_generation))?!=ModeReply::Rejected {
+            return Err("post-protection display admitted a stale confirmation".into());
+        }
+        if stale.is_some() {
+            println!("MELANIA_QEMU_PACKAGED_APP_DISPLAY_WAKE_STALE_DECISION_REJECTED=true");
+        } else {
+            println!("MELANIA_QEMU_PACKAGED_APP_ACTIVE_LOCK_STALE_DECISION_REJECTED=true");
+        }
+    }
+    if leave_pending {
+        println!("MELANIA_QEMU_PACKAGED_APP_LOCK_DISPLAY_ACTIVE_CANDIDATE frame={index} generation={generation} role={}",surface.id().protocol_id());
+        std::io::stdout().flush()?;
+        return Ok(generation);
+    }
     if request(path,ModeCommand::Revert(generation))?!=ModeReply::Accepted {
         return Err("combined lock client could not revert actual preview".into());
     }
@@ -861,7 +888,7 @@ fn installed_lock_display_roundtrip(state:&mut Client,queue:&mut wayland_client:
     }
     println!("MELANIA_QEMU_PACKAGED_APP_LOCK_DISPLAY_ROUNDTRIP frame={index} generation={generation} role={}",surface.id().protocol_id());
     std::io::stdout().flush()?;
-    Ok(())
+    Ok(generation)
 }
 
 fn main()->Result<(),Box<dyn Error>> {
@@ -1114,11 +1141,17 @@ fn main()->Result<(),Box<dyn Error>> {
     };
     let installed_lock_display=match std::env::var_os("MELANIA_QEMU_PACKAGED_APP_LOCK_DISPLAY_SOCKET") {
         None=>None,
-        Some(path) if installed_continuity && std::env::var_os("MELANIA_QEMU_PACKAGED_APP_WAKE_POINTER").is_none()
+        Some(path) if installed_continuity
             && ["sys_vendor","product_name"].iter().any(|field|
                 std::fs::read_to_string(format!("/sys/class/dmi/id/{field}")).is_ok_and(|value|
                     ["QEMU","Bochs","KVM"].iter().any(|name|value.contains(name))))=>Some(std::path::PathBuf::from(path)),
         _=>return Err("combined display and lock requires the isolated original SHM continuity fixture".into()),
+    };
+    let installed_lock_active=match std::env::var("MELANIA_QEMU_PACKAGED_APP_LOCK_DISPLAY_ACTIVE").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if installed_lock_display.is_some() &&
+            std::env::var_os("MELANIA_QEMU_PACKAGED_APP_WAKE_POINTER").is_none()=>true,
+        _=>return Err("active preview lock requires isolated non-sleep display continuity".into()),
     };
     let installed_wake_pointer=match std::env::var("MELANIA_QEMU_PACKAGED_APP_WAKE_POINTER").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
@@ -1138,6 +1171,8 @@ fn main()->Result<(),Box<dyn Error>> {
         surface.set_buffer_scale(2);
         println!("MELANIA_QEMU_PACKAGED_APP_INTEGER_SCALE=2");
     }
+    let mut display_first_generation=None;
+    let mut display_sleep_choice=None;
     for index in 1..=total {
         // Preserve 1..=total for normal sessions. The two-buffer QEMU
         // probe presents GPU frames 1 and 2 with independent actual KMS
@@ -1262,9 +1297,44 @@ fn main()->Result<(),Box<dyn Error>> {
         buffer.destroy();
         pool.destroy();
         if let Some(path)=installed_lock_display.as_ref().filter(|_|matches!(index,3|9)) {
-            installed_lock_display_roundtrip(&mut state,&mut queue,&surface,path,index)?;
+            let stale=if index==9 && installed_wake_pointer {
+                Some((display_sleep_choice.take().ok_or("missing actual pre-sleep catalog")?,
+                    display_first_generation.ok_or("missing actual pre-sleep confirmation generation")?))
+            } else {None};
+            let prior_confirmation=if index==9 && installed_lock_active {display_first_generation}else{None};
+            let generation=installed_lock_display_roundtrip(&mut state,&mut queue,&surface,path,index,stale,
+                installed_lock_active && index==3,prior_confirmation)?;
+            if index==3 {display_first_generation=Some(generation);}
         }
         if installed_continuity && index==6 {
+            if let Some(path)=installed_lock_display.as_ref().filter(|_|installed_lock_active) {
+                use melania_control::display_mode::{request,ModeCommand,ModeReply};
+                match request(path,ModeCommand::Status)? {
+                    ModeReply::Preview{generation,remaining_ms}
+                        if Some(generation)==display_first_generation && (15000..=50000).contains(&remaining_ms)=>{
+                        println!("MELANIA_QEMU_PACKAGED_APP_ACTIVE_LOCK_READY generation={generation} remaining_ms={remaining_ms}");
+                    },
+                    _=>return Err("lock fixture did not hold an actual still-confirmable display preview".into()),
+                }
+            }
+            if let Some(path)=installed_lock_display.as_ref().filter(|_|installed_wake_pointer) {
+                use melania_control::display_catalog::{request_scale,scale_options,ScaleChoice,ScaleCommand,ScaleReply};
+                let deadline=Instant::now()+Duration::from_secs(8);
+                display_sleep_choice=Some(loop {
+                    match request_scale(path,ScaleCommand::Options)? {
+                        ScaleReply::Options{revision,connector,current120:120,mask}
+                            if scale_options(mask).any(|scale|scale==150)=>{
+                            println!("MELANIA_QEMU_PACKAGED_APP_DISPLAY_SLEEP_CATALOG revision={revision} connector={connector}");
+                            break ScaleChoice{revision,connector,scale120:150};
+                        },
+                        ScaleReply::Rejected if Instant::now()<deadline=>{},
+                        _=>return Err("display sleep did not pin the original live catalog".into()),
+                    }
+                    queue.roundtrip(&mut state)?;
+                    if state.frame_done_count!=6 || !surface.is_alive() {return Err("display sleep lost original callback or role".into());}
+                    thread::sleep(Duration::from_millis(40));
+                });
+            }
             // The driver must exercise lock or suspend and validate its
             // protected frames before it injects a real F9 press/release.
             // Neither this marker nor the keystroke authorizes resume.
