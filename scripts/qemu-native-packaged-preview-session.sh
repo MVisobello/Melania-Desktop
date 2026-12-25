@@ -426,13 +426,14 @@ if [[ "$expected_outputs" == 2 ]]; then
         fail packaged_generic_display_roundtrip_not_verified
       printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_GENERIC_DISPLAY_PASS=true' >> "$work/render.log"
       if [[ "$installed_withdrawal" == yes ]]; then
-        survivor="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=\([0-9][0-9]*\) size=1280x800 refresh_millihz=74994$/\1/p' "$work/render.log")"
-        [[ "$survivor" =~ ^[1-9][0-9]*$ && "$survivor" != "$target_connector" &&
-           "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_ADMITTED survivor=$survivor removed=$target_connector" "$work/render.log")" == 1 &&
-           "$(grep -Ec "^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_DETACHED generation=9223372036854775812 survivor=$survivor removed=$target_connector written=(true|false)$" "$work/render.log")" == 1 &&
+        removed_connector="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=\([0-9][0-9]*\) size=1280x800 refresh_millihz=74994$/\1/p' "$work/render.log")"
+        survivor="$target_connector"
+        [[ "$survivor" =~ ^[1-9][0-9]*$ && "$survivor" != "$removed_connector" &&
+           "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_ADMITTED survivor=$survivor removed=$removed_connector" "$work/render.log")" == 1 &&
+           "$(grep -Ec "^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_DETACHED generation=9223372036854775812 survivor=$survivor removed=$removed_connector written=(true|false)$" "$work/render.log")" == 1 &&
            "$(grep -Ec "^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SURVIVOR_REPAINT generation=9223372036854775812 connector=$survivor crtc=[1-9][0-9]* fb=[1-9][0-9]*$" "$work/render.log")" == 1 &&
-           "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_PUBLISHED survivor=$survivor removed=$target_connector roles=4" "$work/render.log")" == 1 &&
-           "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_WITHDRAWAL_RENDERER_REJOINED survivor=$survivor removed=$target_connector" "$work/render.log")" == 1 ]] ||
+           "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_PUBLISHED survivor=$survivor removed=$removed_connector roles=4" "$work/render.log")" == 1 &&
+           "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_WITHDRAWAL_RENDERER_REJOINED survivor=$survivor removed=$removed_connector" "$work/render.log")" == 1 ]] ||
           fail installed_withdrawal_missing_actual_kernel_and_bridge_repaint
         awk -v survivor="$survivor" '
           /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_RENDERER_REJOINED / {rejoin=NR}
@@ -979,6 +980,11 @@ if [[ "$installed_withdrawal" == yes ]]; then
     fail installed_withdrawal_survivor_console_not_restored
   grep -Fq 'MELANIA_NATIVE_LAYER_MONITOR_CHANGE_DELEGATED=true' "$work/render.log" ||
     fail installed_withdrawal_private_layer_delegation_not_observed
+  # The original automatic shell roles must really redraw at the new
+  # primary's geometry after the removed monitor has disappeared.
+  [[ "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_KMS_ACK generation=9223372036854775812 slot=1 serial=[1-9][0-9]* width=1024 height=60 sequence=[1-9][0-9]*$' "$work/render.log")" == 1 &&
+     "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_KMS_ACK generation=9223372036854775812 slot=2 serial=[1-9][0-9]* width=1024 height=768 sequence=[1-9][0-9]*$' "$work/render.log")" == 1 ]] ||
+    fail installed_primary_withdrawal_shell_reflow_not_verified
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_INSTALLED_WITHDRAWAL_PASS=true' >> "$work/render.log"
 fi
 # After reap prove the two original unique connections vanished, independent

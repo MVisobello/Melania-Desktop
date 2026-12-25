@@ -35,12 +35,14 @@ def console_identities(address, call=gdbus):
     return identities[0]
 
 
-def set_right(address, expected_device, width, height, call=gdbus):
+def set_right(address, expected_device, width, height, call=gdbus, console=1):
     if (width,height) not in {(1024,768),(0,0)}:
         raise ValueError("unapproved diagnostic UI dimensions")
     if console_identities(address,call) != expected_device:
         raise ValueError("QEMU D-Bus console identity changed")
-    path = "/org/qemu/Display1/Console_1"
+    if console not in (0, 1):
+        raise ValueError("unapproved virtual display console")
+    path = f"/org/qemu/Display1/Console_{console}"
     if call(address,path,CONSOLE+".SetUIInfo",0,0,0,0,width,height) != "()":
         raise ValueError("QEMU rejected or malformed the Virtual-2 UI-info response")
 
@@ -122,7 +124,10 @@ def main():
             # this actual host-side virtual unplug. Never reconnect in
             # this session or use host ACK instead of real guest readback.
             wait_serial(args.serial, "MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_READY=true", 1170)
-            set_right(bus, identity, 0, 0)
+            # Only this disposable primary-loss fixture disconnects the
+            # independently identified exact Console_0. Startup still
+            # attaches the secondary Console_1 above.
+            set_right(bus, identity, 0, 0, console=0)
             print("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_ACK=true", flush=True)
         return
     wait_serial(args.serial,"MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RIGHT=true",args.before)

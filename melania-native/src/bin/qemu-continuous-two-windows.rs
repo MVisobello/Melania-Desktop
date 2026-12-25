@@ -390,8 +390,12 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
             if let Some(wire)=state.translated_preview.as_mut() {wire.remove(name);}
             if (state.preview_withdrawal || state.installed_withdrawal_fixture) &&
                 state.original_output_names.iter().any(|(id,_)|*id==name) {
-                let retired=state.original_membership_outputs[1].as_ref().is_some_and(|right|
-                    state.original_output_names.iter().any(|(id,output)|*id==name && output==right));
+                // This isolated installed fixture physically removes the
+                // original primary; the older private preview fixture still
+                // removes the secondary.
+                let removed=if state.installed_withdrawal_fixture {0}else{1};
+                let retired=state.original_membership_outputs[removed].as_ref().is_some_and(|original|
+                    state.original_output_names.iter().any(|(id,output)|*id==name && output==original));
                 if !state.withdrawal_armed || !retired || state.withdrawn_global.replace(name).is_some() {
                     state.withdrawal_wire_failed=true;
                 }
@@ -737,14 +741,17 @@ impl Dispatch<wl_surface::WlSurface,()> for Client {
              _:&(),_:&Connection,_:&QueueHandle<Self>){
         if (state.preview_withdrawal || state.installed_withdrawal_fixture) && state.withdrawal_armed {
             if let wl_surface::Event::Enter{output}|wl_surface::Event::Leave{output}=&event {
-                if state.second_surface.as_ref()!=Some(surface) {
+                let removed=if state.installed_withdrawal_fixture {0}else{1};
+                let surviving=1-removed;
+                let relocating=if removed==0 {&state.first_surface}else{&state.second_surface};
+                if relocating.as_ref()!=Some(surface) {
                     state.withdrawal_wire_failed=true;
                 } else if matches!(&event,wl_surface::Event::Leave{..}) &&
-                    state.original_membership_outputs[1].as_ref()==Some(output) &&
+                    state.original_membership_outputs[removed].as_ref()==Some(output) &&
                     state.relocated_membership==0 {
                     state.relocated_membership=1;
                 } else if matches!(&event,wl_surface::Event::Enter{..}) &&
-                    state.original_membership_outputs[0].as_ref()==Some(output) &&
+                    state.original_membership_outputs[surviving].as_ref()==Some(output) &&
                     state.relocated_membership==1 {
                     state.relocated_membership=2;
                 } else {
@@ -1472,7 +1479,7 @@ fn main()->Result<(),Box<dyn Error>> {
             // The original two windows remain mapped. No more frame is
             // submitted until the independently unplugged right global
             // vanishes and B enters the exact original primary proxy.
-            let left=state.original_membership_outputs[0].clone().ok_or("lost original surviving output")?;
+            let surviving=state.original_membership_outputs[1].clone().ok_or("lost original surviving secondary output")?;
             let deadline=Instant::now()+Duration::from_secs(22);
             loop {
                 queue.roundtrip(&mut state)?;
@@ -1484,7 +1491,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 if state.withdrawn_global.is_some() && state.relocated_membership==2 &&
                     state.fractions==[120,120] &&
                     state.paired_done.iter().any(|(proxy,mode,origin,_)|
-                        proxy==&left && *mode==(1280,800,74994) && *origin==(0,0)) {
+                        proxy==&surviving && *mode==(1024,768,74993) && *origin==(0,0)) {
                     println!("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_WIRE_VERIFIED role_a={} role_b={} removed_global={}",
                         first.id().protocol_id(),second.id().protocol_id(),state.withdrawn_global.unwrap());
                     std::io::stdout().flush()?;

@@ -763,8 +763,10 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
   if [[ "$installed_withdrawal" == yes ]]; then
     log="$base/user/client.log"
     render="$base/user/render.log"
-    first=/sys/class/drm/card0-Virtual-1
-    second=/sys/class/drm/card0-Virtual-2
+    # This isolated witness removes the original primary (Virtual-1).
+    # The unchanged secondary must remain connected and enabled.
+    first=/sys/class/drm/card0-Virtual-2
+    second=/sys/class/drm/card0-Virtual-1
     if [[ "$withdrawal_fence_requested" == no && -f "$log" && ! -L "$log" ]] &&
           grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ARMED=true' "$log"; then
       printf '%s\n' 'installed-idle-withdrawal' > "$base/.withdrawal-fence"
@@ -805,7 +807,7 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
 done
 if [[ "$installed_withdrawal" == yes ]]; then
   [[ "$withdrawal_armed" == yes && "$withdrawal_disconnected" == yes &&
-     "$(cat /sys/class/drm/card0-Virtual-2/status)" == disconnected ]] ||
+     "$(cat /sys/class/drm/card0-Virtual-1/status)" == disconnected ]] ||
     die installed_withdrawal_root_disconnect_not_retained
 fi
 native_line="$(grep -Ex 'MELANIA_QEMU_DM_AUTHENTICATED_SESSION=native uid=[0-9]+ id=[A-Za-z0-9]+' "$base/user/native.log")"
