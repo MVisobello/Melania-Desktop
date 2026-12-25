@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Explicit root-admin opt-in for the future physical preview, no compositor start.
 
-This creates only a boot-, UID-, seat- and installed-commit-bound permit.
+This creates only a boot-, UID-, seat-, session-, VT- and installed-commit-bound permit.
 It does not register a session, touch DRM, change Labwc, or authenticate PAM.
 """
 import argparse
@@ -18,7 +18,7 @@ SEAT_RE = re.compile(r'seat[A-Za-z0-9_-]{1,28}\Z')
 SESSION_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z')
 COMMIT_RE = re.compile(r'[0-9a-f]{40}\n\Z')
 BOOT_RE = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n\Z')
-PROPERTIES = ('User', 'Seat', 'Active', 'Remote', 'Class', 'VTNr', 'State')
+PROPERTIES = ('Id', 'Type', 'User', 'Seat', 'Active', 'Remote', 'Class', 'VTNr', 'State')
 
 
 def check_directory(fd):
@@ -82,14 +82,16 @@ def parse_local_session(text):
         if not sep or key not in PROPERTIES or key in fields:
             raise ValueError('unexpected logind properties')
         fields[key] = value
-    if set(fields) != set(PROPERTIES) or fields['Active'] != 'yes' or fields['Remote'] != 'no' or fields['Class'] != 'user' or fields['State'] != 'active':
+    if set(fields) != set(PROPERTIES) or fields['Active'] != 'yes' or fields['Remote'] != 'no' or fields['Class'] != 'user' or fields['State'] != 'active' or fields['Type'] != 'wayland':
         raise ValueError('an active local user login is required')
     if not re.fullmatch(r'[1-9][0-9]*', fields['User']) or not re.fullmatch(r'[1-9][0-9]*', fields['VTNr']):
         raise ValueError('expected non-root UID and local VT')
     uid, vt = int(fields['User']), int(fields['VTNr'])
     if uid >= 2**32-1 or not 1 <= vt <= 63 or not SEAT_RE.fullmatch(fields['Seat']):
         raise ValueError('invalid UID, seat or VT')
-    return uid, fields['Seat'], vt
+    if not SESSION_RE.fullmatch(fields['Id']):
+        raise ValueError('invalid active local session ID')
+    return uid, fields['Seat'], vt, fields['Id']
 
 
 def local_session(session):
@@ -100,17 +102,22 @@ def local_session(session):
     observed = subprocess.run(args, check=True, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, timeout=5,
                               env={'PATH':'/usr/bin:/bin', 'LC_ALL':'C'})
-    return parse_local_session(observed.stdout)
+    identity = parse_local_session(observed.stdout)
+    if identity[3] != session:
+        raise ValueError('logind returned a different session ID')
+    return identity
 
 
 def make_permit(identity, boot_text, commit):
-    uid, seat, vt = identity
+    if len(identity) != 4:
+        raise ValueError('permit must include the exact authenticated session ID')
+    uid, seat, vt, session = identity
     if not isinstance(uid, int) or not 1 <= uid < 2**32-1 or not SEAT_RE.fullmatch(seat):
         raise ValueError('invalid permit identity')
-    if not 1 <= vt <= 63 or not BOOT_RE.fullmatch(boot_text) or not COMMIT_RE.fullmatch(commit + '\n'):
+    if not 1 <= vt <= 63 or not SESSION_RE.fullmatch(session) or not BOOT_RE.fullmatch(boot_text) or not COMMIT_RE.fullmatch(commit + '\n'):
         raise ValueError('invalid permit boot or commit')
-    return ('melania-native-physical-preview-v1\n'
-            f'uid={uid}\nseat={seat}\nboot_id={boot_text[:-1]}\ncommit={commit}\n').encode('ascii')
+    return ('melania-native-physical-preview-v2\n'
+            f'uid={uid}\nseat={seat}\nsession={session}\nvt={vt}\nboot_id={boot_text[:-1]}\ncommit={commit}\n').encode('ascii')
 
 
 def check_live_vt(vt):
@@ -185,7 +192,7 @@ def grant(session):
             except FileNotFoundError:
                 pass
         os.close(fd)
-    print('Physical preview permit written for this boot and installed package. No session started.')
+    print('Physical preview permit written for this exact active login, VT, boot and installed package. No session started.')
 
 
 def revoke():

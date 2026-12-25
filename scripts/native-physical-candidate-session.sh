@@ -7,7 +7,7 @@ fail(){ printf 'Melania physical candidate: %s\n' "$*" >&2; exit 78; }
 root=/usr/lib/melania-native-diagnostic
 binary="$root/melania-native"
 manifest="$root/PHYSICAL-CANDIDATE"
-[[ "$EUID" != 0 && -n "${XDG_SESSION_ID:-}" && "$XDG_SESSION_ID" =~ ^[A-Za-z0-9]{1,32}$ ]] ||
+[[ "$EUID" != 0 && -n "${XDG_SESSION_ID:-}" && "$XDG_SESSION_ID" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] ||
   fail 'Select an authenticated local Wayland test session manually.'
 for path in "$binary" "$root/COMMIT" "$manifest"; do
   [[ -f "$path" && ! -L "$path" ]] || fail 'Missing installed candidate package.'

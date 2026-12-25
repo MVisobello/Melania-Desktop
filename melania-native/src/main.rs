@@ -1504,7 +1504,7 @@ impl PhysicalPreviewAdmission {
         Self::check_login(&login,None)?;
         let identity=login.identity();
         let permit=melania_native::physical_preview_permit::PhysicalPreviewPermit::
-            read_for_verified_installed_login(identity.uid(),identity.seat())?;
+            read_for_verified_installed_login(identity.uid(),identity.seat(),identity.session_id(),identity.vt())?;
         let authority=Self{login,permit};
         authority.recheck(None)?;
         Ok(authority)

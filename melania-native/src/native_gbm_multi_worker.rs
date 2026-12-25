@@ -3026,7 +3026,7 @@ impl PhysicalInstalledDisplayAuthority {
             return Err("physical display authority requires the authenticated acquired seat".into());
         }
         let permit=crate::physical_preview_permit::PhysicalPreviewPermit::
-            read_for_verified_installed_login(login.identity().uid(),acquired_seat)?;
+            read_for_verified_installed_login(login.identity().uid(),acquired_seat,login.identity().session_id(),login.identity().vt())?;
         let info=drm::Device::get_driver(card)?;
         let driver=info.name().to_str().filter(|name|physical_installed_driver(name))
             .ok_or("physical display authority refuses virtual or non-rendering DRM")?.to_owned();

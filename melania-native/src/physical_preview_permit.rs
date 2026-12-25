@@ -8,12 +8,14 @@
 use std::{fs::{self, File, OpenOptions}, io::Read, os::{fd::{AsRawFd, FromRawFd}, unix::fs::{MetadataExt, OpenOptionsExt}}, path::Path};
 
 const PERMIT_DIR: &str = "/run/melania-native-physical-preview";
-const MAX_PERMIT: usize = 256;
+const MAX_PERMIT: usize = 320;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct PhysicalPreviewPermit {
     uid: u32,
     seat: String,
+    session: String,
+    vt: u32,
     boot_id: String,
     package_commit: String,
 }
@@ -21,6 +23,12 @@ pub struct PhysicalPreviewPermit {
 fn seat_valid(seat: &str) -> bool {
     seat.starts_with("seat") && seat.len() > 4 && seat.len() <= 32 &&
         seat.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+}
+
+fn session_valid(session: &str) -> bool {
+    !session.is_empty() && session.len()<=64 &&
+        session.as_bytes()[0].is_ascii_alphanumeric() &&
+        session.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'_' || c==b'-')
 }
 
 fn lower_hex(value: &str, len: usize) -> bool {
@@ -119,7 +127,7 @@ impl PhysicalPreviewPermit {
         }
         let text = std::str::from_utf8(bytes).map_err(|_| "invalid physical permit encoding")?;
         let mut lines = text.split_terminator('\n');
-        if lines.next() != Some("melania-native-physical-preview-v1") {
+        if lines.next() != Some("melania-native-physical-preview-v2") {
             return Err("invalid physical permit version");
         }
         let uid_text = lines.next().and_then(|v| v.strip_prefix("uid="))
@@ -130,6 +138,13 @@ impl PhysicalPreviewPermit {
         }
         let seat = lines.next().and_then(|v| v.strip_prefix("seat="))
             .filter(|s| seat_valid(s)).ok_or("invalid physical permit seat")?;
+        let session=lines.next().and_then(|v|v.strip_prefix("session="))
+            .filter(|s|session_valid(s)).ok_or("invalid physical permit session")?;
+        let vt_text=lines.next().and_then(|v|v.strip_prefix("vt=")).ok_or("missing physical permit VT")?;
+        let vt:u32=vt_text.parse().map_err(|_|"invalid physical permit VT")?;
+        if !(1..=63).contains(&vt) || vt.to_string()!=vt_text {
+            return Err("invalid physical permit canonical local VT");
+        }
         let boot_id = lines.next().and_then(|v| v.strip_prefix("boot_id="))
             .filter(|s| boot_valid(s)).ok_or("invalid physical permit boot")?;
         let package_commit = lines.next().and_then(|v| v.strip_prefix("commit="))
@@ -137,11 +152,12 @@ impl PhysicalPreviewPermit {
         if lines.next().is_some() {
             return Err("unexpected physical permit data");
         }
-        Ok(Self{uid, seat:seat.to_owned(), boot_id:boot_id.to_owned(), package_commit:package_commit.to_owned()})
+        Ok(Self{uid, seat:seat.to_owned(), session:session.to_owned(), vt, boot_id:boot_id.to_owned(), package_commit:package_commit.to_owned()})
     }
 
-    fn matches(&self, uid: u32, seat: &str, boot_id: &str, commit: &str) -> bool {
-        self.uid == uid && self.seat == seat && self.boot_id == boot_id && self.package_commit == commit
+    fn matches(&self,uid:u32,seat:&str,session:&str,vt:u32,boot_id:&str,commit:&str)->bool {
+        self.uid==uid && self.seat==seat && self.session==session && self.vt==vt &&
+            self.boot_id==boot_id && self.package_commit==commit
     }
 
     /// The caller must pass the independently authenticated active logind
@@ -149,10 +165,10 @@ impl PhysicalPreviewPermit {
     /// values from arbitrary environment variables or client requests.
     /// The file is read anew at every admission, is bound to this boot,
     /// and is not sufficient to authorize a physical renderer by itself.
-    pub fn read_for_verified_login(uid: u32, seat: &str, commit: &str)
+    pub fn read_for_verified_login(uid:u32,seat:&str,session:&str,vt:u32,commit:&str)
         -> Result<Self, Box<dyn std::error::Error>> {
         if uid == 0 || unsafe {libc::getuid()} != uid || unsafe {libc::geteuid()} != uid ||
-            !seat_valid(seat) || !lower_hex(commit, 40) {
+            !seat_valid(seat) || !session_valid(session) || !(1..=63).contains(&vt) || !lower_hex(commit,40) {
             return Err("physical preview requires exactly the authenticated non-root package user".into());
         }
         // /run is kernel/administrator controlled. Refuse a symlink at
@@ -189,7 +205,7 @@ impl PhysicalPreviewPermit {
         let boot = boot.strip_suffix('\n').ok_or("untrusted live boot id")?;
         if !boot_valid(boot) {return Err("invalid live boot id".into());}
         let permit=Self::parse(&bytes)?;
-        if !permit.matches(uid,seat,boot,commit) {
+        if !permit.matches(uid,seat,session,vt,boot,commit) {
             return Err("physical preview permit does not match the live login, boot and package".into());
         }
         // A root administrator can revoke this opt-in by unlinking or
@@ -212,10 +228,10 @@ impl PhysicalPreviewPermit {
     /// Future installer admission: bind to the exact running root-owned
     /// package rather than a caller-supplied revision, before any device
     /// is opened. Still requires verified login, PAM and DRM authority.
-    pub fn read_for_verified_installed_login(uid: u32, seat: &str)
+    pub fn read_for_verified_installed_login(uid:u32,seat:&str,session:&str,vt:u32)
         -> Result<Self, Box<dyn std::error::Error>> {
         let commit=read_verified_installed_commit()?;
-        let permit=Self::read_for_verified_login(uid,seat,&commit)?;
+        let permit=Self::read_for_verified_login(uid,seat,session,vt,&commit)?;
         permit.recheck_verified_installed_login()?;
         Ok(permit)
     }
@@ -230,7 +246,7 @@ impl PhysicalPreviewPermit {
     /// Allow a launcher to revalidate the original admission after a
     /// potentially blocking setup step. Does not grant frame authority.
     pub fn recheck(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let current=Self::read_for_verified_login(self.uid,&self.seat,&self.package_commit)?;
+        let current=Self::read_for_verified_login(self.uid,&self.seat,&self.session,self.vt,&self.package_commit)?;
         if &current != self {return Err("physical preview opt-in has changed".into());}
         Ok(())
     }
@@ -242,23 +258,27 @@ mod tests {
     const BOOT:&str="01234567-89ab-cdef-0123-456789abcdef";
     const COMMIT:&str="0123456789abcdef0123456789abcdef01234567";
     fn text() -> String {
-        format!("melania-native-physical-preview-v1\nuid=1000\nseat=seat0\nboot_id={BOOT}\ncommit={COMMIT}\n")
+        format!("melania-native-physical-preview-v2\nuid=1000\nseat=seat0\nsession=c1\nvt=2\nboot_id={BOOT}\ncommit={COMMIT}\n")
     }
 
     #[test]
     fn physical_preview_permit_matches_only_exact_identity() {
         let p=PhysicalPreviewPermit::parse(text().as_bytes()).unwrap();
-        assert!(p.matches(1000,"seat0",BOOT,COMMIT));
-        assert!(!p.matches(1001,"seat0",BOOT,COMMIT));
-        assert!(!p.matches(1000,"seat1",BOOT,COMMIT));
-        assert!(!p.matches(1000,"seat0","different-boot",COMMIT));
-        assert!(!p.matches(1000,"seat0",BOOT,"different-commit"));
+        assert!(p.matches(1000,"seat0","c1",2,BOOT,COMMIT));
+        assert!(!p.matches(1000,"seat0","c2",2,BOOT,COMMIT));
+        assert!(!p.matches(1000,"seat0","c1",3,BOOT,COMMIT));
+        assert!(!p.matches(1001,"seat0","c1",2,BOOT,COMMIT));
+        assert!(!p.matches(1000,"seat1","c1",2,BOOT,COMMIT));
+        assert!(!p.matches(1000,"seat0","c1",2,"different-boot",COMMIT));
+        assert!(!p.matches(1000,"seat0","c1",2,BOOT,"different-commit"));
     }
 
     #[test]
     fn physical_preview_permit_rejects_bad_scope() {
         for invalid in [text().replace("uid=1000","uid=0"),
             text().replace("uid=1000","uid=01000"),text().replace("seat=seat0","seat=../seat0"),
+            text().replace("session=c1","session=../c1"), text().replace("vt=2","vt=02"),
+            text().replace("vt=2","vt=0"),text().replace("preview-v2","preview-v1"),
             text().replace(BOOT,"old-boot"),text().replace(COMMIT,&COMMIT.to_uppercase()),
             text().replace("commit=","commit= "),format!("{}extra=yes\n",text()),
             text().trim_end().to_owned(),format!("{}\n",text())] {
