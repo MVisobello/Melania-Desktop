@@ -239,7 +239,7 @@ fn context_page(stack:&gtk::Stack, name:&str, title:&str, content:&GtkBox) {
 // Ordinary Labwc and non-preview shell behavior is unchanged.
 fn native_preview_primary_monitor()->Option<gdk::Monitor> {
     if std::env::var("XDG_CURRENT_DESKTOP").as_deref()!=Ok("Melania-Native") ||
-        std::env::var_os(melania_control::display_mode::MODE_SOCKET_ENV).is_none() {
+        std::env::var_os("MELANIA_DISPLAY_PREVIEW_SOCKET").is_none() {
         return None;
     }
     let display=gdk::Display::default()?;

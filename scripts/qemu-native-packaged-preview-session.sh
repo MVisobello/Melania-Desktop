@@ -977,6 +977,11 @@ wait "$child" || fail packaged_preview_did_not_restore_console
 if [[ "$installed_withdrawal" == yes ]]; then
   [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_WITHDRAWAL_CONSOLE_SURVIVOR_RESTORED=true' "$work/render.log")" == 1 ]] ||
     fail installed_withdrawal_survivor_console_not_restored
+  # Primary shell and desktop must retain explicitly pinned origin
+  # output identity across removal of the unrelated secondary.
+  [[ "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_SHELL_OUTPUT_PINNED slot=1 connector=[1-9][0-9]*$' "$work/render.log")" == 1 &&
+     "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_SHELL_OUTPUT_PINNED slot=2 connector=[1-9][0-9]*$' "$work/render.log")" == 1 ]] ||
+    fail installed_withdrawal_shell_monitor_pin_not_verified
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_INSTALLED_WITHDRAWAL_PASS=true' >> "$work/render.log"
 fi
 # After reap prove the two original unique connections vanished, independent
