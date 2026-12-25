@@ -554,6 +554,22 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
   fi
   if [[ "$ordinary_lock" == yes ]]; then
     cgroup="$(systemctl show "$old_scope" -p ControlGroup --value)" || die ordinary_lock_no_scope
+    if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-preview-mixed-scale" ]]; then
+      case "$(cat "$payload/packaged-preview-mixed-scale")" in
+        mixed-scale-generic-display-lock-revert|mixed-scale-generic-display-lock-active-revert)
+          virtual_keyboards=0
+          for keyboard in /sys/class/input/event*/device; do
+            [[ -f "$keyboard/name" && -f "$keyboard/id/bustype" ]] || continue
+            if [[ "$(cat "$keyboard/name")" == 'QEMU Virtio Keyboard' &&
+                  "$(cat "$keyboard/id/bustype")" == 0006 ]]; then
+              virtual_keyboards=$((virtual_keyboards+1))
+            fi
+          done
+          [[ "$virtual_keyboards" == 1 ]] || die ordinary_lock_virtio_keyboard_not_observed
+          printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_ROOT_VIRTIO_KEYBOARD=true
+          ;;
+      esac
+    fi
     log="$base/user/render.log"
     pending="$base/user/ordinary-lock-pid"
     # The 60s initial deadline is only for the independently observed PAM

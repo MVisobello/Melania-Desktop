@@ -564,10 +564,24 @@ if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then
     trace_args=(-trace "events=$report/qemu-s3-trace-events.txt" -D "$report/qemu-s3-virtio-gpu.log")
   fi
 fi
+# The ordinary combined lock profile uses a single virtio input
+# keyboard instead of the intermittent USB HID transport. The host still
+# delivers real QMP keyboard events; the guest still proves PAM and KMS.
+keyboard=(-device usb-kbd,bus=melania-usb.0)
+machine=q35,accel=tcg
+case "$preview_scale_decision" in
+  generic-display-lock-revert|generic-display-lock-active-revert)
+    [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU && "$ordinary_s3" != YES_DISPOSABLE_QEMU ]] ||
+      die 'Unexpected virtio keyboard fixture scope'
+    keyboard=(-device virtio-keyboard-pci,id=melania-native-keyboard)
+    machine=q35,accel=tcg,i8042=off
+    printf '%s\n' 'MELANIA_QEMU_ORDINARY_LOCK_HOST_VIRTIO_KEYBOARD=true' > "$report/ordinary-keyboard.txt"
+    ;;
+esac
 "${watchdog[@]}" qemu-system-x86_64 \
-  "${power_args[@]}" "${trace_args[@]}" "${firmware_args[@]}" -nodefaults -machine q35,accel=tcg -cpu "$vm_cpu" -smp 2 -m 3072 \
+  "${power_args[@]}" "${trace_args[@]}" "${firmware_args[@]}" -nodefaults -machine "$machine" -cpu "$vm_cpu" -smp 2 -m 3072 \
   -display "$display_backend" "${display[@]}" "${lock_device[@]}" -serial "file:$report/serial.log" "${phase_serial[@]}" -monitor none -no-reboot \
-  -device qemu-xhci,id=melania-usb -device usb-kbd,bus=melania-usb.0 \
+  -device qemu-xhci,id=melania-usb "${keyboard[@]}" \
   -device usb-tablet,bus=melania-usb.0 -device virtio-scsi-pci,id=scsi \
   -drive if=none,file=overlay.qcow2,id=rootdisk,format=qcow2 -device scsi-hd,drive=rootdisk \
   -drive if=none,file=seed.iso,id=seed,format=raw,media=cdrom -device scsi-cd,drive=seed \
@@ -657,6 +671,13 @@ if [[ -n "$observer" ]]; then
     observer=
     [[ "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_HOST_PIXELS_AND_KEYS_PASS=true' "$report/qmp-ordinary-lock.log")" == 1 ]] ||
       die 'Missing ordinary lock host evidence'
+    case "$preview_scale_decision" in
+      generic-display-lock-revert|generic-display-lock-active-revert)
+        [[ "$(cat "$report/ordinary-keyboard.txt")" == 'MELANIA_QEMU_ORDINARY_LOCK_HOST_VIRTIO_KEYBOARD=true' &&
+           "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_ROOT_VIRTIO_KEYBOARD=true' "$report/serial.normalized.log")" == 1 ]] ||
+          die 'Missing real guest virtio keyboard verification'
+        ;;
+    esac
     if [[ "$ordinary_s3" != YES_DISPOSABLE_QEMU ]]; then
       [[ "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_HOST_PROMPT_PIXELS_VERIFIED=true' "$report/qmp-ordinary-lock.log")" == 1 &&
          "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_HOST_WRONG_INPUT_DELIVERED=true' "$report/qmp-ordinary-lock.log")" == 1 &&
