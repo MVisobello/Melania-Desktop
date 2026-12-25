@@ -109,24 +109,31 @@ if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
   esac
 fi
 if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
-      "${GITHUB_REF_NAME:-}" =~ ^probe/packaging/native-greetd-packaged-preview-mixed-scale/deb([123])[0-9a-f]{7,36}$ ]]; then
+      "${GITHUB_REF_NAME:-}" =~ ^probe/packaging/native-greetd-packaged-preview-mixed-scale/deb([1234])[0-9a-f]{7,36}$ ]]; then
   case "${BASH_REMATCH[1]}" in
     1) preview_scale_decision=generic-display-withdrawal ;;
     2) preview_scale_decision=generic-display-withdrawal-preview ;;
     3) preview_scale_decision=generic-display-reconnect ;;
+    4) preview_scale_decision=generic-display-lock-revert ;;
   esac
 fi
 preview_scale_decision="${preview_scale_decision:-expire}"
 case "$preview_scale_decision:$preview_mixed_scale" in
-  expire:no|expire:YES_DISPOSABLE_QEMU|revert:YES_DISPOSABLE_QEMU|keep:YES_DISPOSABLE_QEMU|gui-revert:YES_DISPOSABLE_QEMU|gui-keep:YES_DISPOSABLE_QEMU|gui-expire:YES_DISPOSABLE_QEMU|gui-revert-175:YES_DISPOSABLE_QEMU|revert-175:YES_DISPOSABLE_QEMU|repeat-revert:YES_DISPOSABLE_QEMU|repeat-keep-revert:YES_DISPOSABLE_QEMU|primary-revert:YES_DISPOSABLE_QEMU|gui-revert-primary:YES_DISPOSABLE_QEMU|gui-keep-primary:YES_DISPOSABLE_QEMU|gui-expire-primary:YES_DISPOSABLE_QEMU|orientation-right90-revert:YES_DISPOSABLE_QEMU|orientation-primary90-revert:YES_DISPOSABLE_QEMU|orientation-gui-right90-revert:YES_DISPOSABLE_QEMU|orientation-right90-keep:YES_DISPOSABLE_QEMU|orientation-right90-expire:YES_DISPOSABLE_QEMU|refresh-right-revert:YES_DISPOSABLE_QEMU|refresh-right-keep:YES_DISPOSABLE_QEMU|refresh-right-expire:YES_DISPOSABLE_QEMU|resolution-right-revert:YES_DISPOSABLE_QEMU|resolution-right-keep:YES_DISPOSABLE_QEMU|resolution-right-expire:YES_DISPOSABLE_QEMU|resolution-gui-right-revert:YES_DISPOSABLE_QEMU|resolution-right-reject-retry:YES_DISPOSABLE_QEMU|generic-display-revert:YES_DISPOSABLE_QEMU|generic-display-withdrawal:YES_DISPOSABLE_QEMU|generic-display-withdrawal-preview:YES_DISPOSABLE_QEMU|generic-display-reconnect:YES_DISPOSABLE_QEMU) ;;
+  expire:no|expire:YES_DISPOSABLE_QEMU|revert:YES_DISPOSABLE_QEMU|keep:YES_DISPOSABLE_QEMU|gui-revert:YES_DISPOSABLE_QEMU|gui-keep:YES_DISPOSABLE_QEMU|gui-expire:YES_DISPOSABLE_QEMU|gui-revert-175:YES_DISPOSABLE_QEMU|revert-175:YES_DISPOSABLE_QEMU|repeat-revert:YES_DISPOSABLE_QEMU|repeat-keep-revert:YES_DISPOSABLE_QEMU|primary-revert:YES_DISPOSABLE_QEMU|gui-revert-primary:YES_DISPOSABLE_QEMU|gui-keep-primary:YES_DISPOSABLE_QEMU|gui-expire-primary:YES_DISPOSABLE_QEMU|orientation-right90-revert:YES_DISPOSABLE_QEMU|orientation-primary90-revert:YES_DISPOSABLE_QEMU|orientation-gui-right90-revert:YES_DISPOSABLE_QEMU|orientation-right90-keep:YES_DISPOSABLE_QEMU|orientation-right90-expire:YES_DISPOSABLE_QEMU|refresh-right-revert:YES_DISPOSABLE_QEMU|refresh-right-keep:YES_DISPOSABLE_QEMU|refresh-right-expire:YES_DISPOSABLE_QEMU|resolution-right-revert:YES_DISPOSABLE_QEMU|resolution-right-keep:YES_DISPOSABLE_QEMU|resolution-right-expire:YES_DISPOSABLE_QEMU|resolution-gui-right-revert:YES_DISPOSABLE_QEMU|resolution-right-reject-retry:YES_DISPOSABLE_QEMU|generic-display-revert:YES_DISPOSABLE_QEMU|generic-display-withdrawal:YES_DISPOSABLE_QEMU|generic-display-withdrawal-preview:YES_DISPOSABLE_QEMU|generic-display-reconnect:YES_DISPOSABLE_QEMU|generic-display-lock-revert:YES_DISPOSABLE_QEMU) ;;
   *) die 'Invalid packaged scale decision or non-mixed decision scope' ;;
 esac
 case "$preview_mixed_scale" in
   no) ;;
   YES_DISPOSABLE_QEMU)
-    [[ "$login_load" == packaged-preview && "$preview_outputs" == 2 &&
-       "$ordinary_lock" == no && "$ordinary_s3" == no && -z "$lock_support" ]] ||
+    [[ "$login_load" == packaged-preview && "$preview_outputs" == 2 && "$ordinary_s3" == no ]] ||
       die 'Mixed-scale packaged preview requires two ordinary disposable outputs'
+    if [[ "$preview_scale_decision" == generic-display-lock-revert ]]; then
+      [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU && -n "$lock_support" ]] ||
+        die 'Combined preview requires the real installed PAM package'
+    else
+      [[ "$ordinary_lock" == no && -z "$lock_support" ]] ||
+        die 'Ordinary mixed-scale preview cannot inherit lock support'
+    fi
     ;;
   *) die 'Invalid packaged mixed-scale preview setting' ;;
 esac
@@ -597,6 +604,10 @@ if [[ -n "$observer" ]]; then
     observer=
     [[ "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_HOST_PIXELS_AND_KEYS_PASS=true' "$report/qmp-ordinary-lock.log")" == 1 ]] ||
       die 'Missing ordinary lock host evidence'
+    if [[ "$preview_scale_decision" == generic-display-lock-revert ]]; then
+      [[ "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_DISPLAY_LOCK_ROUNDTRIPS_VERIFIED=true' "$report/serial.normalized.log")" == 1 ]] ||
+        die 'Missing actual before/after PAM lock display roundtrips'
+    fi
   elif [[ "$shell_startup" == YES_DISPOSABLE_QEMU ]]; then
     grep -Fqx 'MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true' "$report/serial.normalized.log" ||
       die 'Installed guest did not complete native shell startup'

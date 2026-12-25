@@ -20,6 +20,7 @@ if [[ -e "$payload/packaged-preview-lock" ]]; then
   continuity=YES_DISPOSABLE_QEMU
 fi
 mixed_scale_preview=no
+combined_display_lock=no
 generic_display=no
 installed_withdrawal=no
 scale_decision=expire
@@ -34,8 +35,7 @@ resolution_trial=no
 scene_roles=4
 packaged_entry=--packaged-session
 if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
-  [[ "$expected_outputs" == 2 && "$continuity" == no ]] ||
-    fail packaged_mixed_scale_incompatible_probe
+  [[ "$expected_outputs" == 2 ]] || fail packaged_mixed_scale_incompatible_probe
   [[ -f "$payload/packaged-preview-mixed-scale" &&
      ! -L "$payload/packaged-preview-mixed-scale" &&
      "$(stat -c '%u:%a' "$payload/packaged-preview-mixed-scale")" == 0:444 ]] ||
@@ -72,8 +72,15 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-generic-display-withdrawal) scale_decision=revert; generic_display=yes; installed_withdrawal=yes; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-preview) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; scene_roles=4 ;;
     mixed-scale-generic-display-reconnect) scale_decision=revert; generic_display=yes; installed_withdrawal=reconnect; scene_roles=4 ;;
+    mixed-scale-generic-display-lock-revert)
+      [[ "$continuity" == YES_DISPOSABLE_QEMU && ! -e "$payload/packaged-preview-s3" ]] ||
+        fail combined_lock_requires_the_ordinary_PAM_fixture
+      scale_decision=revert; generic_display=yes; combined_display_lock=yes; scene_roles=3 ;;
+
     *) fail untrusted_packaged_scale_decision ;;
   esac
+  [[ "$continuity" == no || "$combined_display_lock" == yes ]] ||
+    fail packaged_mixed_scale_incompatible_probe
   [[ "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]] ||
     fail untrusted_packaged_mixed_scale_witness_manifest
   [[ "$(sha256sum < "$payload/packaged-preview-mixed-scale" | cut -d' ' -f1)" == \
@@ -218,7 +225,7 @@ if [[ "$expected_outputs" == 2 ]]; then
     fail packaged_native_client_wrong_payload
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_START=true' >> "$work/render.log"
   client_fixture=()
-  if [[ "$mixed_scale_preview" == YES_DISPOSABLE_QEMU ]]; then
+  if [[ "$mixed_scale_preview" == YES_DISPOSABLE_QEMU && "$combined_display_lock" == no ]]; then
     client_fixture=(MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM
       MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM
       MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU
@@ -268,6 +275,13 @@ if [[ "$expected_outputs" == 2 ]]; then
   if [[ "$continuity" == YES_DISPOSABLE_QEMU ]]; then
     client_fixture=(MELANIA_QEMU_PACKAGED_APP_CONTINUITY=YES_DISPOSABLE_QEMU)
     client_budget=125s
+    if [[ "$combined_display_lock" == yes ]]; then
+      scale_socket="$(sed -n 's/^MELANIA_NATIVE_QEMU_MODE_PREVIEW_SOCKET=//p' "$work/render.log")"
+      [[ "$scale_socket" == "$XDG_RUNTIME_DIR/melania-$child-display-preview.sock" &&
+         -S "$scale_socket" && "$(stat -c '%u:%a' "$scale_socket")" == "$EUID:600" ]] ||
+        fail combined_lock_display_endpoint_not_authenticated
+      client_fixture+=("MELANIA_QEMU_PACKAGED_APP_LOCK_DISPLAY_SOCKET=$scale_socket")
+    fi
     if [[ -f "$payload/packaged-preview-s3" ]]; then
       client_fixture+=(MELANIA_QEMU_PACKAGED_APP_WAKE_POINTER=YES_DISPOSABLE_QEMU)
     fi
@@ -361,8 +375,36 @@ if [[ "$expected_outputs" == 2 ]]; then
       END {exit !(holds==1 && returns==1 && six && six<held && held<returned && returned<seven &&
                   (wake_pointer=="no" ? pointers==0 : pointers==1 && returned<pointer && pointer<seven))}
     ' "$work/client.log" || fail packaged_original_role_did_not_continue
+    if [[ "$combined_display_lock" == yes ]]; then
+      # Real original role, actual two roundtrips around the independently
+      # observed PAM lock; neither scripted IPC nor the client's marker
+      # alone is sufficient to prove a protected display session.
+      awk '
+        /^MELANIA_QEMU_PACKAGED_APP_LOCK_DISPLAY_ROUNDTRIP frame=3 generation=9223372036854775810 role=[1-9][0-9]*$/ {first=NR; role=$4; f++}
+        /^MELANIA_QEMU_PACKAGED_APP_HELD_AFTER_6=true$/ {held=NR}
+        /^MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F9=true$/ {returned=NR}
+        /^MELANIA_QEMU_PACKAGED_APP_LOCK_DISPLAY_ROUNDTRIP frame=9 generation=9223372036854775812 role=[1-9][0-9]*$/ {second=NR; s++; if ($4!=role) bad=1}
+        END {exit !(f==1 && s==1 && first<held && held<returned && returned<second && !bad)}
+      ' "$work/client.log" || fail combined_lock_original_display_roundtrips_missing
+      awk '
+        /^MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=3$/ {c[++nc]=NR}
+        /^MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=3$/ {r[++nr]=NR}
+        /^MELANIA_NATIVE_INSTALLED_LOCK_PROMPT_PRESENTED=true$/ {lock=NR; l++}
+        /^MELANIA_NATIVE_INSTALLED_LOCK_REJECTED_REARMED=true$/ {deny=NR; d++}
+        /^MELANIA_NATIVE_INSTALLED_LOCK_DESKTOP_RESTORED=true$/ {unlock=NR; u++}
+        /^MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_KMS generation=922337203685477581[0-3] connector=[1-9][0-9]* crtc=[1-9][0-9]* fb=[1-9][0-9]*$/ {
+          if (connector[$2,$3]++ || crtc[$2,$4]++) bad=1; count[$2]++;
+        }
+        END {
+          for (i=0;i<4;i++) if (count["generation=922337203685477581" i]!=2) bad=1;
+          exit !(nc==2 && nr==2 && l==1 && d==1 && u==1 && c[1]<r[1] && r[1]<lock &&
+                 lock<deny && deny<unlock && unlock<c[2] && c[2]<r[2] && !bad)
+        }
+      ' "$work/render.log" || fail combined_lock_real_KMS_or_PAM_order_missing
+      printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_DISPLAY_LOCK_ROUNDTRIPS_VERIFIED=true' >> "$work/render.log"
+    fi
   fi
-  if [[ "$mixed_scale_preview" == YES_DISPOSABLE_QEMU ]]; then
+  if [[ "$mixed_scale_preview" == YES_DISPOSABLE_QEMU && "$combined_display_lock" == no ]]; then
     awk '
       /^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=[1-9][0-9]* window=[AB]$/ {
         split($1,index_parts,"="); seen++;

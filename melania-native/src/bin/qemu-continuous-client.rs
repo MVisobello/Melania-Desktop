@@ -3,7 +3,7 @@
 use std::{error::Error,fs::OpenOptions,io::Write,os::fd::{AsFd,OwnedFd},thread,time::{Duration,Instant}};
 use melania_native::native_frame_budget::frame_budget;
 use wayland_client::{
-    Connection,Dispatch,QueueHandle,WEnum,
+    Connection,Dispatch,Proxy,QueueHandle,WEnum,
     protocol::{wl_registry,wl_compositor,wl_surface,wl_shm,wl_shm_pool,wl_buffer,wl_output,wl_callback,wl_seat,wl_pointer,wl_keyboard},
 };
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -810,6 +810,60 @@ fn submit_gpu_resize_buffer(state:&mut Client,queue:&mut wayland_client::EventQu
     Ok(())
 }
 
+/// Exercise the actual same-session display IPC before and after the
+/// independent physical-key/PAM lock witness; no compositor test callback.
+fn installed_lock_display_roundtrip(state:&mut Client,queue:&mut wayland_client::EventQueue<Client>,
+    surface:&wl_surface::WlSurface,path:&std::path::Path,index:u32,
+)->Result<(),Box<dyn Error>> {
+    use melania_control::display_catalog::{request_scale,scale_options,ScaleChoice,ScaleCommand,ScaleReply};
+    use melania_control::display_mode::{request,ModeCommand,ModeReply};
+    let deadline=Instant::now()+Duration::from_secs(12);
+    let choice=loop {
+        match request_scale(path,ScaleCommand::Options)? {
+            ScaleReply::Options{revision,connector,current120:120,mask}
+                if scale_options(mask).any(|scale|scale==150)=>{
+                break ScaleChoice{revision,connector,scale120:150};
+            },
+            ScaleReply::Rejected if Instant::now()<deadline=>{},
+            _=>return Err("combined lock client did not receive the original live scale catalog".into()),
+        }
+        queue.roundtrip(state)?;
+        thread::sleep(Duration::from_millis(40));
+    };
+    if request_scale(path,ScaleCommand::Try(choice))?!=ScaleReply::Queued {
+        return Err("combined lock client could not request actual right-head preview".into());
+    }
+    let deadline=Instant::now()+Duration::from_secs(12);
+    let generation=loop {
+        match request(path,ModeCommand::Status)? {
+            ModeReply::Preview{generation,remaining_ms} if (1..=50000).contains(&remaining_ms)=>break generation,
+            ModeReply::Idle|ModeReply::Pending if Instant::now()<deadline=>{},
+            _=>return Err("combined lock client did not observe actual preview".into()),
+        }
+        queue.roundtrip(state)?;
+        thread::sleep(Duration::from_millis(40));
+    };
+    if request(path,ModeCommand::Revert(generation))?!=ModeReply::Accepted {
+        return Err("combined lock client could not revert actual preview".into());
+    }
+    let deadline=Instant::now()+Duration::from_secs(12);
+    loop {
+        queue.roundtrip(state)?;
+        if state.frame_done_count!=index || !surface.is_alive() {
+            return Err("display preview changed original lock client callback identity".into());
+        }
+        match request(path,ModeCommand::Status)? {
+            ModeReply::Idle=>break,
+            ModeReply::Preview{..}|ModeReply::Pending if Instant::now()<deadline=>{},
+            _=>return Err("combined lock client did not observe verified revert".into()),
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    println!("MELANIA_QEMU_PACKAGED_APP_LOCK_DISPLAY_ROUNDTRIP frame={index} generation={generation} role={}",surface.id().protocol_id());
+    std::io::stdout().flush()?;
+    Ok(())
+}
+
 fn main()->Result<(),Box<dyn Error>> {
     if std::env::var("MELANIA_QEMU_CONTINUOUS_CLIENT").as_deref()!=Ok("YES_QEMU_VM") {
         return Err("QEMU continuous Wayland client opt-in required".into());
@@ -1058,6 +1112,14 @@ fn main()->Result<(),Box<dyn Error>> {
             std::env::var_os("MELANIA_QEMU_CONTINUOUS_CLIENT_DMABUF").is_none()=>true,
         _=>return Err("installed continuity requires the bounded twelve-frame keyboard and SHM witness".into()),
     };
+    let installed_lock_display=match std::env::var_os("MELANIA_QEMU_PACKAGED_APP_LOCK_DISPLAY_SOCKET") {
+        None=>None,
+        Some(path) if installed_continuity && std::env::var_os("MELANIA_QEMU_PACKAGED_APP_WAKE_POINTER").is_none()
+            && ["sys_vendor","product_name"].iter().any(|field|
+                std::fs::read_to_string(format!("/sys/class/dmi/id/{field}")).is_ok_and(|value|
+                    ["QEMU","Bochs","KVM"].iter().any(|name|value.contains(name))))=>Some(std::path::PathBuf::from(path)),
+        _=>return Err("combined display and lock requires the isolated original SHM continuity fixture".into()),
+    };
     let installed_wake_pointer=match std::env::var("MELANIA_QEMU_PACKAGED_APP_WAKE_POINTER").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if installed_continuity && _gpu_pointer.is_some()=>true,
@@ -1199,6 +1261,9 @@ fn main()->Result<(),Box<dyn Error>> {
         std::io::stdout().flush()?;
         buffer.destroy();
         pool.destroy();
+        if let Some(path)=installed_lock_display.as_ref().filter(|_|matches!(index,3|9)) {
+            installed_lock_display_roundtrip(&mut state,&mut queue,&surface,path,index)?;
+        }
         if installed_continuity && index==6 {
             // The driver must exercise lock or suspend and validate its
             // protected frames before it injects a real F9 press/release.

@@ -206,7 +206,7 @@ jobs:
             dpkg-deb --root-owner-group --build "$pkg" reports/native-diagnostic-deb/melania-packaged-preview-fixture.deb
           fi
       - name: Build the exact optional lock support package
-        if: steps.variant.outputs.name == 'greetd-packaged-preview-s3' || steps.variant.outputs.name == 'greetd-packaged-preview-lock' || steps.variant.outputs.name == 'greetd-lock-package' || steps.variant.outputs.name == 'greetd-graphical-lock' || steps.variant.outputs.name == 'greetd-panel-lock' || steps.variant.outputs.name == 'greetd-shell-startup' || steps.variant.outputs.name == 'greetd-desktop-startup' || steps.variant.outputs.name == 'greetd-desktop-pointer' || steps.variant.outputs.name == 'greetd-start-pointer' || steps.variant.outputs.name == 'greetd-start-settings' || steps.variant.outputs.name == 'greetd-start-search' || steps.variant.outputs.name == 'greetd-start-lock' || steps.variant.outputs.name == 'greetd-desktop-lock' || steps.variant.outputs.name == 'greetd-empty-shell-lock'
+        if: startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/deb4') || steps.variant.outputs.name == 'greetd-packaged-preview-s3' || steps.variant.outputs.name == 'greetd-packaged-preview-lock' || steps.variant.outputs.name == 'greetd-lock-package' || steps.variant.outputs.name == 'greetd-graphical-lock' || steps.variant.outputs.name == 'greetd-panel-lock' || steps.variant.outputs.name == 'greetd-shell-startup' || steps.variant.outputs.name == 'greetd-desktop-startup' || steps.variant.outputs.name == 'greetd-desktop-pointer' || steps.variant.outputs.name == 'greetd-start-pointer' || steps.variant.outputs.name == 'greetd-start-settings' || steps.variant.outputs.name == 'greetd-start-search' || steps.variant.outputs.name == 'greetd-start-lock' || steps.variant.outputs.name == 'greetd-desktop-lock' || steps.variant.outputs.name == 'greetd-empty-shell-lock'
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -303,7 +303,9 @@ jobs:
                 preview_mixed_scale=YES_DISPOSABLE_QEMU
               fi
               if [[ "$PROBE_VARIANT" == greetd-packaged-preview-s3 ]]; then preview_s3=YES_DISPOSABLE_QEMU; fi
-              if [[ "$PROBE_VARIANT" == greetd-packaged-preview-lock || "$PROBE_VARIANT" == greetd-packaged-preview-s3 ]]; then
+              if [[ "$PROBE_VARIANT" == greetd-packaged-preview-lock || "$PROBE_VARIANT" == greetd-packaged-preview-s3 ||
+                    ( "$PROBE_VARIANT" == greetd-packaged-preview-mixed-scale &&
+                      "$GITHUB_REF_NAME" =~ /deb4[0-9a-f]{7,36}$ ) ]]; then
                 preview_outputs=2
                 preview_lock=YES_DISPOSABLE_QEMU
                 lock_support=reports/native-diagnostic-deb/melania-native-lock-support_0.1~vm2_amd64.deb
@@ -382,7 +384,7 @@ jobs:
             greetd-empty-shell-lock) shell_startup=AUTH_DISPOSABLE_QEMU ;;
           esac
           packaged_client=target/debug/qemu-continuous-client
-          if [[ "$PROBE_VARIANT" == greetd-packaged-preview-mixed-scale ]]; then
+          if [[ "$PROBE_VARIANT" == greetd-packaged-preview-mixed-scale && "${preview_lock:-no}" == no ]]; then
             packaged_client=target/debug/qemu-continuous-two-windows
           fi
           MELANIA_QEMU_PACKAGED_PREVIEW_MIXED_SCALE="${preview_mixed_scale:-no}" \
