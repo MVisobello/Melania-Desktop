@@ -2526,7 +2526,7 @@ pub fn run_verified_installed_mixed_scale_worker(
         return Err("installed mixed-scale proof requires the isolated QEMU kernel renderer".into());
     }
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,None,None,
-        ActiveScanoutProfile::InstalledSeat,Some((true,requests)),seat_guard)
+        ActiveScanoutProfile::InstalledSeat,Some((true,requests,None)),seat_guard)
 }
 
 /// Display-control renderer using the ordinary actual acquired modes and
@@ -2542,6 +2542,7 @@ pub fn run_verified_installed_generic_display_worker(
     ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
     mode_lane:QemuLiveModeLane,
     requests:std::sync::mpsc::Receiver<InstalledScaleRequest>,
+    connector_reprobe:std::sync::Arc<std::sync::atomic::AtomicU64>,
     seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
@@ -2550,7 +2551,7 @@ pub fn run_verified_installed_generic_display_worker(
         return Err("installed display controller requires the original authenticated renderer".into());
     }
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,None,None,
-        ActiveScanoutProfile::InstalledSeat,Some((false,requests)),seat_guard)
+        ActiveScanoutProfile::InstalledSeat,Some((false,requests,Some(connector_reprobe))),seat_guard)
 }
 
 type InstalledWakeRoute=(
@@ -2635,13 +2636,14 @@ fn run_active_multi_shm(
     installed_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::InstalledRendererRequest>>,
     wake_route:Option<InstalledWakeRoute>,
     profile:ActiveScanoutProfile,
-    installed_scale_control:Option<(bool,std::sync::mpsc::Receiver<InstalledScaleRequest>)>,
+    installed_scale_control:Option<(bool,std::sync::mpsc::Receiver<InstalledScaleRequest>,Option<std::sync::Arc<std::sync::atomic::AtomicU64>>)>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
-    let (mixed_scale_fixture,installed_scale_requests)=match installed_scale_control {
-        Some((fixture,requests))=>(fixture,Some(requests)),
-        None=>(false,None),
+    let (mixed_scale_fixture,installed_scale_requests,connector_reprobe)=match installed_scale_control {
+        Some((fixture,requests,reprobe))=>(fixture,Some(requests),reprobe),
+        None=>(false,None,None),
     };
+    let mut observed_connector_reprobe=0u64;
     let installed_mixed_scale=installed_scale_requests.is_some();
     // The packaged login explicitly refuses inherited MELANIA_QEMU_*
     // variables. Read only the fixed root-owned disposable VM witness
@@ -4311,6 +4313,16 @@ fn run_active_multi_shm(
             let event=read_frame_event_parkable(&mut stream,&gpu,prior,|phase| {
                 guard().map_err(io::Error::other)?;
                 if can_withdraw && phase==FrameReadPhase::Boundary {
+                    let reprobe=connector_reprobe.as_ref().map(|signal|signal.load(std::sync::atomic::Ordering::Acquire)).unwrap_or(0);
+                    if reprobe>observed_connector_reprobe {
+                        observed_connector_reprobe=reprobe;
+                        // Only the bridge's real same-card Changed can
+                        // request a forced hardware connector read. This
+                        // is not a modeset, frame ACK or presentation permit.
+                        withdrawal_suspected.set(true);
+                        flips.probe_installed_original_connectors().map_err(io::Error::other)?;
+                        println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_WORKER_REPROBED sequence={reprobe}");
+                    }
                     match flips.installed_idle_withdrawal() {
                         Ok(Some(candidate))=>{
                             if !withdrawal_suspected.replace(true) {
@@ -4323,8 +4335,9 @@ fn run_active_multi_shm(
                             *pinned=Some(candidate);
                             return Ok(FrameAdmission::Parked);
                         },
-                        Ok(None) if withdrawal_suspected.get()=>
+                        Ok(None) if withdrawal.borrow().is_some()=>
                             return Err(io::Error::other("withdrawal disappeared before admission")),
+                        Ok(None) if withdrawal_suspected.get()=>return Ok(FrameAdmission::Parked),
                         Ok(None)=>return Ok(FrameAdmission::Ready),
                         Err(error)=>{
                             if withdrawal.borrow().is_some() {

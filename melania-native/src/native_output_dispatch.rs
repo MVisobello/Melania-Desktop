@@ -790,6 +790,22 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         }
     }
 
+    /// Force a bounded read of the original owned connectors only after
+    /// a same-card kernel Changed reaches the Wayland bridge. A cached
+    /// active route can otherwise lag the actual connector notification.
+    pub(crate) fn probe_installed_original_connectors(&self)->Result<(),String> {
+        use std::os::fd::AsFd;
+        if self.revoked || self.outputs.len()!=2 || self.outputs.iter().any(|o|o.pending.is_some()) {
+            return Err("forced connector read requires idle original owned cohort".into());
+        }
+        crate::native_drm_master::verify_drm_master(self.card.as_fd()).map_err(|e|e.to_string())?;
+        for output in &self.outputs {
+            let descriptor=self.card.get_connector(output.route.connector,true).map_err(|e|e.to_string())?;
+            println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_CONNECTOR_PROBE connector={} state={:?}",u32::from(output.route.connector),descriptor.state());
+        }
+        crate::native_drm_master::verify_drm_master(self.card.as_fd()).map_err(|e|e.to_string())
+    }
+
     /// A read-only installed two-head boundary check. An original live
     /// cohort returns None; a genuinely disconnected original connector
     /// with exactly unchanged surviving raw route returns a candidate.
