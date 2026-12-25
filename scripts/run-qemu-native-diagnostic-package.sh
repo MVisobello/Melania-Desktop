@@ -38,8 +38,10 @@ case "$ordinary_lock" in
   no) ;;
   YES_DISPOSABLE_QEMU)
     [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:packaged-preview &&
-       "${MELANIA_QEMU_PACKAGED_PREVIEW_OUTPUTS:-}" == 2 ]] ||
-      die 'Ordinary lock witness requires the exact two-head installed preview'
+       ( "${MELANIA_QEMU_PACKAGED_PREVIEW_OUTPUTS:-}" == 2 ||
+         ( "${MELANIA_QEMU_PACKAGED_PREVIEW_OUTPUTS:-}" == 1 &&
+           "${MELANIA_QEMU_PACKAGED_PREVIEW_MIXED_SCALE:-}" == YES_DISPOSABLE_QEMU ) ) ]] ||
+      die 'Ordinary lock witness requires an exact installed output profile'
     ;;
   *) die 'Invalid packaged ordinary lock witness setting' ;;
 esac
@@ -130,7 +132,7 @@ if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
   esac
 fi
 if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
-      "${GITHUB_REF_NAME:-}" =~ ^probe/packaging/native-greetd-packaged-preview-mixed-scale/ded([1234567])[0-9a-f]{7,36}$ ]]; then
+      "${GITHUB_REF_NAME:-}" =~ ^probe/packaging/native-greetd-packaged-preview-mixed-scale/ded([123456789])[0-9a-f]{7,36}$ ]]; then
   case "${BASH_REMATCH[1]}" in
     1) preview_scale_decision=generic-display-withdrawal-survivor-scale ;;
     2) preview_scale_decision=generic-display-withdrawal-survivor-orientation ;;
@@ -139,11 +141,13 @@ if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
     5) preview_scale_decision=generic-display-single-orientation-revert ;;
     6) preview_scale_decision=generic-display-single-resolution-revert ;;
     7) preview_scale_decision=generic-display-single-refresh-revert ;;
+    8) preview_scale_decision=generic-display-single-lock-revert ;;
+    9) preview_scale_decision=generic-display-single-lock-s3-revert ;;
   esac
 fi
 preview_scale_decision="${preview_scale_decision:-expire}"
 case "$preview_scale_decision:$preview_mixed_scale" in
-  expire:no|expire:YES_DISPOSABLE_QEMU|revert:YES_DISPOSABLE_QEMU|keep:YES_DISPOSABLE_QEMU|gui-revert:YES_DISPOSABLE_QEMU|gui-keep:YES_DISPOSABLE_QEMU|gui-expire:YES_DISPOSABLE_QEMU|gui-revert-175:YES_DISPOSABLE_QEMU|revert-175:YES_DISPOSABLE_QEMU|repeat-revert:YES_DISPOSABLE_QEMU|repeat-keep-revert:YES_DISPOSABLE_QEMU|primary-revert:YES_DISPOSABLE_QEMU|gui-revert-primary:YES_DISPOSABLE_QEMU|gui-keep-primary:YES_DISPOSABLE_QEMU|gui-expire-primary:YES_DISPOSABLE_QEMU|orientation-right90-revert:YES_DISPOSABLE_QEMU|orientation-primary90-revert:YES_DISPOSABLE_QEMU|orientation-gui-right90-revert:YES_DISPOSABLE_QEMU|orientation-right90-keep:YES_DISPOSABLE_QEMU|orientation-right90-expire:YES_DISPOSABLE_QEMU|orientation-right90-keep-scale-revert:YES_DISPOSABLE_QEMU|refresh-right-revert:YES_DISPOSABLE_QEMU|refresh-right-keep:YES_DISPOSABLE_QEMU|refresh-right-expire:YES_DISPOSABLE_QEMU|resolution-right-revert:YES_DISPOSABLE_QEMU|resolution-right-keep:YES_DISPOSABLE_QEMU|resolution-right-expire:YES_DISPOSABLE_QEMU|resolution-gui-right-revert:YES_DISPOSABLE_QEMU|resolution-right-reject-retry:YES_DISPOSABLE_QEMU|generic-display-revert:YES_DISPOSABLE_QEMU|generic-display-single-revert:YES_DISPOSABLE_QEMU|generic-display-single-orientation-revert:YES_DISPOSABLE_QEMU|generic-display-single-resolution-revert:YES_DISPOSABLE_QEMU|generic-display-single-refresh-revert:YES_DISPOSABLE_QEMU|generic-display-egl-retry:YES_DISPOSABLE_QEMU|generic-display-withdrawal:YES_DISPOSABLE_QEMU|generic-display-withdrawal-preview:YES_DISPOSABLE_QEMU|generic-display-reconnect:YES_DISPOSABLE_QEMU|generic-display-xwayland-reconnect:YES_DISPOSABLE_QEMU|generic-display-withdrawal-app-race:YES_DISPOSABLE_QEMU|generic-display-withdrawal-shell-race:YES_DISPOSABLE_QEMU|generic-display-withdrawal-orientation-preview:YES_DISPOSABLE_QEMU|generic-display-withdrawal-resolution-preview:YES_DISPOSABLE_QEMU|generic-display-withdrawal-primary:YES_DISPOSABLE_QEMU|generic-display-withdrawal-survivor-scale:YES_DISPOSABLE_QEMU|generic-display-withdrawal-survivor-orientation:YES_DISPOSABLE_QEMU|generic-display-withdrawal-survivor-resolution:YES_DISPOSABLE_QEMU|generic-display-lock-revert:YES_DISPOSABLE_QEMU|generic-display-lock-active-revert:YES_DISPOSABLE_QEMU|generic-display-lock-s3-revert:YES_DISPOSABLE_QEMU|generic-display-kept-lock-s3-revert:YES_DISPOSABLE_QEMU|generic-display-xwayland-lock-s3-revert:YES_DISPOSABLE_QEMU) ;;
+  expire:no|expire:YES_DISPOSABLE_QEMU|revert:YES_DISPOSABLE_QEMU|keep:YES_DISPOSABLE_QEMU|gui-revert:YES_DISPOSABLE_QEMU|gui-keep:YES_DISPOSABLE_QEMU|gui-expire:YES_DISPOSABLE_QEMU|gui-revert-175:YES_DISPOSABLE_QEMU|revert-175:YES_DISPOSABLE_QEMU|repeat-revert:YES_DISPOSABLE_QEMU|repeat-keep-revert:YES_DISPOSABLE_QEMU|primary-revert:YES_DISPOSABLE_QEMU|gui-revert-primary:YES_DISPOSABLE_QEMU|gui-keep-primary:YES_DISPOSABLE_QEMU|gui-expire-primary:YES_DISPOSABLE_QEMU|orientation-right90-revert:YES_DISPOSABLE_QEMU|orientation-primary90-revert:YES_DISPOSABLE_QEMU|orientation-gui-right90-revert:YES_DISPOSABLE_QEMU|orientation-right90-keep:YES_DISPOSABLE_QEMU|orientation-right90-expire:YES_DISPOSABLE_QEMU|orientation-right90-keep-scale-revert:YES_DISPOSABLE_QEMU|refresh-right-revert:YES_DISPOSABLE_QEMU|refresh-right-keep:YES_DISPOSABLE_QEMU|refresh-right-expire:YES_DISPOSABLE_QEMU|resolution-right-revert:YES_DISPOSABLE_QEMU|resolution-right-keep:YES_DISPOSABLE_QEMU|resolution-right-expire:YES_DISPOSABLE_QEMU|resolution-gui-right-revert:YES_DISPOSABLE_QEMU|resolution-right-reject-retry:YES_DISPOSABLE_QEMU|generic-display-revert:YES_DISPOSABLE_QEMU|generic-display-single-revert:YES_DISPOSABLE_QEMU|generic-display-single-orientation-revert:YES_DISPOSABLE_QEMU|generic-display-single-resolution-revert:YES_DISPOSABLE_QEMU|generic-display-single-refresh-revert:YES_DISPOSABLE_QEMU|generic-display-single-lock-revert:YES_DISPOSABLE_QEMU|generic-display-single-lock-s3-revert:YES_DISPOSABLE_QEMU|generic-display-egl-retry:YES_DISPOSABLE_QEMU|generic-display-withdrawal:YES_DISPOSABLE_QEMU|generic-display-withdrawal-preview:YES_DISPOSABLE_QEMU|generic-display-reconnect:YES_DISPOSABLE_QEMU|generic-display-xwayland-reconnect:YES_DISPOSABLE_QEMU|generic-display-withdrawal-app-race:YES_DISPOSABLE_QEMU|generic-display-withdrawal-shell-race:YES_DISPOSABLE_QEMU|generic-display-withdrawal-orientation-preview:YES_DISPOSABLE_QEMU|generic-display-withdrawal-resolution-preview:YES_DISPOSABLE_QEMU|generic-display-withdrawal-primary:YES_DISPOSABLE_QEMU|generic-display-withdrawal-survivor-scale:YES_DISPOSABLE_QEMU|generic-display-withdrawal-survivor-orientation:YES_DISPOSABLE_QEMU|generic-display-withdrawal-survivor-resolution:YES_DISPOSABLE_QEMU|generic-display-lock-revert:YES_DISPOSABLE_QEMU|generic-display-lock-active-revert:YES_DISPOSABLE_QEMU|generic-display-lock-s3-revert:YES_DISPOSABLE_QEMU|generic-display-kept-lock-s3-revert:YES_DISPOSABLE_QEMU|generic-display-xwayland-lock-s3-revert:YES_DISPOSABLE_QEMU) ;;
   *) die 'Invalid packaged scale decision or non-mixed decision scope' ;;
 esac
 case "$preview_mixed_scale" in
@@ -153,10 +157,10 @@ case "$preview_mixed_scale" in
        "$preview_scale_decision" != generic-display-single-* && "$preview_outputs" == 2 ) ]] ||
       die 'Installed display preview requires the exact disposable output count'
     case "$preview_scale_decision" in
-      generic-display-lock-revert|generic-display-lock-active-revert)
+      generic-display-lock-revert|generic-display-lock-active-revert|generic-display-single-lock-revert)
         [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU && "$ordinary_s3" == no && -n "$lock_support" ]] ||
           die 'Combined preview requires the real installed PAM package';;
-      generic-display-lock-s3-revert|generic-display-kept-lock-s3-revert|generic-display-xwayland-lock-s3-revert)
+      generic-display-lock-s3-revert|generic-display-kept-lock-s3-revert|generic-display-xwayland-lock-s3-revert|generic-display-single-lock-s3-revert)
         [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU && "$ordinary_s3" == YES_DISPOSABLE_QEMU &&
            "$ordinary_s3_awake" == no && -n "$lock_support" ]] ||
           die 'Combined protected display wake requires real locked S3/PAM support';;
@@ -326,6 +330,7 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     install -m 0444 "$root/scripts/qemu-native-packaged-preview-session.sh" payload/login-packaged-preview-session.sh
     install -m 0444 "$preview_shell_deb" payload/packaged-preview-shell.deb
     printf '%s\n' "$preview_outputs" > payload/packaged-preview-outputs
+    if [[ "$preview_scale_decision" == generic-display-single-lock-* ]]; then chmod 0444 payload/packaged-preview-outputs; fi
     files+=(login-workload login-packaged-preview-session.sh packaged-preview-shell.deb packaged-preview-outputs)
     if [[ "$preview_mixed_scale" == YES_DISPOSABLE_QEMU ]]; then
       printf '%s\n' "mixed-scale-$preview_scale_decision" > payload/packaged-preview-mixed-scale
@@ -453,6 +458,11 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU &&
 fi
 display=(-vga virtio)
 display_backend=none
+if [[ "$preview_outputs" == 1 && "$preview_scale_decision" == generic-display-single-lock-* ]]; then
+  # The host screenshot oracle names the actual single virtual GPU.
+  # Do not create a second connector or a synthetic black screenshot.
+  display=(-vga none -device virtio-vga,id=melania-display,max_outputs=1)
+fi
 if [[ "$preview_outputs" == 2 ]]; then
   # max_outputs exposes a DRM connector, but it does not connect a monitor.
   # Attach only through this disposable VM's host display backend.
@@ -529,7 +539,7 @@ elif [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
     -device virtio-serial-pci,id=lockbus
     -chardev "socket,id=lockphase,path=$work/lock-phase.sock,server=on,wait=off"
     -device virtserialport,bus=lockbus.0,chardev=lockphase,name=org.melania.lock-hold)
-  ordinary_observer=(--ordinary-packaged)
+  ordinary_observer=(--ordinary-packaged --ordinary-output-count "$preview_outputs")
   if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then
     # S3 can reset virtio-console and close the phase connection before
     # the host can finish checking scanout. Use a separate legacy UART.
@@ -585,7 +595,7 @@ fi
 keyboard=(-device usb-kbd,bus=melania-usb.0)
 machine=q35,accel=tcg
 case "$preview_scale_decision" in
-  generic-display-lock-revert|generic-display-lock-active-revert)
+  generic-display-lock-revert|generic-display-lock-active-revert|generic-display-single-lock-revert)
     [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU && "$ordinary_s3" != YES_DISPOSABLE_QEMU ]] ||
       die 'Unexpected virtio keyboard fixture scope'
     keyboard=(-device virtio-keyboard-pci,id=melania-native-keyboard)
@@ -689,8 +699,13 @@ if [[ -n "$observer" ]]; then
     observer=
     [[ "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_HOST_PIXELS_AND_KEYS_PASS=true' "$report/qmp-ordinary-lock.log")" == 1 ]] ||
       die 'Missing ordinary lock host evidence'
+    if [[ "$preview_outputs" == 1 ]]; then
+      [[ "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_ORIGINAL_OUTPUT_COUNT=1' "$report/serial.normalized.log")" == 1 &&
+         "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_SINGLE_PROTECTED_PASS=true' "$report/serial.normalized.log")" == 1 ]] ||
+        die 'Missing independently verified original single protected output'
+    fi
     case "$preview_scale_decision" in
-      generic-display-lock-revert|generic-display-lock-active-revert)
+      generic-display-lock-revert|generic-display-lock-active-revert|generic-display-single-lock-revert)
         [[ "$(cat "$report/ordinary-keyboard.txt")" == 'MELANIA_QEMU_ORDINARY_LOCK_HOST_VIRTIO_KEYBOARD=true' &&
            "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_ROOT_VIRTIO_KEYBOARD=true' "$report/serial.normalized.log")" == 1 ]] ||
           die 'Missing real guest virtio keyboard verification'
@@ -708,7 +723,8 @@ if [[ -n "$observer" ]]; then
          "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_HOST_CORRECT_INPUT_DELIVERED=true' "$report/qmp-ordinary-lock.log")" == 1 ]] ||
         die 'Missing independently acknowledged host keyboard delivery'
     fi
-    if [[ "$preview_scale_decision" == generic-display-lock-revert || "$preview_scale_decision" == generic-display-lock-active-revert || "$preview_scale_decision" == generic-display-*lock-s3-revert ]]; then
+    if [[ "$preview_scale_decision" == generic-display-lock-revert || "$preview_scale_decision" == generic-display-lock-active-revert ||
+          "$preview_scale_decision" == generic-display-single-lock-revert || "$preview_scale_decision" == generic-display-*lock-s3-revert ]]; then
       [[ "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_DISPLAY_LOCK_ROUNDTRIPS_VERIFIED=true' "$report/serial.normalized.log")" == 1 ]] ||
         die 'Missing actual before/after PAM lock display roundtrips'
       if [[ "$preview_scale_decision" == generic-display-lock-active-revert ]]; then

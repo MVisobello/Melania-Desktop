@@ -10,7 +10,13 @@ expected_outputs="$(cat "$payload/packaged-preview-outputs")"
 [[ "$expected_outputs" =~ ^[12]$ ]] || fail missing_packaged_preview_output_count
 continuity=no
 if [[ -e "$payload/packaged-preview-lock" ]]; then
-  [[ "$expected_outputs" == 2 &&
+  [[ ( "$expected_outputs" == 2 || ( "$expected_outputs" == 1 &&
+       -f "$payload/packaged-preview-outputs" && ! -L "$payload/packaged-preview-outputs" &&
+       "$(stat -c '%u:%a' "$payload/packaged-preview-outputs")" == 0:444 &&
+       -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-preview-mixed-scale" &&
+       "$(stat -c '%u:%a' "$payload/packaged-preview-mixed-scale")" == 0:444 &&
+       ( "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-single-lock-revert ||
+         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-single-lock-s3-revert ) ) ) &&
      "$(stat -c '%u:%a:%F' "$payload/packaged-preview-lock")" == '0:444:regular file' &&
      "$(cat "$payload/packaged-preview-lock")" == ordinary-lock ]] ||
     fail untrusted_packaged_lock_witness
@@ -97,6 +103,15 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-generic-display-withdrawal-shell-race) scale_decision=revert; generic_display=yes; installed_withdrawal=shell-race; scene_roles=4 ;;
     mixed-scale-generic-display-xwayland-reconnect) scale_decision=revert; generic_display=yes; generic_x11=yes; installed_withdrawal=reconnect; scene_roles=5 ;;
     mixed-scale-generic-display-reconnect) scale_decision=revert; generic_display=yes; installed_withdrawal=reconnect; scene_roles=4 ;;
+    mixed-scale-generic-display-single-lock-revert)
+      [[ "$continuity" == YES_DISPOSABLE_QEMU && "$expected_outputs" == 1 &&
+         ! -e "$payload/packaged-preview-s3" ]] || fail single_ordinary_lock_scope_invalid
+      scale_decision=revert; generic_display=yes; single_display=yes; primary_scale=yes; combined_display_lock=yes; scene_roles=3 ;;
+    mixed-scale-generic-display-single-lock-s3-revert)
+      [[ "$continuity" == YES_DISPOSABLE_QEMU && "$expected_outputs" == 1 &&
+         -f "$payload/packaged-preview-s3" && "$(cat "$payload/packaged-preview-s3")" == deep &&
+         ! -e "$payload/packaged-preview-s3-awake" ]] || fail single_protected_sleep_scope_invalid
+      scale_decision=revert; generic_display=yes; single_display=yes; primary_scale=yes; combined_display_lock=yes; combined_display_sleep=yes; scene_roles=3 ;;
     mixed-scale-generic-display-lock-revert)
       [[ "$continuity" == YES_DISPOSABLE_QEMU && ! -e "$payload/packaged-preview-s3" ]] ||
         fail combined_lock_requires_the_ordinary_PAM_fixture
@@ -123,7 +138,8 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
 
     *) fail untrusted_packaged_scale_decision ;;
   esac
-  [[ ( "$single_display" == yes && "$expected_outputs" == 1 && "$continuity" == no ) ||
+  [[ ( "$single_display" == yes && "$expected_outputs" == 1 &&
+        ( "$continuity" == no || "$combined_display_lock" == yes ) ) ||
      ( "$single_display" == no && "$expected_outputs" == 2 ) ]] || fail packaged_display_incompatible_output_count
   [[ "$continuity" == no || "$combined_display_lock" == yes ]] ||
     fail packaged_mixed_scale_incompatible_probe
@@ -287,14 +303,16 @@ if [[ "$single_display" == yes ]]; then
   grep -Fxq 'MELANIA_NATIVE_INSTALLED_ORIGINAL_DISPLAY_COUNT=1' "$work/render.log" ||
     fail packaged_single_original_display_missing
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_START=true' >> "$work/render.log"
-  timeout --signal=TERM --kill-after=3s 150s env -i PATH=/usr/bin:/bin HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+  single_budget=150s
+  if [[ "$combined_display_lock" == yes ]]; then single_budget=300s; fi
+  timeout --signal=TERM --kill-after=3s "$single_budget" env -i PATH=/usr/bin:/bin HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
     WAYLAND_DISPLAY="$socket" MELANIA_QEMU_PACKAGED_SINGLE_DISPLAY=YES_DISPOSABLE_QEMU \
     "MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET=$scale_socket" "$payload/client" > "$work/client.log" 2>&1 ||
     { cat "$work/client.log" >> "$work/render.log"; fail packaged_single_client_failed; }
   cat "$work/client.log" >> "$work/render.log"
   grep -Fxq 'MELANIA_QEMU_SINGLE_CLIENT_PASS=true' "$work/client.log" &&
-    awk -v geometry="$single_geometry" '/^MELANIA_QEMU_SINGLE_APP_CALLBACK=[1-9][0-9]* scale120=[1-9][0-9]*$/ {
-      split($1,p,"=");split($2,s,"="); if(p[2]!=++n || s[2]!=(n==3 && geometry=="scale"?150:120)) bad=1}
+    awk -v geometry="$single_geometry" -v lock="$combined_display_lock" '/^MELANIA_QEMU_SINGLE_APP_CALLBACK=[1-9][0-9]* scale120=[1-9][0-9]*$/ {
+      split($1,p,"=");split($2,s,"="); if(p[2]!=++n || s[2]!=((n==3 && geometry=="scale" || n==9 && lock=="yes")?150:120)) bad=1}
       END {exit !(n==12 && !bad)}' "$work/client.log" || fail packaged_single_original_callbacks_missing
   candidate_width=1024; candidate_height=640
   if [[ "$single_geometry" == scale ]]; then
@@ -353,6 +371,67 @@ if [[ "$single_display" == yes ]]; then
   fi
   if [[ "$single_geometry" != scale ]]; then
     printf 'MELANIA_QEMU_DM_PACKAGED_SINGLE_GEOMETRY_PASS=%s\n' "$single_geometry" >> "$work/render.log"
+  fi
+  if [[ "$combined_display_lock" == yes ]]; then
+    # Actual retained input continuation and both scale roundtrips surround
+    # the real independently observed lock/PAM transaction on one original
+    # head. Require all four actual receipts and same connector/CRTC.
+    awk -v sleep="$combined_display_sleep" '
+      /^MELANIA_QEMU_SINGLE_SCALE_ROUNDTRIP=120,150,120$/ {first=NR; f++}
+      /^MELANIA_QEMU_SINGLE_APP_CALLBACK=6 scale120=120$/ {six=NR}
+      /^MELANIA_QEMU_SINGLE_PROTECTED_CATALOG_BEFORE revision=[1-9][0-9]* connector=[1-9][0-9]*$/ {
+        split($2,a,"="); seed=a[2]+0; before=NR; b++}
+      /^MELANIA_QEMU_PACKAGED_APP_HELD_AFTER_6=true$/ {held=NR; h++}
+      /^MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F7=true$/ {f7=NR; k++}
+      /^MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F9=true$/ {f9=NR; u++}
+      /^MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_WAKE_POINTER=true$/ {pointer=NR; p++}
+      /^MELANIA_QEMU_SINGLE_APP_CALLBACK=7 scale120=120$/ {seven=NR}
+      /^MELANIA_QEMU_SINGLE_PROTECTED_SCALE_ROUNDTRIP=120,150,120$/ {second=NR; s++}
+      /^MELANIA_QEMU_SINGLE_PROTECTED_FRESH_CATALOG=[1-9][0-9]* old=[1-9][0-9]*$/ {
+        split($1,a,"="); split($2,bv,"="); if (bv[2]+0!=seed || a[2]+0!=seed+(sleep=="yes")) bad=1; fresh=NR; c++}
+      END {exit !(f==1 && h==1 && k==1 && u==1 && b==1 && s==1 && c==1 &&
+        first<six && six<before && before<held && held<f7 && f7<f9 && f9<seven && seven<second && second<fresh &&
+        (sleep=="yes"?p==1 && f9<pointer && pointer<seven:p==0) && !bad)}
+    ' "$work/client.log" || fail single_protected_original_role_or_catalog_missing
+    awk -v sleep="$combined_display_sleep" '
+      /^MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=150 roles=3$/ {c[++nc]=NR}
+      /^MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120 roles=3$/ {r[++nr]=NR}
+      /^MELANIA_NATIVE_INSTALLED_LOCK_PROMPT_PRESENTED=true$/ {lock=NR; l++}
+      /^MELANIA_NATIVE_INSTALLED_LOCK_REJECTED_REARMED=true$/ {if(sleep=="no"){deny=NR; d++}else bad=1}
+      /^MELANIA_NATIVE_INSTALLED_LOCK_DESKTOP_RESTORED=true$/ {if(sleep=="no"){unlock=NR; u++}else bad=1}
+      /^MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_DENIED_PROTECTED=true$/ {if(sleep=="yes"){deny=NR; d++}else bad=1}
+      /^MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_SESSION_RESTORED=true$/ {if(sleep=="yes"){unlock=NR; u++}else bad=1}
+      /^MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_KMS generation=922337203685477581[0-3] connector=[1-9][0-9]* crtc=[1-9][0-9]* fb=[1-9][0-9]*$/ {
+        if(++count[$2]!=1) bad=1; if(!conn){conn=$3;crtc=$4}else if(conn!=$3 || crtc!=$4) bad=1}
+      END {for(i=0;i<4;i++)if(count["generation=922337203685477581" i]!=1)bad=1;
+        exit !(nc==2 && nr==2 && l==1 && d==1 && u==1 && c[1]<r[1] && r[1]<lock &&
+          lock<deny && deny<unlock && unlock<c[2] && c[2]<r[2] && !bad)}
+    ' "$work/render.log" || fail single_protected_real_KMS_or_PAM_order_missing
+    awk '
+      /^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_CONFIGURE generation=922337203685477581[23] slot=[12] / {
+        key=$2 SUBSEP $3; if (++config[key]!=1) bad=1; serial[key]=$4; size[key]=$5 SUBSEP $6;
+        width=($2=="generation=9223372036854775812"?1024:1280);
+        height=($3=="slot=1"?60:($2=="generation=9223372036854775812"?640:800));
+        if ($5!="width=" width || $6!="height=" height) bad=1}
+      /^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_KMS_ACK generation=922337203685477581[23] slot=[12] / {
+        key=$2 SUBSEP $3; if (++ack[key]!=1 || serial[key]!=$4 || size[key]!=$5 SUBSEP $6) bad=1}
+      END {for(g=2;g<4;g++)for(s=1;s<=2;s++){key=("generation=922337203685477581" g) SUBSEP ("slot=" s);
+        if(config[key]!=1 || ack[key]!=1)bad=1} exit !(!bad)}
+    ' "$work/render.log" || fail single_protected_fresh_shell_reflow_missing
+    if [[ "$combined_display_sleep" == yes ]]; then
+      awk '
+        /^MELANIA_NATIVE_INSTALLED_SLEEP_DISPLAY_SEED_PINNED revision=[1-9][0-9]* next_generation=9223372036854775812$/ {
+          split($2,p,"="); before=p[2]+0; seed=NR; sc++}
+        /^MELANIA_NATIVE_INSTALLED_SLEEP_DRM_RETIRED=true$/ {retired=NR}
+        /^MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_FRAME_BOUND=true$/ {protected=NR}
+        /^MELANIA_NATIVE_INSTALLED_SLEEP_DISPLAY_CHANNEL_REOPENED revision=[1-9][0-9]* next_generation=9223372036854775812$/ {
+          split($2,p,"="); if(p[2]+0!=before+1)bad=1; channel=NR; cc++}
+        /^MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_SESSION_RESTORED=true$/ {normal=NR}
+        END {exit !(sc==1 && cc==1 && seed<retired && retired<protected && protected<channel && channel<normal && !bad)}
+      ' "$work/render.log" || fail single_protected_wake_channel_not_fresh
+      printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_DISPLAY_WAKE_STALE_REJECTED=true' >> "$work/render.log"
+    fi
+    printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_SINGLE_PROTECTED_PASS=true' 'MELANIA_QEMU_DM_PACKAGED_DISPLAY_LOCK_ROUNDTRIPS_VERIFIED=true' >> "$work/render.log"
   fi
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_SINGLE_DISPLAY_PASS=true' 'MELANIA_QEMU_DM_PACKAGED_APP_CALLBACKS=12' >> "$work/render.log"
 fi
