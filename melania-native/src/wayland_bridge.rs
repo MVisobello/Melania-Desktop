@@ -6548,6 +6548,9 @@ impl WlrLayerShellHandler for BridgeState {
             let Ok(slot)=self.known_window_surfaces.register(surface.wl_surface().clone()) else {
                 surface.send_close();return;
             };
+            if self.installed_renderer_transport && !binding.automatic_output() {
+                println!("MELANIA_NATIVE_INSTALLED_SHELL_OUTPUT_PINNED slot={slot} connector={}",binding.connector());
+            }
             self.retained_panel_probe[index]=Some(RetainedPanelProbe{role,surface,binding,slot,
                 configure:None,acknowledged:None,deferred:None,pending:None,inflight:None,mapped:false,
                 destroyed:false,pointer_area:None,reflow_pending:None,above_panel});
