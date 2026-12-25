@@ -3295,6 +3295,20 @@ fn run_active_multi_shm(
         let height=logical.iter().map(|head|head.height).min().ok_or("no desktop height")?;
         GpuViewport::new(i32::try_from(width)?,i32::try_from(height)?)?
     };
+    // A real renderer error is handled in production by the typed path
+    // below. Inject one typed error ONLY for this authenticated disposable
+    // virtio fixture, never on a physical GPU or in an ordinary login.
+    let installed_egl_retry_probe=installed_mixed_scale && !mixed_scale_fixture &&
+        profile==ActiveScanoutProfile::InstalledSeat && installed_lock.is_none() &&
+        installed_preview_uses_vm_counter(&card) && {
+            use std::{fs,os::unix::fs::MetadataExt};
+            let root=std::path::Path::new("/run/melania-native-login");
+            let marker=std::path::Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
+            root.symlink_metadata().is_ok_and(|m|m.is_dir() && m.uid()==0 && m.mode()&0o022==0) &&
+                root.join("DISPOSABLE").symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o022==0) &&
+                marker.symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+                fs::read_to_string(marker).ok().as_deref()==Some("mixed-scale-generic-display-egl-retry\n")
+        };
     let mut renderer=Some(renderer);
     let mut injected_egl=false;
     let mut rebuilt_egl=false;
@@ -3359,6 +3373,19 @@ fn run_active_multi_shm(
             };
             loop {
             let result=(||->Result<(),Box<dyn Error>>{
+                if installed_egl_retry_probe && !injected_egl {
+                    let anchor=installed_egl_retry.borrow().as_ref().filter(|a|
+                        a.connector==output.id && a.back==fb).cloned();
+                    if let Some(anchor)=anchor {
+                        anchor.verify(&card)?;
+                        injected_egl=true;
+                        println!("MELANIA_NATIVE_INSTALLED_TYPED_EGL_TEST_INJECTED sequence={} generation={} connector={} back={} pinned_fronts={}",
+                            anchor.identity.sequence,anchor.identity.generation,anchor.connector,u32::from(anchor.back),anchor.routes.active.len());
+                        use smithay::backend::{egl::{EGLError,MakeCurrentError},renderer::gles::GlesError};
+                        return Err(GlesError::ContextActivationError(
+                            MakeCurrentError::from(EGLError::ContextLost)).into());
+                    }
+                }
                 if egl_retry_probe && !injected_egl && oracle.is_some_and(|(sequence,_)|sequence==3) {
                     if egl_retry_head.get()!=Some(output.id) {
                         return Err("diagnostic lacks a confirmed single-output draw boundary".into());

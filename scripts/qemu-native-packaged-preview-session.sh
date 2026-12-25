@@ -25,6 +25,7 @@ combined_display_sleep=no
 combined_display_active_lock=no
 generic_display=no
 generic_x11=no
+generic_egl_retry=no
 installed_withdrawal=no
 active_geometry=no
 scale_decision=expire
@@ -72,6 +73,7 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-resolution-right-expire) scale_decision=expire; resolution_trial=right-resolution-expire; scene_roles=4 ;;
     mixed-scale-resolution-gui-right-revert) scale_decision=revert; resolution_trial=right-resolution-revert; gui_decision=revert; scene_roles=5 ;;
     mixed-scale-resolution-right-reject-retry) scale_decision=revert; resolution_trial=right-resolution-reject-retry; scene_roles=4 ;;
+    mixed-scale-generic-display-egl-retry) scale_decision=revert; generic_display=yes; generic_egl_retry=yes; scene_roles=4 ;;
     mixed-scale-generic-display-revert) scale_decision=revert; generic_display=yes; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal) scale_decision=revert; generic_display=yes; installed_withdrawal=yes; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-primary) scale_decision=revert; generic_display=yes; installed_withdrawal=primary; scene_roles=4 ;;
@@ -731,6 +733,31 @@ if [[ "$expected_outputs" == 2 ]]; then
       ! grep -Eq '^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_CONFIGURE generation=922337203685477581[01] ' "$work/render.log" &&
       ! grep -q '^MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_CONFIRMED=' "$work/render.log" ||
         fail packaged_generic_display_roundtrip_not_verified
+      if [[ "$generic_egl_retry" == yes ]]; then
+        awk '
+          $1=="MELANIA_NATIVE_INSTALLED_TYPED_EGL_TEST_INJECTED" {
+            n++; seq=$2; gen=$3; conn=$4; back=$5; sub(/^back=/,"fb=",back); injected=NR;
+            if($6!="pinned_fronts=2" || seq !~ /^sequence=[1-9][0-9]*$/ || gen !~ /^generation=[1-9][0-9]*$/ ||
+               conn !~ /^connector=[1-9][0-9]*$/ || back !~ /^fb=[1-9][0-9]*$/) bad=1
+          }
+          $1=="MELANIA_NATIVE_INSTALLED_TYPED_EGL_CONTEXT_REBUILT" {
+            rebuilt++; if(!injected || $2!=seq || $3!=gen || $4!=conn || $5!="pinned_fronts=2") bad=1;
+            recovered=NR
+          }
+          $1=="MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT" {
+            if($2==seq && $3==gen) {
+              scan++; if(!recovered || $4!=conn || $6!=back || $5 !~ /^crtc=[1-9][0-9]*$/) bad=1; scanline=NR
+            }
+          }
+          /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=/ {
+            split($1,p,"="); if("sequence=" p[2]==seq && $2==gen) {
+              ack++; if(!scanline || scanline>=NR) bad=1; ackline=NR
+            }
+          }
+          END {exit !(n==1 && rebuilt==1 && scan==1 && ack==1 && injected<recovered && recovered<scanline && scanline<ackline && !bad)}
+        ' "$work/render.log" || fail installed_typed_egl_same_frame_receipt_missing
+        printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_GENERIC_EGL_RETRY_PASS=true' >> "$work/render.log"
+      fi
       printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_GENERIC_DISPLAY_PASS=true' >> "$work/render.log"
       fi
       if [[ "$installed_withdrawal" != no ]]; then
