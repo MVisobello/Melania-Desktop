@@ -573,6 +573,7 @@ struct BridgeState {
     multihead_fractional:Option<(FractionalScaleManagerState,ViewporterState)>,
     verified_shm_outputs:Option<DirectOutputLayout>,
     presented_output_membership:NativeOutputMembership,
+    retired_output_globals:melania_native::native_surface_output_wire::DeferredOutputGlobalRetirement<GlobalId>,
     pixel_probe:bool,
     pixel_ready:bool,
     live_stream:bool,
@@ -10276,7 +10277,13 @@ fn publish_installed_withdrawal_bridge(
     let retiring=global_bridge.globals.remove(&plan.key.removed).ok_or("withdrawal lost retiring global")?;
     state.presented_output_membership.withdraw_confirmed(plan.key.removed,
         assignments.iter().map(|(surface,membership)|(surface,membership.clone())).collect())?;
-    state.display_handle.remove_global::<BridgeState>(retiring);
+    // The global disappears immediately from current inventories, but
+    // deleting its object in the same dispatch can kill an unrelated
+    // client with a bind already in its socket. Delay only destruction;
+    // never restore output membership or DRM authority to the old object.
+    state.retired_output_globals.schedule(retiring.clone(),Instant::now())?;
+    state.display_handle.disable_global::<BridgeState>(retiring);
+    println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_GLOBAL_DISABLED=true");
     survivor.change_current_state(changed_mode,changed_transform,changed_scale,Some((0,0).into()));
     if let Some(mode)=changed_mode {survivor.set_preferred(mode);}
     state.output=survivor;
@@ -11574,6 +11581,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         display_handle:handle.clone(),
         output_manager:OutputManagerState::new_with_xdg_output::<BridgeState>(&handle),
         fractional_qemu:None,multihead_fractional:None,verified_shm_outputs:None,presented_output_membership:NativeOutputMembership::default(),
+        retired_output_globals:Default::default(),
         output,
         pixel_probe:std::env::var("MELANIA_NATIVE_CLIENT_PIXELS")
             .as_deref()==Ok("YES_QEMU_VM"),pixel_ready:false,
@@ -13227,6 +13235,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         let edges_before=if idle_wait && copied_scene_wake { Some(readiness.get()[1]) } else {None};
         let phase_started=Instant::now();
         events.dispatch(Some(wait),&mut state)?;
+        for retired in state.retired_output_globals.due(Instant::now()) {
+            state.display_handle.remove_global::<BridgeState>(retired);
+            println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_GLOBAL_GRACE_EXPIRED=true");
+        }
         if display_preview && phase_started.elapsed()>=Duration::from_millis(250) {
             println!("MELANIA_NATIVE_INSTALLED_BRIDGE_SLOW_PHASE=event_dispatch elapsed_ms={}",phase_started.elapsed().as_millis());
         }
