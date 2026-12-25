@@ -392,6 +392,9 @@ impl PackagedShell {
                 return Err("invalid compositor-owned Settings endpoint".into());
             }
             command.env(melania_control::display_mode::MODE_SOCKET_ENV,path);
+            // Only our private native display controller can delegate
+            // automatic layer-output migration to the compositor.
+            command.env("MELANIA_NATIVE_LAYER_OUTPUTS_MANAGED","1");
         }
         let before = socket_stamp(uid, socket)?;
         let (login, bus) = (self.login.clone(), self.bus.clone());

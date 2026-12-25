@@ -148,6 +148,9 @@ jobs:
           layer="$RUNNER_TEMP/melania-gtk4-layer-shell"
           git clone --depth 1 --branch v1.1.1 https://github.com/wmww/gtk4-layer-shell.git "$layer"
           test "$(git -C "$layer" rev-parse HEAD)" = 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
+          if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-mixed-scale ]]; then
+            python3 scripts/stage-native-gtk-layer-shell.py --source "$layer"
+          fi
           meson setup "$layer/build" "$layer" --prefix=/usr/local -Dintrospection=false -Dvapi=false \
             -Dtests=false -Dsmoke-tests=false -Ddocs=false -Dexamples=false
           ninja -C "$layer/build"

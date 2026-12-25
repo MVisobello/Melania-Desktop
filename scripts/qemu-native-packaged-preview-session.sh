@@ -977,6 +977,8 @@ wait "$child" || fail packaged_preview_did_not_restore_console
 if [[ "$installed_withdrawal" == yes ]]; then
   [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_WITHDRAWAL_CONSOLE_SURVIVOR_RESTORED=true' "$work/render.log")" == 1 ]] ||
     fail installed_withdrawal_survivor_console_not_restored
+  grep -Fq 'MELANIA_NATIVE_LAYER_MONITOR_CHANGE_DELEGATED=true' "$work/render.log" ||
+    fail installed_withdrawal_private_layer_delegation_not_observed
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_INSTALLED_WITHDRAWAL_PASS=true' >> "$work/render.log"
 fi
 # After reap prove the two original unique connections vanished, independent
