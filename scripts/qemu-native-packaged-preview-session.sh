@@ -25,6 +25,7 @@ combined_display_x11=no
 combined_display_sleep=no
 combined_display_active_lock=no
 generic_display=no
+single_display=no
 generic_x11=no
 generic_egl_retry=no
 installed_withdrawal=no
@@ -42,7 +43,6 @@ resolution_trial=no
 scene_roles=4
 packaged_entry=--packaged-session
 if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
-  [[ "$expected_outputs" == 2 ]] || fail packaged_mixed_scale_incompatible_probe
   [[ -f "$payload/packaged-preview-mixed-scale" &&
      ! -L "$payload/packaged-preview-mixed-scale" &&
      "$(stat -c '%u:%a' "$payload/packaged-preview-mixed-scale")" == 0:444 ]] ||
@@ -78,6 +78,7 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-resolution-right-reject-retry) scale_decision=revert; resolution_trial=right-resolution-reject-retry; scene_roles=4 ;;
     mixed-scale-generic-display-egl-retry) scale_decision=revert; generic_display=yes; generic_egl_retry=yes; scene_roles=4 ;;
     mixed-scale-generic-display-revert) scale_decision=revert; generic_display=yes; scene_roles=4 ;;
+    mixed-scale-generic-display-single-revert) scale_decision=revert; generic_display=yes; single_display=yes; primary_scale=yes; scene_roles=3 ;;
     mixed-scale-generic-display-withdrawal) scale_decision=revert; generic_display=yes; installed_withdrawal=yes; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-primary) scale_decision=revert; generic_display=yes; installed_withdrawal=primary; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-preview) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; scene_roles=4 ;;
@@ -108,6 +109,8 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
 
     *) fail untrusted_packaged_scale_decision ;;
   esac
+  [[ ( "$single_display" == yes && "$expected_outputs" == 1 && "$continuity" == no ) ||
+     ( "$single_display" == no && "$expected_outputs" == 2 ) ]] || fail packaged_display_incompatible_output_count
   [[ "$continuity" == no || "$combined_display_lock" == yes ]] ||
     fail packaged_mixed_scale_incompatible_probe
   [[ "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]] ||
@@ -259,6 +262,39 @@ if [[ "$continuity" == YES_DISPOSABLE_QEMU ]]; then
   # installed shell process checks above, never while env is still running.
   printf '%s\n' "$child" > "$work/.ordinary-lock-pid"
   mv -T -- "$work/.ordinary-lock-pid" "$work/ordinary-lock-pid"
+fi
+if [[ "$single_display" == yes ]]; then
+  [[ "$expected_outputs" == 1 && -f "$payload/client" && "$(stat -c %u:%a "$payload/client")" == 0:555 ]] ||
+    fail packaged_single_client_wrong_payload
+  scale_socket="$(sed -n 's/^MELANIA_NATIVE_QEMU_MODE_PREVIEW_SOCKET=//p' "$work/render.log")"
+  [[ "$scale_socket" == "$XDG_RUNTIME_DIR/melania-$child-display-preview.sock" &&
+     -S "$scale_socket" && "$(stat -c '%u:%a' "$scale_socket")" == "$EUID:600" ]] ||
+    fail packaged_single_display_endpoint_not_authenticated
+  grep -Fxq 'MELANIA_NATIVE_INSTALLED_ORIGINAL_DISPLAY_COUNT=1' "$work/render.log" ||
+    fail packaged_single_original_display_missing
+  printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_START=true' >> "$work/render.log"
+  timeout --signal=TERM --kill-after=3s 150s env -i PATH=/usr/bin:/bin HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+    WAYLAND_DISPLAY="$socket" MELANIA_QEMU_PACKAGED_SINGLE_DISPLAY=YES_DISPOSABLE_QEMU \
+    "MELANIA_QEMU_PACKAGED_SCALE_SELECT_SOCKET=$scale_socket" "$payload/client" > "$work/client.log" 2>&1 ||
+    { cat "$work/client.log" >> "$work/render.log"; fail packaged_single_client_failed; }
+  cat "$work/client.log" >> "$work/render.log"
+  grep -Fxq 'MELANIA_QEMU_SINGLE_CLIENT_PASS=true' "$work/client.log" &&
+    grep -Fxq 'MELANIA_QEMU_SINGLE_SCALE_CANDIDATE=150' "$work/client.log" &&
+    grep -Fxq 'MELANIA_QEMU_SINGLE_SCALE_ROUNDTRIP=120,150,120' "$work/client.log" &&
+    awk '/^MELANIA_QEMU_SINGLE_APP_CALLBACK=[1-9][0-9]* scale120=[1-9][0-9]*$/ {
+      split($1,p,"=");split($2,s,"="); if(p[2]!=++n || s[2]!=(n==3?150:120)) bad=1}
+      END {exit !(n==12 && !bad)}' "$work/client.log" &&
+    awk '/^MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_KMS generation=922337203685477581[01] connector=[0-9]+ crtc=[0-9]+ fb=[0-9]+$/ {
+      if (++count[$2]!=1) bad=1; if(!conn) {conn=$3;crtc=$4} else if(conn!=$3 || crtc!=$4) bad=1}
+      END {exit !(count["generation=9223372036854775810"]==1 && count["generation=9223372036854775811"]==1 && !bad)}' "$work/render.log" &&
+    awk '/^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_CONFIGURE generation=922337203685477581[01] slot=[12] / {
+      key=$2 SUBSEP $3; if (++config[key]!=1) bad=1; serial[key]=$4; size[key]=$5 SUBSEP $6}
+      /^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_KMS_ACK generation=922337203685477581[01] slot=[12] / {
+      key=$2 SUBSEP $3; if (++ack[key]!=1 || serial[key]!=$4 || size[key]!=$5 SUBSEP $6) bad=1}
+      END {for(g=0;g<2;g++)for(s=1;s<=2;s++){key=(g?"generation=9223372036854775811":"generation=9223372036854775810") SUBSEP ("slot=" s);
+      if(config[key]!=1 || ack[key]!=1) bad=1} exit !(!bad)}' "$work/render.log" ||
+    fail packaged_single_real_scale_roundtrip_not_verified
+  printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_SINGLE_DISPLAY_PASS=true' 'MELANIA_QEMU_DM_PACKAGED_APP_CALLBACKS=12' >> "$work/render.log"
 fi
 if [[ "$expected_outputs" == 2 ]]; then
   # The hash-checked disposable payload is a separate ordinary XDG client.
@@ -1584,7 +1620,7 @@ child=
 record_drm_inventory after >> "$work/render.log"
 [[ ! -e "$XDG_RUNTIME_DIR/$socket" && ! -e "/proc/$panel" && ! -e "/proc/$desktop" ]] ||
   fail packaged_preview_resources_not_retired
-awk -v heads="$expected_outputs" -v gui="$gui_decision" -v appwithdraw="$installed_withdrawal" '
+awk -v heads="$expected_outputs" -v single="$single_display" -v gui="$gui_decision" -v appwithdraw="$installed_withdrawal" '
   /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=[1-9][0-9]* verified=[1-9][0-9]*$/ {
     split($2,a,"="); split($3,b,"="); if(a[2]==heads && b[2]==heads) boot=NR; boots++
   }
@@ -1631,7 +1667,7 @@ awk -v heads="$expected_outputs" -v gui="$gui_decision" -v appwithdraw="$install
   /^MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true$/ {released=NR}
   END {exit !(boots==1 && modes==heads && !duplicates && panels==1 && desktops==1 &&
               boot && boot<panel && panel<desktop && desktop<restore && restore<released &&
-              (heads==1 || (starts==1 && finishes==1 && desktop<app && app<appdone &&
+              ((heads==1 && single!="yes") || (starts==1 && finishes==1 && desktop<app && app<appdone &&
                appdone<restore && (gui!="no" ? appframes>=13 : appframes==12) &&
                (appwithdraw!="app-race" || drained==1) && !invalid)))}
 ' "$work/render.log" || fail packaged_preview_missing_ordered_KMS_and_restore

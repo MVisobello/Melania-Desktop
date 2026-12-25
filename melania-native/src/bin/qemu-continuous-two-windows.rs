@@ -996,7 +996,13 @@ fn await_presented_frame(frame:u32)->Result<(),Box<dyn Error>>{
     Ok(())
 }
 
+#[path="qemu_single_display/client.rs"]
+mod qemu_single_display;
+
 fn main()->Result<(),Box<dyn Error>> {
+    if std::env::var("MELANIA_QEMU_PACKAGED_SINGLE_DISPLAY").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+        return qemu_single_display::run();
+    }
     if std::env::var("MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS").as_deref()!=Ok("YES_QEMU_VM") {
         return Err("two-window continuous Wayland probe requires explicit disposable VM opt-in".into());
     }
