@@ -916,8 +916,7 @@ if [[ "$installed_withdrawal" != no ]]; then
     [[ "$(cat /sys/class/drm/card0-Virtual-1/status)" == disconnected &&
        "$(cat /sys/class/drm/card0-Virtual-2/status)" == connected ]] ||
       die installed_primary_withdrawal_root_readback_not_retained
-  fi
-  if [[ "$installed_withdrawal" == reconnect ]]; then
+  elif [[ "$installed_withdrawal" == reconnect ]]; then
     [[ "$reconnect_armed" == yes && "$reconnect_connected" == yes &&
        "$(cat /sys/class/drm/card0-Virtual-2/status)" == connected ]] ||
       die installed_reconnect_root_connected_not_retained
