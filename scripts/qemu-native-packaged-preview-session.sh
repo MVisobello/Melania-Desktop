@@ -1467,9 +1467,43 @@ if [[ "$installed_withdrawal" != no ]]; then
       fail installed_primary_withdrawal_automatic_shell_reflow_not_verified
     printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_PRIMARY_WITHDRAWAL_PASS=true' >> "$work/render.log"
   else
-    [[ "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_SHELL_OUTPUT_PINNED slot=1 connector=[1-9][0-9]*$' "$work/render.log")" == 1 &&
-       "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_SHELL_OUTPUT_PINNED slot=2 connector=[1-9][0-9]*$' "$work/render.log")" == 1 ]] ||
-      fail installed_withdrawal_shell_monitor_pin_not_verified
+    # The managed private library correctly uses automatic output
+    # selection. Require exact old panel/desktop slots bound to the
+    # KMS-verified surviving connector after withdrawal and reconnect.
+    # Retain the old explicit pin evidence for a legacy pinned session.
+    awk -v reconnect="$installed_withdrawal" '
+      /^MELANIA_NATIVE_RETAINED_(PANEL|DESKTOP)_KMS_ACK=[1-9][0-9]* connector=[1-9][0-9]* slot=[12]$/ {
+        if (!initial[$3]) initial[$3]=$2; else if (initial[$3]!=$2) bad=1;
+      }
+      /^MELANIA_NATIVE_INSTALLED_SHELL_OUTPUT_PINNED slot=[12] connector=[1-9][0-9]*$/ {
+        if (++pin[$2]!=1) bad=1; pinned[$2]=$3;
+      }
+      /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SURVIVOR_REPAINT / {
+        if (++paint!=1) bad=1; survivor=$3; sub(/^survivor=/,"connector=",survivor);
+      }
+      /^MELANIA_NATIVE_INSTALLED_TOPOLOGY_SHELL_BINDING / {
+        phase=$2; slot=$3; key=phase SUBSEP slot;
+        if ($4!=survivor || $4!=initial[slot] || ++binding[key]!=1 ||
+            $5 !~ /^automatic=(true|false)$/ || !paint) bad=1;
+        automatic[slot]=$5;
+        if (phase=="phase=withdrawal") withdrawn[slot]=$5;
+        else if (phase!="phase=reconnect" || withdrawn[slot]!=$5) bad=1;
+      }
+      /MELANIA_NATIVE_LAYER_MONITOR_CHANGE_DELEGATED=true/ {delegated++}
+      END {
+        for (i=1;i<=2;i++) {
+          slot="slot=" i;
+          if (!initial[slot] || binding["phase=withdrawal" SUBSEP slot]!=1 ||
+              (reconnect=="reconnect" && binding["phase=reconnect" SUBSEP slot]!=1)) bad=1;
+          if (automatic[slot]=="automatic=true") {
+            if (pin[slot] || !delegated) bad=1;
+          } else if (pin[slot]!=1 || pinned[slot]!=survivor) bad=1;
+        }
+        if (automatic["slot=1"]!=automatic["slot=2"]) bad=1;
+        exit !(paint==1 && !bad)
+      }
+    ' "$work/render.log" || fail installed_withdrawal_original_shell_binding_not_verified
+    printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_ORIGINAL_SHELL_BINDINGS_VERIFIED=true' >> "$work/render.log"
   fi
   if [[ "$generic_x11" == yes && "$combined_display_x11" == no ]]; then
     for phase in ORIGINAL CANDIDATE RESTORED WITHDRAWAL RECONNECT; do

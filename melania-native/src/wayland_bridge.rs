@@ -10470,6 +10470,26 @@ fn publish_installed_withdrawal_bridge(
         println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_SURVIVOR_GEOMETRY_RESTORED generation={} connector={}",
             plan.key.generation,plan.key.survivor);
     }
+    // The managed private layer-shell library deliberately requests an
+    // automatic output. Verify the exact original retained shell roles
+    // against the independently published KMS/membership cohort instead
+    // of requiring the older toolkit's explicit monitor pin.
+    for (slot,surface) in plan.roles.iter().filter(|(slot,_)|*slot<=2) {
+        let index=state.retained_shell_index(surface).ok_or("topology publication lost original shell role")?;
+        let role=state.retained_panel_probe[index].as_ref().ok_or("topology publication lost original shell state")?;
+        let live=state.verified_shm_outputs.as_ref().ok_or("topology publication lost current shell layout")?;
+        if role.slot!=*slot || !surface.is_alive() || !role.mapped || role.destroyed ||
+            state.known_window_surfaces.get(*slot)!=Some(surface) ||
+            role.binding.connector()!=plan.key.survivor ||
+            !role.binding.still_current(&state.presented_output_membership,&live.layout) ||
+            state.presented_output_membership.assignment(surface)
+                .is_none_or(|a|a.entered.as_slice()!=[plan.key.survivor]) {
+            state.native_presentation_guard.revoke();
+            return Err("published KMS cohort does not retain the exact shell binding".into());
+        }
+        println!("MELANIA_NATIVE_INSTALLED_TOPOLOGY_SHELL_BINDING phase=withdrawal slot={slot} connector={} automatic={}",
+            role.binding.connector(),role.binding.automatic_output());
+    }
     println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_PUBLISHED survivor={} removed={} roles={}",
         plan.key.survivor,plan.key.removed,plan.roles.len());
     Ok(token)
@@ -10746,6 +10766,26 @@ fn publish_installed_reconnect_bridge(
     if !state.gpu_watch.finish_connector_reprobe(plan.udev,card_path) {
         state.native_presentation_guard.revoke();
         return Err("reconnect lost latest same-card reprobe".into());
+    }
+    // The managed private layer-shell library deliberately requests an
+    // automatic output. Verify the exact original retained shell roles
+    // against the independently published KMS/membership cohort instead
+    // of requiring the older toolkit's explicit monitor pin.
+    for (slot,surface) in plan.roles.iter().filter(|(slot,_)|*slot<=2) {
+        let index=state.retained_shell_index(surface).ok_or("topology publication lost original shell role")?;
+        let role=state.retained_panel_probe[index].as_ref().ok_or("topology publication lost original shell state")?;
+        let live=state.verified_shm_outputs.as_ref().ok_or("topology publication lost current shell layout")?;
+        if role.slot!=*slot || !surface.is_alive() || !role.mapped || role.destroyed ||
+            state.known_window_surfaces.get(*slot)!=Some(surface) ||
+            role.binding.connector()!=plan.key.survivor ||
+            !role.binding.still_current(&state.presented_output_membership,&live.layout) ||
+            state.presented_output_membership.assignment(surface)
+                .is_none_or(|a|a.entered.as_slice()!=[plan.key.survivor]) {
+            state.native_presentation_guard.revoke();
+            return Err("published KMS cohort does not retain the exact shell binding".into());
+        }
+        println!("MELANIA_NATIVE_INSTALLED_TOPOLOGY_SHELL_BINDING phase=reconnect slot={slot} connector={} automatic={}",
+            role.binding.connector(),role.binding.automatic_output());
     }
     println!("MELANIA_NATIVE_INSTALLED_RECONNECT_BRIDGE_PUBLISHED survivor={} returning={} roles={}",
         plan.key.survivor,plan.key.returning,plan.roles.len());
