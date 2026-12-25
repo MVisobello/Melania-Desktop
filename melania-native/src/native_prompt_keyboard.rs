@@ -19,6 +19,11 @@ pub(crate) struct ProtectedKeyboard {
     down: [bool; 768],
     held: usize,
     entry: ProtectedPasswordEntry,
+    vm_trace: bool,
+    observed_edge: bool,
+    observed_stale: bool,
+    observed_reset: bool,
+    observed_confirm: bool,
 }
 
 pub(crate) struct PhysicalKey<'a> {
@@ -53,6 +58,8 @@ impl ProtectedKeyboard {
             device, registry_epoch, admitted_after_us, last_edge_us: admitted_after_us,
             resetting: false, state: xkb::State::new(&keymap),
             down: [false; 768], held: 0, entry: ProtectedPasswordEntry::new(scope),
+            vm_trace: crate::native_gbm_scanout::installed_display_lock_vm_opt_in(),
+            observed_edge:false, observed_stale:false, observed_reset:false, observed_confirm:false,
         })
     }
 
@@ -82,9 +89,17 @@ impl ProtectedKeyboard {
             return None;
         }
         if key.time_us <= self.admitted_after_us || key.time_us < self.last_edge_us {
+            if self.vm_trace && !self.observed_stale {
+                self.observed_stale=true;
+                println!("MELANIA_NATIVE_PROTECTED_KEYBOARD_STALE_EDGE_REJECTED=true");
+            }
             return None;
         }
         self.last_edge_us = key.time_us;
+        if self.vm_trace && !self.observed_edge {
+            self.observed_edge=true;
+            println!("MELANIA_NATIVE_PROTECTED_KEYBOARD_FIRST_LIVE_EDGE=true");
+        }
         if self.resetting {
             if key.seat_key_count == 0 {
                 self.resetting = false;
@@ -103,6 +118,10 @@ impl ProtectedKeyboard {
         if key.seat_key_count as usize != expected || key.pressed == already_down {
             // Held before admission, an unseen modifier, or an unexpected
             // device sequence. Clear all text and wait for a clean release.
+            if self.vm_trace && !self.observed_reset {
+                self.observed_reset=true;
+                println!("MELANIA_NATIVE_PROTECTED_KEYBOARD_EDGE_SEQUENCE_RESET=true");
+            }
             self.entry.edit(current, EditKey::Clear);
             self.reset_state();
             self.resetting = key.seat_key_count != 0;
@@ -133,6 +152,10 @@ impl ProtectedKeyboard {
             RETURN | KP_ENTER => EditKey::Confirm,
             _ => EditKey::Text(char::from_u32(xkb::keysym_to_utf32(symbol))?),
         };
+        if matches!(symbol.raw(),RETURN|KP_ENTER) && self.vm_trace && !self.observed_confirm {
+            self.observed_confirm=true;
+            println!("MELANIA_NATIVE_PROTECTED_KEYBOARD_CONFIRM_EDGE=true");
+        }
         self.entry.edit(current, edit)
     }
 }
