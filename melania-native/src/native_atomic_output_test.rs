@@ -614,6 +614,7 @@ pub(crate) struct InstalledWithdrawalReceipt {
     pub(crate) survivor:ActiveOutputRoute,
     pub(crate) removed:ActiveOutputRoute,
     pub(crate) survivor_timing:native_output_topology::ActiveOutputTiming<Mode>,
+    pub(crate) removed_timing:native_output_topology::ActiveOutputTiming<Mode>,
     pub(crate) removed_owned:[framebuffer::Handle;2],
     pub(crate) survivor_owned:[framebuffer::Handle;2],
     pub(crate) detached_by_worker:bool,
@@ -830,12 +831,241 @@ pub(crate) fn detach_installed_withdrawn_scanout(
     }
     let survivor_owned=pairs.iter().find(|(connector,_)|*connector==survivor.connector)
         .ok_or("withdrawal lost surviving pair")?.1;
+    let removed_timing=*timings.iter().find(|timing|timing.crtc==removed.crtc)
+        .ok_or("withdrawal omitted immutable departed timing")?;
     let receipt=InstalledWithdrawalReceipt{scope,generation,survivor,removed,survivor_timing,
-        removed_owned,survivor_owned,detached_by_worker:retained};
+        removed_timing,removed_owned,survivor_owned,detached_by_worker:retained};
     receipt.verify_current(card,&mut guard)?;
     println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_DETACHED generation={generation} survivor={} removed={} written={retained}",
         u32::from(survivor.connector),u32::from(removed.connector));
     Ok(receipt)
+}
+
+/// Same-card reconnect plan for the exact originally withdrawn connector.
+/// The survivor remains in the same actual raw mode, CRTC and owned
+/// front. Initial scope restores the originally advertised timing and
+/// original now-unused encoder/CRTC only; never guesses a foreign route.
+#[allow(dead_code)]
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct InstalledReconnectPlan {
+    pub(crate) scope:crate::native_mode_preview::ModePreviewEpoch,
+    pub(crate) survivor:ActiveOutputRoute,
+    pub(crate) survivor_timing:native_output_topology::ActiveOutputTiming<Mode>,
+    pub(crate) returning:ActiveOutputRoute,
+    pub(crate) timing:native_output_topology::ActiveOutputTiming<Mode>,
+    pub(crate) plane:drm::control::plane::Handle,
+    old_pairs:[[framebuffer::Handle;2];2],
+}
+fn installed_reconnect_pair_distinct(old:[[framebuffer::Handle;2];2],new:[framebuffer::Handle;2])->bool {
+    new[0]!=new[1] && new.iter().all(|fb|old.iter().all(|pair|!pair.contains(fb)))
+}
+#[cfg(test)]
+#[test]
+fn installed_scale_plan_reconnect_uses_fresh_distinct_pair_not_predecessor_buffers() {
+    let fb=|id|drm::control::from_u32::<framebuffer::Handle>(id).unwrap();
+    let old=[[fb(1),fb(2)],[fb(3),fb(4)]];
+    assert!(installed_reconnect_pair_distinct(old,[fb(5),fb(6)]));
+    for pair in [[fb(5),fb(5)],[fb(2),fb(5)],[fb(5),fb(4)]] {
+        assert!(!installed_reconnect_pair_distinct(old,pair));
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn prepare_installed_reconnect(
+    card:&DrmDeviceFd,withdrawn:&InstalledWithdrawalReceipt,
+    survivor_front:framebuffer::Handle,scope:crate::native_mode_preview::ModePreviewEpoch,
+    mut guard:impl FnMut()->Result<(),String>,
+)->Result<InstalledReconnectPlan,Box<dyn Error>> {
+    if scope.presentation.normal_generation().is_none() ||
+        scope.presentation==withdrawn.scope.presentation || scope.routing_revision==0 ||
+        scope.routing_revision==withdrawn.scope.routing_revision ||
+        !withdrawn.survivor_owned.contains(&survivor_front) ||
+        withdrawn.removed_owned.contains(&survivor_front) {
+        return Err("reconnect lacks the verified successor survivor acquisition".into());
+    }
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    installed_modeset_queue_idle(card)?;
+    card.set_client_capability(ClientCapability::Atomic,true)?;
+    let mut survivor=withdrawn.survivor;survivor.original_fb=survivor_front;
+    let returning=withdrawn.removed;
+    let timing=withdrawn.removed_timing;
+    if timing.crtc!=returning.crtc || timing.position!=(0,0) ||
+        timing.mode.size()!=(returning.width,returning.height) {
+        return Err("reconnect original raw viewport cannot fit one new dedicated owned pair".into());
+    }
+    let inspect=||->Result<drm::control::plane::Handle,Box<dyn Error>>{
+        let (live,modes)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        native_output_topology::verify_unchanged_scanout_epoch(
+            &native_output_topology::NativeOutputTopology{active:vec![survivor]},
+            std::slice::from_ref(&withdrawn.survivor_timing),&live,&modes)?;
+        let resources=card.resource_handles()?;
+        if !resources.connectors().contains(&returning.connector) ||
+            !resources.crtcs().contains(&returning.crtc) ||
+            !resources.encoders().contains(&returning.original_encoder) {
+            return Err("reconnect original kernel object no longer exists".into());
+        }
+        let connector=card.get_connector(returning.connector,false)?;
+        if connector.state()!=connector::State::Connected || connector.current_encoder().is_some() ||
+            !connector.encoders().contains(&returning.original_encoder) ||
+            !connector.modes().iter().any(|mode|*mode==timing.mode) ||
+            crate::outputs::exact_mode_key(&timing.mode).is_none() {
+            return Err("reconnect does not advertise the original exact unused connector and timing".into());
+        }
+        let encoder=card.get_encoder(returning.original_encoder)?;
+        if encoder.crtc().is_some() || !resources.filter_crtcs(encoder.possible_crtcs()).contains(&returning.crtc) {
+            return Err("reconnect original encoder has foreign CRTC ownership".into());
+        }
+        let crtc=card.get_crtc(returning.crtc)?;
+        if crtc.mode().is_some() || crtc.framebuffer().is_some() ||
+            get_property(card,returning.connector,b"CRTC_ID")?.1!=0 ||
+            get_property(card,returning.crtc,b"ACTIVE")?.1!=0 ||
+            get_property(card,returning.crtc,b"MODE_ID")?.1!=0 {
+            return Err("reconnect original CRTC is not fully detached".into());
+        }
+        for &id in resources.connectors() {
+            let item=card.get_connector(id,false)?;
+            if id==returning.connector || id==survivor.connector {
+                if item.state()!=connector::State::Connected {return Err("reconnect connection changed".into());}
+            } else if item.state()!=connector::State::Disconnected {
+                return Err("reconnect observed unexpected other connector".into());
+            }
+        }
+        let planes=card.plane_handles()?;
+        if planes.is_empty() || planes.len()>MAX_PLANES {return Err("reconnect plane inventory invalid".into());}
+        let mut selected=None;
+        for plane in planes {
+            let state=card.get_plane(plane)?;
+            let raw=get_property(card,plane,b"FB_ID")?.1;
+            let bound=get_property(card,plane,b"CRTC_ID")?.1;
+            if raw!=state.framebuffer().map(|fb|u64::from(u32::from(fb))).unwrap_or(0) ||
+                state.crtc()==Some(returning.crtc) ||
+                bound==u64::from(u32::from(returning.crtc)) ||
+                state.framebuffer().is_some_and(|fb|withdrawn.removed_owned.contains(&fb)) {
+                return Err("reconnect found inconsistent or predecessor-bound plane".into());
+            }
+            if state.crtc().is_none() && state.framebuffer().is_none() && bound==0 && raw==0 &&
+                resources.filter_crtcs(state.possible_crtcs()).contains(&returning.crtc) &&
+                get_property(card,plane,b"type")?.1==PlaneType::Primary as u64 {
+                if find_property(card,plane,b"rotation")?.is_some_and(|(_,r)|r!=1) ||
+                    selected.replace(plane).is_some() {
+                    return Err("reconnect requires one unrotated original-compatible primary plane".into());
+                }
+            }
+        }
+        selected.ok_or_else(||"reconnect has no free compatible primary plane".into())
+    };
+    let plane=inspect()?;
+    guard()?;
+    if inspect()?!=plane {return Err("reconnect inventory changed across complete readbacks".into());}
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    Ok(InstalledReconnectPlan{scope,survivor,survivor_timing:withdrawn.survivor_timing,
+        returning,timing,plane,old_pairs:[withdrawn.survivor_owned,withdrawn.removed_owned]})
+}
+
+/// Actual atomic attach and independent readback. A synchronous commit
+/// is not a new presentation permit: a newly bound dispatcher must
+/// still perform full retained-scene repaints and bridge publication.
+#[allow(dead_code)]
+pub(crate) struct InstalledReconnectReceipt {
+    pub(crate) plan:InstalledReconnectPlan,
+    pub(crate) new_pair:[framebuffer::Handle;2],
+    pub(crate) routes:native_output_topology::NativeOutputTopology,
+    pub(crate) timings:Vec<native_output_topology::ActiveOutputTiming<Mode>>,
+}
+#[allow(dead_code)]
+pub(crate) fn activate_installed_reconnect(
+    card:&DrmDeviceFd,withdrawn:&InstalledWithdrawalReceipt,plan:&InstalledReconnectPlan,
+    pair:[framebuffer::Handle;2],uncertain:&std::sync::atomic::AtomicBool,
+    mut paint_initial:impl FnMut(framebuffer::Handle)->Result<(),String>,
+    mut guard:impl FnMut()->Result<(),String>,
+)->Result<InstalledReconnectReceipt,Box<dyn Error>> {
+    use std::sync::atomic::Ordering;
+    if uncertain.load(Ordering::Acquire) || !installed_reconnect_pair_distinct(plan.old_pairs,pair) {
+        return Err("reconnect requires fresh isolated driver-owned swapchain".into());
+    }
+    let (w,h)=(u32::from(plan.returning.width),u32::from(plan.returning.height));
+    for fb in pair {
+        if card.get_framebuffer(fb)?.size()!=(w,h) {
+            return Err("reconnect actual new framebuffer size does not match exact raw timing".into());
+        }
+    }
+    let check=|guard:&mut dyn FnMut()->Result<(),String>|->Result<(),Box<dyn Error>> {
+        let actual=prepare_installed_reconnect(card,withdrawn,plan.survivor.original_fb,plan.scope,guard)?;
+        if actual!=*plan {return Err("reconnect lost exact independently prepared cohort".into());}
+        for plane in card.plane_handles()? {
+            let state=card.get_plane(plane)?;
+            let raw=get_property(card,plane,b"FB_ID")?.1;
+            if raw!=state.framebuffer().map(|fb|u64::from(u32::from(fb))).unwrap_or(0) ||
+                state.framebuffer().is_some_and(|fb|pair.contains(&fb)) ||
+                pair.iter().any(|fb|raw==u64::from(u32::from(*fb))) {
+                return Err("reconnect fresh pair already belongs to a hardware plane".into());
+            }
+        }
+        Ok(())
+    };
+    check(&mut guard)?;
+    paint_initial(pair[0])?;
+    check(&mut guard)?;
+    let mut blobs=TrialModeBlobs{card,ids:Vec::new()};
+    let blob=blobs.create(&plan.timing.mode)?;
+    let mut request=AtomicModeReq::new();
+    for (object,property,value) in [
+        (plan.returning.connector.into(),get_property(card,plan.returning.connector,b"CRTC_ID")?.0,u64::from(u32::from(plan.returning.crtc))),
+        (plan.returning.crtc.into(),get_property(card,plan.returning.crtc,b"ACTIVE")?.0,1),
+        (plan.returning.crtc.into(),get_property(card,plan.returning.crtc,b"MODE_ID")?.0,blob),
+        (plan.plane.into(),get_property(card,plan.plane,b"CRTC_ID")?.0,u64::from(u32::from(plan.returning.crtc))),
+        (plan.plane.into(),get_property(card,plan.plane,b"FB_ID")?.0,u64::from(u32::from(pair[0]))),
+    ] {request.add_raw_property(object,property,value);}
+    let geometry=[
+        (b"SRC_X".as_slice(),0),(b"SRC_Y".as_slice(),0),
+        (b"SRC_W".as_slice(),u64::from(w)<<16),(b"SRC_H".as_slice(),u64::from(h)<<16),
+        (b"CRTC_X".as_slice(),0),(b"CRTC_Y".as_slice(),0),
+        (b"CRTC_W".as_slice(),u64::from(w)),(b"CRTC_H".as_slice(),u64::from(h)),
+    ];
+    for (name,value) in geometry {request.add_raw_property(plan.plane.into(),get_property(card,plan.plane,name)?.0,value);}
+    check(&mut guard)?;
+    card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,request.clone())?;
+    check(&mut guard)?;
+    uncertain.store(true,Ordering::Release);
+    card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET,request)?;
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    installed_modeset_queue_idle(card)?;
+    let mut returning=plan.returning;returning.original_fb=pair[0];
+    let mut expected=native_output_topology::NativeOutputTopology{active:vec![plan.survivor,returning]};
+    let mut expected_timings=vec![plan.survivor_timing,plan.timing];
+    expected.active.sort_unstable_by_key(|r|u32::from(r.connector));
+    expected_timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+    let verify=||->Result<(),Box<dyn Error>> {
+        let (mut current,mut timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        current.active.sort_unstable_by_key(|r|u32::from(r.connector));
+        timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+        native_output_topology::verify_unchanged_scanout_epoch(&expected,&expected_timings,&current,&timings)?;
+        let plane=card.get_plane(plan.plane)?;
+        if plane.crtc()!=Some(returning.crtc) || plane.framebuffer()!=Some(pair[0]) ||
+            get_property(card,returning.connector,b"CRTC_ID")?.1!=u64::from(u32::from(returning.crtc)) ||
+            get_property(card,returning.crtc,b"ACTIVE")?.1!=1 {
+            return Err("reconnect actual atomic route does not match prepared owned new front".into());
+        }
+        for (name,value) in geometry {
+            if get_property(card,plan.plane,name)?.1!=value {
+                return Err("reconnect actual plane geometry differs from prepared raw extent".into());
+            }
+        }
+        Ok(())
+    };
+    verify()?;
+    guard()?;
+    verify()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    blobs.close()?;
+    println!("MELANIA_NATIVE_INSTALLED_RECONNECT_ATOMIC_READBACK survivor={} returning={}",
+        u32::from(plan.survivor.connector),u32::from(returning.connector));
+    // Keep uncertainty until genuine new-route repaint and independent
+    // bridge verification. A successful ioctl alone cannot authorize ACK.
+    Ok(InstalledReconnectReceipt{plan:plan.clone(),new_pair:pair,routes:expected,timings:expected_timings})
 }
 
 /// Complete snapshot of one atomic presentation. Construction is local to
