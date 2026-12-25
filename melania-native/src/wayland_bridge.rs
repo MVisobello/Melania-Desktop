@@ -9805,10 +9805,15 @@ fn installed_withdrawal_scope_matches(
             let Some(live)=current.layout.projections().iter().find(|projection|projection.native_head().id==key.survivor).copied()
                 else {return false;};
             let valid=if choice.connector()==key.removed {before==live}
-                else if choice.connector()==key.survivor &&
-                    matches!(choice,InstalledGeometrySelection::Scale(_)|InstalledGeometrySelection::Orientation{..}) {
+                else if choice.connector()==key.survivor {
                     ScanoutProjection::new(ScaledOutput{logical_x:0,logical_y:0,..before.native_head()},before.orientation())
-                        .is_some_and(|desired|installed_withdrawal_survivor_projection_matches(live,desired,Some(before)))
+                        .is_some_and(|desired|{
+                            if matches!(choice,InstalledGeometrySelection::Resolution{..}) {
+                                melania_native::output_scale::installed_withdrawal_survivor_raw_restore_matches(live,desired,before)
+                            } else if matches!(choice,InstalledGeometrySelection::Scale(_)|InstalledGeometrySelection::Orientation{..}) {
+                                installed_withdrawal_survivor_projection_matches(live,desired,Some(before))
+                            } else {false}
+                        })
                 } else {false};
             valid && saved.roles.iter().all(|(slot,surface)|surface.is_alive() && state.known_window_surfaces.get(*slot)==Some(surface))
         },
@@ -9827,6 +9832,7 @@ struct InstalledWithdrawalBridgePlan {
     layers:melania_native::layer_surface_layout::PreparedLayerWithdrawal,
     next:DirectOutputLayout,
     candidate_scene:RetainedGpuLayout,
+    restore_raw:Option<melania_native::InstalledRawMode>,
 }
 #[allow(dead_code)]
 fn prepare_installed_withdrawal_bridge(
@@ -9834,6 +9840,7 @@ fn prepare_installed_withdrawal_bridge(
     key:melania_native::native_presentation_guard::InstalledTopologyKey,
     udev:melania_native::native_gpu_watch::ConnectorReprobe,
     restore_survivor:Option<melania_native::output_scale::ScanoutProjection>,
+    restore_raw:Option<melania_native::InstalledRawMode>,
 )->Result<(InstalledWithdrawalBridgePlan,Vec<melania_native::layer_surface_layout::LayerReflowRole>),Box<dyn Error>> {
     use melania_native::{output_scale::ScanoutProjection,layer_surface_layout::PreparedLayerWithdrawal};
     if state.gpu_watch.connector_reprobe_pending()!=Some(udev) ||
@@ -9866,6 +9873,7 @@ fn prepare_installed_withdrawal_bridge(
         .ok_or("withdrawal lost pinned primary layer output")?.id;
     let layer_roles=installed_scale_layer_roles(state,primary,ScaleLayerCheck::Boundary)?;
     let layers=match restore_survivor {
+        Some(original) if restore_raw.is_some()=>PreparedLayerWithdrawal::prepare_restoring_raw_survivor(&current.layout,&layout,key.removed,original,&layer_roles),
         Some(original)=>PreparedLayerWithdrawal::prepare_restoring_survivor(&current.layout,&layout,key.removed,original,&layer_roles),
         None=>PreparedLayerWithdrawal::prepare(&current.layout,&layout,key.removed,&layer_roles),
     }.map_err(|e|format!("withdrawal layer anchor plan: {e:?}"))?;
@@ -9903,7 +9911,7 @@ fn prepare_installed_withdrawal_bridge(
     state.installed_scale_frame_fence=true;
     Ok((InstalledWithdrawalBridgePlan{key,udev,fence,original:current.clone(),
         original_scene:state.direct_gpu_layout.clone(),roles,layers,
-        next:DirectOutputLayout{layout,legacy_physical_scale:None},candidate_scene:staged},layer_roles))
+        next:DirectOutputLayout{layout,legacy_physical_scale:None},candidate_scene:staged,restore_raw},layer_roles))
 }
 
 /// Publish one actual survivor, after the renderer independently stages
@@ -9979,6 +9987,20 @@ fn publish_installed_withdrawal_bridge(
     if expected!=notice.rects {return Err("withdrawal worker and independent bridge geometry disagree".into());}
     let fd=owner.live_fd()?;
     notice.verify_live_scanout(fd.as_fd(),plan.next.layout.projections())?;
+    let changed_mode=if let Some(original)=plan.restore_raw {
+        let modes=notice.scanout.readback_modes()?;
+        let actual=modes.iter().find(|mode|mode.connector==plan.key.survivor)
+            .ok_or("withdrawal rollback lost actual surviving raw mode")?;
+        if !notice.raw_restored() || actual.timing!=original {
+            return Err("withdrawal did not actually restore the originally verified surviving raw timing".into());
+        }
+        let timing=melania_native::outputs::exact_mode_key(&original.0).ok_or("withdrawal restored mode invalid")?;
+        Some(Mode{size:(i32::from(timing.width),i32::from(timing.height)).into(),
+            refresh:i32::try_from(timing.refresh_millihz)?})
+    } else {
+        if notice.raw_restored() {return Err("withdrawal unexpectedly restored an unselected raw timing".into());}
+        None
+    };
     let (width,height)=notice.viewport.size();
     if !state.window_interaction.resize_output(width,height) {
         return Err("withdrawal cannot update input viewport".into());
@@ -10015,14 +10037,15 @@ fn publish_installed_withdrawal_bridge(
         let scale=after.native_head().scale.numerator();
         if scale==120 {Scale::Integer(1)}else{Scale::Fractional(f64::from(scale)/120.0)}
     });
-    let restored_survivor_geometry=changed_transform.is_some() || changed_scale.is_some();
+    let restored_survivor_geometry=changed_transform.is_some() || changed_scale.is_some() || changed_mode.is_some();
     state.verified_shm_outputs=Some(plan.next);
     state.direct_gpu_layout=plan.candidate_scene;
     let retiring=global_bridge.globals.remove(&plan.key.removed).ok_or("withdrawal lost retiring global")?;
     state.presented_output_membership.withdraw_confirmed(plan.key.removed,
         assignments.iter().map(|(surface,membership)|(surface,membership.clone())).collect())?;
     state.display_handle.remove_global::<BridgeState>(retiring);
-    survivor.change_current_state(None,changed_transform,changed_scale,Some((0,0).into()));
+    survivor.change_current_state(changed_mode,changed_transform,changed_scale,Some((0,0).into()));
+    if let Some(mode)=changed_mode {survivor.set_preferred(mode);}
     state.output=survivor;
     if state.installed_lock_primary.is_some() {state.installed_lock_primary=Some(plan.key.survivor);}
     let mode=notice.scanout.readback_modes()?.into_iter().next().ok_or("withdrawal omitted surviving mode")?;
@@ -14128,7 +14151,12 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     Some(saved.original.layout.projections().iter().find(|projection|projection.native_head().id==key.survivor)
                         .copied().ok_or("withdrawal lost original surviving projection")?)
                 } else {None};
-                let (plan,roles)=prepare_installed_withdrawal_bridge(&mut state,before,key,udev,restore_survivor)?;
+                let restore_raw=if discarded_trial.is_some() && installed_scale_choice.as_ref().is_some_and(|choice|
+                    choice.connector()==key.survivor && matches!(choice,InstalledGeometrySelection::Resolution{..})) {
+                    let saved=installed_scale_pinned_roles.as_ref().ok_or("withdrawal lost original selected-survivor raw trial")?;
+                    Some(saved.policy.original_raw_mode(key.survivor).ok_or("withdrawal lost original surviving raw timing")?)
+                } else {None};
+                let (plan,roles)=prepare_installed_withdrawal_bridge(&mut state,before,key,udev,restore_survivor,restore_raw)?;
                 if installed_withdrawal_plan.replace(plan).is_some() {
                     return Err("overlapping installed connector quarantines".into());
                 }
