@@ -458,7 +458,7 @@ fn repaint_installed_withdrawal(
     lease:crate::native_presentation_guard::PresentationToken,
     mut draw:impl FnMut(ScanoutProjection,framebuffer::Handle)->Result<(),String>,
     guard:&mut dyn FnMut()->Result<(),String>,
-)->Result<InstalledScaleScanoutProof,Box<dyn Error>> {
+)->Result<(InstalledScaleScanoutProof,crate::native_presentation_guard::InstalledSurvivorProof),Box<dyn Error>> {
     use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
     if receipt.scope.presentation!=lease ||
         flips.presentation_epoch().is_none_or(|epoch|epoch.generation().get()!=receipt.scope.routing_revision) {
@@ -514,7 +514,14 @@ fn repaint_installed_withdrawal(
     proof.verify_live_scanout(card.as_fd(),lease,staged.projections())?;
     println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SURVIVOR_REPAINT generation={} connector={} crtc={} fb={}",
         receipt.generation,id,u32::from(receipt.survivor.crtc),u32::from(back));
-    Ok(proof)
+    let key=crate::native_presentation_guard::InstalledTopologyKey{
+        previous_routing:receipt.scope.routing_revision,generation:receipt.generation,survivor:id,
+        removed:u32::from(receipt.removed.connector)};
+    let actual=proof.receipts.first().ok_or("withdrawal omitted its actual repaint event")?;
+    let survivor=crate::native_presentation_guard::InstalledSurvivorProof::from_verified_flip(
+        lease,key,epoch.generation().get(),u32::from(old_front),actual)
+        .ok_or("withdrawal cannot mint a fresh survivor proof")?;
+    Ok((proof,survivor))
 }
 
 /// One verified change to the same two Wayland globals. The worker does

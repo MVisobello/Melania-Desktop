@@ -95,6 +95,58 @@ impl QemuPreviewSurvivorProof {
     pub fn scanout(self)->(u32,u32,u32) {(self.crtc,self.old_fb,self.actual_fb)}
 }
 
+/// Same-master installed connector withdrawal. The old normal token and
+/// routing revision identify the confirmed scene; the new routing
+/// revision must come from the actual survivor dispatcher after detach.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct InstalledTopologyKey {
+    pub previous_routing:u64,
+    pub generation:u64,
+    pub survivor:u32,
+    pub removed:u32,
+}
+impl InstalledTopologyKey {
+    fn valid(self)->bool {
+        self.previous_routing!=0 && self.generation!=0 && self.survivor!=0 &&
+            self.removed!=0 && self.survivor!=self.removed
+    }
+}
+pub struct InstalledTopologyFence {
+    previous:PresentationToken,
+    next_epoch:u64,
+    key:InstalledTopologyKey,
+    deadline:Instant,
+}
+
+/// A fresh actual survivor repaint, produced only inside the KMS worker.
+/// This is not a user decision, ordinary frame credit or device lease.
+#[derive(Clone,Copy,Debug)]
+pub struct InstalledSurvivorProof {
+    before:PresentationToken,
+    key:InstalledTopologyKey,
+    new_routing:u64,
+    crtc:u32,
+    old_fb:u32,
+    actual_fb:u32,
+}
+impl InstalledSurvivorProof {
+    #[allow(dead_code)]
+    pub(crate) fn from_verified_flip(
+        before:PresentationToken,key:InstalledTopologyKey,new_routing:u64,old_fb:u32,
+        receipt:&crate::native_output_dispatch::MultiOutputFlipReceipt,
+    )->Option<Self> {
+        let crtc=u32::from(receipt.crtc);
+        let actual_fb=u32::from(receipt.framebuffer);
+        (key.valid() && new_routing!=0 && new_routing!=key.previous_routing &&
+            receipt.generation==key.generation && u32::from(receipt.connector)==key.survivor &&
+            crtc!=0 && old_fb!=0 && actual_fb!=0 && old_fb!=actual_fb)
+            .then_some(Self{before,key,new_routing,crtc,old_fb,actual_fb})
+    }
+    pub fn routing_revision(self)->u64 {self.new_routing}
+    pub fn scanout(self)->(u32,u32,u32) {(self.crtc,self.old_fb,self.actual_fb)}
+    pub fn scope(self)->InstalledTopologyKey {self.key}
+}
+
 #[derive(Default,Debug)]
 pub struct NativePresentationGuard {
     phase:PresentationPhase,
@@ -164,6 +216,43 @@ impl NativePresentationGuard {
         if !seat_active || now>=fence.deadline || self.owner!=Some(fence.previous.owner) ||
             self.epoch!=fence.next_epoch || fence.previous!=proof.before ||
             fence.key!=proof.key || !verify_live_scanout(proof) {
+            self.revoke();
+            return Err(PresentationError::UnverifiedTopology);
+        }
+        self.phase=PresentationPhase::Active;
+        self.ticket(seat_active).ok_or(PresentationError::UnverifiedTopology)
+    }
+
+    /// Quarantine the old ordinary token before installed output recovery.
+    /// The caller must fence ordinary frame submission and independently
+    /// check the named actual same-master connector loss first.
+    pub fn begin_installed_withdrawal(
+        &mut self,before:PresentationToken,seat_active:bool,key:InstalledTopologyKey,now:Instant,
+    )->Result<InstalledTopologyFence,PresentationError> {
+        if before.protected_only || !self.accepts(before,seat_active) || !key.valid() {
+            return Err(PresentationError::UnverifiedTopology);
+        }
+        let deadline=now.checked_add(Duration::from_secs(8)).ok_or(PresentationError::UnverifiedTopology)?;
+        let next_epoch=self.epoch.checked_add(1).ok_or(PresentationError::GenerationExhausted)?;
+        self.phase=PresentationPhase::TopologyQuarantined;
+        self.epoch=next_epoch;
+        Ok(InstalledTopologyFence{previous:before,next_epoch,key,deadline})
+    }
+
+    /// The bridge must independently verify the exact same live DRM node,
+    /// actual surviving KMS route/mode/front, detached orphan and new
+    /// scene publication. Expired, wrong or uncertain proof fails closed.
+    pub fn finish_installed_withdrawal(
+        &mut self,fence:InstalledTopologyFence,proof:InstalledSurvivorProof,
+        seat_active:bool,now:Instant,verify_live_scanout:impl FnOnce(InstalledSurvivorProof)->bool,
+    )->Result<PresentationToken,PresentationError> {
+        if self.phase!=PresentationPhase::TopologyQuarantined {
+            return Err(PresentationError::UnverifiedTopology);
+        }
+        if !seat_active || now>=fence.deadline || self.owner!=Some(fence.previous.owner) ||
+            self.epoch!=fence.next_epoch || fence.previous!=proof.before ||
+            fence.key!=proof.key || proof.new_routing==fence.key.previous_routing ||
+            !verify_live_scanout(proof) {
             self.revoke();
             return Err(PresentationError::UnverifiedTopology);
         }
@@ -280,6 +369,31 @@ impl<K:Eq+std::hash::Hash> DmabufEpochs<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn installed_scale_plan_withdrawal_retires_old_token_and_rejects_stale_survivor_receipt() {
+        use crate::native_output_dispatch::MultiOutputFlipReceipt;
+        let mut guard=NativePresentationGuard::default();
+        guard.arm_initial(true).unwrap();
+        let before=guard.ticket(true).unwrap();
+        let key=InstalledTopologyKey{previous_routing:7,generation:99,survivor:4,removed:5};
+        let now=Instant::now();
+        let receipt=MultiOutputFlipReceipt{connector:drm::control::from_u32(4).unwrap(),
+            crtc:drm::control::from_u32(12).unwrap(),framebuffer:drm::control::from_u32(23).unwrap(),
+            generation:99,vblank:100};
+        assert!(InstalledSurvivorProof::from_verified_flip(before,key,7,22,&receipt).is_none());
+        let proof=InstalledSurvivorProof::from_verified_flip(before,key,8,22,&receipt).unwrap();
+        let fence=guard.begin_installed_withdrawal(before,true,key,now).unwrap();
+        assert_eq!(guard.ticket(true),None);
+        let next=guard.finish_installed_withdrawal(fence,proof,true,now,|owned|
+            owned.scanout()==(12,22,23) && owned.routing_revision()==8).unwrap();
+        assert_ne!(before,next);
+        assert!(!guard.accepts(before,true));
+        assert!(guard.accepts(next,true));
+        let fence=guard.begin_installed_withdrawal(next,true,key,now).unwrap();
+        assert!(guard.finish_installed_withdrawal(fence,proof,true,now,|_|true).is_err());
+        assert!(guard.permanently_revoked());
+    }
+
 
     #[test]
     fn installed_wake_token_cannot_reopen_the_revoked_bridge() {
