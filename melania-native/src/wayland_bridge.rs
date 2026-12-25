@@ -11597,7 +11597,7 @@ pub(crate) fn run_for_verified_package(
     xwayland:bool,
     display_preview:bool,mixed_scale_fixture:bool,
 )->Result<(),Box<dyn Error>> {
-    let package=native_shell_child::PackagedShell::observe(login)?;
+    let package=native_shell_child::PackagedShell::observe(login,display_preview && !mixed_scale_fixture)?;
     run_with_profile(Some(check),Some(&package),xwayland,display_preview,mixed_scale_fixture)
 }
 

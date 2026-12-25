@@ -2,7 +2,7 @@
 //! The caller has already pinned logind, the seat, DRM and the user bus.
 //! This is not a general launcher or a production session registration.
 use std::{
-    error::Error, fs::{self, OpenOptions}, os::unix::{
+    error::Error, fs::{self, OpenOptions}, io::Read, os::unix::{
         ffi::OsStrExt, fs::{FileTypeExt, MetadataExt, OpenOptionsExt}, process::CommandExt,
     }, path::{Path, PathBuf}, process::{Child, Command, Stdio},
 };
@@ -213,6 +213,7 @@ pub(super) struct PackagedShell {
     bus: std::sync::Arc<UserBus>,
     home: PathBuf,
     assets: crate::installed_shell_paths::InstalledShellPaths,
+    manage_layer_outputs: bool,
 }
 
 fn login_home(uid: u32) -> Result<PathBuf, Box<dyn Error>> {
@@ -269,18 +270,59 @@ fn socket_stamp(uid: u32, socket: &std::ffi::OsStr) -> Result<(u64,u64), Box<dyn
     Ok((meta.dev(), meta.ino()))
 }
 
+fn managed_layer_capability(bytes:&[u8])->bool {
+    let markers:[&[u8];3]=[
+        b"MELANIA_NATIVE_LAYER_OUTPUTS_MANAGED\0",
+        b"MELANIA_NATIVE_LAYER_MONITOR_CHANGE_DELEGATED=true\0",
+        b"MELANIA_DISPLAY_PREVIEW_SOCKET\0",
+    ];
+    bytes.starts_with(b"\x7fELF") &&
+        markers.iter().all(|marker|bytes.windows(marker.len()).any(|window|window==*marker))
+}
+
+fn private_layer_output_authority(path:&Path)->Result<bool,Box<dyn Error>> {
+    // All ancestors and the private library were verified by the package
+    // path resolver. Do not follow a replacement link or inspect a host
+    // library. The capability is emitted by the exact staged private
+    // GTK library, not by environment, DMI, or a fixture control file.
+    let f=OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK).open(path)?;
+    let before=f.metadata()?;
+    const MAX:u64=8*1024*1024;
+    if !before.is_file() || before.uid()!=0 || before.mode()&0o7777!=0o644 ||
+        before.nlink()!=1 || before.len()>MAX {
+        return Err("untrusted private native layer library".into());
+    }
+    let mut bytes=Vec::new();
+    (&f).take(MAX+1).read_to_end(&mut bytes)?;
+    let after=f.metadata()?;
+    let current=fs::symlink_metadata(path)?;
+    if before.len()!=bytes.len() as u64 || before.len()!=after.len() ||
+        before.dev()!=after.dev() || before.ino()!=after.ino() ||
+        before.mtime()!=after.mtime() || before.mtime_nsec()!=after.mtime_nsec() ||
+        !current.is_file() || current.dev()!=before.dev() || current.ino()!=before.ino() ||
+        current.uid()!=0 || current.mode()&0o7777!=0o644 || current.nlink()!=1 {
+        return Err("private native layer library changed during validation".into());
+    }
+    Ok(managed_layer_capability(&bytes))
+}
+
 impl PackagedShell {
     // Until the ordinary persistent renderer is ready, no external entry
     // constructs this authority. The disposable fixture cannot create it.
     #[allow(dead_code)]
-    pub(super) fn observe(login: std::sync::Arc<Login>) -> Result<Self, Box<dyn Error>> {
+    pub(super) fn observe(login: std::sync::Arc<Login>, ordinary_display_controller:bool) -> Result<Self, Box<dyn Error>> {
         let observing = login.clone();
         let bus = crate::bounded_login_query(move || futures_lite::future::block_on(
             UserBus::read_for_login(&observing)).ok())
             .ok_or("cannot pin the installed shell user bus")?;
         let home = login_home(login.identity().uid())?;
         let assets = crate::installed_shell_paths::resolve_installed_shell()?;
-        Ok(Self { login, bus:std::sync::Arc::new(bus), home, assets })
+        let manage_layer_outputs=ordinary_display_controller && match assets.private_library.as_ref() {
+            Some(path)=>private_layer_output_authority(path)?,
+            None=>false,
+        };
+        Ok(Self { login, bus:std::sync::Arc::new(bus), home, assets, manage_layer_outputs })
     }
 
     // Returns a prepared command only. The caller must simultaneously
@@ -392,16 +434,15 @@ impl PackagedShell {
                 return Err("invalid compositor-owned Settings endpoint".into());
             }
             command.env(melania_control::display_mode::MODE_SOCKET_ENV,path);
-            // The patched library is private to the disposable installed
-            // profile. The ordinary pinned-shell path remains the
-            // default until the actual primary-loss fixture passes.
-            use std::os::unix::fs::MetadataExt;
-            let root=std::path::Path::new("/run/melania-native-login");
-            let profile=std::path::Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
-            if root.symlink_metadata().is_ok_and(|m|m.is_dir() && m.uid()==0 && m.mode()&0o022==0) &&
-                root.join("DISPOSABLE").symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o022==0) &&
-                profile.symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
-                std::fs::read_to_string(profile).ok().as_deref()==Some("mixed-scale-generic-display-withdrawal-primary\n") {
+            // The actual package capability, not a VM test marker, selects
+            // compositor-managed automatic layer membership. Only the
+            // ordinary generic display controller supplies this authority.
+            if self.manage_layer_outputs {
+                let library=self.assets.private_library.as_ref()
+                    .ok_or("managed layer output library disappeared")?;
+                if !private_layer_output_authority(library)? {
+                    return Err("managed layer output capability changed before shell spawn".into());
+                }
                 command.env("MELANIA_NATIVE_LAYER_OUTPUTS_MANAGED","1");
             }
         }
@@ -530,6 +571,15 @@ impl Drop for NativeShellChild {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_layer_authority_requires_explicit_private_library_capability() {
+        let good=b"\x7fELF\0MELANIA_NATIVE_LAYER_OUTPUTS_MANAGED\0MELANIA_NATIVE_LAYER_MONITOR_CHANGE_DELEGATED=true\0MELANIA_DISPLAY_PREVIEW_SOCKET\0";
+        assert!(managed_layer_capability(good));
+        assert!(!managed_layer_capability(&good[4..]));
+        assert!(!managed_layer_capability(b"\x7fELF\0MELANIA_NATIVE_LAYER_OUTPUTS_MANAGED\0"));
+        assert!(!managed_layer_capability(b"\x7fELF"));
+    }
 
     #[test]
     fn packaged_children_use_installed_roles_and_no_fixture_environment() {
