@@ -117,6 +117,7 @@ jobs:
           fi
           if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-mixed-scale ]]; then
             cargo build --locked -p melania-native --bin qemu-continuous-two-windows
+            cargo test --locked -p melania-native --bin qemu-continuous-two-windows reconnect_global_names_accept_only_removed_or_new_names
             # This variant already installs dbus-daemon. Validate original
             # broker identity/release on the test's own disposable broker,
             # never the CI runner's user session.

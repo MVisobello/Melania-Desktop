@@ -291,6 +291,22 @@ impl TranslatedPreviewAssertions {
 }
 
 
+// Registry names and live wl_output proxies have different lifetimes.
+// wayland-server may recycle a name after global_remove; never recycle
+// the still-present survivor or equate two actual resource objects.
+fn reconnect_global_name_allowed(name:u32,removed:Option<u32>,original:&[u32])->bool {
+    original.len()==2 && removed.is_some_and(|id|original.contains(&id)) &&
+        original.iter().all(|id|*id!=name || Some(*id)==removed)
+}
+#[test]
+fn reconnect_global_names_accept_only_removed_or_new_names() {
+    assert!(reconnect_global_name_allowed(11,Some(11),&[10,11]));
+    assert!(reconnect_global_name_allowed(12,Some(11),&[10,11]));
+    assert!(!reconnect_global_name_allowed(10,Some(11),&[10,11]));
+    assert!(!reconnect_global_name_allowed(12,None,&[10,11]));
+    assert!(!reconnect_global_name_allowed(12,Some(9),&[10,11]));
+}
+
 #[derive(Default)]
 struct Client {
     translated_preview:Option<TranslatedPreviewWire>,
@@ -419,12 +435,16 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
                     if let Some(wire)=state.translated_preview.as_mut() {wire.add(name,&output);}
                     if state.preview_withdrawal || state.installed_withdrawal_fixture {
                         if state.installed_reconnect_fixture && state.reconnect_armed &&
-                            state.withdrawn_global.is_some() && state.original_output_names.len()==2 &&
-                            state.original_output_names.iter().all(|(id,original)|*id!=name && original!=&output) &&
+                            reconnect_global_name_allowed(name,state.withdrawn_global,
+                                &state.original_output_names.iter().map(|(id,_)|*id).collect::<Vec<_>>()) &&
+                            state.original_output_names.iter().all(|(_,original)|original!=&output &&
+                                original.id().protocol_id()!=output.id().protocol_id()) &&
                             state.returned_global.is_none() {
                             state.returned_global=Some((name,output.clone()));
                         } else if state.original_output_names.len()>=2 ||
                             state.original_output_names.iter().any(|(id,_)|*id==name) {
+                            println!("MELANIA_QEMU_PACKAGED_RECONNECT_UNEXPECTED_GLOBAL name={name} proxy={} removed={:?} armed={}",
+                                output.id().protocol_id(),state.withdrawn_global,state.reconnect_armed);
                             state.withdrawal_wire_failed=true;
                         } else {
                             state.original_output_names.push((name,output.clone()));
@@ -760,6 +780,9 @@ impl Dispatch<wl_surface::WlSurface,()> for Client {
                     state.relocated_membership==1 {
                     state.relocated_membership=2;
                 } else {
+                    println!("MELANIA_QEMU_PACKAGED_RECONNECT_UNEXPECTED_MEMBERSHIP surface={} output={} enter={} relocated={}",
+                        surface.id().protocol_id(),output.id().protocol_id(),
+                        matches!(&event,wl_surface::Event::Enter{..}),state.relocated_membership);
                     state.withdrawal_wire_failed=true;
                 }
                 return;
@@ -1533,17 +1556,26 @@ fn main()->Result<(),Box<dyn Error>> {
                     state.first_surface.as_ref()!=Some(&first) || state.second_surface.as_ref()!=Some(&second) ||
                     !first.is_alive() || !second.is_alive() || state.relocated_membership!=2 ||
                     state.fractions!=[120,120] {
+                    println!("MELANIA_QEMU_PACKAGED_RECONNECT_WIRE_FAILURE callbacks={} membership={} fractions={:?} wire_failed={} role_a_alive={} role_b_alive={}",
+                        state.frame_done_count,state.relocated_membership,state.fractions,state.withdrawal_wire_failed,first.is_alive(),second.is_alive());
                     return Err("reconnect replaced an original role, moved it or generated a false callback".into());
                 }
                 if let Some((name,returning))=state.returned_global.as_ref() {
                     if returning!=&old_right && returning!=&left &&
-                        Some(*name)!=state.withdrawn_global &&
+                        returning.id().protocol_id()!=old_right.id().protocol_id() &&
+                        returning.id().protocol_id()!=left.id().protocol_id() &&
+                        reconnect_global_name_allowed(*name,state.withdrawn_global,
+                            &state.original_output_names.iter().map(|(id,_)|*id).collect::<Vec<_>>()) &&
                         state.paired_done.iter().any(|(proxy,mode,origin,_)|
                             proxy==returning && *mode==(1024,768,74993) && *origin==(1280,0)) &&
                         state.paired_done.iter().any(|(proxy,mode,origin,_)|
                             proxy==&left && *mode==(1280,800,74994) && *origin==(0,0)) {
-                        println!("MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_FRESH_GLOBAL old={} new={} role_a={} role_b={}",
-                            state.withdrawn_global.unwrap(),name,first.id().protocol_id(),second.id().protocol_id());
+                        let survivor_name=state.original_output_names.iter().find(|(_,proxy)|proxy==&left)
+                            .map(|(id,_)|*id).ok_or("reconnect lost original survivor registry name")?;
+                        println!("MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_FRESH_GLOBAL old={} new={} survivor={} old_proxy={} new_proxy={} survivor_proxy={} role_a={} role_b={} reused={}",
+                            state.withdrawn_global.unwrap(),name,survivor_name,old_right.id().protocol_id(),
+                            returning.id().protocol_id(),left.id().protocol_id(),first.id().protocol_id(),second.id().protocol_id(),
+                            Some(*name)==state.withdrawn_global);
                         std::io::stdout().flush()?;
                         break;
                     }

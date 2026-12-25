@@ -496,12 +496,23 @@ if [[ "$expected_outputs" == 2 ]]; then
             END {exit !(a==1 && b==1 && !bad)}
           ' "$work/render.log" || fail installed_reconnect_missing_two_fresh_crtc_receipts
           awk '
-            /^MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_ARMED=true$/ {armed=NR}
-            /^MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_FRESH_GLOBAL old=[0-9]+ new=[0-9]+ role_a=[0-9]+ role_b=[0-9]+$/ {
-              split($2,a,"=");split($3,b,"=");if(a[2]==b[2]) bad=1;wire=NR;wires++
+            /^MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_WIRE_VERIFIED role_a=[1-9][0-9]* role_b=[1-9][0-9]* removed_global=[1-9][0-9]*$/ {
+              split($2,ra,"=");split($3,rb,"=");split($4,removed,"="); prior=NR; priors++
             }
-            /^MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_FRESH_CALLBACK=(9|10|11|12) role=[0-9]+$/ {
-              split($1,p,"=");if (!wire || p[2]!=9+count++) bad=1
+            /^MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_ARMED=true$/ {armed=NR}
+            /^MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_FRESH_GLOBAL old=[1-9][0-9]* new=[1-9][0-9]* survivor=[1-9][0-9]* old_proxy=[1-9][0-9]* new_proxy=[1-9][0-9]* survivor_proxy=[1-9][0-9]* role_a=[1-9][0-9]* role_b=[1-9][0-9]* reused=(true|false)$/ {
+              split($2,a,"=");split($3,b,"=");split($4,s,"=");
+              split($5,op,"=");split($6,np,"=");split($7,sp,"=");
+              split($8,aa,"=");split($9,bb,"=");
+              if (priors!=1 || prior>=armed || a[2]!=removed[2] ||
+                  a[2]==s[2] || b[2]==s[2] || op[2]==np[2] || op[2]==sp[2] || np[2]==sp[2] ||
+                  aa[2]!=ra[2] || bb[2]!=rb[2] || ra[2]==rb[2] ||
+                  $10!=(a[2]==b[2]?"reused=true":"reused=false")) bad=1;
+              wire=NR;wires++
+            }
+            /^MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_FRESH_CALLBACK=(9|10|11|12) role=[1-9][0-9]*$/ {
+              split($1,p,"=");split($2,who,"=");
+              if (!wire || p[2]!=9+count++ || who[2]!=(p[2]%2?ra[2]:rb[2])) bad=1
             }
             /^MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_CATALOG_VERIFIED revision=[1-9][0-9]* connector=[1-9][0-9]*$/ {catalog=NR}
             END {exit !(armed && wires==1 && armed<wire && catalog>wire && count==4 && !bad)}
