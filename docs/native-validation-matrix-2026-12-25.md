@@ -138,6 +138,12 @@ Correzione `48a581827ffeb4c0c7d5469b6c1329456dc9c825`: consente esclusivamente d
 
 **PASS completo in QEMU**, revisione `859db3882fb388d96f208ec7bbe3f2c12e1213fb`, run 51848873859, job 160296761923, artifact 17873707914 (91349 byte; SHA-256 `739fd0016306de1a427887ec2193b6363adc4ccca13c974633f2f3d0ad4ca490`, checkout e log verificati indipendentemente). Output del guest connettore36/CRTC35, 1280×800@74,994Hz; trasformazione reale 270 (90°) dal protocollo del compositore e ritorno a 0, stesso modo raw. Ricevute KMS candidate/restoration gen5810/5811, fb43. Superfici GTK originali riconfigurate e presentate realmente (desktop800×1280/barra800×60, poi desktop1280×800/barra1280×60), tutti i 12 callback originari, ritirati i portali originari, ritorno Labwc autenticato e guest exit0. Nessuna prova fisica. 
 
+## Preparazione protezione e sospensione su monitor singolo (25 dicembre, 22:51 CET)
+
+Revisione `596885206793e4974d2564047e7972d47ac84bb5`, run 51852628367, job 160308802944: **compilazione e test mirato superati**. La cardinalità originale verificata al boot deve restare identica durante blocco, rollback e risveglio: il test `installed_fresh_output_cohort_protection_rejects_withdrawn_or_added_output` rifiuta esplicitamente la transizione da due monitor a uno come falso profilo originale singolo. Ingressi VM distinti e vincolati a marker root immutabili, DMI QEMU, GPU effettiva, profilo PAM e prova KMS. Nessuna estensione dell'ammissione fisica.
+
+`c22df765a9b0d780aa739b39f309e8d894096de3` (run 51852962221) prepara il client Wayland e l'osservatore root/host: stesso ruolo XDG durante i 12 frame, eventi F7/F9 e focus revocato/ripristinato, rifiuto F8 protetto, catalogo effettivo prima/dopo S3, seconda variazione e reale puntatore. `b6d4b5ebc33e2b00e1bacdd8d675ea4163d61aaa` (run 51853263005) integra selettori ded8 blocco e ded9 sospensione protetta, verifica indipendentemente quattro effettive presentazioni KMS sulla stessa CRTC, reflow barra/desktop, PAM e ritorno Labwc. Il testimone host deve acquisire esattamente il singolo scanout originale e non simulare un secondo monitor; root attesta il connettore attivo e il marker originale. Sintassi Bash/Python/YAML e selettori verificati. **Collaudo QEMU interattivo ancora da fare**, non prova di sospensione fisica. Profilo con blocco durante modifica attiva singola non ancora collaudato. 
+
 ## Collaudi da concludere
 
 - Ripetere scollegamento/ricollegamento sul pacchetto unico con tutte le integrazioni, anche dopo una modifica confermata.
