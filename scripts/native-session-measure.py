@@ -122,6 +122,11 @@ def frame_pacing(path, sampling_start_ns, sampling_end_ns):
     not claim Wayland callbacks are physical presentation receipts.
     """
     times = [int(x) for x in path.read_text().splitlines() if x.strip()]
+    return frame_pacing_times(times,sampling_start_ns,sampling_end_ns)
+
+
+def frame_pacing_times(times,sampling_start_ns,sampling_end_ns):
+    """Use only the actual timestamps already verified by the collector."""
     if any(x < sampling_start_ns or x > sampling_end_ns for x in times):
         raise ValueError('frame timestamp lies outside measurement window')
     if any(b <= a for a, b in zip(times, times[1:])):

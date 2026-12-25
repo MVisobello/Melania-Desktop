@@ -625,6 +625,8 @@ impl PhysicalKmsTrace {
 impl Drop for PhysicalKmsTrace {
     fn drop(&mut self) {
         use std::fmt::Write as _;
+        use std::io::Write as _;
+        let mut output=std::io::stdout().lock();
         for (&(connector,crtc),points) in &self.points {
             for chunk in points.chunks(128) {
                 let mut values=String::new();
@@ -632,11 +634,11 @@ impl Drop for PhysicalKmsTrace {
                     if i!=0{values.push(',');}
                     let _=write!(values,"{ns}");
                 }
-                println!("MELANIA_NATIVE_PHYSICAL_KMS_TIMESTAMPS pid={} epoch={} connector={connector} crtc={crtc} ns={values}",
+                let _=writeln!(output,"MELANIA_NATIVE_PHYSICAL_KMS_TIMESTAMPS pid={} epoch={} connector={connector} crtc={crtc} ns={values}",
                     std::process::id(),self.epoch.generation());
             }
         }
-        println!("MELANIA_NATIVE_PHYSICAL_KMS_TRACE_END pid={} epoch={} samples={} lost={}",
+        let _=writeln!(output,"MELANIA_NATIVE_PHYSICAL_KMS_TRACE_END pid={} epoch={} samples={} lost={}",
             std::process::id(),self.epoch.generation(),self.total,self.lost);
     }
 }
