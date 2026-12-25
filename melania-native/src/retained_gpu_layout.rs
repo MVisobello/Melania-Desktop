@@ -105,6 +105,31 @@ impl GpuViewport {
         if !remaining.entered.contains(&id) {return Err("candidate loses the window's anchored output");}
         Ok(placed)
     }
+    /// Map an unchanged existing application extent into a surviving
+    /// normalized viewport. Preserve oversized client pixels with an
+    /// accessible top/left edge instead of inventing a resize.
+    fn stage_withdrawal_rect(self,rect:GpuRect,
+        from:&crate::output_scale::ScaledDesktopLayout,visible:bool,
+    )->Result<GpuRect,&'static str>{
+        let w=u32::try_from(rect.width).map_err(|_|"invalid original withdrawal window width")?;
+        let h=u32::try_from(rect.height).map_err(|_|"invalid original withdrawal window height")?;
+        let assignment=from.surface_output_assignment(rect.x,rect.y,w,h,None);
+        let anchor=assignment.preferred.and_then(|(id,_)|from.logical().get(id));
+        if visible && anchor.is_none() {return Err("withdrawal lost a visible original application anchor");}
+        let (x,y)=anchor.map(|head|{
+            (i32::try_from(i64::from(rect.x)-i64::from(head.x)).unwrap_or(0),
+             i32::try_from(i64::from(rect.y)-i64::from(head.y)).unwrap_or(0))
+        }).unwrap_or((DECORATION_MARGIN,DECORATION_MARGIN));
+        let margin=DECORATION_MARGIN;
+        let axis=|pos:i32,size:i32,extent:i32|->Result<i32,&'static str>{
+            if size<=0 || extent<=0 {return Err("invalid surviving window geometry");}
+            let max=extent.checked_sub(size).and_then(|n|n.checked_sub(margin))
+                .ok_or("withdrawal window extent overflow")?;
+            Ok(if max<margin {margin.min(extent-1).max(0)}else{pos.clamp(margin,max)})
+        };
+        Ok(GpuRect{x:axis(x,rect.width,self.width)?,y:axis(y,rect.height,self.height)?,..rect})
+    }
+
     fn managed_target(self,zone:Option<crate::snap_layout::SnapZone>)->Option<GpuRect> {
         let inset=DECORATION_MARGIN;
         let work=WindowRect{x:inset,y:inset,width:self.width-2*inset,height:self.height-2*inset};
@@ -369,6 +394,30 @@ impl RetainedGpuLayout {
         Ok(next)
     }
 
+    /// Independently stage the bridge's original app-only layout for a
+    /// normalized surviving monitor. The renderer separately retains
+    /// latest pixel Arcs and layer targets; no app role is added or
+    /// removed here and no client geometry is inferred from a KMS event.
+    pub fn stage_installed_withdrawal(
+        &self,from:&crate::output_scale::ScaledDesktopLayout,
+        to:&crate::output_scale::ScaledDesktopLayout,viewport:GpuViewport,removed:u32,
+    )->Result<Self,&'static str>{
+        let [survivor]=to.logical().outputs() else {return Err("withdrawal requires a sole actual surviving output");};
+        if from.logical().outputs().len()!=2 || from.logical().get(removed).is_none() ||
+            survivor.id==removed || from.logical().get(survivor.id).is_none() ||
+            (survivor.x,survivor.y)!=(0,0) ||
+            GpuViewport::new(i32::try_from(survivor.width).map_err(|_|"survivor width overflow")?,
+                i32::try_from(survivor.height).map_err(|_|"survivor height overflow")?)?!=viewport {
+            return Err("withdrawal bridge geometry lost exact surviving cohort");
+        }
+        let mut next=self.clone();
+        next.viewport=viewport;
+        for (slot,rect) in &mut next.rects {
+            *rect=viewport.stage_withdrawal_rect(*rect,from,!self.hidden.contains(slot))?;
+        }
+        Ok(next)
+    }
+
     /// Reuse exact original slot identities after a KMS-proved removal.
     /// No new/reordered role, visibility change or client resize is part
     /// of this bounded transition. The verified pixels may legitimately
@@ -396,7 +445,10 @@ impl RetainedGpuLayout {
         let prior=self.rects.get(&slot).copied();
         let (x,y)=prior.map(|r|(r.x,r.y)).or_else(||retained_gpu_position(slot))
             .ok_or("missing GPU initial placement")?;
-        let rect=self.viewport.fit(x,y,width,height).ok_or("invalid GPU buffer geometry")?;
+        let rect=self.viewport.fit(x,y,width,height).or_else(||
+            prior.filter(|old|(old.width,old.height)==(width,height) &&
+                old.x>=0 && old.y>=0 && old.x<self.viewport.width && old.y<self.viewport.height))
+            .ok_or("invalid GPU buffer geometry")?;
         if prior.is_none() {
             // Preserve the established stable slot ordering for newly
             // mapped clients, without changing the order of existing ones.
@@ -1137,26 +1189,7 @@ impl RecoverableLogicalScene {
         let mut layers=0usize;
         for window in &mut next.windows {
             if window.band==NativeSceneBand::Toplevel && window.layer_output.is_none() {
-                let w=u32::try_from(window.rect.width).map_err(|_|"invalid original withdrawal window width")?;
-                let h=u32::try_from(window.rect.height).map_err(|_|"invalid original withdrawal window height")?;
-                let assignment=from.surface_output_assignment(window.rect.x,window.rect.y,w,h,None);
-                let anchor=assignment.preferred.and_then(|(id,_)|from.logical().get(id));
-                if window.visible && anchor.is_none() {return Err("withdrawal lost a visible original application anchor");}
-                let (x,y)=anchor.map(|head|{
-                    (i32::try_from(i64::from(window.rect.x)-i64::from(head.x)).unwrap_or(0),
-                     i32::try_from(i64::from(window.rect.y)-i64::from(head.y)).unwrap_or(0))
-                }).unwrap_or((DECORATION_MARGIN,DECORATION_MARGIN));
-                let margin=DECORATION_MARGIN;
-                let axis=|pos:i32,size:i32,extent:i32|->Result<i32,&'static str>{
-                    if size<=0 || extent<=0 {return Err("invalid surviving window geometry");}
-                    // Preserve oversized sources/geometry with their top
-                    // and left edge visible for subsequent user resizing.
-                    let max=extent.checked_sub(size).and_then(|n|n.checked_sub(margin))
-                        .ok_or("withdrawal window extent overflow")?;
-                    Ok(if max<margin {margin.min(extent-1).max(0)}else{pos.clamp(margin,max)})
-                };
-                window.rect.x=axis(x,window.rect.width,viewport.width)?;
-                window.rect.y=axis(y,window.rect.height,viewport.height)?;
+                window.rect=viewport.stage_withdrawal_rect(window.rect,from,window.visible)?;
                 continue;
             }
             let staged=geometry.iter().find(|entry|entry.role.slot==window.id)
@@ -2095,4 +2128,15 @@ fn installed_scale_plan_withdrawal_preserves_oversized_and_hidden_original_pixel
     assert_eq!(staged.get(4).unwrap().rect.x,70);
     assert!(staged.windows().iter().zip(live.windows()).all(|(new,old)|
         new.id==old.id && std::ptr::eq(new.pixels(),old.pixels())));
+    let mut bridge=RetainedGpuLayout::with_viewport(GpuViewport::new(1963,800).unwrap());
+    bridge.update_buffer(3,700,550).unwrap();
+    // Independently stage retained app layout from its actual position.
+    let before_rect=bridge.geometry(3).unwrap();
+    let mut same=RecoverableLogicalScene::default();
+    same.upsert(3,before_rect,pixels(3)).unwrap();
+    let planned=GpuViewport::new(683,512).unwrap().stage_withdrawal_rect(before_rect,&before,true).unwrap();
+    let mut bridge=bridge.stage_installed_withdrawal(&before,&after,GpuViewport::new(683,512).unwrap(),1).unwrap();
+    assert_eq!(bridge.geometry(3),Some(planned));
+    assert_eq!(bridge.update_buffer(3,700,550).unwrap(),planned);
+    assert!(bridge.update_buffer(5,700,550).is_err());
 }
