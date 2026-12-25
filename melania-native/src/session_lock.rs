@@ -1700,7 +1700,11 @@ impl SessionReauth {
             self.revoke();
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
-        self.auth.begin_session(scope, password)?;
+        if crate::native_gbm_scanout::installed_display_lock_vm_opt_in() {
+            self.auth.begin_session_vm_receipts(scope, password)?;
+        } else {
+            self.auth.begin_session(scope, password)?;
+        }
         self.live_outputs = Some(active_outputs.to_vec());
         Ok(())
     }

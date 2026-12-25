@@ -75,6 +75,8 @@ struct Pending<S> {
     deadline: Instant,
     cancel: Arc<AtomicBool>,
     worker: JoinHandle<bool>,
+    diagnostic: bool,
+    observed_poll: bool,
 }
 
 /// Deliberately non-cloneable and constructible only by the owning supervisor.
@@ -124,12 +126,26 @@ impl ScopedAuthSupervisor<SessionReauthScope> {
         -> io::Result<()> {
         self.start(scope, password, PathBuf::from(VERIFIER), DEADLINE, true)
     }
+
+    /// The caller must independently verify the disposable combined lock
+    /// fixture. This only records fixed phase receipts, never credential data.
+    pub(crate) fn begin_session_vm_receipts(&mut self, scope: SessionReauthScope, password: Password)
+        -> io::Result<()> {
+        self.start_reported(scope, password, PathBuf::from(VERIFIER), DEADLINE, true, true)
+    }
 }
 
 impl<S: Copy + Eq> ScopedAuthSupervisor<S> {
     fn start(
         &mut self, scope: S, password: Password, path: PathBuf,
         timeout: Duration, require_installed: bool,
+    ) -> io::Result<()> {
+        self.start_reported(scope, password, path, timeout, require_installed, false)
+    }
+
+    fn start_reported(
+        &mut self, scope: S, password: Password, path: PathBuf,
+        timeout: Duration, require_installed: bool, diagnostic: bool,
     ) -> io::Result<()> {
         if self.pending.is_some() {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
@@ -141,12 +157,23 @@ impl<S: Copy + Eq> ScopedAuthSupervisor<S> {
             .ok_or_else(|| io::Error::other("invalid authentication deadline"))?;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
+        let serial = self.serial;
         let worker = thread::Builder::new().name("melania-pam-auth".into())
             .spawn(move || {
-                (!require_installed || trusted_helper(&path)) &&
-                    run_worker(&path, password, deadline, &cancelled)
+                let report = |stage: &str| {
+                    if diagnostic {println!("MELANIA_NATIVE_VM_PAM_WORKER={serial} {stage}");}
+                };
+                report("started");
+                if require_installed && !trusted_helper(&path) {
+                    report("helper_refused");
+                    return false;
+                }
+                let success = run_worker(&path, password, deadline, &cancelled, report);
+                report(if success {"verified"} else {"not_verified"});
+                success
             })?;
-        self.pending = Some(Pending { serial: self.serial, scope, deadline, cancel, worker });
+        self.pending = Some(Pending { serial, scope, deadline, cancel, worker,
+            diagnostic, observed_poll:false });
         Ok(())
     }
 
@@ -160,7 +187,11 @@ impl<S: Copy + Eq> ScopedAuthSupervisor<S> {
     }
 
     pub fn poll(&mut self, scope: S) -> ScopedAttemptStatus<S> {
-        let Some(attempt) = self.pending.as_ref() else { return ScopedAttemptStatus::Idle };
+        let Some(attempt) = self.pending.as_mut() else { return ScopedAttemptStatus::Idle };
+        if attempt.diagnostic && !attempt.observed_poll {
+            println!("MELANIA_NATIVE_VM_PAM_POLL={} first",attempt.serial);
+            attempt.observed_poll=true;
+        }
         if scope != attempt.scope || Instant::now() >= attempt.deadline {
             attempt.cancel.store(true, Ordering::Release);
         }
@@ -169,6 +200,9 @@ impl<S: Copy + Eq> ScopedAuthSupervisor<S> {
         }
         let attempt = self.pending.take().expect("checked pending worker");
         let success = attempt.worker.join().unwrap_or(false);
+        if attempt.diagnostic {
+            println!("MELANIA_NATIVE_VM_PAM_POLL={} completed",attempt.serial);
+        }
         if !success || attempt.cancel.load(Ordering::Acquire) ||
             scope != attempt.scope || Instant::now() >= attempt.deadline {
             return ScopedAttemptStatus::Denied;
@@ -247,7 +281,9 @@ fn installed_policy_is_never_admitted_without_the_canonical_trusted_helper() {
     }
 }
 
-fn run_worker(path: &Path, password: Password, deadline: Instant, cancel: &AtomicBool) -> bool {
+fn run_worker(path: &Path, password: Password, deadline: Instant, cancel: &AtomicBool,
+    report: impl Fn(&str),
+) -> bool {
     let expired = || cancel.load(Ordering::Acquire) || Instant::now() >= deadline;
     if expired() { return false; }
     let Ok((mut parent, child_socket)) = UnixStream::pair() else { return false };
@@ -255,7 +291,8 @@ fn run_worker(path: &Path, password: Password, deadline: Instant, cancel: &Atomi
     let mut command = Command::new(path);
     command.env_clear().current_dir("/")
         .stdin(Stdio::from(child_fd)).stdout(Stdio::null()).stderr(Stdio::null());
-    let Ok(mut child) = command.spawn() else { return false };
+    let Ok(mut child) = command.spawn() else { report("spawn_failed"); return false };
+    report("spawned");
     // Command still owns a duplicate child endpoint after spawn.
     drop(command);
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -264,16 +301,21 @@ fn run_worker(path: &Path, password: Password, deadline: Instant, cancel: &Atomi
         parent.write_all(&password.0).is_ok() && parent.shutdown(Shutdown::Write).is_ok();
     drop(password);
     drop(parent);
+    report(if delivered {"frame_delivered"} else {"frame_failed"});
     if delivered {
         while !expired() {
             match child.try_wait() {
-                Ok(Some(status)) => return status.success() && !expired(),
+                Ok(Some(status)) => {
+                    report(if status.success() {"helper_exit_success"} else {"helper_exit_failure"});
+                    return status.success() && !expired();
+                },
                 Ok(None) => thread::sleep(Duration::from_millis(5)),
                 Err(_) => break,
             }
         }
     }
     // This is the private worker thread, never the compositor reactor.
+    report("retire");
     let _ = child.kill();
     let _ = child.wait();
     false
