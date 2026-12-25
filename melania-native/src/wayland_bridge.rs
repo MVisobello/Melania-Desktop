@@ -11615,6 +11615,7 @@ fn qemu_sleep_idle_pair(state:&BridgeState)->bool {
 }
 
 type InstalledLoginCheck<'a> = dyn Fn(&str)->Result<(),Box<dyn Error>>+'a;
+type PhysicalRendererCheck<'a> = dyn Fn(&OwnedSeatCard)->Result<(),Box<dyn Error>>+'a;
 
 pub fn run() -> Result<(),Box<dyn Error>> {
     run_with_login(None)
@@ -11625,7 +11626,7 @@ pub fn run_for_installed_login(check:&InstalledLoginCheck<'_>) -> Result<(),Box<
 }
 
 fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<(),Box<dyn Error>> {
-    run_with_profile(installed_login,None,false,false,false)
+    run_with_profile(installed_login,None,false,false,false,None)
 }
 
 /// Validate this same authenticated seat and the root-owned shell assets.
@@ -11638,14 +11639,39 @@ pub(crate) fn run_for_verified_package(
     display_preview:bool,mixed_scale_fixture:bool,
 )->Result<(),Box<dyn Error>> {
     let package=native_shell_child::PackagedShell::observe(login,display_preview && !mixed_scale_fixture)?;
-    run_with_profile(Some(check),Some(&package),xwayland,display_preview,mixed_scale_fixture)
+    run_with_profile(Some(check),Some(&package),xwayland,display_preview,mixed_scale_fixture,None)
+}
+
+/// Route an explicitly admitted physical login through the same bridge
+/// and exact packaged shell. The caller cannot select this by a VM
+/// environment flag; it must hold the private typed physical authority.
+/// Intentionally not exposed as a launcher until the worker's physical
+/// combined display+protection policy is wired and tested.
+#[cfg(feature="installed-session-preview")]
+#[allow(dead_code)]
+pub(crate) fn run_for_verified_physical_package(
+    authority:&crate::PhysicalPreviewAdmission,xwayland:bool,
+)->Result<(),Box<dyn Error>> {
+    authority.recheck(None)?;
+    let package=native_shell_child::PackagedShell::observe(authority.login.clone(),true)?;
+    let check=|seat:&str|authority.recheck(Some(seat));
+    let renderer=|owner:&OwnedSeatCard| {
+        let baseline=crate::PhysicalRendererBaseline::capture(authority,owner)?;
+        baseline.recheck_before_start(authority,owner)
+    };
+    run_with_profile(Some(&check),Some(&package),xwayland,true,false,Some(&renderer))
 }
 
 fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     package:Option<&native_shell_child::PackagedShell>,
     xwayland:bool,
     display_preview:bool,mixed_scale_fixture:bool,
+    physical_renderer_check:Option<&PhysicalRendererCheck<'_>>,
 )->Result<(),Box<dyn Error>> {
+    if physical_renderer_check.is_some() && (installed_login.is_none() ||
+        package.is_none() || !display_preview || mixed_scale_fixture) {
+        return Err("physical renderer requires authenticated package and ordinary display policy".into());
+    }
     if mixed_scale_fixture && (!display_preview || xwayland) || display_preview && package.is_none() {
         return Err("typed mixed-scale preview requires its own authenticated VM session".into());
     }
@@ -12889,6 +12915,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             .ok_or("integrated KMS requires a seat-discovered DRM primary device")?;
         integrated_drm=Some(OwnedSeatCard::acquire(&mut session,card_path,None)?);
         let owner=integrated_drm.as_ref().ok_or("missing integrated KMS lease")?;
+        if let Some(check)=physical_renderer_check {
+            check(owner)?;
+            println!("MELANIA_NATIVE_PHYSICAL_RENDERER_START_BOUND=true");
+        }
         let mut mode_receipts=None;
         let mut sleep_restore=None;
         if !multihead_shm && (prepared_vt_enabled || direct_shm_only) {
@@ -12958,6 +12988,13 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             return Err("isolated live renderer needs its own persistent dual-output worker".into());
         }
         let staged=if let Some(package)=package {
+            if physical_renderer_check.is_some() {
+                // Refuse the internal physical branch before invoking a
+                // renderer until the worker has its distinct protected
+                // physical display/sleep policy. Initial actual console
+                // acquisition was read-only; cleanup releases the seat.
+                return Err("physical combined renderer admission not enabled".into());
+            }
             installed_wake_baseline=Some((owner.identity(),read_seat_route(owner)?));
             let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                 .ok_or("no current Wayland presentation epoch for installed worker")?;
@@ -13643,6 +13680,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 let path=selected_kms_card.as_deref().ok_or("installed wake lacks a DRM path")?;
                 integrated_drm=Some(OwnedSeatCard::acquire(&mut session,path,Some(identity))?);
                 let owner=integrated_drm.as_ref().ok_or("installed wake DRM acquisition missing")?;
+                if let Some(check)=physical_renderer_check {
+                    check(owner)?;
+                    println!("MELANIA_NATIVE_PHYSICAL_RENDERER_WAKE_BOUND=true");
+                }
                 let protected=state.native_presentation_guard.installed_protected_successor()
                     .map_err(|error|format!("could not mint installed protected wake epoch: {error:?}"))?;
                 let epoch=protected.ticket(true).ok_or("installed protected token missing")?;
