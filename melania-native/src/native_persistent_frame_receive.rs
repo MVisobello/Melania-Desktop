@@ -69,6 +69,9 @@ pub fn read_finite_exact_guarded(
 
 /// Only a boundary before the first byte can yield control to a
 /// modeset. Header/payload progress remains private to one frame reader.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(crate) enum FrameAdmission { Ready, Parked }
+
 pub(crate) enum FrameBoundary<C> {
     Closed,
     Control(C),
@@ -132,19 +135,48 @@ impl PersistentFrameRead {
         mut guard:impl FnMut(FrameReadPhase)->io::Result<()>,
         mut control:impl FnMut()->io::Result<Option<C>>,
     )->io::Result<FrameBoundary<C>> {
+        Self::begin_or_control_phase_parked(stream,header,timeout,
+            |phase|guard(phase).map(|_|FrameAdmission::Ready),|_|control())
+    }
+
+    /// The installed controller may park at the *unstarted* boundary
+    /// on a typed suspected connector withdrawal. Ordinary socket bytes
+    /// remain unread; control must only offer withdrawal while Parked.
+    /// The bounded fence cannot turn into indefinite idle or permit an
+    /// in-flight frame to be interrupted and subsequently acknowledged.
+    pub(crate) fn begin_or_control_phase_parked<C>(
+        stream:&mut UnixStream,header:&mut [u8;32],timeout:Duration,
+        mut guard:impl FnMut(FrameReadPhase)->io::Result<FrameAdmission>,
+        mut control:impl FnMut(FrameAdmission)->io::Result<Option<C>>,
+    )->io::Result<FrameBoundary<C>> {
         if timeout.is_zero() || timeout>MAX_PARTIAL_FRAME_TIME {
             return Err(Error::new(ErrorKind::InvalidInput,
                 "persistent KMS frame deadline must be bounded and nonzero"));
         }
         stream.set_read_timeout(Some(IDLE_OWNERSHIP_POLL))?;
+        let mut parked_since=None;
         loop {
-            guard(FrameReadPhase::Boundary)?;
-            if let Some(command)=control()? {
+            let admission=guard(FrameReadPhase::Boundary)?;
+            if admission==FrameAdmission::Parked {
+                let since=*parked_since.get_or_insert_with(Instant::now);
+                if since.elapsed()>=Duration::from_secs(8) {
+                    return Err(Error::new(ErrorKind::TimedOut,"connector reprobe admission expired"));
+                }
+            } else if parked_since.is_some() {
+                return Err(Error::new(ErrorKind::NotConnected,"parked connector boundary changed before recovery"));
+            }
+            if let Some(command)=control(admission)? {
                 // A notification is not proof of a lease or presentation.
                 // Recheck after polling it and before yielding the CRTC.
-                guard(FrameReadPhase::Boundary)?;
+                if guard(FrameReadPhase::Boundary)?!=admission {
+                    return Err(Error::new(ErrorKind::NotConnected,"frame/control boundary changed during admission"));
+                }
                 stream.set_read_timeout(None)?;
                 return Ok(FrameBoundary::Control(command));
+            }
+            if admission==FrameAdmission::Parked {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
             }
             match stream.read(&mut header[..1]) {
                 Ok(0)=> {
@@ -162,8 +194,12 @@ impl PersistentFrameRead {
             .ok_or_else(||Error::new(ErrorKind::InvalidInput,
                 "persistent KMS partial-frame deadline overflow"))?;
         let reader=Self{deadline};
-        reader.read_exact_before_deadline_guarded(stream,&mut header[1..],||
-            guard(FrameReadPhase::InFlight))?;
+        reader.read_exact_before_deadline_guarded(stream,&mut header[1..],|| {
+            if guard(FrameReadPhase::InFlight)?!=FrameAdmission::Ready {
+                return Err(Error::new(ErrorKind::NotConnected,"connector loss during ordinary frame"));
+            }
+            Ok(())
+        })?;
         Ok(FrameBoundary::Started(reader))
     }
 
@@ -315,6 +351,45 @@ mod tests {
         assert_eq!(phases,[FrameReadPhase::Boundary,FrameReadPhase::InFlight]);
         assert_eq!(h[0],b'M');
         assert!(h[1..].iter().all(|byte|*byte==0));
+    }
+
+    #[test]
+    fn parked_connector_boundary_delivers_only_control_without_consuming_frame() {
+        let (mut reader,mut writer)=UnixStream::pair().unwrap();
+        writer.write_all(&header()).unwrap();
+        let mut h=[0;32];
+        let mut polls=0;
+        let event=PersistentFrameRead::begin_or_control_phase_parked(
+            &mut reader,&mut h,Duration::from_secs(1),|phase|{
+                assert_eq!(phase,FrameReadPhase::Boundary);
+                Ok(FrameAdmission::Parked)
+            },|admission|{
+                assert_eq!(admission,FrameAdmission::Parked);
+                polls+=1;
+                Ok((polls==2).then_some(7))
+            }).unwrap();
+        assert!(matches!(event,FrameBoundary::Control(7)));
+        assert_eq!(h,[0;32]);
+        assert!(PersistentFrameRead::begin(&mut reader,&mut h,Duration::from_secs(1)).unwrap().is_some());
+        assert_eq!(h,header());
+    }
+
+    #[test]
+    fn an_ordinary_control_or_partial_frame_never_crosses_new_parked_boundary() {
+        let (mut reader,mut writer)=UnixStream::pair().unwrap();
+        let mut checks=0;
+        let first=PersistentFrameRead::begin_or_control_phase_parked(
+            &mut reader,&mut [0;32],Duration::from_secs(1),|_|{
+                checks+=1;
+                Ok(if checks==1 {FrameAdmission::Ready}else{FrameAdmission::Parked})
+            },|_|Ok(Some(7)));
+        assert!(matches!(first,Err(e) if e.kind()==ErrorKind::NotConnected));
+        writer.write_all(&header()).unwrap();
+        let second=PersistentFrameRead::begin_or_control_phase_parked(
+            &mut reader,&mut [0;32],Duration::from_secs(1),|phase|
+                Ok(if phase==FrameReadPhase::Boundary {FrameAdmission::Ready}else{FrameAdmission::Parked}),
+            |_|Ok(None::<()>));
+        assert!(matches!(second,Err(e) if e.kind()==ErrorKind::NotConnected));
     }
 
     #[test]

@@ -578,6 +578,19 @@ pub(crate) enum SelectedRefreshSettlement {
 }
 
 /// Independent real DRM page flips, one per output, on one borrowed card.
+/// Read-only candidate, taken from the frozen original idle dispatch
+/// cohort before its normal topology gate can revoke it. This is NOT a
+/// detach receipt, a KMS write permit or a new presentation epoch.
+#[allow(dead_code)]
+pub(crate) struct InstalledIdleWithdrawal {
+    pub(crate) epoch:MultiOutputScanoutEpoch,
+    pub(crate) previous:crate::native_output_topology::NativeOutputTopology,
+    pub(crate) timings:Vec<crate::native_output_topology::ActiveOutputTiming<drm::control::Mode>>,
+    pub(crate) pairs:Vec<(connector::Handle,[framebuffer::Handle;2])>,
+    pub(crate) removed:connector::Handle,
+    pub(crate) survivor:connector::Handle,
+}
+
 /// No modesets, allocation or Wayland releases occur here. Construct ONLY
 /// after the outer libseat owner has acquired the device and allocated
 /// output-sized, distinct scanout FBs. The same FD must be the exclusive
@@ -774,6 +787,80 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
                 Err(format!("multi-output topology changed: {error}"))
             },
         }
+    }
+
+    /// A read-only installed two-head boundary check. An original live
+    /// cohort returns None; a genuinely disconnected original connector
+    /// with exactly unchanged surviving raw route returns a candidate.
+    /// Any ambiguous topology or non-idle state still fails closed.
+    /// Do not use this instead of strict ordinary-frame verification.
+    #[allow(dead_code)]
+    pub(crate) fn installed_idle_withdrawal(&mut self)
+        ->Result<Option<InstalledIdleWithdrawal>,String> {
+        use std::os::fd::AsFd;
+        use crate::native_output_topology::{
+            NativeOutputTopology,inspect_stable_active_outputs_with_timings,
+            verify_unchanged_scanout_epoch,verify_single_preview_survivor,
+        };
+        let result=(||->Result<Option<InstalledIdleWithdrawal>,String>{
+            if self.revoked || self.outputs.iter().any(|o|o.pending.is_some()) {
+                return Err("installed withdrawal cannot inspect a foreign or busy dispatch".into());
+            }
+            crate::native_drm_master::verify_drm_master(self.card.as_fd()).map_err(|e|e.to_string())?;
+            let mut active=self.outputs.iter().map(|output|{
+                let mut route=output.route;route.original_fb=output.front;route
+            }).collect::<Vec<_>>();
+            let mut timings=self.outputs.iter().map(|output|output.timing).collect::<Vec<_>>();
+            active.sort_unstable_by_key(|r|u32::from(r.connector));
+            timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+            let original=NativeOutputTopology{active};
+            let (mut current,mut current_timings)=inspect_stable_active_outputs_with_timings(self.card)?;
+            current.active.sort_unstable_by_key(|r|u32::from(r.connector));
+            current_timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+            if verify_unchanged_scanout_epoch(&original,&timings,&current,&current_timings).is_ok() {
+                return Ok(None);
+            }
+            if original.active.len()!=2 || !self.ready_for_selected_refresh() {
+                return Err("changed installed topology is not an idle original two-head cohort".into());
+            }
+            let survivor=current.single_active()?;
+            let removed=original.active.iter().find(|r|r.connector!=survivor.connector)
+                .ok_or("lost named original connector")?.connector;
+            verify_single_preview_survivor(&original,&timings,removed,&current,&current_timings)?;
+            // Read the connector state twice around another complete
+            // stable KMS route/timing inspection. A disabled connected
+            // output, unknown connector or changed surviving mode is not
+            // eligible, even if the active inventory has become one.
+            let check_connectors=||->Result<(),String>{
+                let resources=self.card.resource_handles().map_err(|e|e.to_string())?;
+                if !resources.connectors().contains(&removed) || !resources.connectors().contains(&survivor.connector) {
+                    return Err("withdrawal connector identity disappeared".into());
+                }
+                for &id in resources.connectors() {
+                    let descriptor=self.card.get_connector(id,false).map_err(|e|e.to_string())?;
+                    if id==survivor.connector {
+                        if descriptor.state()!=connector::State::Connected {
+                            return Err("surviving connector has no stable connection".into());
+                        }
+                    } else if descriptor.state()!=connector::State::Disconnected {
+                        return Err("unexpected connected or unknown connector during withdrawal".into());
+                    }
+                }
+                Ok(())
+            };
+            check_connectors()?;
+            let (mut again,mut again_timings)=inspect_stable_active_outputs_with_timings(self.card)?;
+            again.active.sort_unstable_by_key(|r|u32::from(r.connector));
+            again_timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+            verify_unchanged_scanout_epoch(&current,&current_timings,&again,&again_timings)?;
+            check_connectors()?;
+            crate::native_drm_master::verify_drm_master(self.card.as_fd()).map_err(|e|e.to_string())?;
+            Ok(Some(InstalledIdleWithdrawal{epoch:self.epoch,previous:original,timings,
+                pairs:self.outputs.iter().map(|output|(output.route.connector,output.buffers)).collect(),
+                removed,survivor:survivor.connector}))
+        })();
+        if result.is_err() {self.revoke();}
+        result
     }
 
     /// Return fronts only from a settled, re-read kernel topology. This
