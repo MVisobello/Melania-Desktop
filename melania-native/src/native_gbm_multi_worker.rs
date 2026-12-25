@@ -2583,6 +2583,30 @@ pub fn run_installed_protected_wake(
         ActiveScanoutProfile::InstalledSeat,None,seat_guard)
 }
 
+/// One exact ordinary SHM repaint may rebuild only the lost GLES context,
+/// not the DRM/GBM acquisition. This anchor is captured *before* drawing,
+/// not from a new possibly foreign topology after the renderer failed.
+#[derive(Clone)]
+struct InstalledEglRetryAnchor {
+    identity:FrameIdentity,
+    connector:u32,
+    back:framebuffer::Handle,
+    routes:crate::native_output_topology::NativeOutputTopology,
+    timings:Vec<crate::native_output_topology::ActiveOutputTiming<drm::control::Mode>>,
+    roles:usize,
+}
+impl InstalledEglRetryAnchor {
+    fn verify(&self,card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (live,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        crate::native_output_topology::verify_unchanged_scanout_epoch(&self.routes,&self.timings,&live,&timings)?;
+        if drm_readable(card)? || self.routes.active.iter().any(|route|route.original_fb==self.back) {
+            return Err("EGL retry no longer has the original idle owned back-buffer boundary".into());
+        }
+        Ok(())
+    }
+}
+
 // Do not mistake unrelated device/allocator failures for lost EGL state.
 fn is_typed_egl_context_loss(mut error: &(dyn Error + 'static)) -> bool {
     for _ in 0..8 {
@@ -2597,7 +2621,7 @@ fn is_typed_egl_context_loss(mut error: &(dyn Error + 'static)) -> bool {
 
 #[cfg(test)]
 #[test]
-fn same_lease_retry_rejects_non_context_errors_and_string_lookalikes() {
+fn installed_scale_plan_same_lease_retry_rejects_non_context_errors_and_string_lookalikes() {
     use smithay::backend::{egl::{EGLError, MakeCurrentError}, renderer::gles::GlesError};
     assert!(is_typed_egl_context_loss(&GlesError::ContextActivationError(
         MakeCurrentError::from(EGLError::ContextLost))));
@@ -2998,6 +3022,7 @@ fn run_active_multi_shm(
     let mut injected_egl=false;
     let mut rebuilt_egl=false;
     let egl_retry_head=std::cell::Cell::new(None::<u32>);
+    let installed_egl_retry=std::cell::RefCell::new(None::<InstalledEglRetryAnchor>);
     let mut adopted_session=None;
     let mut withdrawn_session=None;
     let mut installed_withdrawn:Option<crate::native_atomic_output_test::InstalledWithdrawalReceipt>=None;
@@ -3208,18 +3233,23 @@ fn run_active_multi_shm(
                 }
                 Ok(())
             })();
+            let installed_anchor=installed_egl_retry.borrow().as_ref().filter(|anchor|
+                anchor.connector==output.id && anchor.back==fb).cloned();
             match result {
                 Ok(()) => return Ok(()),
-                Err(error) if egl_retry_probe && !rebuilt_egl &&
-                    egl_retry_head.get()==Some(output.id) && is_typed_egl_context_loss(error.as_ref()) => {
+                Err(error) if !rebuilt_egl && is_typed_egl_context_loss(error.as_ref()) &&
+                    (egl_retry_probe && egl_retry_head.get()==Some(output.id) || installed_anchor.is_some()) => {
                     let rebuild=(||->Result<(),Box<dyn Error>> {
-                        if candidate.windows().len()!=2 || candidate.windows().iter().any(|w|!w.visible) {
-                            return Err("EGL retry requires two retained visible SHM snapshots".into());
+                        let role_count=installed_anchor.as_ref().map(|anchor|anchor.roles).unwrap_or(2);
+                        if candidate.windows().len()!=role_count || candidate.windows().iter().any(|w|!w.visible) {
+                            return Err("EGL retry requires the complete original visible SHM cohort".into());
                         }
+                        if let Some(anchor)=installed_anchor.as_ref() {anchor.verify(&card)?;}
                         crate::native_drm_master::verify_drm_master(card.as_fd())?;
                         let (before,before_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
-                        if before.active.len()!=2 || drm_readable(&card)? {
-                            return Err("EGL retry refused an unsettled two-output scanout".into());
+                        let expected_heads=installed_anchor.as_ref().map(|anchor|anchor.routes.active.len()).unwrap_or(2);
+                        if before.active.len()!=expected_heads || drm_readable(&card)? {
+                            return Err("EGL retry refused an unsettled scanout cohort".into());
                         }
                         textures.clear();
                         drop(renderer.take().ok_or("lost original EGL renderer")?);
@@ -3229,11 +3259,17 @@ fn run_active_multi_shm(
                         crate::native_output_topology::verify_unchanged_scanout_epoch(
                             &before,&before_timings,&after,&after_timings)?;
                         if drm_readable(&card)? {return Err("EGL retry observed an unexpected DRM event".into());}
+                        if let Some(anchor)=installed_anchor.as_ref() {anchor.verify(&card)?;}
                         Ok(())
                     })();
                     rebuild.map_err(|error|error.to_string())?;
                     rebuilt_egl=true;
-                    println!("MELANIA_NATIVE_XDG_SHM_TYPED_EGL_RETRY sequence=3 pinned_fronts=2 injected={injected_egl}");
+                    if let Some(anchor)=installed_anchor.as_ref() {
+                        println!("MELANIA_NATIVE_INSTALLED_TYPED_EGL_CONTEXT_REBUILT sequence={} generation={} connector={} pinned_fronts={}",
+                            anchor.identity.sequence,anchor.identity.generation,anchor.connector,anchor.routes.active.len());
+                    } else {
+                        println!("MELANIA_NATIVE_XDG_SHM_TYPED_EGL_RETRY sequence=3 pinned_fronts=2 injected={injected_egl}");
+                    }
                     // Retry the same pending frame once; normal scanout still requires a KMS ACK.
                 }
                 Err(error) => return Err(error.to_string()),
@@ -4953,8 +4989,55 @@ fn run_active_multi_shm(
                 let oracle=(proof_pixels && !x11_identity && (1..=12).contains(&identity.sequence))
                     .then_some((identity.sequence,job.1));
                 installed_scaled_trace.set(scaled_installed.then_some((identity.sequence,job.1)));
-                let submission=presenter.submit_projected(&mut flips,&scene,job,placement,Duration::from_secs(3),
-                    &mut guard,|candidate,out,fb,_|draw(&mut renderer,RenderPass::Desktop(candidate,oracle,false),out,fb));
+                // The generic installed controller may recover from a
+                // real typed EGL_CONTEXT_LOST before any KMS submit, for
+                // an existing single-output content-only SHM update.
+                // All other failures retain the normal fail-closed path.
+                let can_retry=installed_mixed_scale && !mixed_scale_fixture &&
+                    installed_scale_original.is_none() && installed_refresh_original.is_none() &&
+                    installed_resolution_original.is_none() && scene.windows().len()>=3 &&
+                    scene.windows().iter().all(|role|role.visible) &&
+                    scene.get(job.1).is_some_and(|window|
+                        window.visible && window.band()==crate::retained_gpu_layout::NativeSceneBand::Toplevel &&
+                        window.layer_output().is_none() && match &job.2 {
+                            DirectGpuUpdate::ShmLogical{rect,initial_output,..}=>*rect==window.rect && initial_output.is_none(),
+                            DirectGpuUpdate::Shm(pixels)=>pixels.dimensions()==(window.rect.width,window.rect.height),
+                            _=>false,
+                        });
+                let submission=if can_retry {
+                    let ticket=job.0;
+                    let epoch=flips.presentation_epoch().ok_or("lost ordinary retry epoch")?;
+                    let update=crate::native_shm_output_scene::PreparedShmOutputUpdate::stage_direct(
+                        epoch,flips.scaled_layout(),&scene,job,placement)?;
+                    if update.outputs().len()==1 {
+                        let head=*update.outputs().iter().next().expect("single retry output");
+                        guard()?;
+                        let (observed,fronts)=flips.checked_current_fronts()?;
+                        let (routes,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+                        if observed!=epoch || routes.active.len()!=fronts.len() ||
+                            routes.active.iter().any(|route|!fronts.contains(&(u32::from(route.connector),u32::from(route.crtc),u32::from(route.original_fb)))) {
+                            return Err("ordinary EGL retry lost original front cohort".into());
+                        }
+                        let active=routes.active.iter().find(|route|u32::from(route.connector)==head)
+                            .ok_or("ordinary EGL retry lost its selected actual CRTC")?;
+                        let pair=swapchains.iter().find(|(id,_)|*id==active.connector)
+                            .ok_or("ordinary EGL retry lost its owned pair")?.1;
+                        if !pair.contains(&active.original_fb) {
+                            return Err("ordinary EGL retry front is not in the original owned pair".into());
+                        }
+                        let back=pair.into_iter().find(|fb|*fb!=active.original_fb)
+                            .ok_or("ordinary EGL retry lacks the original owned back")?;
+                        let anchor=InstalledEglRetryAnchor{identity,connector:head,back,routes,timings,roles:scene.windows().len()};
+                        anchor.verify(&card)?;
+                        *installed_egl_retry.borrow_mut()=Some(anchor);
+                    }
+                    presenter.submit_prepared_projected(&mut flips,ticket,update,Duration::from_secs(3),
+                        &mut guard,|candidate,out,fb,_|draw(&mut renderer,RenderPass::Desktop(candidate,oracle,false),out,fb))
+                } else {
+                    presenter.submit_projected(&mut flips,&scene,job,placement,Duration::from_secs(3),
+                        &mut guard,|candidate,out,fb,_|draw(&mut renderer,RenderPass::Desktop(candidate,oracle,false),out,fb))
+                };
+                installed_egl_retry.borrow_mut().take();
                 installed_scaled_trace.set(None);
                 submission?;
                 egl_retry_head.set(None);

@@ -80,7 +80,7 @@ impl NativeShmMultiPresenter {
             render(scene,mapping.native_head(),fb,damage))
     }
 
-    fn submit_prepared_projected<C:ControlDevice>(
+    pub(crate) fn submit_prepared_projected<C:ControlDevice>(
         &mut self,flips:&mut NativeMultiOutputFlips<'_,C>,ticket:PlannedSceneFrame,
         update:PreparedShmOutputUpdate,timeout:Duration,
         mut guard:impl FnMut()->Result<(),String>,
