@@ -13675,12 +13675,18 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         .ok_or("display sleep lost original live projections")?.layout;
                     let kept_fixture=!state.installed_physical_display &&
                         melania_native::native_gbm_scanout::installed_display_kept_sleep_vm_opt_in();
-                    let seed=if raw_fixture {
+                    // The already admitted physical display may retain a
+                    // settled software scale and orientation on its exact
+                    // unchanged original raw cohort. Keep that typed path
+                    // separate from the disposable raw-mode fixture; the
+                    // earlier real console check is still mandatory.
+                    let physical_software=state.installed_physical_display;
+                    let seed=if raw_fixture || physical_software {
                         if layout.outputs().len()!=live.0.active.len() ||
                             layout.outputs().iter().any(|head|live.0.active.iter().filter(|route|
                                 u32::from(route.connector)==head.id &&
                                 (u32::from(route.width),u32::from(route.height))==(head.physical_width,head.physical_height)).count()!=1) {
-                            return Err("kept raw seed differs from the original verified published geometry".into());
+                            return Err("kept display seed differs from the original verified published geometry".into());
                         }
                         melania_native::output_scale::InstalledDisplayResumeSeed::prepare_settled_software(
                             layout,installed_scale_generations,true)
@@ -13700,6 +13706,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         layout,installed_scale_generations,true)};
                     installed_sleep_display_seed=Some(seed.ok_or("display sleep cannot preserve this settled projection")?);
                     if kept_fixture {println!("MELANIA_NATIVE_INSTALLED_SLEEP_KEPT_SOFTWARE_SEED=120,150");}
+                    if physical_software {println!("MELANIA_NATIVE_INSTALLED_PHYSICAL_SLEEP_SOFTWARE_SEED_PINNED=true");}
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_DISPLAY_SEED_PINNED revision={} next_generation={}",
                         layout.logical().revision(),installed_scale_generations.candidate());
                     if *was_locked {

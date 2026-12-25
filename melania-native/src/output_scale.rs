@@ -333,6 +333,33 @@ fn installed_scale_plan_protected_resume_software_requires_exact_fresh_raw_cohor
     assert_eq!(seed.reconcile_verified_projection(&kept).unwrap().projections(),kept.projections());
 }
 
+#[cfg(test)]
+#[test]
+fn installed_scale_plan_protected_resume_single_software_preserves_rotation_and_rejects_foreign_raw() {
+    use crate::native_mode_preview::OutputOrientation::{Normal,Degrees90};
+    let raw_head=ScaledOutput{id:36,logical_x:0,logical_y:0,physical_width:1200,physical_height:1920,
+        scale:OutputScale120::new(120).unwrap()};
+    let mut raw=ScaledDesktopLayout::default();
+    raw.reconfigure(vec![raw_head]).unwrap();
+    let mut kept=raw.clone();
+    kept.reconfigure_projected(vec![ScanoutProjection::new(ScaledOutput{
+        scale:OutputScale120::new(175).unwrap(),..raw_head},Degrees90).unwrap()]).unwrap();
+    let mut generations=InstalledScaleGenerations::default();
+    generations.advance().unwrap();
+    let seed=InstalledDisplayResumeSeed::prepare_settled_software(&kept,generations,true).unwrap();
+    let restored=seed.reconcile_verified_raw_acquisition(&raw).unwrap();
+    assert_eq!(restored.projections(),kept.projections());
+    assert_eq!(restored.logical().outputs(),kept.logical().outputs());
+    assert_eq!(restored.logical().revision(),kept.logical().revision()+1);
+    let mut foreign=ScaledDesktopLayout::default();
+    foreign.reconfigure(vec![ScaledOutput{id:43,..raw_head}]).unwrap();
+    assert!(seed.reconcile_verified_raw_acquisition(&foreign).is_none());
+    foreign.reconfigure_projected(vec![ScanoutProjection::new(raw_head,Normal).unwrap(),
+        ScanoutProjection::new(ScaledOutput{id:43,logical_x:1200,physical_width:1024,physical_height:768,..raw_head},Normal).unwrap()]).unwrap();
+    assert!(seed.reconcile_verified_raw_acquisition(&foreign).is_none());
+    assert!(seed.reconcile_verified_projection(&raw).is_none());
+}
+
 /// A blocked confirmation must not keep an expired layout alive. A
 /// previously authenticated transaction can drain an already submitted
 /// ordinary frame, but an unacknowledged changed shell extent requires
