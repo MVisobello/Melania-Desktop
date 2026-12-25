@@ -551,6 +551,21 @@ fi
 sed 's/\r$//' "$report/serial.log" > "$report/serial.normalized.log"
 ((status==0)) || die "QEMU failed with status $status; inspect serial evidence"
 if [[ -n "$display_observer" ]]; then
+  # The guest is already powered off and its normalized serial is complete.
+  # Do not let a host observer wait for an impossible future guest receipt.
+  # Preserve the log and reject the run rather than fabricating a host ACK.
+  case "$preview_scale_decision" in
+    generic-display-withdrawal|generic-display-withdrawal-preview|generic-display-reconnect)
+      if ! grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ROOT_DISCONNECTED=true' "$report/serial.normalized.log" ||
+         { [[ "$preview_scale_decision" == generic-display-reconnect ]] &&
+           ! grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_ROOT_CONNECTED=true' "$report/serial.normalized.log"; }; then
+        kill "$display_observer" 2>/dev/null || true
+        wait "$display_observer" 2>/dev/null || true
+        display_observer=
+        die 'Guest powered off without required real connector receipt; inspect serial and host logs'
+      fi
+      ;;
+  esac
   wait "$display_observer" || die 'Host did not connect the second virtual monitor'
   display_observer=
   [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_SECOND_DISPLAY_HOST_CONNECTED=true' "$report/second-display-host.log")" == 1 ]] ||
