@@ -546,6 +546,15 @@ fi
 sed 's/\r$//' "$report/serial.log" > "$report/serial.normalized.log"
 ((status==0)) || die "QEMU failed with status $status; inspect serial evidence"
 if [[ -n "$display_observer" ]]; then
+  # The guest has powered off, so no additional required root receipt can
+  # arrive. Retire the observer rather than waiting for its full deadline.
+  if [[ "$preview_scale_decision" == generic-display-withdrawal ]] &&
+     ! grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ROOT_DISCONNECTED=true' "$report/serial.normalized.log"; then
+    kill "$display_observer" 2>/dev/null || true
+    wait "$display_observer" 2>/dev/null || true
+    display_observer=
+    die 'Guest powered off without required real connector receipt; inspect serial and host logs'
+  fi
   wait "$display_observer" || die 'Host did not connect the second virtual monitor'
   display_observer=
   [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_SECOND_DISPLAY_HOST_CONNECTED=true' "$report/second-display-host.log")" == 1 ]] ||

@@ -13893,7 +13893,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             if root.symlink_metadata().is_ok_and(|m|m.is_dir() && m.uid()==0 && m.mode()&0o022==0) &&
                 root.join("DISPOSABLE").symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o022==0) &&
                 profile.symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
-                std::fs::read_to_string(profile).ok().as_deref()==Some("generic-display-withdrawal\n") &&
+                std::fs::read_to_string(profile).ok().as_deref()==Some("mixed-scale-generic-display-withdrawal\n") &&
                 witness.symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
                 std::fs::read_to_string(witness).ok().as_deref()==Some("installed-idle-withdrawal\n") {
                 state.installed_scale_frame_fence=true;
