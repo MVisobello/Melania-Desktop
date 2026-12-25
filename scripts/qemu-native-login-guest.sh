@@ -556,8 +556,19 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
     cgroup="$(systemctl show "$old_scope" -p ControlGroup --value)" || die ordinary_lock_no_scope
     log="$base/user/render.log"
     pending="$base/user/ordinary-lock-pid"
-    until [[ -f "$pending" && ! -L "$pending" ]]; do
-      ((SECONDS < initial_deadline)) || die ordinary_lock_no_renderer
+    # The 60s initial deadline is only for the independently observed PAM
+    # login. The packaged session then verifies panel (45s), desktop (25s)
+    # and the exact portal children with bounded broker calls before it
+    # publishes the renderer PID. Give that separate authenticated
+    # startup phase a fixed budget, never replenish it on activity.
+    renderer_deadline=$((SECONDS+100))
+    while [[ ! -f "$pending" || -L "$pending" ]]; do
+      ((SECONDS < renderer_deadline)) || die ordinary_lock_no_renderer
+      systemctl is-active --quiet "$old_scope" || die ordinary_lock_startup_scope_retired
+      [[ ! -e "$base/greeter/abort" ]] || die fixture_greeter_aborted
+      if grep -Fqs MELANIA_QEMU_DM_SESSION_FAIL= "$base/user/native.log"; then
+        die ordinary_lock_startup_session_failed
+      fi
       sleep .1
     done
     read -r pid < "$pending"
