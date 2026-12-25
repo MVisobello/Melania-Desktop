@@ -51,7 +51,10 @@ def wait_serial(serial, label, timeout):
         lines = serial.read_bytes().splitlines() if serial.exists() else []
         if lines.count(label.encode()) == 1:
             return
-        if any(line.startswith(b"MELANIA_QEMU_NATIVE_GUEST_EXIT=") for line in lines):
+        if any(line.startswith((b"MELANIA_QEMU_NATIVE_GUEST_EXIT=",
+                                b"MELANIA_QEMU_INSTALLED_NATIVE_GUEST_EXIT=",
+                                b"MELANIA_QEMU_DM_GUEST_FAIL=",
+                                b"MELANIA_QEMU_DM_SESSION_FAIL=")) for line in lines):
             raise ValueError(f"guest stopped before {label}")
         time.sleep(0.1)
     raise ValueError(f"bounded wait expired before {label}")
