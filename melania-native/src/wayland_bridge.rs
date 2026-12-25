@@ -8398,6 +8398,7 @@ fn stage_installed_shm_backend<'a>(
     owner:&OwnedSeatCard, card_path:&Path, seat_name:&str, epoch:PresentationToken,
     package:&'a native_shell_child::PackagedShell,
     display_preview:bool,mixed_scale_fixture:bool,
+    connector_reprobe:std::sync::Arc<std::sync::atomic::AtomicU64>,
 )->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,
     native_shell_child::ShellSource<'a>,Option<(melania_native::session_lock::InstalledSessionLockController,String)>,
     Option<std::sync::mpsc::Receiver<LiveMultiModeEvent>>,
@@ -8434,7 +8435,7 @@ fn stage_installed_shm_backend<'a>(
         let result=if mixed_scale_fixture {
             run_verified_installed_mixed_scale_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),scale_rx,guard)
         } else if display_preview {
-            run_verified_installed_generic_display_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),scale_rx,guard)
+            run_verified_installed_generic_display_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),scale_rx,connector_reprobe,guard)
         } else if let Some(endpoint)=endpoint {
             run_verified_installed_shm_with_lock_endpoint(
                 receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),endpoint,guard)
@@ -11725,6 +11726,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             state.tile_swap_keys.reset();
         }
     })?;
+    let installed_connector_reprobe=std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let installed_connector_notification=installed_connector_reprobe.clone();
     events.handle().insert_source(udev,move |event,_,state|{
         // Do not trust an old framebuffer, CRTC route or GBM handle after
         // any real udev GPU topology change. This bridge cannot re-acquire
@@ -11756,8 +11759,9 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         let reason=if candidate {
             use melania_native::native_gpu_watch::ConnectorChangeDecision;
             match state.gpu_watch.observe_connector_candidate(&change) {
-                ConnectorChangeDecision::Deferred(_)=>{
+                ConnectorChangeDecision::Deferred(reprobe)=>{
                     state.installed_scale_frame_fence=true;
+                    installed_connector_notification.store(reprobe.sequence(),std::sync::atomic::Ordering::Release);
                     state.lifecycle.on_udev(event);
                     println!("MELANIA_NATIVE_INSTALLED_CONNECTOR_REPROBE_PARKED=true");
                     return;
@@ -12496,7 +12500,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             installed_wake_baseline=Some((owner.identity(),read_seat_route(owner)?));
             let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                 .ok_or("no current Wayland presentation epoch for installed worker")?;
-            let (staged,ready,source,lock,modes,scale_requests)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package,display_preview,mixed_scale_fixture)?;
+            let (staged,ready,source,lock,modes,scale_requests)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package,display_preview,mixed_scale_fixture,installed_connector_reprobe.clone())?;
             multi_mode_rx=modes;
             installed_scale_requests=scale_requests;
             if let Some((controller,layout))=lock {

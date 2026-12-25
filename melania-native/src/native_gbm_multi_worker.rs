@@ -2692,7 +2692,7 @@ pub fn run_verified_installed_mixed_scale_worker(
         return Err("installed mixed-scale proof requires the isolated QEMU kernel renderer".into());
     }
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,None,None,
-        ActiveScanoutProfile::InstalledSeat,Some((true,requests)),seat_guard)
+        ActiveScanoutProfile::InstalledSeat,Some((true,requests,None)),seat_guard)
 }
 
 /// Display-control renderer using the ordinary actual acquired modes and
@@ -2708,6 +2708,7 @@ pub fn run_verified_installed_generic_display_worker(
     ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
     mode_lane:QemuLiveModeLane,
     requests:std::sync::mpsc::Receiver<InstalledScaleRequest>,
+    connector_reprobe:std::sync::Arc<std::sync::atomic::AtomicU64>,
     seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
@@ -2716,7 +2717,7 @@ pub fn run_verified_installed_generic_display_worker(
         return Err("installed display controller requires the original authenticated renderer".into());
     }
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,None,None,
-        ActiveScanoutProfile::InstalledSeat,Some((false,requests)),seat_guard)
+        ActiveScanoutProfile::InstalledSeat,Some((false,requests,Some(connector_reprobe))),seat_guard)
 }
 
 type InstalledWakeRoute=(
@@ -2825,13 +2826,14 @@ fn run_active_multi_shm(
     installed_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::InstalledRendererRequest>>,
     wake_route:Option<InstalledWakeRoute>,
     profile:ActiveScanoutProfile,
-    installed_scale_control:Option<(bool,std::sync::mpsc::Receiver<InstalledScaleRequest>)>,
+    installed_scale_control:Option<(bool,std::sync::mpsc::Receiver<InstalledScaleRequest>,Option<std::sync::Arc<std::sync::atomic::AtomicU64>>)>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
-    let (mixed_scale_fixture,installed_scale_requests)=match installed_scale_control {
-        Some((fixture,requests))=>(fixture,Some(requests)),
-        None=>(false,None),
+    let (mixed_scale_fixture,installed_scale_requests,connector_reprobe)=match installed_scale_control {
+        Some((fixture,requests,reprobe))=>(fixture,Some(requests),reprobe),
+        None=>(false,None,None),
     };
+    let mut observed_connector_reprobe=0u64;
     let installed_mixed_scale=installed_scale_requests.is_some();
     // The packaged login explicitly refuses inherited MELANIA_QEMU_*
     // variables. Read only the fixed root-owned disposable VM witness
@@ -4507,6 +4509,8 @@ fn run_active_multi_shm(
                         role.visible && role.band()==NativeSceneBand::Top && role.layer_output()==Some(connector))
             } else {eligible};
             let withdrawal=std::cell::RefCell::new(None::<crate::native_output_dispatch::InstalledIdleWithdrawal>);
+            let withdrawal_suspected=std::cell::Cell::new(false);
+            let reconnect_suspected=std::cell::Cell::new(false);
             let reconnect=std::cell::RefCell::new(None::<crate::native_atomic_output_test::InstalledReconnectPlan>);
             // An active preview is admissible only on the disappearing
             // head, with the original surviving projection and raw timing
@@ -4531,7 +4535,17 @@ fn run_active_multi_shm(
                             installed_resolution_original.is_some() {
                             return Err(io::Error::other("reconnect has no verified settled single-head desktop"));
                         }
-                        let info=card.get_connector(withdrawn.removed.connector,false).map_err(io::Error::other)?;
+                        let reprobe=connector_reprobe.as_ref().map(|signal|signal.load(std::sync::atomic::Ordering::Acquire)).unwrap_or(0);
+                        let force=reprobe>observed_connector_reprobe;
+                        if force {
+                            observed_connector_reprobe=reprobe;
+                            reconnect_suspected.set(true);
+                        }
+                        let info=card.get_connector(withdrawn.removed.connector,force).map_err(io::Error::other)?;
+                        if force {
+                            guard().map_err(io::Error::other)?;
+                            println!("MELANIA_NATIVE_INSTALLED_RECONNECT_WORKER_REPROBED sequence={reprobe} connector={} state={:?}",u32::from(withdrawn.removed.connector),info.state());
+                        }
                         match info.state() {
                             connector::State::Connected=>{
                                 let (epoch,fronts)=flips.checked_current_fronts().map_err(io::Error::other)?;
@@ -4553,14 +4567,25 @@ fn run_active_multi_shm(
                                 *pinned=Some(candidate);
                                 return Ok(FrameAdmission::Parked);
                             },
+                            connector::State::Disconnected if reconnect.borrow().is_none() && reconnect_suspected.get()=>return Ok(FrameAdmission::Parked),
                             connector::State::Disconnected if reconnect.borrow().is_none()=>{},
                             _=>return Err(io::Error::other("returning connector state changed before admission")),
                         }
                     }
                 }
                 if can_withdraw && phase==FrameReadPhase::Boundary {
-                    match flips.installed_idle_withdrawal().map_err(io::Error::other)? {
-                        Some(candidate)=>{
+                    let reprobe=connector_reprobe.as_ref().map(|signal|signal.load(std::sync::atomic::Ordering::Acquire)).unwrap_or(0);
+                    if reprobe>observed_connector_reprobe {
+                        observed_connector_reprobe=reprobe;
+                        withdrawal_suspected.set(true);
+                        flips.probe_installed_original_connectors().map_err(io::Error::other)?;
+                        println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_WORKER_REPROBED sequence={reprobe}");
+                    }
+                    match flips.installed_idle_withdrawal() {
+                        Ok(Some(candidate))=>{
+                            if !withdrawal_suspected.replace(true) {
+                                println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_WORKER_OBSERVED=true");
+                            }
                             let mut pinned=withdrawal.borrow_mut();
                             if pinned.as_ref().is_some_and(|before|before!=&candidate) {
                                 return Err(io::Error::other("withdrawal candidate changed during admission"));
@@ -4568,9 +4593,19 @@ fn run_active_multi_shm(
                             *pinned=Some(candidate);
                             return Ok(FrameAdmission::Parked);
                         },
-                        None if withdrawal.borrow().is_some()=>
+                        Ok(None) if withdrawal.borrow().is_some()=>
                             return Err(io::Error::other("withdrawal disappeared before admission")),
-                        None=>return Ok(FrameAdmission::Ready),
+                        Ok(None) if withdrawal_suspected.get()=>return Ok(FrameAdmission::Parked),
+                        Ok(None)=>return Ok(FrameAdmission::Ready),
+                        Err(error)=>{
+                            if withdrawal.borrow().is_some() {
+                                return Err(io::Error::other(format!("pinned withdrawal changed during admission: {error}")));
+                            }
+                            if !withdrawal_suspected.replace(true) {
+                                eprintln!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BOUNDARY_UNCERTAIN={error}");
+                            }
+                            return Ok(FrameAdmission::Parked);
+                        },
                     }
                 }
                 if !flips.verify_quiescent_topology().map_err(io::Error::other)? {
@@ -4579,7 +4614,8 @@ fn run_active_multi_shm(
                 Ok(FrameAdmission::Ready)
             },|admission_state| {
                 if admission_state==FrameAdmission::Parked {
-                    return Ok(Some(if reconnect.borrow().is_some(){LiveBoundary::InstalledReconnect}else{LiveBoundary::InstalledWithdrawal}));
+                    return Ok(if reconnect.borrow().is_some(){Some(LiveBoundary::InstalledReconnect)}
+                        else if withdrawal.borrow().is_some(){Some(LiveBoundary::InstalledWithdrawal)}else{None});
                 }
                 if let Some(lock)=installed_lock.as_ref() {
                     use std::sync::mpsc::TryRecvError;
@@ -4611,7 +4647,12 @@ fn run_active_multi_shm(
                     Some(endpoint)=>endpoint.poll(eligible).map(|choice|choice.map(LiveBoundary::Geometry)),
                     None=>Ok(None),
                 }
-            })?;
+            });
+            if event.is_err() && (withdrawal_suspected.get() || reconnect_suspected.get()) {
+                // No legacy two-head restore after uncertain connector loss.
+                installed_withdrawal_attempted=true;
+            }
+            let event=event?;
             let (identity,job,admitted)=match event {
                 ReadEvent::Closed if live_lock.is_some() && !live_lock_completed=>
                     return Err("isolated renderer stopped before verified live lock hold".into()),
@@ -5602,6 +5643,9 @@ fn run_active_multi_shm(
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEARDOWN_CRTCS=2");
         Ok(())
     });
+    if let Err(error)=&work {
+        eprintln!("MELANIA_NATIVE_MULTIHEAD_WORKER_FAILURE={error}");
+    }
     // On a clean exit from the isolated preview session, return
     // both heads to the independently pinned console atomically.
     // The usual non-preview path retains its existing per-CRTC rollback.
