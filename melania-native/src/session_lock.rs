@@ -1472,10 +1472,18 @@ impl InstalledPromptEditor {
         Ok(match reauth.poll(lock,self.scope.session,&self.outputs) {
             ReauthProgress::Idle=>InstalledAuthProgress::Idle,
             ReauthProgress::Verifying=>InstalledAuthProgress::Verifying,
-            ReauthProgress::Denied=>InstalledAuthProgress::Denied(InstalledRetryPermit{
-                scope:self.scope,lease:self.lease,outputs:self.outputs.clone(),
-            }),
+            ReauthProgress::Denied=>{
+                if crate::native_gbm_scanout::installed_display_lock_vm_opt_in() {
+                    println!("MELANIA_NATIVE_INSTALLED_LOCK_PAM_DENIED=true");
+                }
+                InstalledAuthProgress::Denied(InstalledRetryPermit{
+                    scope:self.scope,lease:self.lease,outputs:self.outputs.clone(),
+                })
+            },
             ReauthProgress::Restoring=>{
+                if crate::native_gbm_scanout::installed_display_lock_vm_opt_in() {
+                    println!("MELANIA_NATIVE_INSTALLED_LOCK_PAM_ACCEPTED=true");
+                }
                 let intent=DesktopRestoreIntent::capture(lock,presentation,registry.seat_active())?;
                 let (proof,proof_rx)=std::sync::mpsc::sync_channel(1);
                 let (published,published_rx)=std::sync::mpsc::sync_channel(1);
@@ -1533,6 +1541,10 @@ impl InstalledPromptEditor {
         // Use the ordinary live-session PAM service, not a wake result or
         // diagnostic expected answer. Restore still requires its own proof.
         reauth.submit(lock,self.scope.session,&self.outputs,password)?;
+        if crate::native_gbm_scanout::installed_display_lock_vm_opt_in() {
+            // Fixed phase receipt only; never key values, length or input text.
+            println!("MELANIA_NATIVE_INSTALLED_LOCK_PAM_SUBMISSION_STARTED=true");
+        }
         Ok(true)
     }
 }
