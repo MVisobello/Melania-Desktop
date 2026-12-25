@@ -39,6 +39,7 @@ generic_egl_retry=no
 installed_withdrawal=no
 active_geometry=no
 selected_survivor=no
+selected_survivor_shell_probe=no
 scale_decision=expire
 gui_decision=no
 trial_scale=150
@@ -94,6 +95,7 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-generic-display-withdrawal) scale_decision=revert; generic_display=yes; installed_withdrawal=yes; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-primary) scale_decision=revert; generic_display=yes; installed_withdrawal=primary; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-survivor-scale) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; selected_survivor=yes; scene_roles=4 ;;
+    mixed-scale-generic-display-withdrawal-survivor-scale-shell-repaint) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; selected_survivor=yes; selected_survivor_shell_probe=yes; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-survivor-orientation) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; selected_survivor=yes; active_geometry=orientation; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-survivor-resolution) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; selected_survivor=yes; active_geometry=resolution; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-preview) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; scene_roles=4 ;;
@@ -1739,6 +1741,21 @@ if [[ "$installed_withdrawal" != no ]]; then
        "$(grep -Ec "^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_KMS_ACK generation=$shell_generation slot=2 serial=[1-9][0-9]* width=1024 height=768 sequence=[1-9][0-9]*$" "$work/render.log")" == 1 ]] ||
       fail installed_primary_withdrawal_automatic_shell_reflow_not_verified
     if [[ "$selected_survivor" == yes ]]; then
+      if [[ "$selected_survivor_shell_probe" == yes ]]; then
+        awk '
+          /^MELANIA_NATIVE_INSTALLED_TOPOLOGY_SHELL_PROBE_WAITING=true$/ {wait=NR; w++}
+          /^MELANIA_QEMU_GTK_WITHDRAWAL_REAL_REDRAW_REQUESTED=1$/ {css=NR; c++}
+          /^MELANIA_NATIVE_INSTALLED_TOPOLOGY_SHELL_REPAINT_PARKED slot=1$/ {park=NR; p++}
+          /^MELANIA_NATIVE_INSTALLED_TOPOLOGY_SHELL_PROBE_PARKED_BEFORE_KMS=true$/ {armed=NR; a++}
+          /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_ADMITTED / {admitted=NR}
+          /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SURVIVOR_REPAINT / {repaint=NR}
+          /^MELANIA_NATIVE_INSTALLED_SHM_SCANOUT_TICKET=/ && park && !repaint {bad=1}
+          /^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_KMS_ACK generation=9223372036854775811 slot=1 / {ack=NR; k++}
+          END {exit !(w==1 && c==1 && p==1 && a==1 && k==1 &&
+            wait<css && css<park && park<armed && armed<admitted && admitted<repaint && repaint<ack && !bad)}
+        ' "$work/render.log" || fail selected_survivor_shell_actual_quarantine_not_proven
+        printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_SELECTED_SURVIVOR_SHELL_QUARANTINE_PASS=true' >> "$work/render.log"
+      fi
       printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_SELECTED_SURVIVOR_WITHDRAWAL_PASS=true' >> "$work/render.log"
     else
       printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_PRIMARY_WITHDRAWAL_PASS=true' >> "$work/render.log"

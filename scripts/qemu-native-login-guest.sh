@@ -75,6 +75,9 @@ fi
 installed_withdrawal=no
 active_geometry=no
 selected_survivor=no
+selected_survivor_shell_probe=no
+shell_probe_requested=no
+shell_probe_stopped=no
 withdrawal_armed=no
 withdrawal_fence_requested=no
 withdrawal_disconnected=no
@@ -86,6 +89,7 @@ if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-prev
       ( "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-primary ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-survivor-scale ||
+        "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-survivor-scale-shell-repaint ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-survivor-orientation ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-survivor-resolution ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-preview ||
@@ -105,6 +109,10 @@ if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-prev
   installed_withdrawal=yes
   if [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-primary ]]; then
     installed_withdrawal=primary
+  elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-survivor-scale-shell-repaint ]]; then
+    installed_withdrawal=preview
+    selected_survivor=yes
+    selected_survivor_shell_probe=yes
   elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-survivor-scale ]]; then
     installed_withdrawal=preview
     selected_survivor=yes
@@ -995,6 +1003,29 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
       withdrawal_deadline=$((SECONDS+22))
       printf '%s\n' 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_READY=true'
     fi
+    if [[ "$selected_survivor_shell_probe" == yes && "$withdrawal_armed" == yes &&
+          "$shell_probe_requested" == no && -f "$render" && ! -L "$render" ]] &&
+          grep -Fxq 'MELANIA_NATIVE_INSTALLED_TOPOLOGY_SHELL_PROBE_WAITING=true' "$render"; then
+      # Real connector physically disconnected independently of the compositor;
+      # its enabled state may remain until the subsequent real KMS detach.
+      [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+         "$(cat "$second/status")" == disconnected &&
+         "$(cat /sys/class/tty/tty0/active)" == tty1 ]] ||
+        die selected_survivor_shell_probe_not_real_connector
+      printf '%s\n' installed-withdrawal-shell-race > "$base/.withdrawal-shell-race"
+      chmod 0444 "$base/.withdrawal-shell-race"
+      mv -T -- "$base/.withdrawal-shell-race" "$base/withdrawal-shell-race"
+      shell_probe_requested=yes
+      printf '%s\n' MELANIA_QEMU_PACKAGED_SELECTED_SURVIVOR_SHELL_ROOT_REDRAW=true
+    fi
+    if [[ "$selected_survivor_shell_probe" == yes && "$shell_probe_requested" == yes &&
+          "$shell_probe_stopped" == no && -f "$render" && ! -L "$render" ]] &&
+          grep -Fxq 'MELANIA_NATIVE_INSTALLED_TOPOLOGY_SHELL_PROBE_PARKED_BEFORE_KMS=true' "$render"; then
+      printf '%s\n' installed-withdrawal-shell-race-stop > "$base/.withdrawal-shell-race-stop"
+      chmod 0444 "$base/.withdrawal-shell-race-stop"
+      mv -T -- "$base/.withdrawal-shell-race-stop" "$base/withdrawal-shell-race-stop"
+      shell_probe_stopped=yes
+    fi
     if [[ "$withdrawal_armed" == yes && "$withdrawal_disconnected" == no ]]; then
       (( SECONDS < withdrawal_deadline )) || die installed_withdrawal_root_readback_expired
       [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled ]] ||
@@ -1045,6 +1076,10 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
   sleep .2
 done
 if [[ "$installed_withdrawal" != no ]]; then
+  if [[ "$selected_survivor_shell_probe" == yes ]]; then
+    [[ "$shell_probe_requested" == yes && "$shell_probe_stopped" == yes ]] ||
+      die selected_survivor_shell_probe_root_trigger_not_completed
+  fi
   [[ "$withdrawal_armed" == yes && "$withdrawal_disconnected" == yes ]] ||
     die installed_withdrawal_root_disconnect_not_retained
   if [[ "$installed_withdrawal" == primary || "$selected_survivor" == yes ]]; then

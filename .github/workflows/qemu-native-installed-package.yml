@@ -466,7 +466,11 @@ jobs:
               fi
               grep -Fqx 'MELANIA_QEMU_DM_PACKAGED_APP_CALLBACKS=12' reports/installed-native-runtime/serial.normalized.log
               grep -Fqx 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' reports/installed-native-runtime/serial.normalized.log
-            elif [[ "$GITHUB_REF_NAME" =~ /ded[123][0-9a-f]{7,36}$ ]]; then
+            elif [[ "$GITHUB_REF_NAME" =~ /ded[123a][0-9a-f]{7,36}$ ]]; then
+              if [[ "$GITHUB_REF_NAME" =~ /deda[0-9a-f]{7,36}$ ]]; then
+                grep -Fqx 'MELANIA_QEMU_PACKAGED_SELECTED_SURVIVOR_SHELL_ROOT_REDRAW=true' reports/installed-native-runtime/serial.normalized.log
+                grep -Fqx 'MELANIA_QEMU_DM_PACKAGED_SELECTED_SURVIVOR_SHELL_QUARANTINE_PASS=true' reports/installed-native-runtime/serial.normalized.log
+              fi
               grep -Fqx 'MELANIA_QEMU_DM_PACKAGED_SELECTED_SURVIVOR_WITHDRAWAL_PASS=true' reports/installed-native-runtime/serial.normalized.log
               grep -Fqx 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ROOT_DISCONNECTED=true' reports/installed-native-runtime/serial.normalized.log
               grep -Fqx 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' reports/installed-native-runtime/serial.normalized.log

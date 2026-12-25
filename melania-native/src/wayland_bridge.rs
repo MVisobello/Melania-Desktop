@@ -12949,6 +12949,23 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             }
         } else {None}
     } else {None};
+    // Separate disposable stress profile: ask the real managed GTK bar
+    // to commit only AFTER the compositor's same-card quarantine is live.
+    // No production wait or presentation authority depends on this flag.
+    let shell_quarantine_probe=if display_preview && !mixed_scale_fixture && !xwayland && !physical_display {
+        use std::os::unix::fs::MetadataExt;
+        let root=std::path::Path::new("/run/melania-native-login");
+        let profile=std::path::Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
+        std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").is_ok_and(|v|v.trim()=="QEMU") &&
+            root.symlink_metadata().is_ok_and(|m|m.is_dir() && m.uid()==0 && m.mode()&0o022==0) &&
+            root.join("DISPOSABLE").symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o022==0) &&
+            profile.symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+            std::fs::read_to_string(profile).ok().as_deref()==Some("mixed-scale-generic-display-withdrawal-survivor-scale-shell-repaint\n")
+    }else{false};
+    let mut shell_quarantine_probe_admission:Option<(
+        std::sync::mpsc::SyncSender<Vec<melania_native::layer_surface_layout::LayerReflowRole>>,
+        Vec<melania_native::layer_surface_layout::LayerReflowRole>,
+        melania_native::native_presentation_guard::InstalledTopologyKey,Instant)>=None;
     let mut installed_race_hold=None::<(melania_native::native_frame_order::FrameIdentity,Instant)>;
     let mut installed_fixture_withdrawal_fenced=None::<Instant>;
     let mut installed_fixture_reconnect_fenced=None::<Instant>;
@@ -14990,8 +15007,36 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     return Err("overlapping installed connector quarantines".into());
                 }
                 installed_withdrawal_discarded_trial=discarded_trial;
-                observed.try_send(roles).map_err(|_|"withdrawal renderer did not receive admitted original layer plan")?;
-                println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_ADMITTED survivor={} removed={}",key.survivor,key.removed);
+                if shell_quarantine_probe {
+                    if discarded_trial.is_none() || !state.installed_topology_shell_repaint_fenced() ||
+                        shell_quarantine_probe_admission.is_some() ||
+                        state.retained_panel_probe[RetainedShellSurface::Panel.index()].as_ref()
+                            .is_none_or(|panel|panel.pending.is_some() || !panel.mapped) {
+                        return Err("isolated topology shell probe did not start at an empty mapped quarantine".into());
+                    }
+                    shell_quarantine_probe_admission=Some((observed,roles,key,received));
+                    println!("MELANIA_NATIVE_INSTALLED_TOPOLOGY_SHELL_PROBE_WAITING=true");
+                }else{
+                    observed.try_send(roles).map_err(|_|"withdrawal renderer did not receive admitted original layer plan")?;
+                    println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_ADMITTED survivor={} removed={}",key.survivor,key.removed);
+                }
+                }
+            }
+            if let Some((observed,roles,key,received))=shell_quarantine_probe_admission.take() {
+                if received.elapsed()>=Duration::from_secs(3) ||
+                    installed_withdrawal_plan.as_ref().is_none_or(|plan|plan.key!=key) ||
+                    !state.installed_topology_shell_repaint_fenced() {
+                    return Err("isolated topology shell repaint did not arrive within its admission budget".into());
+                }
+                let actual_pending=state.retained_panel_probe[RetainedShellSurface::Panel.index()].as_ref()
+                    .is_some_and(|panel|panel.pending.as_ref().is_some_and(|(_,flight)|
+                        matches!(flight,RetainedPanelFlight::Pixels(..))));
+                if actual_pending {
+                    observed.try_send(roles).map_err(|_|"isolated shell repaint lost original admitted scene")?;
+                    println!("MELANIA_NATIVE_INSTALLED_TOPOLOGY_SHELL_PROBE_PARKED_BEFORE_KMS=true");
+                    println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_ADMITTED survivor={} removed={}",key.survivor,key.removed);
+                }else{
+                    shell_quarantine_probe_admission=Some((observed,roles,key,received));
                 }
             }
             if let Some((before,key,last,returning,observed,received))=installed_reconnect_admission.take() {
@@ -15229,7 +15274,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     (matches!(mode.as_deref(),Some("mixed-scale-generic-display-withdrawal-preview\n"|
                      "mixed-scale-generic-display-withdrawal-orientation-preview\n"|
                      "mixed-scale-generic-display-withdrawal-resolution-preview\n"|
-                     "mixed-scale-generic-display-withdrawal-survivor-scale\n"|"mixed-scale-generic-display-withdrawal-survivor-orientation\n"|"mixed-scale-generic-display-withdrawal-survivor-resolution\n")) && active)) &&
+                     "mixed-scale-generic-display-withdrawal-survivor-scale\n"|"mixed-scale-generic-display-withdrawal-survivor-orientation\n"|"mixed-scale-generic-display-withdrawal-survivor-resolution\n"|
+                      "mixed-scale-generic-display-withdrawal-survivor-scale-shell-repaint\n")) && active)) &&
                 trusted_file(&withdrawal) &&
                 std::fs::read_to_string(&withdrawal).ok().as_deref()==Some("installed-topology-withdrawal\n") {
                 state.installed_scale_frame_fence=true;

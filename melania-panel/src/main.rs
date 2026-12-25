@@ -2355,9 +2355,11 @@ fn install_disposable_withdrawal_redraw(bar:&ApplicationWindow) {
         fs::read_to_string(path).ok().as_deref()==Some(value);
     if !root.symlink_metadata().is_ok_and(|m|m.is_dir() && m.uid()==0 && m.mode()&0o022==0) ||
         !root.join("DISPOSABLE").symlink_metadata().is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o022==0) ||
-        !exact(profile,"mixed-scale-generic-display-withdrawal-shell-race\n") {
+        !(exact(profile,"mixed-scale-generic-display-withdrawal-shell-race\n") ||
+          exact(profile,"mixed-scale-generic-display-withdrawal-survivor-scale-shell-repaint\n")) {
         return;
     }
+    let single_quarantine=exact(profile,"mixed-scale-generic-display-withdrawal-survivor-scale-shell-repaint\n");
     let weak=bar.downgrade();
     let mut css=None::<gtk::CssProvider>;
     let mut count=0u32;
@@ -2365,8 +2367,9 @@ fn install_disposable_withdrawal_redraw(bar:&ApplicationWindow) {
     glib::timeout_add_local(Duration::from_millis(100),move || {
         let Some(bar)=weak.upgrade() else {return glib::ControlFlow::Break;};
         if exact(&root.join("withdrawal-shell-race-stop"),"installed-withdrawal-shell-race-stop\n") ||
-            !exact(profile,"mixed-scale-generic-display-withdrawal-shell-race\n") ||
-            count>=8 {
+            !(exact(profile,"mixed-scale-generic-display-withdrawal-shell-race\n") ||
+              exact(profile,"mixed-scale-generic-display-withdrawal-survivor-scale-shell-repaint\n")) ||
+            count>=if single_quarantine {1}else{8} {
             return glib::ControlFlow::Break;
         }
         if !exact(&root.join("withdrawal-shell-race"),"installed-withdrawal-shell-race\n") ||
