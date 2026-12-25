@@ -1011,7 +1011,7 @@ child=
 record_drm_inventory after >> "$work/render.log"
 [[ ! -e "$XDG_RUNTIME_DIR/$socket" && ! -e "/proc/$panel" && ! -e "/proc/$desktop" ]] ||
   fail packaged_preview_resources_not_retired
-awk -v heads="$expected_outputs" -v gui="$gui_decision" '
+awk -v heads="$expected_outputs" -v gui="$gui_decision" -v appwithdraw="$installed_withdrawal" '
   /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=[1-9][0-9]* verified=[1-9][0-9]*$/ {
     split($2,a,"="); split($3,b,"="); if(a[2]==heads && b[2]==heads) boot=NR; boots++
   }
@@ -1025,6 +1025,27 @@ awk -v heads="$expected_outputs" -v gui="$gui_decision" '
     if (app && !appdone) {
       split($1, v, "=")
       scanouts[v[2],$2,$3]=1
+      # Keep the exact old worker route independently of bridge delivery.
+      scanout_epoch[$2]=v[2]; scanout_generation[$2]=$3; scanout_count[$2]++
+    }
+  }
+  /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=[1-9][0-9]* generation=[1-9][0-9]*$/ {
+    if (app && !appdone) {
+      split($1,seq,"="); split($2,gen,"=")
+      rawack_gen[seq[2]]=gen[2]; rawack_count[seq[2]]++; rawack_line[seq[2]]=NR
+    }
+  }
+  /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_APP_DRAIN_PRESENTED sequence=[1-9][0-9]* slot=[3-9][0-9]*$/ {
+    if (app && !appdone) {
+      split($2,seq,"="); n=seq[2]; epoch=scanout_epoch[n]; generation=scanout_generation[n]
+      # Unlike ordinary callbacks this route is intentionally delivered
+      # after the verified survivor repaint. Count it once at publication,
+      # never at the old KMS receipt or without its original scanout.
+      if (appwithdraw!="yes" || ++drained!=1 || scanout_count[n]!=1 ||
+          rawack_count[n]!=1 || rawack_line[n]>=NR || generation!=rawack_gen[n] ||
+          !scanouts[epoch,n,generation] || seen[epoch,n,generation]++ ||
+          (last_epoch==epoch && n+0<=last_seq)) invalid++
+      last_epoch=epoch; last_seq=n+0; appframes++
     }
   }
   /^MELANIA_NATIVE_INSTALLED_SHM_KMS_ACK_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
@@ -1042,7 +1063,8 @@ awk -v heads="$expected_outputs" -v gui="$gui_decision" '
   END {exit !(boots==1 && modes==heads && !duplicates && panels==1 && desktops==1 &&
               boot && boot<panel && panel<desktop && desktop<restore && restore<released &&
               (heads==1 || (starts==1 && finishes==1 && desktop<app && app<appdone &&
-               appdone<restore && (gui!="no" ? appframes>=13 : appframes==12) && !invalid)))}
+               appdone<restore && (gui!="no" ? appframes>=13 : appframes==12) &&
+               (appwithdraw!="yes" || drained==1) && !invalid)))}
 ' "$work/render.log" || fail packaged_preview_missing_ordered_KMS_and_restore
 printf 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_OUTPUTS=%s\n' "$expected_outputs"
 printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_SESSION_PASS=true'
