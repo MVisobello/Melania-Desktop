@@ -978,6 +978,21 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
     pub fn layout(&self)->&crate::output_layout::OutputLayout { self.damage.layout() }
     pub fn scaled_layout(&self)->&crate::output_scale::ScaledDesktopLayout { &self.scaled_layout }
 
+    // Only the protected wake owner may transfer the monotonic catalog
+    // revision onto the newly verified, identical physical projection.
+    // No geometry or kernel write is implied by the revision handoff.
+    pub(crate) fn adopt_verified_display_resume(
+        &mut self,seed:&crate::output_scale::InstalledDisplayResumeSeed,
+    )->Result<(),String> {
+        if self.revoked || !self.verify_quiescent_topology()? {
+            return Err("display resume revision requires a live quiescent fresh route".into());
+        }
+        let next=seed.reconcile_verified_projection(&self.scaled_layout)
+            .ok_or("display resume projection differs from its settled original")?;
+        self.scaled_layout=next;
+        Ok(())
+    }
+
     /// Compute Wayland labels from this dispatcher's acquired CRTC
     /// timings. The same timing objects are checked at flip completion.
     pub fn active_output_modes(&self)->Result<crate::outputs::ActiveOutputModes,&'static str> {
