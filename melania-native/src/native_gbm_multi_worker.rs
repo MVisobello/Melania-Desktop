@@ -524,6 +524,43 @@ fn repaint_installed_withdrawal(
     Ok((proof,survivor))
 }
 
+/// Independent bridge publication for an actually detached survivor.
+/// Contains the original same-master withdrawal evidence and one genuine
+/// new-route full repaint; never a synthetic or ordinary frame ACK.
+pub struct InstalledWithdrawalSceneNotice {
+    pub key:crate::native_presentation_guard::InstalledTopologyKey,
+    pub before:crate::native_presentation_guard::PresentationToken,
+    pub proof:crate::native_presentation_guard::InstalledSurvivorProof,
+    pub scanout:InstalledScaleScanoutProof,
+    pub viewport:GpuViewport,
+    pub rects:Vec<(u64,crate::retained_gpu_layout::GpuRect)>,
+    pub observed:std::sync::mpsc::SyncSender<crate::native_presentation_guard::PresentationToken>,
+    receipt:crate::native_atomic_output_test::InstalledWithdrawalReceipt,
+}
+impl InstalledWithdrawalSceneNotice {
+    pub fn verify_live_scanout(&self,fd:std::os::fd::BorrowedFd<'_>,
+        expected:&[ScanoutProjection])->Result<(),Box<dyn Error>> {
+        let [projection]=expected else {return Err("withdrawal publication requires one exact surviving projection".into());};
+        let [frame]=self.scanout.verified_receipts() else {return Err("withdrawal publication requires only actual survivor repaint".into());};
+        let (crtc,old_fb,actual_fb)=self.proof.scanout();
+        if self.key!=self.proof.scope() || self.key.survivor!=projection.native_head().id ||
+            self.key.removed!=u32::from(self.receipt.removed.connector) ||
+            self.receipt.scope.presentation!=self.before ||
+            self.receipt.scope.routing_revision!=self.key.previous_routing ||
+            self.scanout.preview_epoch().routing_revision!=self.proof.routing_revision() ||
+            self.scanout.preview_epoch().presentation!=self.before ||
+            self.receipt.generation!=self.key.generation || frame.generation!=self.key.generation ||
+            frame.crtc!=self.receipt.survivor.crtc || crtc!=u32::from(frame.crtc) ||
+            old_fb!=u32::from(self.receipt.survivor.original_fb) || actual_fb!=u32::from(frame.framebuffer) {
+            return Err("withdrawal publication lost the same original proof or new routing epoch".into());
+        }
+        let card=BorrowedPreviewCard(fd);
+        self.receipt.verify_survivor_front(&card,frame.framebuffer,||Ok(()))?;
+        self.scanout.verify_live_scanout(fd,self.before,expected)?;
+        Ok(())
+    }
+}
+
 /// One verified change to the same two Wayland globals. The worker does
 /// not release the matching stream frame before the bridge consumes it.
 pub struct QemuLiveModeNotice {

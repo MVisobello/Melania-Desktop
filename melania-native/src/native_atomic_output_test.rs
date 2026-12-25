@@ -465,7 +465,7 @@ pub(crate) struct InstalledResolutionReceipt {
     pub(crate) events:Vec<(crtc::Handle,u32)>,
 }
 
-fn installed_modeset_queue_idle(card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
+fn installed_modeset_queue_idle(card:&impl std::os::fd::AsFd)->Result<(),Box<dyn Error>> {
     use rustix::event::{poll,PollFd,PollFlags};
     let mut fds=[PollFd::new(card,PollFlags::IN)];
     poll(&mut fds,0)?;
@@ -656,7 +656,7 @@ fn installed_scale_plan_withdrawal_cannot_borrow_old_or_foreign_scanout_pairs() 
 /// disconnected. A detached CRTC must have no plane on either of the
 /// old owned framebuffers, including planes outside the active inventory.
 fn verify_installed_removed_scanout(
-    card:&DrmDeviceFd,removed:ActiveOutputRoute,pair:[framebuffer::Handle;2],
+    card:&impl ControlDevice,removed:ActiveOutputRoute,pair:[framebuffer::Handle;2],
 )->Result<(),Box<dyn Error>> {
     let descriptor=card.get_connector(removed.connector,false)?;
     let scanout=card.get_crtc(removed.crtc)?;
@@ -685,13 +685,13 @@ fn verify_installed_removed_scanout(
 
 impl InstalledWithdrawalReceipt {
     #[allow(dead_code)]
-    pub(crate) fn verify_current(&self,card:&DrmDeviceFd,
+    pub(crate) fn verify_current(&self,card:&impl ControlDevice,
         mut guard:impl FnMut()->Result<(),String>)->Result<(),Box<dyn Error>> {
         self.verify_survivor_front(card,self.survivor.original_fb,&mut guard)
     }
     /// After a genuine new survivor repaint, the only permitted change
     /// from this detached snapshot is that survivor's other owned FB.
-    pub(crate) fn verify_survivor_front(&self,card:&DrmDeviceFd,front:framebuffer::Handle,
+    pub(crate) fn verify_survivor_front(&self,card:&impl ControlDevice,front:framebuffer::Handle,
         mut guard:impl FnMut()->Result<(),String>)->Result<(),Box<dyn Error>> {
         if !self.survivor_owned.contains(&front) || self.removed_owned.contains(&front) {
             return Err("withdrawal repaint used a framebuffer outside the original survivor pair".into());

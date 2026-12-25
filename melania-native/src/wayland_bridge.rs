@@ -250,6 +250,7 @@ struct DirectOutputMembershipUpdate {
     first:bool,
 }
 
+#[derive(Clone)]
 struct DirectOutputLayout {
     layout:ScaledDesktopLayout,
     // Existing single-CRTC QEMU backend arranges physical-pixel windows.
@@ -9771,6 +9772,228 @@ fn verify_installed_resolution_rejection(
         if &verified!=rect {return Err("rejected resolution changed original scene geometry".into());}
     }
     Ok(())
+}
+
+/// Pinned original live role inventory and layer anchor plan. The seat
+/// remains acquired, but ordinary presentation tokens are quarantined
+/// until the actual survivor repaint is independently verified.
+#[allow(dead_code)]
+struct InstalledWithdrawalBridgePlan {
+    key:melania_native::native_presentation_guard::InstalledTopologyKey,
+    udev:melania_native::native_gpu_watch::ConnectorReprobe,
+    fence:melania_native::native_presentation_guard::InstalledTopologyFence,
+    original:DirectOutputLayout,
+    original_scene:RetainedGpuLayout,
+    roles:Vec<(u64,WlSurface)>,
+    layers:melania_native::layer_surface_layout::PreparedLayerWithdrawal,
+    next:DirectOutputLayout,
+    candidate_scene:RetainedGpuLayout,
+}
+#[allow(dead_code)]
+fn prepare_installed_withdrawal_bridge(
+    state:&mut BridgeState,before:PresentationToken,
+    key:melania_native::native_presentation_guard::InstalledTopologyKey,
+    udev:melania_native::native_gpu_watch::ConnectorReprobe,
+)->Result<(InstalledWithdrawalBridgePlan,Vec<melania_native::layer_surface_layout::LayerReflowRole>),Box<dyn Error>> {
+    use melania_native::{output_scale::ScanoutProjection,layer_surface_layout::PreparedLayerWithdrawal};
+    if state.gpu_watch.connector_reprobe_pending()!=Some(udev) ||
+        state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(before) ||
+        state.continuous_inflight.is_some() || state.continuous_pending.is_some() ||
+        state.direct_gpu_pending.is_some() || !state.direct_gpu_clients.is_idle() ||
+        state.direct_gpu_shm_inflight.is_some() || state.direct_gpu_removal_inflight.is_some() ||
+        !state.direct_gpu_removal_queue.is_empty() || state.continuous_client_ledger.waiting_len()!=0 ||
+        state.known_window_surfaces.retiring_count()!=0 ||
+        state.presented_output_membership.mapped_count()!=state.known_window_surfaces.live_count() ||
+        state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty() ||
+        state.lock_input.input_blocked() {
+        return Err("withdrawal cannot fence an unsettled original desktop".into());
+    }
+    let current=state.verified_shm_outputs.as_ref().ok_or("withdrawal lost original layout")?;
+    if current.layout.projections().len()!=2 || current.legacy_physical_scale.is_some() ||
+        current.layout.logical().get(key.removed).is_none() {
+        return Err("withdrawal lost the original two-head output inventory".into());
+    }
+    let old=current.layout.projections().iter().find(|projection|projection.native_head().id==key.survivor)
+        .copied().ok_or("withdrawal lost original surviving projection")?;
+    let projection=ScanoutProjection::new(melania_native::output_scale::ScaledOutput{
+        logical_x:0,logical_y:0,..old.native_head()},old.orientation())
+        .ok_or("withdrawal cannot normalize surviving output")?;
+    let viewport=GpuViewport::for_single_origin_projection(projection,key.survivor)?;
+    let mut layout=current.layout.clone();
+    layout.reconfigure_projected(vec![projection]).map_err(|e|format!("withdrawal geometry: {e:?}"))?;
+    let primary=current.layout.outputs().iter().min_by_key(|head|head.logical_x)
+        .ok_or("withdrawal lost pinned primary layer output")?.id;
+    let layer_roles=installed_scale_layer_roles(state,primary,ScaleLayerCheck::Boundary)?;
+    let layers=PreparedLayerWithdrawal::prepare(&current.layout,&layout,key.removed,&layer_roles)
+        .map_err(|e|format!("withdrawal layer anchor plan: {e:?}"))?;
+    let mut roles=Vec::new();
+    for layer in &layer_roles {
+        let surface=state.known_window_surfaces.get(layer.slot).filter(|surface|surface.is_alive())
+            .ok_or("withdrawal lost original shell layer")?;
+        let index=state.retained_shell_index(surface).ok_or("withdrawal lost original shell binding")?;
+        let binding=&state.retained_panel_probe[index].as_ref().ok_or("withdrawal lost original shell state")?.binding;
+        if binding.connector()==key.removed && !binding.automatic_output() {
+            return Err("explicitly bound removed shell must be closed/recreated before recovery".into());
+        }
+        // Check the independently computed binding against both original
+        // live globals, before either output is withdrawn.
+        binding.stage_withdrawal_revision(&state.presented_output_membership,&current.layout,&layout,&layers,layer.slot)?;
+        roles.push((layer.slot,surface.clone()));
+    }
+    let staged=state.direct_gpu_layout.stage_installed_withdrawal(&current.layout,&layout,viewport,key.removed)?;
+    for (slot,rect) in state.direct_gpu_layout.bottom_to_top().filter(|(slot,_)|*slot>2) {
+        let surface=state.known_window_surfaces.get(slot).filter(|surface|surface.is_alive())
+            .ok_or("withdrawal lost an original app surface")?;
+        if !state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) ||
+            state.direct_gpu_layout.is_visible(slot)!=Some(true) ||
+            state.presented_output_membership.assignment(surface)!=Some(&current.assignment(rect,None)?) {
+            return Err("withdrawal initial scope requires original settled visible XDG roots".into());
+        }
+        roles.push((slot,surface.clone()));
+    }
+    roles.sort_unstable_by_key(|(slot,_)|*slot);
+    if roles.len()!=state.known_window_surfaces.live_count() || roles.len()<3 {
+        return Err("withdrawal omitted an original live shell/app role".into());
+    }
+    let fence=state.native_presentation_guard.begin_installed_withdrawal(before,state.lifecycle.seat_active(),key,Instant::now())
+        .map_err(|e|format!("withdrawal presentation quarantine: {e:?}"))?;
+    state.installed_scale_frame_fence=true;
+    Ok((InstalledWithdrawalBridgePlan{key,udev,fence,original:current.clone(),
+        original_scene:state.direct_gpu_layout.clone(),roles,layers,
+        next:DirectOutputLayout{layout,legacy_physical_scale:None},candidate_scene:staged},layer_roles))
+}
+
+/// Publish one actual survivor, after the renderer independently stages
+/// the scene and supplies a fresh real CRTC receipt in a new routing
+/// revision. Unplug is not a fake ordinary frame or a new libseat login.
+#[allow(dead_code)]
+fn publish_installed_withdrawal_bridge(
+    state:&mut BridgeState,global_bridge:&mut LiveMultiModeBridge,
+    notice:&melania_native::native_gbm_scanout::InstalledWithdrawalSceneNotice,
+    owner:&OwnedSeatCard,card_path:&Path,plan:InstalledWithdrawalBridgePlan,
+)->Result<PresentationToken,Box<dyn Error>> {
+    use std::os::fd::AsFd;
+    if plan.key!=notice.key || state.gpu_watch.connector_reprobe_pending()!=Some(plan.udev) ||
+        !state.installed_scale_frame_fence || !state.installed_scale_deferred_shm_is_safe() ||
+        state.verified_shm_outputs.as_ref().is_none_or(|current|
+            current.legacy_physical_scale!=plan.original.legacy_physical_scale ||
+            current.layout.logical().revision()!=plan.original.layout.logical().revision() ||
+            current.layout.projections()!=plan.original.layout.projections()) ||
+        state.direct_gpu_layout!=plan.original_scene ||
+        state.known_window_surfaces.live_count()!=plan.roles.len() ||
+        state.known_window_surfaces.retiring_count()!=0 ||
+        state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty() ||
+        global_bridge.globals.len()!=2 || !global_bridge.globals.contains_key(&plan.key.removed) ||
+        !global_bridge.globals.contains_key(&plan.key.survivor) ||
+        plan.candidate_scene.viewport()!=notice.viewport {
+        return Err("withdrawal publication lost its pinned original scene or udev revision".into());
+    }
+    let survivor=state.presented_output_membership.registered_output(plan.key.survivor)
+        .ok_or("withdrawal lost original surviving wl_output resource")?;
+    let layer_geometry=plan.layers.geometry_if_current(&plan.original.layout,&plan.next.layout)
+        .map_err(|_|"withdrawal layer reflow plan is stale")?;
+    let mut expected=Vec::new();
+    let mut assignments=Vec::new();
+    let mut bindings=Vec::new();
+    let survivor_scale=plan.next.layout.outputs().first().ok_or("missing surviving scale")?.scale;
+    for (slot,surface) in &plan.roles {
+        if !surface.is_alive() || state.known_window_surfaces.get(*slot)!=Some(surface) {
+            return Err("withdrawal publication replaced an original Wayland role".into());
+        }
+        let rect=if *slot<=2 {
+            let index=state.retained_shell_index(surface).ok_or("withdrawal lost layer role")?;
+            let role=state.retained_panel_probe[index].as_ref().ok_or("withdrawal lost layer state")?;
+            let entry=layer_geometry.iter().find(|entry|entry.role.slot==*slot)
+                .ok_or("withdrawal missing original layer geometry")?;
+            if !role.mapped || role.destroyed || role.inflight.is_some() ||
+                role.configure.is_none_or(|(_,extent)|extent!=(entry.role.original.width,entry.role.original.height)) ||
+                role.acknowledged!=Some((entry.role.original.width,entry.role.original.height)) {
+                return Err("withdrawal original layer changed before publication".into());
+            }
+            if role.pending.as_ref().is_some_and(|(_,flight)|!matches!(flight,
+                RetainedPanelFlight::Pixels(source,_,area) if source.is_alive() &&
+                    area.rect==entry.role.original && area.clipped==entry.role.original)) {
+                return Err("withdrawal encountered a foreign pending layer redraw".into());
+            }
+            let binding=role.binding.stage_withdrawal_revision(&state.presented_output_membership,
+                &plan.original.layout,&plan.next.layout,&plan.layers,*slot)?;
+            let changed=entry.role.original!=entry.target || entry.role.connector!=entry.target_connector;
+            bindings.push((index,binding,entry.target,changed));
+            assignments.push((surface.clone(),SurfaceOutputAssignment{entered:vec![plan.key.survivor],
+                preferred:Some((plan.key.survivor,survivor_scale))}));
+            entry.target
+        } else {
+            let rect=plan.candidate_scene.geometry(*slot).ok_or("withdrawal lost staged original app")?;
+            let assignment=plan.next.assignment(rect,None)?;
+            if assignment.entered.as_slice()!=[plan.key.survivor] {
+                return Err("withdrawal did not place original XDG root on surviving head".into());
+            }
+            assignments.push((surface.clone(),assignment));
+            rect
+        };
+        expected.push((*slot,rect));
+    }
+    if expected!=notice.rects {return Err("withdrawal worker and independent bridge geometry disagree".into());}
+    let fd=owner.live_fd()?;
+    notice.verify_live_scanout(fd.as_fd(),plan.next.layout.projections())?;
+    let (width,height)=notice.viewport.size();
+    if !state.window_interaction.resize_output(width,height) {
+        return Err("withdrawal cannot update input viewport".into());
+    }
+    state.confirmed_multihead_pointer_layout.confirm_mode(plan.candidate_scene.clone())?;
+    state.absolute_output_devices.accepted_motion(None);
+    state.pointer_position=notice.viewport.clamp_pointer(state.pointer_position.x,state.pointer_position.y).into();
+    let mut redraws=Vec::new();
+    for (index,binding,target,changed) in bindings {
+        let role=state.retained_panel_probe[index].as_mut().expect("verified original layer");
+        role.binding=binding;
+        role.pointer_area=Some(ConfirmedShellPointerArea{rect:target,clipped:target});
+        if changed {
+            if let Some((_,flight))=role.pending.take() {
+                let RetainedPanelFlight::Pixels(source,callbacks,_)=flight else {
+                    return Err("withdrawal attempted to supersede shell removal".into());
+                };
+                if source.is_alive(){source.release();}
+                redraws.extend(callbacks);
+            }
+            let extent=(target.width,target.height);
+            role.surface.with_pending_state(|state|state.size=Some(extent.into()));
+            let serial=role.surface.send_configure();
+            role.configure=Some((serial,extent));
+            role.acknowledged=None;
+            role.reflow_pending=Some((plan.key.generation,serial,extent));
+        }
+    }
+    state.verified_shm_outputs=Some(plan.next);
+    state.direct_gpu_layout=plan.candidate_scene;
+    let retiring=global_bridge.globals.remove(&plan.key.removed).ok_or("withdrawal lost retiring global")?;
+    state.presented_output_membership.withdraw_confirmed(plan.key.removed,
+        assignments.iter().map(|(surface,membership)|(surface,membership.clone())).collect())?;
+    state.display_handle.remove_global::<BridgeState>(retiring);
+    survivor.change_current_state(None,None,None,Some((0,0).into()));
+    state.output=survivor;
+    if state.installed_lock_primary.is_some() {state.installed_lock_primary=Some(plan.key.survivor);}
+    let mode=notice.scanout.readback_modes()?.into_iter().next().ok_or("withdrawal omitted surviving mode")?;
+    let key=melania_native::outputs::exact_mode_key(&mode.timing.0)
+        .ok_or("withdrawal survivor has invalid verified timing key")?;
+    let projection=notice.scanout.projections().first().ok_or("withdrawal lost surviving projection")?;
+    global_bridge.base=vec![(projection.native_head(),key,projection.orientation())];
+    let verified=notice.verify_live_scanout(owner.live_fd()?.as_fd(),
+        state.verified_shm_outputs.as_ref().expect("published survivor").layout.projections());
+    let token=state.native_presentation_guard.finish_installed_withdrawal(
+        plan.fence,notice.proof,state.lifecycle.seat_active(),Instant::now(),|_|verified.is_ok())
+        .map_err(|e|format!("withdrawal new presentation proof: {e:?}"))?;
+    if !state.gpu_watch.finish_connector_reprobe(plan.udev,card_path) {
+        state.native_presentation_guard.revoke();
+        return Err("withdrawal lost latest same-card reprobe".into());
+    }
+    // A redraw hint is not presentation feedback; newly configured shell
+    // pixels still require their own real subsequent KMS receipt.
+    let callback_time=(state.continuous_frame_count as u32).saturating_mul(16);
+    for callback in redraws {if callback.is_alive(){callback.done(callback_time);}}
+    println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_PUBLISHED survivor={} removed={} roles={}",
+        plan.key.survivor,plan.key.removed,plan.roles.len());
+    Ok(token)
 }
 
 /// Keep does not replay a mode setting or complete an ordinary frame.
