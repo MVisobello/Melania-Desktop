@@ -126,6 +126,7 @@ jobs:
             cargo test --locked -p melania-native --bin melania-native --features installed-session-preview physical_scanout_driver_rejects_virtual_and_nonrendering_names
             python3 scripts/test-native-physical-preflight.py
             python3 scripts/test-native-physical-permit.py
+            python3 scripts/test-native-physical-candidate-package.py
             python3 scripts/test-native-session-compare.py
             # This runner has no authorized installed package permit or
             # active physical login. The new read-only inspection must
