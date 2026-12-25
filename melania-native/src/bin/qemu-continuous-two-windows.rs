@@ -1052,23 +1052,23 @@ fn main()->Result<(),Box<dyn Error>> {
     };
     state.installed_withdrawal_fixture=match std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU"|"ACTIVE_PREVIEW_DISPOSABLE_QEMU"|"RECONNECT_DISPOSABLE_QEMU"|"APP_RACE_DISPOSABLE_QEMU"|"ACTIVE_ORIENTATION_DISPOSABLE_QEMU"|"ACTIVE_RESOLUTION_DISPOSABLE_QEMU"|"PRIMARY_DISPOSABLE_QEMU") if !state.preview_withdrawal && state.multihead_mixed_scale &&
+        Ok("YES_DISPOSABLE_QEMU"|"ACTIVE_PREVIEW_DISPOSABLE_QEMU"|"RECONNECT_DISPOSABLE_QEMU"|"APP_RACE_DISPOSABLE_QEMU"|"ACTIVE_ORIENTATION_DISPOSABLE_QEMU"|"ACTIVE_RESOLUTION_DISPOSABLE_QEMU"|"PRIMARY_DISPOSABLE_QEMU"|"ACTIVE_SURVIVOR_SCALE_DISPOSABLE_QEMU"|"ACTIVE_SURVIVOR_ORIENTATION_DISPOSABLE_QEMU"|"ACTIVE_SURVIVOR_RESOLUTION_DISPOSABLE_QEMU") if !state.preview_withdrawal && state.multihead_mixed_scale &&
             std::env::var("MELANIA_QEMU_PACKAGED_GENERIC_DISPLAY").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             std::env::var("MELANIA_QEMU_PACKAGED_APP_MIXED_SCALE").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
         _=>return Err("withdrawal wire fixture requires the ordinary authenticated generic controller".into()),
     };
     let active_geometry=match std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref() {
-        Ok("ACTIVE_ORIENTATION_DISPOSABLE_QEMU")=>Some("orientation"),
-        Ok("ACTIVE_RESOLUTION_DISPOSABLE_QEMU")=>Some("resolution"),
+        Ok("ACTIVE_ORIENTATION_DISPOSABLE_QEMU"|"ACTIVE_SURVIVOR_ORIENTATION_DISPOSABLE_QEMU")=>Some("orientation"),
+        Ok("ACTIVE_RESOLUTION_DISPOSABLE_QEMU"|"ACTIVE_SURVIVOR_RESOLUTION_DISPOSABLE_QEMU")=>Some("resolution"),
         _=>None,
     };
     state.installed_withdrawal_active=state.installed_withdrawal_fixture &&
-        (std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref()==Ok("ACTIVE_PREVIEW_DISPOSABLE_QEMU") ||
+        (matches!(std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref(),Ok("ACTIVE_PREVIEW_DISPOSABLE_QEMU"|"ACTIVE_SURVIVOR_SCALE_DISPOSABLE_QEMU")) ||
          active_geometry.is_some());
     state.installed_withdrawal_app_race=state.installed_withdrawal_fixture &&
         std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref()==Ok("APP_RACE_DISPOSABLE_QEMU");
     state.installed_withdrawal_primary=state.installed_withdrawal_fixture &&
-        std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref()==Ok("PRIMARY_DISPOSABLE_QEMU");
+        matches!(std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref(),Ok("PRIMARY_DISPOSABLE_QEMU"|"ACTIVE_SURVIVOR_SCALE_DISPOSABLE_QEMU"|"ACTIVE_SURVIVOR_ORIENTATION_DISPOSABLE_QEMU"|"ACTIVE_SURVIVOR_RESOLUTION_DISPOSABLE_QEMU"));
     state.installed_reconnect_fixture=state.installed_withdrawal_fixture &&
         std::env::var("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL").as_deref()==Ok("RECONNECT_DISPOSABLE_QEMU");
     let withdraw_at=if state.installed_withdrawal_active {4}else if state.installed_reconnect_fixture {6}else{10};
@@ -1578,7 +1578,8 @@ fn main()->Result<(),Box<dyn Error>> {
                 if state.withdrawn_global.is_some() && state.relocated_membership==2 &&
                     state.fractions==[120,120] &&
                     state.paired_done.iter().any(|(proxy,mode,origin,_)|
-                        proxy==&surviving && *mode==surviving_mode && *origin==(0,0)) {
+                        proxy==&surviving && *mode==surviving_mode && *origin==(0,0)) &&
+                    state.paired_transforms.iter().any(|(output,transform)|output==&surviving && *transform==wl_output::Transform::Normal) {
                     if state.installed_withdrawal_active {
                         use melania_control::display_mode::{request,ModeCommand,ModeReply};
                         let path=std::path::PathBuf::from(std::env::var_os("MELANIA_QEMU_PACKAGED_SCALE_REVERT_SOCKET")
@@ -1590,6 +1591,9 @@ fn main()->Result<(),Box<dyn Error>> {
                             return Err("unplugged preview still accepted a stale decision".into());
                         }
                         println!("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_STALE_TRIAL_REJECTED=true");
+                        if state.installed_withdrawal_primary {
+                            println!("MELANIA_QEMU_PACKAGED_SELECTED_SURVIVOR_ORIGINAL_WIRE=1024x768@74993 origin=0,0 scale120=120 transform=0");
+                        }
                     }
                     println!("MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_WIRE_VERIFIED role_a={} role_b={} removed_global={}",
                         first.id().protocol_id(),second.id().protocol_id(),state.withdrawn_global.unwrap());

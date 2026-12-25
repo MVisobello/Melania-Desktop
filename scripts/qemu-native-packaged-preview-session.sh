@@ -30,6 +30,7 @@ generic_x11=no
 generic_egl_retry=no
 installed_withdrawal=no
 active_geometry=no
+selected_survivor=no
 scale_decision=expire
 gui_decision=no
 trial_scale=150
@@ -81,6 +82,9 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
     mixed-scale-generic-display-single-revert) scale_decision=revert; generic_display=yes; single_display=yes; primary_scale=yes; scene_roles=3 ;;
     mixed-scale-generic-display-withdrawal) scale_decision=revert; generic_display=yes; installed_withdrawal=yes; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-primary) scale_decision=revert; generic_display=yes; installed_withdrawal=primary; scene_roles=4 ;;
+    mixed-scale-generic-display-withdrawal-survivor-scale) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; selected_survivor=yes; scene_roles=4 ;;
+    mixed-scale-generic-display-withdrawal-survivor-orientation) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; selected_survivor=yes; active_geometry=orientation; scene_roles=4 ;;
+    mixed-scale-generic-display-withdrawal-survivor-resolution) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; selected_survivor=yes; active_geometry=resolution; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-preview) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-orientation-preview) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; active_geometry=orientation; scene_roles=4 ;;
     mixed-scale-generic-display-withdrawal-resolution-preview) scale_decision=revert; generic_display=yes; installed_withdrawal=preview; active_geometry=resolution; scene_roles=4 ;;
@@ -320,6 +324,13 @@ if [[ "$expected_outputs" == 2 ]]; then
       client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=PRIMARY_DISPOSABLE_QEMU)
     elif [[ "$installed_withdrawal" == app-race ]]; then
       client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=APP_RACE_DISPOSABLE_QEMU)
+    elif [[ "$selected_survivor" == yes ]]; then
+      case "$active_geometry" in
+        no) client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=ACTIVE_SURVIVOR_SCALE_DISPOSABLE_QEMU) ;;
+        orientation) client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=ACTIVE_SURVIVOR_ORIENTATION_DISPOSABLE_QEMU) ;;
+        resolution) client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=ACTIVE_SURVIVOR_RESOLUTION_DISPOSABLE_QEMU) ;;
+        *) fail invalid_selected_survivor_geometry ;;
+      esac
     elif [[ "$installed_withdrawal" == preview ]]; then
       case "$active_geometry" in
         orientation) client_fixture+=(MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL=ACTIVE_ORIENTATION_DISPOSABLE_QEMU) ;;
@@ -878,7 +889,7 @@ if [[ "$expected_outputs" == 2 ]]; then
         original_primary="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=\([0-9][0-9]*\) size=1280x800 refresh_millihz=74994$/\1/p' "$work/render.log")"
         survivor="$original_primary"
         removed_connector="$target_connector"
-        if [[ "$installed_withdrawal" == primary ]]; then survivor="$target_connector"; removed_connector="$original_primary"; fi
+        if [[ "$installed_withdrawal" == primary || "$selected_survivor" == yes ]]; then survivor="$target_connector"; removed_connector="$original_primary"; fi
         [[ "$survivor" =~ ^[1-9][0-9]*$ && "$removed_connector" =~ ^[1-9][0-9]*$ && "$survivor" != "$removed_connector" &&
            "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_ADMITTED survivor=$survivor removed=$removed_connector" "$work/render.log")" == 1 &&
            "$(grep -Ec "^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_DETACHED generation=$withdrawal_generation survivor=$survivor removed=$removed_connector written=(true|false)$" "$work/render.log")" == 1 &&
@@ -886,6 +897,12 @@ if [[ "$expected_outputs" == 2 ]]; then
            "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_PUBLISHED survivor=$survivor removed=$removed_connector roles=$scene_roles" "$work/render.log")" == 1 &&
            "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_WITHDRAWAL_RENDERER_REJOINED survivor=$survivor removed=$removed_connector" "$work/render.log")" == 1 ]] ||
           fail installed_withdrawal_missing_actual_kernel_and_bridge_repaint
+        if [[ "$selected_survivor" == yes ]]; then
+          [[ "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SURVIVOR_GEOMETRY_RESTORED generation=9223372036854775810 connector=$survivor" "$work/render.log")" == 1 &&
+             "$(grep -Fxc "MELANIA_NATIVE_INSTALLED_WITHDRAWAL_BRIDGE_SURVIVOR_GEOMETRY_RESTORED generation=$withdrawal_generation connector=$survivor" "$work/render.log")" == 1 &&
+             "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_SELECTED_SURVIVOR_ORIGINAL_WIRE=1024x768@74993 origin=0,0 scale120=120 transform=0' "$work/client.log")" == 1 ]] ||
+            fail selected_survivor_original_geometry_not_restored
+        fi
         awk -v survivor="$survivor" '
           /^MELANIA_NATIVE_INSTALLED_WITHDRAWAL_RENDERER_REJOINED / {rejoin=NR}
           /^MELANIA_NATIVE_INSTALLED_RECONNECT_RENDERER_REJOINED / {reconnect=NR}
@@ -1547,14 +1564,20 @@ if [[ "$installed_withdrawal" != no ]]; then
       END {exit !(h==1 && p==1 && r==1 && d==1 && held<parked && parked<retained && retained<repaint && repaint<presented && !bad)}
     ' "$work/render.log" || fail installed_withdrawal_exact_quarantine_not_proven
   fi
-  if [[ "$installed_withdrawal" == primary ]]; then
+  if [[ "$installed_withdrawal" == primary || "$selected_survivor" == yes ]]; then
+    shell_generation=9223372036854775812
+    [[ "$selected_survivor" == no ]] || shell_generation=9223372036854775811
     grep -Fq 'MELANIA_NATIVE_LAYER_MONITOR_CHANGE_DELEGATED=true' "$work/render.log" &&
     ! grep -Eq '^MELANIA_NATIVE_INSTALLED_SHELL_OUTPUT_PINNED slot=[12] ' "$work/render.log" &&
     [[ "$(grep -Fxc 'MELANIA_NATIVE_INSTALLED_WITHDRAWAL_GLOBAL_DISABLED=true' "$work/render.log")" == 1 &&
-       "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_KMS_ACK generation=9223372036854775812 slot=1 serial=[1-9][0-9]* width=1024 height=60 sequence=[1-9][0-9]*$' "$work/render.log")" == 1 &&
-       "$(grep -Ec '^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_KMS_ACK generation=9223372036854775812 slot=2 serial=[1-9][0-9]* width=1024 height=768 sequence=[1-9][0-9]*$' "$work/render.log")" == 1 ]] ||
+       "$(grep -Ec "^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_KMS_ACK generation=$shell_generation slot=1 serial=[1-9][0-9]* width=1024 height=60 sequence=[1-9][0-9]*$" "$work/render.log")" == 1 &&
+       "$(grep -Ec "^MELANIA_NATIVE_INSTALLED_LAYER_REFLOW_KMS_ACK generation=$shell_generation slot=2 serial=[1-9][0-9]* width=1024 height=768 sequence=[1-9][0-9]*$" "$work/render.log")" == 1 ]] ||
       fail installed_primary_withdrawal_automatic_shell_reflow_not_verified
-    printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_PRIMARY_WITHDRAWAL_PASS=true' >> "$work/render.log"
+    if [[ "$selected_survivor" == yes ]]; then
+      printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_SELECTED_SURVIVOR_WITHDRAWAL_PASS=true' >> "$work/render.log"
+    else
+      printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_PRIMARY_WITHDRAWAL_PASS=true' >> "$work/render.log"
+    fi
   else
     # The managed private library correctly uses automatic output
     # selection. Require exact old panel/desktop slots bound to the

@@ -74,6 +74,7 @@ if [[ -f "$payload/login-workload" && "$(cat "$payload/login-workload")" == grap
 fi
 installed_withdrawal=no
 active_geometry=no
+selected_survivor=no
 withdrawal_armed=no
 withdrawal_fence_requested=no
 withdrawal_disconnected=no
@@ -84,6 +85,9 @@ reconnect_connected=no
 if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-preview-mixed-scale" &&
       ( "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-primary ||
+        "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-survivor-scale ||
+        "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-survivor-orientation ||
+        "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-survivor-resolution ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-preview ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-orientation-preview ||
         "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-resolution-preview ||
@@ -101,6 +105,17 @@ if [[ -f "$payload/packaged-preview-mixed-scale" && ! -L "$payload/packaged-prev
   installed_withdrawal=yes
   if [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-primary ]]; then
     installed_withdrawal=primary
+  elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-survivor-scale ]]; then
+    installed_withdrawal=preview
+    selected_survivor=yes
+  elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-survivor-orientation ]]; then
+    installed_withdrawal=preview
+    selected_survivor=yes
+    active_geometry=orientation
+  elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-survivor-resolution ]]; then
+    installed_withdrawal=preview
+    selected_survivor=yes
+    active_geometry=resolution
   elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-preview ]]; then
     installed_withdrawal=preview
   elif [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-withdrawal-orientation-preview ]]; then
@@ -876,7 +891,7 @@ until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>
     render="$base/user/render.log"
     first=/sys/class/drm/card0-Virtual-1
     second=/sys/class/drm/card0-Virtual-2
-    if [[ "$installed_withdrawal" == primary ]]; then
+    if [[ "$installed_withdrawal" == primary || "$selected_survivor" == yes ]]; then
       first=/sys/class/drm/card0-Virtual-2
       second=/sys/class/drm/card0-Virtual-1
     fi
@@ -998,7 +1013,7 @@ done
 if [[ "$installed_withdrawal" != no ]]; then
   [[ "$withdrawal_armed" == yes && "$withdrawal_disconnected" == yes ]] ||
     die installed_withdrawal_root_disconnect_not_retained
-  if [[ "$installed_withdrawal" == primary ]]; then
+  if [[ "$installed_withdrawal" == primary || "$selected_survivor" == yes ]]; then
     [[ "$(cat /sys/class/drm/card0-Virtual-1/status)" == disconnected &&
        "$(cat /sys/class/drm/card0-Virtual-2/status)" == connected ]] ||
       die installed_primary_withdrawal_root_readback_not_retained

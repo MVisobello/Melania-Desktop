@@ -129,9 +129,17 @@ if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
     b) preview_scale_decision=generic-display-withdrawal-primary ;;
   esac
 fi
+if [[ -z "$preview_scale_decision" && "${GITHUB_ACTIONS:-}" == true &&
+      "${GITHUB_REF_NAME:-}" =~ ^probe/packaging/native-greetd-packaged-preview-mixed-scale/dec([123])[0-9a-f]{7,36}$ ]]; then
+  case "${BASH_REMATCH[1]}" in
+    1) preview_scale_decision=generic-display-withdrawal-survivor-scale ;;
+    2) preview_scale_decision=generic-display-withdrawal-survivor-orientation ;;
+    3) preview_scale_decision=generic-display-withdrawal-survivor-resolution ;;
+  esac
+fi
 preview_scale_decision="${preview_scale_decision:-expire}"
 case "$preview_scale_decision:$preview_mixed_scale" in
-  expire:no|expire:YES_DISPOSABLE_QEMU|revert:YES_DISPOSABLE_QEMU|keep:YES_DISPOSABLE_QEMU|gui-revert:YES_DISPOSABLE_QEMU|gui-keep:YES_DISPOSABLE_QEMU|gui-expire:YES_DISPOSABLE_QEMU|gui-revert-175:YES_DISPOSABLE_QEMU|revert-175:YES_DISPOSABLE_QEMU|repeat-revert:YES_DISPOSABLE_QEMU|repeat-keep-revert:YES_DISPOSABLE_QEMU|primary-revert:YES_DISPOSABLE_QEMU|gui-revert-primary:YES_DISPOSABLE_QEMU|gui-keep-primary:YES_DISPOSABLE_QEMU|gui-expire-primary:YES_DISPOSABLE_QEMU|orientation-right90-revert:YES_DISPOSABLE_QEMU|orientation-primary90-revert:YES_DISPOSABLE_QEMU|orientation-gui-right90-revert:YES_DISPOSABLE_QEMU|orientation-right90-keep:YES_DISPOSABLE_QEMU|orientation-right90-expire:YES_DISPOSABLE_QEMU|orientation-right90-keep-scale-revert:YES_DISPOSABLE_QEMU|refresh-right-revert:YES_DISPOSABLE_QEMU|refresh-right-keep:YES_DISPOSABLE_QEMU|refresh-right-expire:YES_DISPOSABLE_QEMU|resolution-right-revert:YES_DISPOSABLE_QEMU|resolution-right-keep:YES_DISPOSABLE_QEMU|resolution-right-expire:YES_DISPOSABLE_QEMU|resolution-gui-right-revert:YES_DISPOSABLE_QEMU|resolution-right-reject-retry:YES_DISPOSABLE_QEMU|generic-display-revert:YES_DISPOSABLE_QEMU|generic-display-single-revert:YES_DISPOSABLE_QEMU|generic-display-egl-retry:YES_DISPOSABLE_QEMU|generic-display-withdrawal:YES_DISPOSABLE_QEMU|generic-display-withdrawal-preview:YES_DISPOSABLE_QEMU|generic-display-reconnect:YES_DISPOSABLE_QEMU|generic-display-xwayland-reconnect:YES_DISPOSABLE_QEMU|generic-display-withdrawal-app-race:YES_DISPOSABLE_QEMU|generic-display-withdrawal-shell-race:YES_DISPOSABLE_QEMU|generic-display-withdrawal-orientation-preview:YES_DISPOSABLE_QEMU|generic-display-withdrawal-resolution-preview:YES_DISPOSABLE_QEMU|generic-display-withdrawal-primary:YES_DISPOSABLE_QEMU|generic-display-lock-revert:YES_DISPOSABLE_QEMU|generic-display-lock-active-revert:YES_DISPOSABLE_QEMU|generic-display-lock-s3-revert:YES_DISPOSABLE_QEMU|generic-display-xwayland-lock-s3-revert:YES_DISPOSABLE_QEMU) ;;
+  expire:no|expire:YES_DISPOSABLE_QEMU|revert:YES_DISPOSABLE_QEMU|keep:YES_DISPOSABLE_QEMU|gui-revert:YES_DISPOSABLE_QEMU|gui-keep:YES_DISPOSABLE_QEMU|gui-expire:YES_DISPOSABLE_QEMU|gui-revert-175:YES_DISPOSABLE_QEMU|revert-175:YES_DISPOSABLE_QEMU|repeat-revert:YES_DISPOSABLE_QEMU|repeat-keep-revert:YES_DISPOSABLE_QEMU|primary-revert:YES_DISPOSABLE_QEMU|gui-revert-primary:YES_DISPOSABLE_QEMU|gui-keep-primary:YES_DISPOSABLE_QEMU|gui-expire-primary:YES_DISPOSABLE_QEMU|orientation-right90-revert:YES_DISPOSABLE_QEMU|orientation-primary90-revert:YES_DISPOSABLE_QEMU|orientation-gui-right90-revert:YES_DISPOSABLE_QEMU|orientation-right90-keep:YES_DISPOSABLE_QEMU|orientation-right90-expire:YES_DISPOSABLE_QEMU|orientation-right90-keep-scale-revert:YES_DISPOSABLE_QEMU|refresh-right-revert:YES_DISPOSABLE_QEMU|refresh-right-keep:YES_DISPOSABLE_QEMU|refresh-right-expire:YES_DISPOSABLE_QEMU|resolution-right-revert:YES_DISPOSABLE_QEMU|resolution-right-keep:YES_DISPOSABLE_QEMU|resolution-right-expire:YES_DISPOSABLE_QEMU|resolution-gui-right-revert:YES_DISPOSABLE_QEMU|resolution-right-reject-retry:YES_DISPOSABLE_QEMU|generic-display-revert:YES_DISPOSABLE_QEMU|generic-display-single-revert:YES_DISPOSABLE_QEMU|generic-display-egl-retry:YES_DISPOSABLE_QEMU|generic-display-withdrawal:YES_DISPOSABLE_QEMU|generic-display-withdrawal-preview:YES_DISPOSABLE_QEMU|generic-display-reconnect:YES_DISPOSABLE_QEMU|generic-display-xwayland-reconnect:YES_DISPOSABLE_QEMU|generic-display-withdrawal-app-race:YES_DISPOSABLE_QEMU|generic-display-withdrawal-shell-race:YES_DISPOSABLE_QEMU|generic-display-withdrawal-orientation-preview:YES_DISPOSABLE_QEMU|generic-display-withdrawal-resolution-preview:YES_DISPOSABLE_QEMU|generic-display-withdrawal-primary:YES_DISPOSABLE_QEMU|generic-display-withdrawal-survivor-scale:YES_DISPOSABLE_QEMU|generic-display-withdrawal-survivor-orientation:YES_DISPOSABLE_QEMU|generic-display-withdrawal-survivor-resolution:YES_DISPOSABLE_QEMU|generic-display-lock-revert:YES_DISPOSABLE_QEMU|generic-display-lock-active-revert:YES_DISPOSABLE_QEMU|generic-display-lock-s3-revert:YES_DISPOSABLE_QEMU|generic-display-xwayland-lock-s3-revert:YES_DISPOSABLE_QEMU) ;;
   *) die 'Invalid packaged scale decision or non-mixed decision scope' ;;
 esac
 case "$preview_mixed_scale" in
@@ -460,10 +468,10 @@ if [[ "$preview_outputs" == 2 ]]; then
   if [[ "$preview_scale_decision" == generic-display-withdrawal || "$preview_scale_decision" == generic-display-withdrawal-preview ||
       "$preview_scale_decision" == generic-display-withdrawal-app-race || "$preview_scale_decision" == generic-display-withdrawal-shell-race ||
       "$preview_scale_decision" == generic-display-withdrawal-orientation-preview || "$preview_scale_decision" == generic-display-withdrawal-resolution-preview ||
-      "$preview_scale_decision" == generic-display-withdrawal-primary || "$preview_scale_decision" == generic-display-*reconnect ]]; then
+      "$preview_scale_decision" == generic-display-withdrawal-primary || "$preview_scale_decision" == generic-display-withdrawal-survivor-* || "$preview_scale_decision" == generic-display-*reconnect ]]; then
     withdrawal_args=(--withdraw-after-installed-idle)
     if [[ "$preview_scale_decision" == generic-display-*reconnect ]]; then withdrawal_args+=(--reconnect-after-installed-idle); fi
-    if [[ "$preview_scale_decision" == generic-display-withdrawal-primary ]]; then withdrawal_args+=(--withdraw-primary); fi
+    if [[ "$preview_scale_decision" == generic-display-withdrawal-primary || "$preview_scale_decision" == generic-display-withdrawal-survivor-* ]]; then withdrawal_args+=(--withdraw-primary); fi
   fi
   MELANIA_QEMU_VIRTUAL_EDID_HOST=YES_DISPOSABLE_QEMU \
     python3 "$root/scripts/qemu-native-dual-edid-host.py" --private-socket "$display_socket" \
@@ -598,7 +606,7 @@ if [[ -n "$display_observer" ]]; then
   # Do not let a host observer wait for an impossible future guest receipt.
   # Preserve the log and reject the run rather than fabricating a host ACK.
   case "$preview_scale_decision" in
-    generic-display-withdrawal|generic-display-withdrawal-preview|generic-display-withdrawal-app-race|generic-display-withdrawal-shell-race|generic-display-withdrawal-orientation-preview|generic-display-withdrawal-resolution-preview|generic-display-withdrawal-primary|generic-display-reconnect|generic-display-xwayland-reconnect)
+    generic-display-withdrawal|generic-display-withdrawal-preview|generic-display-withdrawal-app-race|generic-display-withdrawal-shell-race|generic-display-withdrawal-orientation-preview|generic-display-withdrawal-resolution-preview|generic-display-withdrawal-primary|generic-display-withdrawal-survivor-scale|generic-display-withdrawal-survivor-orientation|generic-display-withdrawal-survivor-resolution|generic-display-reconnect|generic-display-xwayland-reconnect)
       if ! grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ROOT_DISCONNECTED=true' "$report/serial.normalized.log" ||
          { [[ "$preview_scale_decision" == generic-display-*reconnect ]] &&
            ! grep -Fxq 'MELANIA_QEMU_PACKAGED_INSTALLED_RECONNECT_ROOT_CONNECTED=true' "$report/serial.normalized.log"; }; then
@@ -616,7 +624,7 @@ if [[ -n "$display_observer" ]]; then
   if [[ "$preview_scale_decision" == generic-display-withdrawal || "$preview_scale_decision" == generic-display-withdrawal-preview ||
       "$preview_scale_decision" == generic-display-withdrawal-app-race || "$preview_scale_decision" == generic-display-withdrawal-shell-race ||
       "$preview_scale_decision" == generic-display-withdrawal-orientation-preview || "$preview_scale_decision" == generic-display-withdrawal-resolution-preview ||
-      "$preview_scale_decision" == generic-display-withdrawal-primary || "$preview_scale_decision" == generic-display-*reconnect ]]; then
+      "$preview_scale_decision" == generic-display-withdrawal-primary || "$preview_scale_decision" == generic-display-withdrawal-survivor-* || "$preview_scale_decision" == generic-display-*reconnect ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_ACK=true' "$report/second-display-host.log")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_HOST_READY=true' "$report/serial.normalized.log")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_INSTALLED_WITHDRAWAL_ROOT_DISCONNECTED=true' "$report/serial.normalized.log")" == 1 &&
@@ -627,6 +635,9 @@ if [[ -n "$display_observer" ]]; then
         [[ "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_ACTIVE_GEOMETRY_WITHDRAWAL_VERIFIED=orientation' "$report/serial.normalized.log")" == 1 ]] || die 'Missing actual active orientation proof' ;;
       generic-display-withdrawal-resolution-preview)
         [[ "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_ACTIVE_GEOMETRY_WITHDRAWAL_VERIFIED=resolution' "$report/serial.normalized.log")" == 1 ]] || die 'Missing actual active raw resolution proof' ;;
+      generic-display-withdrawal-survivor-*)
+        [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_PRIMARY_HOST_ARMED=true' "$report/second-display-host.log")" == 1 &&
+           "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_SELECTED_SURVIVOR_WITHDRAWAL_PASS=true' "$report/serial.normalized.log")" == 1 ]] || die 'Missing selected original survivor rollback with real primary loss' ;;
       generic-display-withdrawal-primary)
         [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_PRIMARY_HOST_ARMED=true' "$report/second-display-host.log")" == 1 &&
            "$(grep -Fxc 'MELANIA_QEMU_DM_PACKAGED_PRIMARY_WITHDRAWAL_PASS=true' "$report/serial.normalized.log")" == 1 ]] || die 'Missing actual primary loss and automatic shell reflow proof' ;;

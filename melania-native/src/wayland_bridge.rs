@@ -15161,7 +15161,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                      "mixed-scale-generic-display-withdrawal-primary\n"|"mixed-scale-generic-display-xwayland-reconnect\n")) && idle) ||
                     (matches!(mode.as_deref(),Some("mixed-scale-generic-display-withdrawal-preview\n"|
                      "mixed-scale-generic-display-withdrawal-orientation-preview\n"|
-                     "mixed-scale-generic-display-withdrawal-resolution-preview\n")) && active)) &&
+                     "mixed-scale-generic-display-withdrawal-resolution-preview\n"|
+                     "mixed-scale-generic-display-withdrawal-survivor-scale\n"|"mixed-scale-generic-display-withdrawal-survivor-orientation\n"|"mixed-scale-generic-display-withdrawal-survivor-resolution\n")) && active)) &&
                 trusted_file(&withdrawal) &&
                 std::fs::read_to_string(&withdrawal).ok().as_deref()==Some("installed-topology-withdrawal\n") {
                 state.installed_scale_frame_fence=true;
