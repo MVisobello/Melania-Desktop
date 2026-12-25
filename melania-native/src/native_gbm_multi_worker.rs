@@ -2769,6 +2769,29 @@ pub fn run_verified_installed_generic_display_worker(
         ActiveScanoutProfile::InstalledSeat,Some((false,requests,Some(connector_reprobe),None)),None,seat_guard)
 }
 
+/// Single-head real KMS test requires both an actual QEMU GPU (checked
+/// in the worker) and this exact immutable root-owned disposable marker.
+/// Never derive an ordinary product profile from client environment.
+#[doc(hidden)]
+pub fn installed_single_display_vm_opt_in()->bool {
+    use std::{fs,os::unix::fs::MetadataExt,path::Path};
+    if !cfg!(feature="installed-session-preview") ||
+        !fs::read_to_string("/sys/class/dmi/id/sys_vendor").is_ok_and(|vendor|vendor.trim()=="QEMU") {
+        return false;
+    }
+    let root=Path::new("/run/melania-native-login");
+    let payload=Path::new("/mnt/melania-native-package");
+    let marker=payload.join("packaged-preview-mixed-scale");
+    let directory=|path:&Path|fs::symlink_metadata(path).is_ok_and(|m|
+        m.is_dir() && m.uid()==0 && m.mode()&0o022==0);
+    directory(root) && directory(payload) &&
+        fs::symlink_metadata(root.join("DISPOSABLE")).is_ok_and(|m|
+            m.is_file() && m.uid()==0 && m.mode()&0o022==0) &&
+        fs::symlink_metadata(&marker).is_ok_and(|m|
+            m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
+        fs::read_to_string(marker).ok().as_deref()==Some("mixed-scale-generic-display-single-revert\n")
+}
+
 /// Only a root-controlled, disposable VM may combine these two currently
 /// separately validated pathways. Physical and ordinary package entries
 /// remain unchanged until the protected wake and collision gates pass.
@@ -3264,12 +3287,17 @@ fn run_active_multi_shm(
     } else {None};
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
     profile.check_route_count(topology.active.len())?;
+    // Only the explicit disposable single-head test permits one acquired
+    // output so far. Physical admission still requires the proved two-head
+    // path until this test completes; no implicit relaxation of hotplug.
+    let original_display_count=if installed_single_display_vm_opt_in() && installed_preview_uses_vm_counter(&card) &&
+        physical.is_none() && installed_lock.is_none() && wake_route.is_none() {1}else{2};
     if installed_mixed_scale && !mixed_scale_fixture &&
-        (profile!=ActiveScanoutProfile::InstalledSeat || topology.active.len()!=2 ||
+        (profile!=ActiveScanoutProfile::InstalledSeat || topology.active.len()!=original_display_count ||
          wake_route.is_some()!=display_wake.is_some() || installed_lock.is_some() &&
             (physical.is_none() && (!installed_preview_uses_vm_counter(&card) || !installed_display_lock_vm_opt_in())) ||
          display_wake.is_some() && ((physical.is_none() && !installed_display_sleep_vm_opt_in()) || installed_lock.is_none())) {
-        return Err("installed display controller requires an independently acquired two-head cohort and explicit protection policy".into());
+        return Err("installed display controller requires the independently acquired original cohort and explicit protection policy".into());
     }
     if let Some((expected,expected_timings,_,_,_))=wake_route.as_ref() {
         crate::native_output_topology::verify_unchanged_scanout_epoch(

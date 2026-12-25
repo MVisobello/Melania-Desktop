@@ -599,6 +599,7 @@ struct BridgeState {
     installed_scale_frame_fence:bool,
     installed_display_lock_experiment:bool,
     installed_physical_display:bool,
+    installed_original_display_count:usize,
     installed_display_transaction_busy:bool,
     installed_display_lock_pending:Option<PendingDisplayProtection>,
     installed_withdrawal_parked:bool,
@@ -8635,19 +8636,18 @@ fn stage_installed_shm_backend<'a>(
             println!("MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_CONFIRMED=120,180");
             println!("MELANIA_NATIVE_INSTALLED_MIXED_SCALE_BOOT_VIEWPORT={}x{}",expected_viewport.size().0,expected_viewport.size().1);
         } else if display_preview {
-            let [left,right]=heads.as_slice() else {return Err("generic installed display has no original two-head cohort".into());};
+            let expected_count=if melania_native::native_gbm_scanout::installed_single_display_vm_opt_in() && !combined {1}else{2};
             let logical=heads.iter().map(|head|head.logical_rect().ok_or("invalid ordinary display rectangle"))
                 .collect::<Result<Vec<_>,_>>()?;
-            let viewport=GpuViewport::for_installed_horizontal_heads(&logical)?;
-            if left.logical_x!=0 || left.logical_y!=0 || right.logical_y!=0 ||
-                i64::from(right.logical_x)!=i64::from(left.logical_rect().ok_or("invalid primary extent")?.width) ||
+            let viewport=GpuViewport::for_verified_installed_horizontal_cohort(&logical)?;
+            if heads.len()!=expected_count ||
                 heads.iter().any(|head|head.scale.numerator()!=120) || viewport!=ready.viewport ||
                 ready.projections.iter().any(|p|p.orientation()!=melania_native::native_mode_preview::OutputOrientation::Normal) {
                 return Err("generic installed display lost its actual ordinary startup geometry".into());
             }
             use std::os::fd::AsFd;
             let proof=ready.installed_scale_roundtrip.as_ref().ok_or("missing actual ordinary boot scanout proof")?;
-            if proof.verified_receipts().len()!=2 {return Err("ordinary display control omitted original KMS receipts".into());}
+            if proof.verified_receipts().len()!=expected_count {return Err("ordinary display control omitted original KMS receipts".into());}
             let fd=owner.live_fd()?;
             proof.verify_fresh_complete_output_cohort(fd.as_fd(),epoch,&ready.projections)?;
             package.check_renderer_seat(seat_name)?;
@@ -9574,7 +9574,7 @@ fn installed_display_candidate_supported(
             melania_native::layer_surface_layout::PreparedLayerReflow::prepare(&current.layout,&layout,&roles)
                 .map_err(|e|format!("scale catalog layer reflow: {e:?}"))?;
         }
-        let viewport=GpuViewport::for_installed_horizontal_heads(layout.logical().outputs())?;
+        let viewport=GpuViewport::for_verified_installed_horizontal_cohort(layout.logical().outputs())?;
         let staged=state.direct_gpu_layout.stage_mode_viewport(&current.layout,&layout,viewport)?;
         let next=DirectOutputLayout{layout,legacy_physical_scale:None};
         let mut apps=0;
@@ -9630,8 +9630,9 @@ fn verify_installed_scale_scene(
     let current=state.verified_shm_outputs.as_ref().ok_or("missing original installed outputs")?;
     let baseline=pinned.as_ref().map_or(current,|saved|&saved.original);
     if pinned.as_ref().is_some_and(|saved|saved.candidate_scene!=state.direct_gpu_layout) ||
-        current.legacy_physical_scale.is_some() || current.layout.projections().len()!=2 {
-        return Err("installed scale scene lost its original two-output desktop".into());
+        current.legacy_physical_scale.is_some() || state.installed_original_display_count==0 ||
+        current.layout.projections().len()!=state.installed_original_display_count {
+        return Err("installed scale scene lost its original admitted desktop".into());
     }
     let primary=current.layout.outputs().iter().min_by_key(|head|head.logical_x)
         .ok_or("missing original primary output")?;
@@ -9667,7 +9668,7 @@ fn verify_installed_scale_scene(
         layout.reconfigure_projected(candidate).map_err(|e|format!("bridge display geometry: {e:?}"))?;
     }
     let heads=layout.logical().outputs();
-    let viewport=GpuViewport::for_installed_horizontal_heads(heads)?;
+    let viewport=GpuViewport::for_verified_installed_horizontal_cohort(heads)?;
     if notice.viewport!=viewport {return Err("renderer and bridge scale viewport disagree".into());}
     let next=DirectOutputLayout{layout,legacy_physical_scale:None};
     let reflow=if primary.id==choice.connector() {
@@ -11851,7 +11852,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         installed_renderer_transport:installed_renderer,
         installed_scale_frame_fence:false,installed_display_lock_experiment:display_preview && !mixed_scale_fixture &&
             (physical_display || melania_native::native_gbm_scanout::installed_display_lock_vm_opt_in()),
-        installed_physical_display:physical_display,
+        installed_physical_display:physical_display,installed_original_display_count:0,
         installed_display_transaction_busy:false,installed_display_lock_pending:None,installed_withdrawal_parked:false,installed_withdrawal_shell_drain:None,installed_withdrawal_app_drain:None,installed_reconnect_eligible:false,installed_x11_topology_experiment,installed_scale_last_frame:None,
         persistent_shutdown_requested:false,
         persistent_shutdown_signal:Arc::clone(&shutdown_flag),
@@ -13017,6 +13018,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                 .ok_or("no current Wayland presentation epoch for installed worker")?;
             let (staged,ready,source,lock,modes,scale_requests)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package,display_preview,mixed_scale_fixture,installed_connector_reprobe.clone(),physical_authority)?;
+            if display_preview {
+                state.installed_original_display_count=ready.projections.len();
+                println!("MELANIA_NATIVE_INSTALLED_ORIGINAL_DISPLAY_COUNT={}",state.installed_original_display_count);
+            }
             multi_mode_rx=modes;
             installed_scale_requests=scale_requests;
             if let Some((controller,layout))=lock {
@@ -15312,7 +15317,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 let Some(current)=state.verified_shm_outputs.as_ref() else {return ScaleReply::Rejected;};
                 let heads=current.layout.outputs();
                 let Some(right)=heads.iter().max_by_key(|head|head.logical_x) else {return ScaleReply::Rejected;};
-                if heads.len()!=2 || state.known_window_surfaces.live_count()<3 ||
+                if state.installed_original_display_count==0 || heads.len()!=state.installed_original_display_count || state.known_window_surfaces.live_count()<3 ||
                     state.presented_output_membership.mapped_count()!=state.known_window_surfaces.live_count() {
                     return ScaleReply::Rejected;
                 }
@@ -15368,6 +15373,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     state.native_presentation_guard.ticket(state.lifecycle.seat_active())==Some(epoch.presentation))
                     else {return CatalogReply::Rejected;};
                 let Some(current)=state.verified_shm_outputs.as_ref() else {return CatalogReply::Rejected;};
+                if state.installed_original_display_count==0 || current.layout.projections().len()!=state.installed_original_display_count {return CatalogReply::Rejected;}
                 if installed_orientation_catalog.as_ref().is_some_and(|catalog|
                     catalog.describe(Some(epoch),&current.layout,CatalogCommand::List)==CatalogReply::Rejected) {
                     installed_orientation_catalog=None;
