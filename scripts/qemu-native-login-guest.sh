@@ -776,6 +776,29 @@ PYAUTH
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_RESTORED_READY=true
     fi
     exec {phase}>&-
+    # The combined display workload deliberately performs another real
+    # scale trial and 12-frame completion after PAM unlock. Starting the
+    # scope-retirement timer at unlock races that required live workload
+    # and its exact portal/DRM cleanup. Wait for the session's fully
+    # checked release receipt, then independently prove logind retirement.
+    if [[ -f "$payload/packaged-preview-mixed-scale" &&
+          ! -L "$payload/packaged-preview-mixed-scale" ]]; then
+      case "$(cat "$payload/packaged-preview-mixed-scale")" in
+        mixed-scale-generic-display-lock-revert|mixed-scale-generic-display-lock-active-revert|mixed-scale-generic-display-lock-s3-revert|mixed-scale-generic-display-xwayland-lock-s3-revert)
+          post_unlock_deadline=$((SECONDS+85))
+          until [[ ! -L "$base/user/native.log" ]] &&
+                grep -Fxq MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true "$base/user/native.log"; do
+            ((SECONDS < post_unlock_deadline)) || die combined_lock_post_unlock_workload_not_released
+            [[ ! -e "$base/greeter/abort" ]] || die fixture_greeter_aborted
+            if grep -Fqs MELANIA_QEMU_DM_SESSION_FAIL= "$base/user/native.log"; then
+              die combined_lock_post_unlock_session_failed
+            fi
+            sleep .1
+          done
+          printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_POST_UNLOCK_RELEASE_OBSERVED=true
+          ;;
+      esac
+    fi
   fi
   retirement_deadline=$((SECONDS+25))
   while :; do
