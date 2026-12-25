@@ -14453,7 +14453,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             let active=installed_scale_requested && installed_scale_choice.is_some() &&
                 installed_refresh_control.is_none() && !installed_scale_restore_requested &&
                 !installed_scale_keep_sent && installed_scale_keep.is_none() &&
-                installed_scale_pinned_roles.as_ref().is_some_and(|saved|
+                installed_scale_pinned_roles.as_mut().is_some_and(|saved|
                     saved.policy.confirmation_window(Some(saved.epoch),Instant::now())
                         .is_some_and(|(generation,remaining)|generation==installed_scale_generations.candidate() &&
                             remaining>=Duration::from_secs(8)));
