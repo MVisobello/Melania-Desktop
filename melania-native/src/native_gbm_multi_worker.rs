@@ -644,6 +644,54 @@ impl InstalledWithdrawalSceneNotice {
     }
 }
 
+/// Independent bridge publication of the actual returning connector.
+pub struct InstalledReconnectSceneNotice {
+    pub key:crate::native_presentation_guard::InstalledReconnectKey,
+    pub before:crate::native_presentation_guard::PresentationToken,
+    pub proof:crate::native_presentation_guard::InstalledReconnectProof,
+    pub scanout:InstalledScaleScanoutProof,
+    pub viewport:GpuViewport,
+    pub rects:Vec<(u64,crate::retained_gpu_layout::GpuRect)>,
+    pub observed:std::sync::mpsc::SyncSender<crate::native_presentation_guard::PresentationToken>,
+    receipt:crate::native_atomic_output_test::InstalledReconnectReceipt,
+}
+impl InstalledReconnectSceneNotice {
+    pub fn verify_live_scanout(&self,fd:std::os::fd::BorrowedFd<'_>,
+        expected:&[ScanoutProjection])->Result<(),Box<dyn Error>> {
+        let plan=&self.receipt.plan;
+        if expected.len()!=2 || self.key!=self.proof.scope() ||
+            self.key.previous_routing!=plan.scope.routing_revision || self.before!=plan.scope.presentation ||
+            self.key.survivor!=u32::from(plan.survivor.connector) ||
+            self.key.returning!=u32::from(plan.returning.connector) ||
+            self.scanout.preview_epoch().routing_revision!=self.proof.routing_revision() ||
+            self.scanout.preview_epoch().presentation!=self.before ||
+            self.scanout.verified_receipts().len()!=2 ||
+            self.scanout.verified_receipts().iter().any(|frame|frame.generation!=self.key.generation) {
+            return Err("reconnect publication lacks exact returning and surviving repaint scope".into());
+        }
+        let expected_previous=[
+            (self.key.survivor,u32::from(plan.survivor.crtc),u32::from(plan.survivor.original_fb)),
+            (self.key.returning,u32::from(plan.returning.crtc),u32::from(self.receipt.new_pair[0])),
+        ];
+        let fronts=self.proof.scanout();
+        let mut current=Vec::new();
+        for (connector,crtc,old,actual) in fronts {
+            if !expected_previous.contains(&(connector,crtc,old)) ||
+                !self.scanout.verified_receipts().iter().any(|frame|
+                    u32::from(frame.connector)==connector && u32::from(frame.crtc)==crtc &&
+                    u32::from(frame.framebuffer)==actual) {
+                return Err("reconnect publication mismatched actual paired flip receipt".into());
+            }
+            current.push((drm::control::from_u32(connector).ok_or("invalid reconnect connector")?,
+                drm::control::from_u32(actual).ok_or("invalid reconnect framebuffer")?));
+        }
+        let card=BorrowedPreviewCard(fd);
+        self.receipt.verify_repaint_fronts(&card,&current,||Ok(()))?;
+        self.scanout.verify_live_scanout(fd,self.before,expected)?;
+        Ok(())
+    }
+}
+
 /// One verified change to the same two Wayland globals. The worker does
 /// not release the matching stream frame before the bridge consumes it.
 pub struct QemuLiveModeNotice {

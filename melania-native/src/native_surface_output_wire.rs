@@ -353,6 +353,57 @@ impl NativeOutputMembership {
         Ok(())
     }
 
+    /// Register the actual returning output and atomically validate the
+    /// complete original mapped surface cohort before sending membership.
+    /// The caller has already verified the physical two-head repaint.
+    /// Do not advertise a new global or emit an enter based on a partial
+    /// update. A new Output object never revives an expired wl_output.
+    pub fn reconnect_confirmed<T>(
+        &mut self,returning:u32,output:Output,
+        updates:Vec<(&WlSurface,SurfaceOutputAssignment)>,
+        advertise:impl FnOnce(&Output)->T,
+    )->Result<T,&'static str> {
+        if self.outputs.len()!=1 || returning==0 || self.outputs.contains_key(&returning) {
+            return Err("returning protocol output is not a new known identity");
+        }
+        let survivor=*self.outputs.keys().next().ok_or("reconnect has no surviving output")?;
+        self.outputs.insert(returning,output);
+        let staged=(||->Result<Vec<(usize,SurfaceOutputAssignment)>,&'static str>{
+            let mut staged=Vec::with_capacity(updates.len());
+            for (surface,next) in updates {
+                let index=self.surfaces.iter().position(|(role,_)|role==surface)
+                    .ok_or("reconnect update references an untracked surface")?;
+                let prior=&self.surfaces[index].1.confirmed;
+                if staged.iter().any(|(known,_)|*known==index) ||
+                    prior.entered.as_slice()!=[survivor] || !next.entered.contains(&survivor) {
+                    return Err("reconnect omitted or changed the original surviving role");
+                }
+                self.surfaces[index].1.validate_assignment(surface,&self.outputs,&next)?;
+                staged.push((index,next));
+            }
+            if self.surfaces.iter().enumerate().any(|(index,(surface,route))|
+                surface.is_alive() && !route.confirmed.entered.is_empty() &&
+                    !staged.iter().any(|(known,_)|*known==index)) {
+                return Err("reconnect omitted a live original member surface");
+            }
+            Ok(staged)
+        })();
+        let staged=match staged {
+            Ok(staged)=>staged,
+            Err(error)=>{
+                self.outputs.remove(&returning);
+                return Err(error);
+            }
+        };
+        let global=advertise(self.outputs.get(&returning).expect("returning registration validated"));
+        for (index,next) in staged {
+            let (surface,route)=&mut self.surfaces[index];
+            route.emit_assignment(surface,&self.outputs,next);
+        }
+        self.surfaces.retain(|(surface,_)|surface.is_alive());
+        Ok(global)
+    }
+
     /// Reject incomplete or duplicate affected-surface updates before any
     /// leave/enter is sent. The old Output is returned so the caller can
     /// keep it alive while removing its advertised global and flushing.

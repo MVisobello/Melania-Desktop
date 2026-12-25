@@ -10025,6 +10025,260 @@ fn publish_installed_withdrawal_bridge(
     Ok(token)
 }
 
+/// Retain the deliberately withdrawn connector's original projection
+/// and exact mode label, as well as the independently observed survivor
+/// route. The discarded temporary trial is never the reconnect baseline.
+#[allow(dead_code)]
+struct InstalledReconnectBridgeSeed {
+    before:PresentationToken,
+    routing:u64,
+    returning:melania_native::output_scale::ScanoutProjection,
+    returning_mode:melania_native::outputs::ExactModeKey,
+    survivor:melania_native::native_output_topology::ActiveOutputRoute,
+    survivor_timing:melania_native::native_output_topology::ActiveOutputTiming<drm::control::Mode>,
+}
+
+#[allow(dead_code)]
+struct InstalledReconnectBridgePlan {
+    key:melania_native::native_presentation_guard::InstalledReconnectKey,
+    udev:melania_native::native_gpu_watch::ConnectorReprobe,
+    fence:melania_native::native_presentation_guard::InstalledReconnectFence,
+    original:DirectOutputLayout,
+    original_scene:RetainedGpuLayout,
+    roles:Vec<(u64,WlSurface)>,
+    layers:Vec<melania_native::layer_surface_layout::LayerReflowRole>,
+    next:DirectOutputLayout,
+    candidate_scene:RetainedGpuLayout,
+    survivor_front:melania_native::native_output_topology::ActiveOutputRoute,
+    returning_mode:melania_native::outputs::ExactModeKey,
+}
+
+/// The original survivor still has its exact raw route/timing and the
+/// known returning connector has no attached encoder. Check the actual
+/// same live libseat FD independently before quarantining the bridge.
+#[allow(dead_code)]
+fn prepare_installed_reconnect_bridge(
+    state:&mut BridgeState,owner:&OwnedSeatCard,
+    seed:&InstalledReconnectBridgeSeed,before:PresentationToken,
+    key:melania_native::native_presentation_guard::InstalledReconnectKey,
+    udev:melania_native::native_gpu_watch::ConnectorReprobe,
+)->Result<InstalledReconnectBridgePlan,Box<dyn Error>> {
+    use std::os::fd::{AsFd,BorrowedFd};
+    use drm::control::Device as ControlDevice;
+    struct Readback<'a>(&'a OwnedFd);
+    impl AsFd for Readback<'_> {fn as_fd(&self)->BorrowedFd<'_>{self.0.as_fd()}}
+    impl drm::Device for Readback<'_> {}
+    impl drm::control::Device for Readback<'_> {}
+    if seed.before!=before || seed.routing!=key.previous_routing ||
+        key.returning!=seed.returning.native_head().id || key.survivor!=u32::from(seed.survivor.connector) ||
+        state.gpu_watch.connector_reprobe_pending()!=Some(udev) ||
+        state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(before) ||
+        state.continuous_inflight.is_some() || state.continuous_pending.is_some() ||
+        state.direct_gpu_pending.is_some() || !state.direct_gpu_clients.is_idle() ||
+        state.direct_gpu_shm_inflight.is_some() || state.direct_gpu_removal_inflight.is_some() ||
+        !state.direct_gpu_removal_queue.is_empty() || state.continuous_client_ledger.waiting_len()!=0 ||
+        state.known_window_surfaces.retiring_count()!=0 ||
+        state.presented_output_membership.mapped_count()!=state.known_window_surfaces.live_count() ||
+        state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty() ||
+        state.lock_input.input_blocked() ||
+        state.presented_output_membership.registered_output(key.returning).is_some() ||
+        state.presented_output_membership.registered_output(key.survivor).is_none() {
+        return Err("reconnect cannot fence an unsettled original one-head desktop".into());
+    }
+    let returning=drm::control::from_u32::<drm::control::connector::Handle>(key.returning)
+        .ok_or("reconnect invalid returning connector")?;
+    let read=||->Result<melania_native::native_output_topology::ActiveOutputRoute,Box<dyn Error>>{
+        let card=Readback(owner.live_fd()?);
+        melania_native::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (routes,timings)=melania_native::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+        let live=routes.single_active()?;
+        let mut expected=seed.survivor;expected.original_fb=live.original_fb;
+        if live!=expected || timings.as_slice()!=[seed.survivor_timing] {
+            return Err("reconnect changed original surviving KMS route/timing".into());
+        }
+        let info=card.get_connector(returning,false)?;
+        if info.state()!=drm::control::connector::State::Connected || info.current_encoder().is_some() ||
+            !info.modes().iter().any(|mode|melania_native::outputs::exact_mode_key(mode)==Some(seed.returning_mode)) {
+            return Err("reconnect bridge did not independently see the original connected inactive head".into());
+        }
+        melania_native::native_drm_master::verify_drm_master(card.as_fd())?;
+        Ok(live)
+    };
+    let survivor_front=read()?;
+    if read()?!=survivor_front {return Err("reconnect one-head raw readback changed during preparation".into());}
+    let current=state.verified_shm_outputs.as_ref().ok_or("reconnect lost original layout")?;
+    if current.legacy_physical_scale.is_some() || current.layout.projections().len()!=1 ||
+        current.layout.projections()[0].native_head().id!=key.survivor {
+        return Err("reconnect lost original normalized one-head layout".into());
+    }
+    let (layout,viewport)=melania_native::retained_gpu_layout::stage_installed_reconnect_layout(&current.layout,seed.returning)?;
+    let staged=state.direct_gpu_layout.stage_installed_reconnect(&current.layout,&layout,viewport)?;
+    let layers=installed_scale_layer_roles(state,key.survivor,ScaleLayerCheck::Boundary)?;
+    let mut roles=Vec::new();
+    for layer in &layers {
+        let surface=state.known_window_surfaces.get(layer.slot).filter(|surface|surface.is_alive())
+            .ok_or("reconnect lost an original shell role")?;
+        let index=state.retained_shell_index(surface).ok_or("reconnect lost original shell state")?;
+        let binding=&state.retained_panel_probe[index].as_ref().ok_or("reconnect missing original shell binding")?.binding;
+        binding.stage_unchanged_output_revision(&state.presented_output_membership,&current.layout,&layout)?;
+        roles.push((layer.slot,surface.clone()));
+    }
+    for (slot,rect) in state.direct_gpu_layout.bottom_to_top().filter(|(slot,_)|*slot>2) {
+        let surface=state.known_window_surfaces.get(slot).filter(|surface|surface.is_alive())
+            .ok_or("reconnect lost original application")?;
+        if !state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) ||
+            state.direct_gpu_layout.is_visible(slot)!=Some(true) ||
+            state.presented_output_membership.assignment(surface)!=Some(&current.assignment(rect,None)?) ||
+            staged.geometry(slot)!=Some(rect) {
+            return Err("reconnect changed original visible XDG root or geometry".into());
+        }
+        roles.push((slot,surface.clone()));
+    }
+    roles.sort_unstable_by_key(|(slot,_)|*slot);
+    if roles.len()!=state.known_window_surfaces.live_count() || roles.len()<3 {
+        return Err("reconnect omitted an original live shell/app role".into());
+    }
+    let fence=state.native_presentation_guard.begin_installed_reconnect(before,state.lifecycle.seat_active(),key,Instant::now())
+        .map_err(|e|format!("reconnect presentation quarantine: {e:?}"))?;
+    state.installed_scale_frame_fence=true;
+    Ok(InstalledReconnectBridgePlan{key,udev,fence,original:current.clone(),
+        original_scene:state.direct_gpu_layout.clone(),roles,layers,
+        next:DirectOutputLayout{layout,legacy_physical_scale:None},candidate_scene:staged,
+        survivor_front,returning_mode:seed.returning_mode})
+}
+
+/// Advertise a new Output object only after proving both real successor
+/// CRTC repaints. Existing layer resources/geometry and window placement
+/// stay unchanged; the returning global is a fresh protocol identity.
+#[allow(dead_code)]
+fn publish_installed_reconnect_bridge(
+    state:&mut BridgeState,global_bridge:&mut LiveMultiModeBridge,
+    notice:&melania_native::native_gbm_scanout::InstalledReconnectSceneNotice,
+    owner:&OwnedSeatCard,card_path:&Path,plan:InstalledReconnectBridgePlan,
+)->Result<PresentationToken,Box<dyn Error>> {
+    use std::os::fd::AsFd;
+    if plan.key!=notice.key || state.gpu_watch.connector_reprobe_pending()!=Some(plan.udev) ||
+        !state.installed_scale_frame_fence || !state.installed_scale_deferred_shm_is_safe() ||
+        state.verified_shm_outputs.as_ref().is_none_or(|current|
+            current.legacy_physical_scale!=plan.original.legacy_physical_scale ||
+            current.layout.logical().revision()!=plan.original.layout.logical().revision() ||
+            current.layout.projections()!=plan.original.layout.projections()) ||
+        state.direct_gpu_layout!=plan.original_scene ||
+        state.known_window_surfaces.live_count()!=plan.roles.len() ||
+        state.known_window_surfaces.retiring_count()!=0 ||
+        state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty() ||
+        global_bridge.globals.len()!=1 || !global_bridge.globals.contains_key(&plan.key.survivor) ||
+        global_bridge.globals.contains_key(&plan.key.returning) ||
+        state.presented_output_membership.registered_output(plan.key.returning).is_some() ||
+        plan.candidate_scene.viewport()!=notice.viewport {
+        return Err("reconnect publication lost the exact original scene or udev revision".into());
+    }
+    if !notice.proof.scanout().iter().any(|(connector,crtc,old,_)|
+        *connector==plan.key.survivor && *crtc==u32::from(plan.survivor_front.crtc) &&
+        *old==u32::from(plan.survivor_front.original_fb)) {
+        return Err("reconnect repaint lost independently observed original surviving front".into());
+    }
+    notice.verify_live_scanout(owner.live_fd()?.as_fd(),plan.next.layout.projections())?;
+    let modes=notice.scanout.readback_modes()?;
+    let returning_mode=modes.iter().find(|mode|mode.connector==plan.key.returning)
+        .and_then(|mode|melania_native::outputs::exact_mode_key(&mode.timing.0))
+        .ok_or("reconnect missing actual returning raw mode")?;
+    if returning_mode!=plan.returning_mode {
+        return Err("reconnect returning timing differs from its original verified mode".into());
+    }
+    let survivor=state.presented_output_membership.registered_output(plan.key.survivor)
+        .ok_or("reconnect lost original surviving wl_output resource")?;
+    let survivor_mode=modes.iter().find(|mode|mode.connector==plan.key.survivor)
+        .and_then(|mode|melania_native::outputs::exact_mode_key(&mode.timing.0))
+        .ok_or("reconnect missing actual surviving raw mode")?;
+    if global_bridge.base.len()!=1 || global_bridge.base[0].0.id!=plan.key.survivor ||
+        global_bridge.base[0].1!=survivor_mode {
+        return Err("reconnect actual surviving mode changed".into());
+    }
+    let returning=plan.next.layout.projections().iter().find(|projection|projection.native_head().id==plan.key.returning)
+        .copied().ok_or("reconnect missing staged returning projection")?;
+    let mut expected=Vec::new();
+    let mut assignments=Vec::new();
+    let mut bindings=Vec::new();
+    let survivor_scale=plan.original.layout.outputs().first().ok_or("missing surviving scale")?.scale;
+    let live_layers=installed_scale_layer_roles(state,plan.key.survivor,ScaleLayerCheck::Publication)?;
+    if live_layers!=plan.layers {return Err("reconnect changed original shell geometry before publication".into());}
+    for (slot,surface) in &plan.roles {
+        if !surface.is_alive() || state.known_window_surfaces.get(*slot)!=Some(surface) {
+            return Err("reconnect publication replaced an original Wayland role".into());
+        }
+        let rect=if *slot<=2 {
+            let index=state.retained_shell_index(surface).ok_or("reconnect lost layer role")?;
+            let role=state.retained_panel_probe[index].as_ref().ok_or("reconnect lost layer state")?;
+            let entry=plan.layers.iter().find(|layer|layer.slot==*slot).ok_or("reconnect lost layer geometry")?;
+            let binding=role.binding.stage_unchanged_output_revision(&state.presented_output_membership,&plan.original.layout,&plan.next.layout)?;
+            bindings.push((index,binding));
+            assignments.push((surface.clone(),SurfaceOutputAssignment{entered:vec![plan.key.survivor],
+                preferred:Some((plan.key.survivor,survivor_scale))}));
+            entry.original
+        } else {
+            let rect=plan.candidate_scene.geometry(*slot).ok_or("reconnect lost original app geometry")?;
+            let prior=state.presented_output_membership.assignment(surface).ok_or("reconnect lost original app membership")?;
+            let assignment=plan.next.assignment(rect,prior.preferred.map(|(head,_)|head))?;
+            if !assignment.entered.contains(&plan.key.survivor) {
+                return Err("reconnect detached an original application from its surviving head".into());
+            }
+            assignments.push((surface.clone(),assignment));
+            rect
+        };
+        expected.push((*slot,rect));
+    }
+    if expected!=notice.rects {return Err("reconnect worker and independent bridge geometry disagree".into());}
+    let output=Output::new(format!("Melania-{}",plan.key.returning),PhysicalProperties{
+        size:(0,0).into(),subpixel:Subpixel::Unknown,make:"Melania".into(),model:"Native KMS output".into(),
+    });
+    let head=returning.desktop_head();
+    let mode=Mode{size:(i32::from(returning_mode.width),i32::from(returning_mode.height)).into(),
+        refresh:i32::try_from(returning_mode.refresh_millihz)?};
+    let scale=if head.scale.numerator()==120 {Scale::Integer(1)}
+        else {Scale::Fractional(f64::from(head.scale.numerator())/120.0)};
+    output.change_current_state(Some(mode),Some(projection_output_transform(returning.orientation())),Some(scale),
+        Some((head.logical_x,head.logical_y).into()));
+    output.set_preferred(mode);
+    let (width,height)=notice.viewport.size();
+    if !state.window_interaction.resize_output(width,height) {
+        return Err("reconnect cannot update input viewport".into());
+    }
+    state.confirmed_multihead_pointer_layout.confirm_mode(plan.candidate_scene.clone())?;
+    state.absolute_output_devices.accepted_motion(None);
+    state.pointer_position=notice.viewport.clamp_pointer(state.pointer_position.x,state.pointer_position.y).into();
+    let handle=state.display_handle.clone();
+    if state.multihead_fractional.is_none() && head.scale.numerator()!=120 {
+        state.multihead_fractional=Some((FractionalScaleManagerState::new::<BridgeState>(&handle),
+            ViewporterState::new::<BridgeState>(&handle)));
+    }
+    let global=state.presented_output_membership.reconnect_confirmed(plan.key.returning,output,
+        assignments.iter().map(|(surface,membership)|(surface,membership.clone())).collect(),
+        |output|output.create_global::<BridgeState>(&handle))?;
+    if global_bridge.globals.insert(plan.key.returning,global).is_some() {
+        return Err("reconnect advertised a duplicate returning global".into());
+    }
+    for (index,binding) in bindings {
+        state.retained_panel_probe[index].as_mut().expect("verified original layer").binding=binding;
+    }
+    state.verified_shm_outputs=Some(plan.next);
+    state.direct_gpu_layout=plan.candidate_scene;
+    state.output=survivor;
+    global_bridge.base.push((returning.native_head(),returning_mode,returning.orientation()));
+    let verified=notice.verify_live_scanout(owner.live_fd()?.as_fd(),
+        state.verified_shm_outputs.as_ref().expect("published reconnect layout").layout.projections());
+    let token=state.native_presentation_guard.finish_installed_reconnect(
+        plan.fence,notice.proof,state.lifecycle.seat_active(),Instant::now(),|_|verified.is_ok())
+        .map_err(|e|format!("reconnect new presentation proof: {e:?}"))?;
+    if !state.gpu_watch.finish_connector_reprobe(plan.udev,card_path) {
+        state.native_presentation_guard.revoke();
+        return Err("reconnect lost latest same-card reprobe".into());
+    }
+    println!("MELANIA_NATIVE_INSTALLED_RECONNECT_BRIDGE_PUBLISHED survivor={} returning={} roles={}",
+        plan.key.survivor,plan.key.returning,plan.roles.len());
+    Ok(token)
+}
+
 /// Keep does not replay a mode setting or complete an ordinary frame.
 /// Check the live current fronts, unchanged exact raw timings and every
 /// original role against the same candidate before settling the policy.
