@@ -14013,8 +14013,19 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         if hold_shell_receipt && installed_shell_race_hold.is_some_and(|(_,since)|since.elapsed()>=Duration::from_secs(8)) {
             return Err("disposable shell race did not observe a real same-card change".into());
         }
+        // Once the actual old shell receipt has drained and the
+        // topology is quarantined, ordinary polling must remain closed
+        // until publication supplies the new normal presentation ticket.
+        let withdrawal_quarantined=installed_withdrawal_plan.is_some() &&
+            state.installed_withdrawal_parked && state.gpu_watch.connector_reprobe_pending().is_some();
+        if withdrawal_quarantined &&
+            (state.continuous_inflight.is_some() || state.continuous_pending.is_some() ||
+             state.continuous_presentation_token.is_some() || state.retained_ticket.is_some() ||
+             state.direct_gpu_pending.is_some() || state.native_presentation_guard.ticket(state.lifecycle.seat_active()).is_some()) {
+            return Err("ordinary frame or presentation token crossed connector quarantine".into());
+        }
         if state.continuous_kms_mode && state.continuous_worker.is_some() &&
-            !waiting_for_mode_restore && !hold_shell_receipt {
+            !waiting_for_mode_restore && !hold_shell_receipt && !withdrawal_quarantined {
             state.poll_continuous_kms()?;
         }
         // The mixed-scale worker may start ONLY from this settled
