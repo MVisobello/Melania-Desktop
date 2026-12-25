@@ -120,6 +120,10 @@ jobs:
             cargo test --locked -p melania-native --bin qemu-continuous-two-windows reconnect_global_names_accept_only_removed_or_new_names
             cargo test --locked -p melania-native --lib retired_output_global_grace
             cargo test --locked -p melania-native --lib physical_preview_permit
+            cargo test --locked -p melania-native --lib native_prompt_keyboard::tests
+            python3 scripts/test-native-physical-preflight.py
+            python3 scripts/test-native-physical-permit.py
+            python3 scripts/test-native-session-compare.py
             # This runner has no authorized installed package permit or
             # active physical login. The new read-only inspection must
             # refuse with exactly one fixed result and must not launch.
