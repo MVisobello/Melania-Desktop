@@ -387,6 +387,86 @@ pub fn observe_startup_outputs<M:Copy+PartialEq>(
     Ok(outputs)
 }
 
+/// Read-only evidence for a settled kept raw mode across protected
+/// sleep. The console is restored on retirement; only after independently
+/// reacquiring that exact console is its one changed raw target eligible
+/// for a new protected modeset. This value does NOT create a lease, own
+/// a framebuffer or authorize any hardware write; the caller must still
+/// check the real advertised full mode, atomic TEST_ONLY, protected
+/// renderer authority, fresh KMS completion and authenticated publication.
+#[derive(Clone,Debug)]
+pub struct InstalledKeptRawResumeCohort<M> {
+    console:Vec<ObservedStartupOutput<M>>,
+    kept:Vec<ObservedStartupOutput<M>>,
+    selected:usize,
+}
+impl<M:Copy+PartialEq> InstalledKeptRawResumeCohort<M> {
+    fn same_route(a:&ObservedStartupOutput<M>,b:&ObservedStartupOutput<M>)->bool {
+        a.route.connector==b.route.connector && a.route.crtc==b.route.crtc &&
+            a.route.original_encoder==b.route.original_encoder
+    }
+    fn same_snapshot(a:&ObservedStartupOutput<M>,b:&ObservedStartupOutput<M>)->bool {
+        // FB_ID is deliberately not compared across independent seat epochs.
+        // Each live snapshot itself still requires a genuine active FB.
+        Self::same_route(a,b) && a.key==b.key && a.original==b.original
+    }
+    pub fn prepare_settled(
+        console_routes:&NativeOutputTopology,console_timings:&[ActiveOutputTiming<M>],
+        kept_routes:&NativeOutputTopology,kept_timings:&[ActiveOutputTiming<M>],
+        key:impl Fn(M)->Option<crate::outputs::ExactModeKey>+Copy,settled:bool,
+    )->Result<Self,String> {
+        if !settled{return Err("raw resume requires a settled confirmed display boundary".into());}
+        let console=observe_startup_outputs(console_routes,console_timings,key)?;
+        let kept=observe_startup_outputs(kept_routes,kept_timings,key)?;
+        if console.len()!=kept.len() || !matches!(console.len(),1|2) {
+            return Err("raw resume did not preserve the original supported complete output cohort".into());
+        }
+        let mut selected=None;
+        for (index,(old,new)) in console.iter().zip(&kept).enumerate() {
+            if !Self::same_route(old,new) {
+                return Err("raw resume encountered a foreign connector/encoder/CRTC".into());
+            }
+            if old.original.mode!=new.original.mode {
+                if old.key==new.key || selected.replace(index).is_some() {
+                    return Err("raw resume requires one distinct kept advertised timing".into());
+                }
+            }else if old.key!=new.key {
+                return Err("raw resume mode key changed without its full timing".into());
+            }
+        }
+        let selected=selected.ok_or("raw resume has no changed kept timing")?;
+        Ok(Self{console,kept,selected})
+    }
+    /// Independently re-read the restored console before proposing a
+    /// target. Actual connector/mode availability is still verified by
+    /// the new DRM owner; no old FB/lease or confirmation is carried.
+    pub fn target_after_verified_console(
+        &self,fresh_routes:&NativeOutputTopology,fresh_timings:&[ActiveOutputTiming<M>],
+        key:impl Fn(M)->Option<crate::outputs::ExactModeKey>,
+    )->Result<(connector::Handle,M),String> {
+        let fresh=observe_startup_outputs(fresh_routes,fresh_timings,key)?;
+        if fresh.len()!=self.console.len() ||
+            self.console.iter().zip(&fresh).any(|(old,new)|!Self::same_snapshot(old,new)) {
+            return Err("raw resume fresh console differs from the original full route/timing cohort".into());
+        }
+        let wanted=&self.kept[self.selected];
+        Ok((wanted.route.connector,wanted.original.mode))
+    }
+    /// Independently verify the newly presented kept full timing cohort.
+    /// This is additional readback, not in itself a new KMS completion.
+    pub fn verify_restored_kept(
+        &self,live_routes:&NativeOutputTopology,live_timings:&[ActiveOutputTiming<M>],
+        key:impl Fn(M)->Option<crate::outputs::ExactModeKey>,
+    )->Result<(),String> {
+        let live=observe_startup_outputs(live_routes,live_timings,key)?;
+        if live.len()!=self.kept.len() ||
+            self.kept.iter().zip(&live).any(|(old,new)|!Self::same_snapshot(old,new)) {
+            return Err("raw resume new kept full route/timing cohort does not match".into());
+        }
+        Ok(())
+    }
+}
+
 /// Read-only plan for an in-place refresh change. Pin the entire current
 /// scanout cohort, but propose a new raw mode for only the selected CRTC.
 /// This is not a DRM submission, completion receipt or lease grant.
@@ -608,6 +688,49 @@ mod tests {
         assert!(observe_startup_outputs(&topology,&[t1,bad_rate],Some).is_err());
     }
 
+    #[test]
+    fn installed_physical_cohort_bounds_kept_raw_resume_rejects_foreign_or_stale_timing() {
+        use crate::outputs::ExactModeKey;
+        let raw=ExactModeKey{width:1280,height:800,refresh_millihz:74_994};
+        let secondary=ExactModeKey{width:1024,height:768,refresh_millihz:74_993};
+        let chosen=ExactModeKey{width:800,height:600,refresh_millihz:60_317};
+        // Additional field represents a full sync/clock identity that is
+        // NOT captured by an ordinary width/height/refresh display key.
+        let key=|mode:(ExactModeKey,u32)|Some(mode.0);
+        let a=route(36,35,51,1280,800);let b=route(43,42,53,1024,768);
+        let kept_b=route(43,42,55,800,600);
+        let console=NativeOutputTopology{active:vec![a,b]};
+        let kept=NativeOutputTopology{active:vec![a,kept_b]};
+        let ta=ActiveOutputTiming{crtc:a.crtc,mode:(raw,1),position:(0,0)};
+        let tb=ActiveOutputTiming{crtc:b.crtc,mode:(secondary,2),position:(0,0)};
+        let tk=ActiveOutputTiming{crtc:b.crtc,mode:(chosen,3),position:(0,0)};
+        let seed=InstalledKeptRawResumeCohort::prepare_settled(&console,&[ta,tb],&kept,&[ta,tk],key,true).unwrap();
+        assert_eq!(seed.target_after_verified_console(&console,&[ta,tb],key).unwrap(),(b.connector,(chosen,3)));
+        // A newly acquired framebuffer may legitimately have a different ID.
+        let new_a=route(36,35,61,1280,800);let new_b=route(43,42,63,1024,768);
+        let fresh=NativeOutputTopology{active:vec![new_b,new_a]};
+        assert!(seed.target_after_verified_console(&fresh,&[tb,ta],key).is_ok());
+        let restored=NativeOutputTopology{active:vec![new_a,route(43,42,65,800,600)]};
+        assert!(seed.verify_restored_kept(&restored,&[ta,tk],key).is_ok());
+        assert!(seed.verify_restored_kept(&restored,&[ta,ActiveOutputTiming{mode:(chosen,99),..tk}],key).is_err());
+        assert!(seed.target_after_verified_console(&fresh,&[ta,ActiveOutputTiming{mode:(secondary,99),..tb}],key).is_err());
+        assert!(seed.target_after_verified_console(&fresh,&[ta,ActiveOutputTiming{position:(1,0),..tb}],key).is_err());
+        assert!(seed.target_after_verified_console(&kept,&[ta,tk],key).is_err());
+        let foreign=NativeOutputTopology{active:vec![a,route(44,42,53,1024,768)]};
+        assert!(seed.target_after_verified_console(&foreign,&[ta,tb],key).is_err());
+        assert!(InstalledKeptRawResumeCohort::prepare_settled(&console,&[ta,tb],&kept,&[ta,tk],key,false).is_err());
+        assert!(InstalledKeptRawResumeCohort::prepare_settled(&console,&[ta,tb],&console,&[ta,tb],key,true).is_err());
+        assert!(InstalledKeptRawResumeCohort::prepare_settled(&console,&[ta,tb],&console,
+            &[ta,ActiveOutputTiming{mode:(secondary,99),..tb}],key,true).is_err());
+        let both=NativeOutputTopology{active:vec![route(36,35,91,800,600),kept_b]};
+        let other=ActiveOutputTiming{crtc:a.crtc,mode:(chosen,4),position:(0,0)};
+        assert!(InstalledKeptRawResumeCohort::prepare_settled(&console,&[ta,tb],&both,&[other,tk],key,true).is_err());
+        let single=NativeOutputTopology{active:vec![b]};
+        let kept_single=NativeOutputTopology{active:vec![kept_b]};
+        let one=InstalledKeptRawResumeCohort::prepare_settled(&single,&[tb],&kept_single,&[tk],key,true).unwrap();
+        assert_eq!(one.target_after_verified_console(&single,&[tb],key).unwrap(),(b.connector,(chosen,3)));
+        assert!(one.verify_restored_kept(&kept_single,&[tk],key).is_ok());
+    }
     #[test]
     fn independent_real_crtcs_can_both_scan_out_at_framebuffer_origin_zero() {
         // On separate framebuffer IDs each CRTC's (0,0) means pixel zero
