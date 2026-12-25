@@ -43,15 +43,37 @@ impl GpuViewport {
     pub fn for_installed_horizontal_heads(
         heads:&[crate::output_layout::DisplayRect],
     )->Result<Self,&'static str> {
-        let [a,b]=heads else {return Err("installed horizontal desktop requires two heads");};
-        let (left,right)=if a.x<=b.x {(a,b)}else{(b,a)};
-        if !left.valid() || !right.valid() || left.id==right.id ||
-            left.x!=0 || left.y!=0 || right.y!=0 || i64::from(right.x)!=i64::from(left.width) {
-            return Err("invalid installed horizontal desktop topology");
+        if heads.len()!=2 {return Err("installed horizontal desktop requires two heads");}
+        Self::for_verified_installed_horizontal_cohort(heads)
+    }
+
+    /// Recompute bounds from the independently read, complete actual
+    /// output cohort. This geometry helper accepts a single panel and
+    /// multiple physical heads without assuming the QEMU pair. It admits
+    /// geometry only, not a DRM lease, physical session or input authority.
+    /// The existing two-head display/lock/wake gates stay unchanged.
+    pub fn for_verified_installed_horizontal_cohort(
+        heads:&[crate::output_layout::DisplayRect],
+    )->Result<Self,&'static str> {
+        use crate::output_layout::MAX_LAYOUT_OUTPUTS;
+        if !(1..=MAX_LAYOUT_OUTPUTS).contains(&heads.len()) {
+            return Err("unsupported installed output cohort");
         }
-        let width=i32::try_from(i64::from(right.x)+i64::from(right.width))
-            .map_err(|_|"desktop width overflow")?;
-        let height=i32::try_from(left.height.max(right.height)).map_err(|_|"desktop height overflow")?;
+        let mut ordered=heads.to_vec();
+        ordered.sort_unstable_by_key(|head|head.x);
+        let mut seen=BTreeSet::new();
+        let mut right=0i64;
+        let mut height=0u32;
+        for head in ordered {
+            if !head.valid() || !seen.insert(head.id) || head.y!=0 ||
+                i64::from(head.x)!=right {
+                return Err("invalid installed horizontal desktop topology");
+            }
+            right=right.checked_add(i64::from(head.width)).ok_or("desktop width overflow")?;
+            height=height.max(head.height);
+        }
+        let width=i32::try_from(right).map_err(|_|"desktop width overflow")?;
+        let height=i32::try_from(height).map_err(|_|"desktop height overflow")?;
         Self::new(width,height)
     }
     pub fn size(self)->(i32,i32) {(self.width,self.height)}
@@ -823,6 +845,37 @@ fn unchanged_pointer_target_accepts_repaint_not_move_hide_or_raise() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output_layout::DisplayRect;
+
+    #[test]
+    fn installed_physical_cohort_bounds_accept_single_and_unsorted_multihead() {
+        let a=DisplayRect{id:4,x:0,y:0,width:1200,height:1920};
+        let b=DisplayRect{id:8,x:1200,y:0,width:1920,height:1080};
+        let c=DisplayRect{id:19,x:3120,y:0,width:1024,height:768};
+        assert_eq!(GpuViewport::for_verified_installed_horizontal_cohort(&[a]).unwrap().size(),(1200,1920));
+        assert_eq!(GpuViewport::for_verified_installed_horizontal_cohort(&[c,a,b]).unwrap().size(),(4144,1920));
+        assert_eq!(GpuViewport::for_installed_horizontal_heads(&[b,a]).unwrap().size(),(3120,1920));
+        // Geometry is not physical session admission: existing VM wrapper
+        // still rejects both the single and three-head cases.
+        assert!(GpuViewport::for_installed_horizontal_heads(&[a]).is_err());
+        assert!(GpuViewport::for_installed_horizontal_heads(&[a,b,c]).is_err());
+    }
+
+    #[test]
+    fn installed_physical_cohort_bounds_reject_ambiguous_or_excessive_geometry() {
+        let a=DisplayRect{id:4,x:0,y:0,width:1200,height:1920};
+        let b=DisplayRect{id:8,x:1200,y:0,width:1920,height:1080};
+        for invalid in [
+            vec![],vec![DisplayRect{x:1,..a}],vec![a,DisplayRect{x:1199,..b}],
+            vec![a,DisplayRect{x:1201,..b}],vec![a,DisplayRect{id:4,..b}],
+            vec![a,DisplayRect{y:1,..b}],vec![DisplayRect{id:0,..a}],
+            vec![DisplayRect{width:0,..a}],vec![a,DisplayRect{width:16384,..b}],
+            vec![a;crate::output_layout::MAX_LAYOUT_OUTPUTS+1],
+        ] {
+            assert!(GpuViewport::for_verified_installed_horizontal_cohort(&invalid).is_err());
+        }
+    }
+
     #[test]
     fn candidate_pointer_stays_inside_exact_crtc_extent() {
         let baseline=GpuViewport::default();

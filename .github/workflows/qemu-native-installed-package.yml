@@ -121,6 +121,7 @@ jobs:
             cargo test --locked -p melania-native --lib retired_output_global_grace
             cargo test --locked -p melania-native --lib physical_preview_permit
             cargo test --locked -p melania-native --lib native_prompt_keyboard::tests
+            cargo test --locked -p melania-native --lib installed_physical_cohort_bounds
             python3 scripts/test-native-physical-preflight.py
             python3 scripts/test-native-physical-permit.py
             python3 scripts/test-native-session-compare.py
