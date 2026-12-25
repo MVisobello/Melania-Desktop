@@ -890,6 +890,125 @@ pub(crate) fn detach_installed_withdrawn_scanout(
     Ok(receipt)
 }
 
+/// When the disappearing connector is not the selected one, an active
+/// raw-resolution trial on the survivor must be restored, never silently
+/// confirmed. The detached orphan stays detached; use the original
+/// retained selected-head pair and exact advertised original timing.
+#[derive(Clone)]
+#[allow(dead_code)]
+pub(crate) struct InstalledWithdrawalRawRestore {
+    pub(crate) detached:InstalledWithdrawalReceipt,
+    pub(crate) restored:InstalledWithdrawalReceipt,
+    pub(crate) actual_modeset_sequence:u32,
+    pub(crate) retired_candidate:[framebuffer::Handle;2],
+}
+impl InstalledWithdrawalRawRestore {
+    pub(crate) fn verify_survivor_front(&self,card:&impl ControlDevice,front:framebuffer::Handle,
+        mut guard:impl FnMut()->Result<(),String>)->Result<(),Box<dyn Error>> {
+        self.restored.verify_survivor_front(card,front,&mut guard)?;
+        verify_installed_removed_scanout(card,self.detached.removed,self.retired_candidate)?;
+        self.restored.verify_survivor_front(card,front,&mut guard)?;
+        Ok(())
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn restore_installed_withdrawn_survivor_resolution(
+    card:&DrmDeviceFd,detached:&InstalledWithdrawalReceipt,prepared:&crate::PreparedInstalledResolution,
+    retained:&[(connector::Handle,[framebuffer::Handle;2])],
+    uncertain:&std::sync::atomic::AtomicBool,
+    mut paint_initial:impl FnMut(framebuffer::Handle)->Result<(),String>,
+    mut guard:impl FnMut()->Result<(),String>,
+)->Result<InstalledWithdrawalRawRestore,Box<dyn Error>> {
+    use std::sync::atomic::Ordering;
+    let active=detached.survivor;
+    let id=u32::from(active.connector);
+    let crtc=u32::from(active.crtc);
+    let original=prepared.acquired.iter().find(|mode|mode.connector==id && mode.crtc==crtc)
+        .ok_or("withdrawal rollback lost original selected surviving raw timing")?;
+    let candidate=prepared.proposed.iter().find(|mode|mode.connector==id && mode.crtc==crtc)
+        .ok_or("withdrawal rollback lost actual surviving candidate timing")?;
+    if prepared.connector!=id || original.timing!=prepared.original || candidate.timing!=prepared.candidate ||
+        candidate.timing!=(detached.survivor_timing.mode,detached.survivor_timing.position) ||
+        original.timing.0.size()==candidate.timing.0.size() ||
+        original.timing.1!=(0,0) || candidate.timing.1!=(0,0) ||
+        original.orientation!=candidate.orientation ||
+        prepared.acquired.len()!=2 || prepared.proposed.len()!=2 || retained.len()!=2 {
+        return Err("withdrawal survivor raw rollback is not its exact original active resolution trial".into());
+    }
+    let removed=u32::from(detached.removed.connector);
+    let removed_crtc=u32::from(detached.removed.crtc);
+    let removed_raw=(detached.removed_timing.mode,detached.removed_timing.position);
+    if !prepared.acquired.iter().any(|mode|mode.connector==removed && mode.crtc==removed_crtc && mode.timing==removed_raw) ||
+        !prepared.proposed.iter().any(|mode|mode.connector==removed && mode.crtc==removed_crtc && mode.timing==removed_raw) {
+        return Err("withdrawal survivor raw rollback lost exact unchanged disappeared connector".into());
+    }
+    let mut matching=retained.iter().filter(|(connector,_)|*connector==active.connector);
+    let old_pair=matching.next().ok_or("withdrawal raw rollback lost original retained pair")?.1;
+    if matching.next().is_some() || old_pair[0]==old_pair[1] ||
+        old_pair.iter().any(|fb|detached.survivor_owned.contains(fb) || detached.removed_owned.contains(fb)) ||
+        retained.iter().find(|(connector,_)|*connector==detached.removed.connector).map(|(_,pair)|*pair)!=Some(detached.removed_owned) {
+        return Err("withdrawal survivor rollback would borrow a detached or candidate pair".into());
+    }
+    let old_mode=original.timing.0;
+    let (w,h)=(u32::from(old_mode.size().0),u32::from(old_mode.size().1));
+    for fb in old_pair {
+        if card.get_framebuffer(fb)?.size()!=(w,h) {return Err("withdrawal rollback old pair has wrong original mode extent".into());}
+    }
+    let verify_candidate=|guard:&mut dyn FnMut()->Result<(),String>|->Result<(),Box<dyn Error>>{
+        detached.verify_current(card,&mut *guard)?;
+        verify_installed_removed_scanout(card,detached.removed,old_pair)?;
+        let info=card.get_connector(active.connector,false)?;
+        if info.state()!=connector::State::Connected || info.current_encoder()!=Some(active.original_encoder) {
+            return Err("withdrawal raw rollback lost surviving connector identity".into());
+        }
+        for mode in [old_mode,candidate.timing.0] {
+            let key=crate::outputs::exact_mode_key(&mode).ok_or("withdrawal rollback invalid exact mode key")?;
+            let mut offered=info.modes().iter().filter(|item|crate::outputs::exact_mode_key(item)==Some(key));
+            if offered.next()!=Some(&mode) || offered.any(|item|item!=&mode) {
+                return Err("withdrawal rollback original raw mode no longer uniquely advertised".into());
+            }
+        }
+        if read_orientation(card,active)?!=crate::native_mode_preview::OutputOrientation::Normal {
+            return Err("withdrawal raw rollback needs exact unrotated physical primary plane".into());
+        }
+        Ok(())
+    };
+    verify_candidate(&mut guard)?;
+    paint_initial(old_pair[0])?;
+    verify_candidate(&mut guard)?;
+    let target=[ActiveTarget{route:active,owned_framebuffer:old_pair[0]}];
+    let desired=[(active.connector,old_mode)];
+    test_proposed_modes(card,&target,&desired,&mut guard)?;
+    verify_candidate(&mut guard)?;
+    uncertain.store(true,Ordering::Release);
+    // Actual single-CRTC modeset event; the removed route is absent
+    // from every atomic target. No new or guessed route is acquired.
+    let events=apply_qemu_modes(card,&target,&desired,&mut guard)?;
+    let [(event_crtc,sequence)]=events.as_slice() else {
+        return Err("withdrawal raw rollback did not return sole actual surviving CRTC event".into());
+    };
+    if *event_crtc!=active.crtc {
+        return Err("withdrawal raw rollback returned an unrelated modeset event".into());
+    }
+    guard()?;
+    installed_modeset_queue_idle(card)?;
+    let mut restored=detached.clone();
+    restored.survivor.original_fb=old_pair[0];
+    (restored.survivor.width,restored.survivor.height)=old_mode.size();
+    restored.survivor_timing=native_output_topology::ActiveOutputTiming{
+        crtc:active.crtc,mode:old_mode,position:original.timing.1};
+    restored.survivor_owned=old_pair;
+    let result=InstalledWithdrawalRawRestore{detached:detached.clone(),restored,
+        actual_modeset_sequence:*sequence,retired_candidate:detached.survivor_owned};
+    result.verify_survivor_front(card,old_pair[0],&mut guard)?;
+    println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SURVIVOR_RAW_RESTORE_KMS generation={} connector={} crtc={} sequence={}",
+        detached.generation,id,crtc,sequence);
+    // A real mode event does not settle the new routing, fresh repaint,
+    // shell configure or bridge publication. Keep uncertainty armed.
+    Ok(result)
+}
+
 /// Same-card reconnect plan for the exact originally withdrawn connector.
 /// The survivor remains in the same actual raw mode, CRTC and owned
 /// front. Initial scope restores the originally advertised timing and
