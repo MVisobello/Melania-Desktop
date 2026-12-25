@@ -486,6 +486,146 @@ fn installed_resolution_timing_matches(
         ).count()==1)
 }
 
+/// The raw wake path must not impersonate a normal preview. This
+/// receipt is scoped to the protected-only lease and actual opaque
+/// scanout cohort; it is not an ordinary callback or PAM receipt.
+#[allow(dead_code)]
+pub(crate) struct InstalledProtectedRawWakeReceipt {
+    pub(crate) lease:crate::native_presentation_guard::PresentationToken,
+    pub(crate) before:native_output_topology::NativeOutputTopology,
+    pub(crate) before_timings:Vec<native_output_topology::ActiveOutputTiming<Mode>>,
+    pub(crate) after:native_output_topology::NativeOutputTopology,
+    pub(crate) after_timings:Vec<native_output_topology::ActiveOutputTiming<Mode>>,
+    pub(crate) events:Vec<(crtc::Handle,u32)>,
+}
+
+fn protected_raw_targets_are_distinct(
+    before:&native_output_topology::NativeOutputTopology,targets:&[ActiveTarget],
+)->bool {
+    matches!(before.active.len(),1|2) && targets.len()==before.active.len() &&
+        native_output_topology::validate_active_routes(&before.active).is_ok() &&
+        targets.iter().enumerate().all(|(i,target)|{
+            before.active.iter().filter(|route|**route==target.route).count()==1 &&
+                !before.active.iter().any(|route|route.original_fb==target.owned_framebuffer) &&
+                !targets[..i].iter().any(|old|old.route.connector==target.route.connector ||
+                    old.owned_framebuffer==target.owned_framebuffer)
+        })
+}
+
+/// Reapply exactly one previously confirmed raw timing only while the
+/// freshly acquired renderer remains protected. The caller must pass the
+/// exact just-rendered live black fronts and *new* owned target FBs
+/// already painted using ProtectedOpaque, not retained client pixels.
+/// This function is not yet a wake entry point; no caller may infer
+/// protected permission from the plan or perform the write outside the
+/// independent actual seat/lease/renderer guard. Leave uncertainty armed
+/// on success as well: only adoption and fresh protected repaint proof
+/// can retire that transaction and allow a password prompt.
+#[allow(dead_code)]
+pub(crate) fn apply_installed_protected_raw_wake(
+    card:&DrmDeviceFd,
+    seed:&native_output_topology::InstalledKeptRawResumeCohort<Mode>,
+    lease:crate::native_presentation_guard::PresentationToken,
+    black_receipts:&[crate::native_output_dispatch::MultiOutputFlipReceipt],
+    targets:&[ActiveTarget],
+    uncertain:&std::sync::atomic::AtomicBool,
+    mut guard:impl FnMut()->Result<(),String>,
+)->Result<InstalledProtectedRawWakeReceipt,Box<dyn Error>> {
+    use std::sync::atomic::Ordering;
+    if lease.protected_generation().is_none() || lease.normal_generation().is_some() ||
+        uncertain.load(Ordering::Acquire) {
+        return Err("raw wake requires fresh protected-only presentation scope".into());
+    }
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    installed_modeset_queue_idle(card)?;
+    let (before,before_timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+    let black=before.active.iter().map(|route|
+        (route.connector.into(),route.crtc.into(),route.original_fb.into())).collect::<Vec<_>>();
+    crate::native_protected_scanout::check_current_protected_fronts(black_receipts,&black)?;
+    if black_receipts.first().is_none_or(|first|first.generation==0 ||
+        black_receipts.iter().any(|receipt|receipt.generation!=first.generation)) ||
+        !protected_raw_targets_are_distinct(&before,targets) {
+        return Err("raw wake lost the distinct original protected scanout and owned destination cohort".into());
+    }
+    // A conservative first real wake path requires the console and
+    // black-owned FBs to share the original (0,0) per-CRTC source viewport.
+    // The full timing snapshot (not the display key alone) must match.
+    let (connector,wanted)=seed.target_after_verified_console(
+        &before,&before_timings,|mode|crate::outputs::exact_mode_key(&mode))?;
+    let route=before.active.iter().find(|r|r.connector==connector)
+        .ok_or("raw wake target connector disappeared")?;
+    let live=before_timings.iter().find(|timing|timing.crtc==route.crtc)
+        .ok_or("raw wake target lost its current CRTC timing")?;
+    if before_timings.iter().any(|timing|timing.position!=(0,0)) {
+        return Err("raw wake currently requires zero framebuffer source origins".into());
+    }
+    let info=card.get_connector(connector,false)?;
+    for mode in [live.mode,wanted] {
+        let key=crate::outputs::exact_mode_key(&mode).ok_or("invalid exact raw wake timing key")?;
+        let mut offerings=info.modes().iter().filter(|offered|crate::outputs::exact_mode_key(offered)==Some(key));
+        if offerings.next()!=Some(&mode) || offerings.any(|offered|offered!=&mode) {
+            return Err("raw wake timing is not uniquely advertised by the fresh connector".into());
+        }
+    }
+    for route in &before.active {
+        if read_orientation(card,*route)?!=crate::native_mode_preview::OutputOrientation::Normal {
+            return Err("raw wake requires unrotated physical primary planes".into());
+        }
+    }
+    let desired=[(connector,wanted)];
+    test_proposed_modes(card,targets,&desired,&mut guard)?;
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    let (checked,checked_timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+    native_output_topology::verify_unchanged_scanout_epoch(&before,&before_timings,&checked,&checked_timings)?;
+    installed_modeset_queue_idle(card)?;
+    // With no new ordinary authority, only the protected caller may
+    // own and retain *every* target until adoption and verification.
+    uncertain.store(true,Ordering::Release);
+    let events=apply_qemu_modes(card,targets,&desired,&mut guard)?;
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    installed_modeset_queue_idle(card)?;
+    let (after,after_timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+    seed.verify_restored_kept(&after,&after_timings,|mode|crate::outputs::exact_mode_key(&mode))?;
+    if events.len()!=after.active.len() || targets.len()!=after.active.len() ||
+        after.active.iter().any(|route|{
+            events.iter().filter(|(crtc,_)|*crtc==route.crtc).count()!=1 ||
+                targets.iter().filter(|target|
+                    (target.route.connector,target.route.original_encoder,target.route.crtc,target.owned_framebuffer)==
+                    (route.connector,route.original_encoder,route.crtc,route.original_fb)).count()!=1
+        }) {
+        return Err("protected raw wake lost the exact new KMS completion and owned fronts".into());
+    }
+    guard()?;
+    Ok(InstalledProtectedRawWakeReceipt{lease,before,before_timings,after,after_timings,events})
+}
+
+#[cfg(test)]
+#[test]
+fn installed_physical_cohort_bounds_raw_wake_destinations_are_distinct() {
+    fn active(conn:u32,crtc:u32,fb:u32)->ActiveOutputRoute {
+        ActiveOutputRoute{connector:drm::control::from_u32(conn).unwrap(),
+            crtc:drm::control::from_u32(crtc).unwrap(),
+            original_encoder:drm::control::from_u32(conn+1000).unwrap(),
+            original_fb:drm::control::from_u32(fb).unwrap(),width:1280,height:800}
+    }
+    let a=active(36,35,51);let b=active(43,42,53);
+    let target=|route,fb:u32|ActiveTarget{route,owned_framebuffer:drm::control::from_u32(fb).unwrap()};
+    let before=native_output_topology::NativeOutputTopology{active:vec![a,b]};
+    assert!(protected_raw_targets_are_distinct(&before,&[target(a,61),target(b,63)]));
+    assert!(!protected_raw_targets_are_distinct(&before,&[target(a,51),target(b,63)]));
+    assert!(!protected_raw_targets_are_distinct(&before,&[target(a,53),target(b,63)]));
+    assert!(!protected_raw_targets_are_distinct(&before,&[target(a,61),target(b,61)]));
+    assert!(!protected_raw_targets_are_distinct(&before,&[target(a,61),target(a,63)]));
+    assert!(!protected_raw_targets_are_distinct(&before,&[target(a,61),target(active(43,42,59),63)]));
+    assert!(!protected_raw_targets_are_distinct(&before,&[target(a,61)]));
+    let one=native_output_topology::NativeOutputTopology{active:vec![a]};
+    assert!(protected_raw_targets_are_distinct(&one,&[target(a,61)]));
+    assert!(!protected_raw_targets_are_distinct(&one,&[target(a,51)]));
+}
+
 /// Full installed resolution leg, separate from the isolated QEMU
 /// roundtrip. Actual observed current fronts and all raw timings must
 /// match the independently prepared catalog/role layout. This writes
