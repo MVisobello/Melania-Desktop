@@ -12199,10 +12199,17 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector={} size={}x{} refresh_millihz={}",
                 head.id,key.width,key.height,key.refresh_millihz);
         }
-        if layout.outputs().iter().any(|head|head.scale.numerator()!=120) {
+        // A live display controller can negotiate a fractional scale
+        // after starting with two 100% outputs. Advertise the actual
+        // fractional-scale/viewport protocol before clients bind even
+        // when the original verified integer projection is 120/120.
+        if display_preview || layout.outputs().iter().any(|head|head.scale.numerator()!=120) {
             state.multihead_fractional=Some((
                 FractionalScaleManagerState::new::<BridgeState>(&handle),
                 ViewporterState::new::<BridgeState>(&handle)));
+            if display_preview && !mixed_scale_fixture {
+                println!("MELANIA_NATIVE_INSTALLED_GENERIC_FRACTIONAL_PROTOCOL_READY=true");
+            }
         }
         state.verified_shm_outputs=Some(DirectOutputLayout{layout,legacy_physical_scale:None});
     } else {
