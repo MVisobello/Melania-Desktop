@@ -9514,8 +9514,9 @@ fn installed_scale_candidate_supported(
 )->bool {
     use melania_native::output_scale::{PreparedInstalledScaleLayout,installed_horizontal_scale_placements};
     let Some(current)=state.verified_shm_outputs.as_ref() else {return false;};
-    if choice.revision!=current.layout.logical().revision() ||
-        current.layout.projections().iter().any(|head|head.orientation()!=DisplayOrientation::Normal) {return false;}
+    if choice.revision!=current.layout.logical().revision() {return false;}
+    // The prepared scale plan retains each existing software orientation.
+    // Renderer and bridge verify raw timing and actual KMS fronts separately.
     let Ok(requests)=installed_horizontal_scale_placements(&current.layout,choice.connector,choice.scale120) else {return false;};
     let Ok(plan)=PreparedInstalledScaleLayout::prepare(&current.layout,choice.revision,&requests) else {return false;};
     installed_display_candidate_supported(state,choice.connector,&plan)

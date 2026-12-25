@@ -475,7 +475,7 @@ pub fn installed_same_mode_updates(
     before:&[ScanoutProjection],after:&[ScanoutProjection],selected:u32,
     kind:InstalledSameModeChange,
 )->Result<Vec<InstalledSameModeUpdate>,crate::output_layout::LayoutError> {
-    use crate::{output_layout::LayoutError,native_mode_preview::OutputOrientation};
+    use crate::output_layout::LayoutError;
     let before=ordered_installed_horizontal_cohort(before)?;
     let after=ordered_installed_horizontal_cohort(after)?;
     if before.len()!=after.len() {return Err(LayoutError::InvalidOutput);}
@@ -489,10 +489,6 @@ pub fn installed_same_mode_updates(
         let scale=(a.scale!=b.scale).then_some(b.scale);
         let orientation=(old.orientation()!=new.orientation()).then_some(new.orientation());
         let origin=((a.logical_x,a.logical_y)!=(b.logical_x,b.logical_y)).then_some((b.logical_x,b.logical_y));
-        if kind==InstalledSameModeChange::Scale &&
-            (old.orientation()!=OutputOrientation::Normal || new.orientation()!=OutputOrientation::Normal) {
-            return Err(LayoutError::InvalidOutput);
-        }
         if a.id==selected {
             found=true;
             match kind {
@@ -1148,6 +1144,12 @@ mod installed_scale_layout_tests {
         }
         assert!(installed_same_mode_updates(original.projections(),candidate,43,InstalledSameModeChange::Orientation).is_err());
         assert!(installed_same_mode_updates(original.projections(),candidate,36,InstalledSameModeChange::Scale).is_err());
+        let req=installed_horizontal_scale_placements(&trial,36,150).unwrap();
+        let scale_plan=PreparedInstalledScaleLayout::prepare(&trial,trial.logical().revision(),&req).unwrap();
+        let scaled=scale_plan.candidate_if_current(&trial).unwrap();
+        assert_eq!(scaled[0].orientation(),Degrees90);
+        assert!(installed_same_mode_updates(trial.projections(),scaled,36,InstalledSameModeChange::Scale).is_ok());
+        assert!(installed_same_mode_updates(trial.projections(),original.projections(),36,InstalledSameModeChange::Scale).is_err());
         let mut wrong=candidate.to_vec();
         let head=wrong.iter_mut().find(|head|head.native_head().id==43).unwrap();
         *head=ScanoutProjection::new(ScaledOutput{logical_x:801,..head.native_head()},head.orientation()).unwrap();
