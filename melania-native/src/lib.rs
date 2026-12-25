@@ -247,3 +247,7 @@ pub mod session_lock;
 pub mod kms_watchdog;
 pub mod managed_window;
 pub mod layer_surface_layout;
+
+// Preparatory only: no physical session entry invokes this permit yet.
+#[cfg(target_os="linux")]
+pub mod physical_preview_permit;
