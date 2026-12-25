@@ -141,6 +141,44 @@ impl GpuViewport {
     }
 }
 
+/// Append the original known returning head on the right of the
+/// normalized survivor. Use the retained pre-withdrawal raw projection
+/// for orientation/scale; its former origin is not an output identity.
+pub fn stage_installed_reconnect_layout(
+    current:&crate::output_scale::ScaledDesktopLayout,
+    returning:crate::output_scale::ScanoutProjection,
+)->Result<(crate::output_scale::ScaledDesktopLayout,GpuViewport),&'static str> {
+    use crate::output_scale::{ScanoutProjection,ScaledOutput};
+    let [survivor]=current.projections() else {return Err("reconnect requires exactly one original survivor");};
+    if survivor.native_head().id==returning.native_head().id {
+        return Err("reconnect returning output aliases survivor");
+    }
+    let old=GpuViewport::for_single_origin_projection(*survivor,survivor.native_head().id)?;
+    let next_head=ScanoutProjection::new(ScaledOutput{logical_x:old.width,logical_y:0,..returning.native_head()},
+        returning.orientation()).ok_or("reconnect invalid retained returning projection")?;
+    let mut next=current.clone();
+    next.reconfigure_projected(vec![*survivor,next_head]).map_err(|_|"reconnect invalid two-head layout")?;
+    let viewport=GpuViewport::for_installed_horizontal_heads(next.logical().outputs())?;
+    Ok((next,viewport))
+}
+
+fn verify_installed_reconnect_layout(
+    from:&crate::output_scale::ScaledDesktopLayout,
+    to:&crate::output_scale::ScaledDesktopLayout,viewport:GpuViewport,
+)->Result<(u32,GpuViewport),&'static str> {
+    let [survivor]=from.projections() else {return Err("reconnect lost one-head baseline");};
+    let id=survivor.native_head().id;
+    let original=GpuViewport::for_single_origin_projection(*survivor,id)?;
+    let returning=to.projections().iter().find(|projection|projection.native_head().id!=id)
+        .ok_or("reconnect omitted new projection")?;
+    let (expected,expected_viewport)=stage_installed_reconnect_layout(from,*returning)?;
+    if to.projections()!=expected.projections() || to.logical().revision()!=expected.logical().revision() ||
+        viewport!=expected_viewport {
+        return Err("reconnect changed original surviving geometry or revision");
+    }
+    Ok((id,original))
+}
+
 /// Layout used by the existing unrotated live mode transaction.
 pub(crate) fn stage_horizontal_mode_layout(
     current:&crate::output_scale::ScaledDesktopLayout,
@@ -415,6 +453,28 @@ impl RetainedGpuLayout {
         for (slot,rect) in &mut next.rects {
             *rect=viewport.stage_withdrawal_rect(*rect,from,!self.hidden.contains(slot))?;
         }
+        Ok(next)
+    }
+
+    /// A returned display expands the workspace. Do not silently move
+    /// already relocated original applications back; the user may have
+    /// arranged them while the monitor was disconnected. Oversized
+    /// hidden or visible windows remain exact same logical geometry.
+    pub fn stage_installed_reconnect(
+        &self,from:&crate::output_scale::ScaledDesktopLayout,
+        to:&crate::output_scale::ScaledDesktopLayout,viewport:GpuViewport,
+    )->Result<Self,&'static str> {
+        let (survivor,original)=verify_installed_reconnect_layout(from,to,viewport)?;
+        if self.viewport!=original {return Err("reconnect app layout lost original single-head viewport");}
+        for (slot,rect) in &self.rects {
+            let w=u32::try_from(rect.width).map_err(|_|"reconnect invalid application width")?;
+            let h=u32::try_from(rect.height).map_err(|_|"reconnect invalid application height")?;
+            if !self.hidden.contains(slot) && !from.surface_output_assignment(rect.x,rect.y,w,h,Some(survivor)).entered.contains(&survivor) {
+                return Err("reconnect original visible app had no surviving anchor");
+            }
+        }
+        let mut next=self.clone();
+        next.viewport=viewport;
         Ok(next)
     }
 
@@ -1205,6 +1265,36 @@ impl RecoverableLogicalScene {
         }
         if layers!=geometry.len() {return Err("withdrawal contains a missing original shell role");}
         Ok(next)
+    }
+
+    /// Repaint the exact current scene after a returning head appears.
+    /// Automatic shell roles stay on the already normalized survivor;
+    /// actual returned background is rendered by the normal scene path.
+    /// The bridge separately publishes newly intersected output membership.
+    #[allow(dead_code)]
+    pub(crate) fn stage_installed_reconnect(
+        &self,from:&crate::output_scale::ScaledDesktopLayout,
+        to:&crate::output_scale::ScaledDesktopLayout,viewport:GpuViewport,
+    )->Result<Self,&'static str> {
+        let (survivor,_)=verify_installed_reconnect_layout(from,to,viewport)?;
+        for role in &self.windows {
+            if let Some(output)=role.layer_output {
+                if output!=survivor || !role.visible {
+                    return Err("reconnect cannot relocate or replace an original layer");
+                }
+            } else {
+                if role.band!=NativeSceneBand::Toplevel {
+                    return Err("reconnect encountered a foreign unbound shell role");
+                }
+                let rect=role.rect;
+                let w=u32::try_from(rect.width).map_err(|_|"reconnect invalid retained width")?;
+                let h=u32::try_from(rect.height).map_err(|_|"reconnect invalid retained height")?;
+                if role.visible && !from.surface_output_assignment(rect.x,rect.y,w,h,Some(survivor)).entered.contains(&survivor) {
+                    return Err("reconnect original visible pixel role had no surviving anchor");
+                }
+            }
+        }
+        Ok(self.clone())
     }
 
     /// Restore the previous placement of original toplevels and layers
@@ -2139,4 +2229,36 @@ fn installed_scale_plan_withdrawal_preserves_oversized_and_hidden_original_pixel
     assert_eq!(bridge.geometry(3),Some(planned));
     assert_eq!(bridge.update_buffer(3,700,550).unwrap(),planned);
     assert!(bridge.update_buffer(5,700,550).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn installed_scale_plan_reconnect_keeps_latest_relocated_app_and_shell_geometry() {
+    use crate::{native_mode_preview::OutputOrientation::Normal,
+        output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput,ScanoutProjection},
+        owned_shm::{OwnedClientPixels,AlphaType},layer_surface_layout::ShellLayer};
+    let projection=|id,x,w,h,scale|ScanoutProjection::new(ScaledOutput{id,logical_x:x,logical_y:0,
+        physical_width:w,physical_height:h,scale:OutputScale120::new(scale).unwrap()},Normal).unwrap();
+    let mut before=ScaledDesktopLayout::default();
+    before.reconfigure_projected(vec![projection(2,0,1024,768,180)]).unwrap();
+    let (after,viewport)=stage_installed_reconnect_layout(&before,projection(1,0,1280,800,120)).unwrap();
+    assert_eq!(viewport.size(),(1963,800));
+    assert_eq!(after.projections().iter().find(|projection|projection.native_head().id==2),before.projections().first());
+    assert_eq!(after.logical().get(1).unwrap().x,683);
+    let mut bridge=RetainedGpuLayout::with_viewport(GpuViewport::new(683,512).unwrap());
+    bridge.update_buffer(3,360,224).unwrap();
+    let rect=bridge.geometry(3).unwrap();
+    let mut renderer=RecoverableLogicalScene::default();
+    let pixels=|n|OwnedClientPixels{width:120,height:80,alpha:AlphaType::Opaque,data:vec![n;120*80*4]};
+    renderer.upsert_layer(1,GpuRect{x:0,y:0,width:683,height:40},pixels(1),2,ShellLayer::Top).unwrap();
+    renderer.upsert(3,rect,pixels(3)).unwrap();
+    let next=bridge.stage_installed_reconnect(&before,&after,viewport).unwrap();
+    let retained=renderer.stage_installed_reconnect(&before,&after,viewport).unwrap();
+    assert_eq!(next.geometry(3),Some(rect));
+    assert_eq!(retained.get(3).unwrap().rect,rect);
+    assert_eq!(retained.get(1).unwrap().layer_output(),Some(2));
+    assert!(std::ptr::eq(renderer.get(3).unwrap().pixels(),retained.get(3).unwrap().pixels()));
+    let mut wrong=before.clone();
+    wrong.reconfigure_projected(vec![projection(2,0,1024,768,120),projection(1,1024,1280,800,120)]).unwrap();
+    assert!(bridge.stage_installed_reconnect(&before,&wrong,GpuViewport::new(2304,800).unwrap()).is_err());
 }
