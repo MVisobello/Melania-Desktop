@@ -6226,6 +6226,16 @@ impl BridgeState {
         println!("MELANIA_NATIVE_RETAINED_START_SEARCH_FOCUS={}",self.focused.is_some());
     }
 
+    /// Same-card reprobe fences sampling, not an already mapped shell's
+    /// same-size repaint. No input, new role, removal, buffer resize or
+    /// presentation is admitted from this temporary unsampled queue.
+    fn installed_topology_shell_repaint_fenced(&self)->bool {
+        self.installed_renderer_transport && self.installed_withdrawal_parked &&
+            self.installed_scale_frame_fence && self.gpu_watch.connector_reprobe_pending().is_some() &&
+            !self.gpu_watch.revoked() && !self.lock_input.input_blocked() &&
+            self.native_presentation_guard.topology_quarantined(self.lifecycle.seat_active())
+    }
+
     fn commit_retained_panel(&mut self,index:usize,surface:&WlSurface)->Result<(),Box<dyn Error>> {
         use melania_native::native_surface_output_wire::CommittedLayerBuffer;
         let (attrs,buffer,scale,transform,viewport)=with_states(surface,|states|{
@@ -6235,6 +6245,7 @@ impl BridgeState {
             let cached=cached.current();
             (attrs,cached.buffer.take(),cached.buffer_scale,cached.buffer_transform,viewport)
         });
+        let topology_repaint=self.installed_topology_shell_repaint_fenced();
         let start_panel=(index==RetainedShellSurface::Start.index()).then(||self.confirmed_start_panel()).flatten();
         let panel=self.retained_panel_probe[index].as_mut().expect("matched shell role");
         let live=&self.verified_shm_outputs.as_ref().ok_or("lost retained panel layout")?.layout;
@@ -6261,6 +6272,20 @@ impl BridgeState {
             }
         };
         let extent=(rect.width,rect.height);
+        // No new configure or mutation of the fenced plan on the old
+        // topology. Accept only the exact old visible panel/desktop
+        // geometry already acknowledged; ordinary admission below still
+        // validates bounded SHM and its geometry before parking it.
+        if topology_repaint && (panel.slot>2 || !panel.mapped || panel.destroyed ||
+            panel.above_panel.is_some() || !surface.is_alive() ||
+            self.known_window_surfaces.get(panel.slot)!=Some(surface) ||
+            panel.inflight.is_some() || panel.reflow_pending.is_some() ||
+            panel.pointer_area.is_none_or(|area|area.rect!=rect || Some(area.clipped)!=visible) ||
+            panel.configure.is_none_or(|(_,old)|old!=extent) || panel.acknowledged!=Some(extent) ||
+            matches!(&buffer,Some(BufferAssignment::Removed))) {
+            if let Some(BufferAssignment::NewBuffer(source))=buffer {if !panel.owns_inflight_buffer(&source){source.release();}}
+            return Err("topology quarantine rejected changed shell geometry or lifetime".into());
+        }
         let source_ref=match &buffer {
             Some(BufferAssignment::NewBuffer(source))=>Some(source),
             _=>None,
@@ -6303,7 +6328,7 @@ impl BridgeState {
                 let (serial,extent)=panel.configure.expect("retained panel has an offered size");
                 if !panel.surface.ensure_configured() ||
                     (self.lock_input.input_blocked() && !self.qemu_lock_shortcut) ||
-                    self.native_presentation_guard.ticket(self.lifecycle.seat_active()).is_none() {
+                    (self.native_presentation_guard.ticket(self.lifecycle.seat_active()).is_none() && !topology_repaint) {
                     if !panel.owns_inflight_buffer(&source){source.release();}
                     return Err("retained panel has no live presentation scope".into());
                 }
@@ -6331,6 +6356,7 @@ impl BridgeState {
     }
 
     fn admit_acknowledged_panel_buffer(&mut self,index:usize)->Result<(),Box<dyn Error>> {
+        let topology_repaint=self.installed_topology_shell_repaint_fenced();
         let start_panel=(index==RetainedShellSurface::Start.index()).then(||self.confirmed_start_panel()).flatten();
         let panel=self.retained_panel_probe[index].as_mut().ok_or("lost retained shell role")?;
         let Some(parked)=panel.deferred.as_ref() else {return Ok(());};
@@ -6338,7 +6364,7 @@ impl BridgeState {
         if panel.configure!=Some((parked.serial,extent)) || panel.acknowledged!=Some(extent) {
             return Ok(());
         }
-        if panel.destroyed || self.native_presentation_guard.ticket(self.lifecycle.seat_active()).is_none() ||
+        if panel.destroyed || (self.native_presentation_guard.ticket(self.lifecycle.seat_active()).is_none() && !topology_repaint) ||
             self.known_window_surfaces.get(panel.slot)!=Some(panel.surface.wl_surface()) {
             panel.discard_deferred(None);
             return Err("retained panel changed before configure ACK".into());
@@ -6351,8 +6377,14 @@ impl BridgeState {
             panel.queue_removal();
             return self.submit_continuous_frame();
         }
+        if topology_repaint && (panel.slot>2 || !panel.mapped || panel.above_panel.is_some() ||
+            panel.reflow_pending.is_some() || panel.inflight.is_some() ||
+            panel.pointer_area.is_none_or(|area|panel.place(parked.request).ok()!=Some((area.rect,Some(area.clipped))))) {
+            panel.discard_deferred(None);
+            return Err("topology quarantine rejected a foreign shell ACK".into());
+        }
         let live=&self.verified_shm_outputs.as_ref().ok_or("lost retained panel layout")?.layout;
-        let DeferredPanelBuffer{request,geometry,pixels,source,callbacks,..}=
+        let DeferredPanelBuffer{request,geometry,pixels,source,mut callbacks,..}=
             panel.deferred.take().expect("same configured serial");
         let source_size=(pixels.width,pixels.height);
         let prepared=if let Some((_,panel_rect))=panel.above_panel {
@@ -6362,8 +6394,15 @@ impl BridgeState {
         };
         match prepared {
             Ok(Some(update))=>{
-                if let Some((_,RetainedPanelFlight::Pixels(old,_,_)))=panel.pending.take() {
+                if let Some((_,RetainedPanelFlight::Pixels(old,old_callbacks,_)))=panel.pending.take() {
                     if old!=source && !panel.owns_inflight_buffer(&old) {old.release();}
+                    if topology_repaint {
+                        if callbacks.len().saturating_add(old_callbacks.len())>64 {
+                            if !panel.owns_inflight_buffer(&source){source.release();}
+                            return Err("topology quarantine shell callback budget exceeded".into());
+                        }
+                        callbacks.extend(old_callbacks);
+                    }
                 }
                 let pointer_area=match panel.place(request) {
                     Ok((rect,Some(clipped)))=>ConfirmedShellPointerArea{rect,clipped},
@@ -6373,6 +6412,13 @@ impl BridgeState {
                     }
                 };
                 panel.pending=Some((update,RetainedPanelFlight::Pixels(source,callbacks,pointer_area)));
+                if topology_repaint {
+                    // This is an unsampled queued buffer, not a received
+                    // KMS frame. The fresh verified survivor proof must
+                    // precede any redraw hint or later submission.
+                    println!("MELANIA_NATIVE_INSTALLED_TOPOLOGY_SHELL_REPAINT_PARKED slot={}",panel.slot);
+                    return Ok(());
+                }
             }
             Ok(None)=>{
                 if !panel.owns_inflight_buffer(&source){source.release();}

@@ -423,6 +423,14 @@ impl NativePresentationGuard {
         self.ticket(seat_active)==Some(token)
     }
 
+    /// A topology fence has no ordinary presentation ticket. It may
+    /// retain an unsampled same-role repaint while the active seat remains
+    /// owned; this is not authority to submit or complete a frame.
+    pub fn topology_quarantined(&self,seat_active:bool)->bool {
+        seat_active && self.owner.is_some() && !self.protected_only &&
+            self.phase==PresentationPhase::TopologyQuarantined
+    }
+
     pub fn permanently_revoked(&self)->bool {
         self.phase==PresentationPhase::Revoked
     }
@@ -477,16 +485,21 @@ mod tests {
             generation:99,vblank:100};
         assert!(InstalledSurvivorProof::from_verified_flip(before,key,7,22,&receipt).is_none());
         let proof=InstalledSurvivorProof::from_verified_flip(before,key,8,22,&receipt).unwrap();
+        assert!(!guard.topology_quarantined(true));
         let fence=guard.begin_installed_withdrawal(before,true,key,now).unwrap();
         assert_eq!(guard.ticket(true),None);
+        assert!(guard.topology_quarantined(true));
+        assert!(!guard.topology_quarantined(false));
         let next=guard.finish_installed_withdrawal(fence,proof,true,now,|owned|
             owned.scanout()==(12,22,23) && owned.routing_revision()==8).unwrap();
         assert_ne!(before,next);
         assert!(!guard.accepts(before,true));
         assert!(guard.accepts(next,true));
+        assert!(!guard.topology_quarantined(true));
         let fence=guard.begin_installed_withdrawal(next,true,key,now).unwrap();
         assert!(guard.finish_installed_withdrawal(fence,proof,true,now,|_|true).is_err());
         assert!(guard.permanently_revoked());
+        assert!(!guard.topology_quarantined(true));
     }
 
 
