@@ -72,8 +72,8 @@ def build(binary: Path, version: str, commit: str, output: Path,
         raise ValueError("Physical candidate binary requires explicit candidate package scope")
     if physical_candidate_validation and (
             not staged_xwayland_validation or native_portals_config is None
-            or re.search(r"~physical[1-9][0-9]*$", version) is None):
-        raise ValueError("Physical candidate requires staged XWayland, native portals and distinct ~physicalN version")
+            or re.search(r"(?:~|\+)physical[1-9][0-9]*$", version) is None):
+        raise ValueError("Physical candidate requires staged XWayland, native portals and distinct physicalN version")
     portal_config = None
     runtime_dependencies = DEPENDENCIES
     if native_portals_config is not None:
@@ -97,7 +97,7 @@ def build(binary: Path, version: str, commit: str, output: Path,
     if physical_candidate_validation:
         # Keep the existing private root-owned package paths. Require
         # actual installed PAM and managed shell support as dependencies.
-        runtime_dependencies += ("melania-native-lock-support", "melania-packaged-preview-fixture")
+        runtime_dependencies += ("melania-native-lock-support", "melania-packaged-preview-fixture", "python3")
 
     output.mkdir(parents=True, exist_ok=True)
     archive = output / f"{PACKAGE}_{version.replace(':', '%3a')}_amd64.deb"
@@ -123,6 +123,13 @@ def build(binary: Path, version: str, commit: str, output: Path,
         if physical_candidate_validation:
             write_file(tree, "usr/lib/melania-native-diagnostic/PHYSICAL-CANDIDATE",
                        f"commit={commit}\nsha256={hashlib.sha256(binary_bytes).hexdigest()}\n")
+            # Deliberately sideload-only. The wrapper waits for an explicit
+            # active-session root permit, never grants it or registers a DM.
+            sources = Path(__file__).resolve().parent
+            write_file(tree, "usr/lib/melania-native-diagnostic/physical-test-session",
+                       (sources / "native-physical-candidate-session.sh").read_text(encoding="utf-8"), 0o755)
+            write_file(tree, "usr/lib/melania-native-diagnostic/native-physical-permit.py",
+                       (sources / "native-physical-permit.py").read_text(encoding="utf-8"), 0o755)
         installed_binary = tree / NATIVE_PATH.removeprefix("/")
         shutil.copyfile(binary, installed_binary)
         installed_binary.chmod(0o755)

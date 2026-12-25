@@ -45,16 +45,17 @@ class CandidatePackaging(unittest.TestCase):
         with self.assertRaises(ValueError):
             packager.build(self.candidate, "0.1~vm2", COMMIT, self.output, self.portal, True)
         with self.assertRaises(ValueError):
-            packager.build(self.normal, "0.1~physical1", COMMIT, self.output, self.portal, True, True)
+            packager.build(self.normal, "0.1~vm2+physical1", COMMIT, self.output, self.portal, True, True)
         with self.assertRaises(ValueError):
             packager.build(self.candidate, "0.1~vm2", COMMIT, self.output, self.portal, True, True)
         with self.assertRaises(ValueError):
-            packager.build(self.candidate, "0.1~physical1", COMMIT, self.output, self.portal, False, True)
+            packager.build(self.candidate, "0.1~vm2+physical1", COMMIT, self.output, self.portal, False, True)
         with self.assertRaises(ValueError):
-            packager.build(self.candidate, "0.1~physical1", COMMIT, self.output, None, True, True)
+            packager.build(self.candidate, "0.1~vm2+physical1", COMMIT, self.output, None, True, True)
 
     def test_candidate_package_identity_and_no_session_install(self):
-        deb = packager.build(self.candidate, "0.1~physical1", COMMIT, self.output, self.portal, True, True)
+        deb = packager.build(self.candidate, "0.1~vm2+physical1", COMMIT, self.output, self.portal, True, True)
+        subprocess.run(["dpkg", "--compare-versions", "0.1~vm2+physical1", "gt", "0.1~vm2"], check=True)
         fields = subprocess.check_output(["dpkg-deb", "-f", deb, "Depends"], text=True)
         for dependency in ("melania-native-lock-support", "melania-packaged-preview-fixture", "xwayland"):
             self.assertIn(dependency, fields)
@@ -68,6 +69,9 @@ class CandidatePackaging(unittest.TestCase):
         self.assertEqual((root / "COMMIT").read_text(), COMMIT + "\n")
         self.assertEqual((root / "melania-native").read_bytes(), self.candidate.read_bytes())
         self.assertIn(packager.PHYSICAL_ENTRY.decode(), (extracted / "usr/bin/melania-native-diagnostic").read_text())
+        self.assertTrue((root / "physical-test-session").is_file())
+        self.assertTrue((root / "native-physical-permit.py").is_file())
+        subprocess.run(["bash", "-n", root / "physical-test-session"], check=True)
         self.assertEqual(sorted(path.name for path in control.iterdir()), ["control"])
         self.assertFalse((extracted / "usr/share/wayland-sessions").exists())
         self.assertFalse((extracted / "etc").exists())
