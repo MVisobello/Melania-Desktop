@@ -21,7 +21,8 @@ const MAX_PENDING_CRTC_EVENTS: usize = 16;
 
 #[derive(Debug, Default)]
 pub struct DrmFlipEventRouter {
-    events: VecDeque<(crtc::Handle, u32)>,
+    events: VecDeque<(crtc::Handle, u32, Option<u64>)>,
+    capture_monotonic_timestamps: bool,
     // Bound to the real active kernel CRTC topology for this libseat epoch.
     owned_crtcs: Option<Vec<crtc::Handle>>,
     // Flip ioctls that actually succeeded but have not yet been acknowledged.
@@ -32,6 +33,18 @@ pub struct DrmFlipEventRouter {
 
 impl DrmFlipEventRouter {
     pub fn queued(&self) -> usize { self.events.len() }
+    // Only the explicit physical measurement path asks for this capability.
+    // DRM_CAP_TIMESTAMP_MONOTONIC is checked on this exact owned card;
+    // duration from drm_event_vblank is a timestamp, not an interval.
+    // A missing capability never changes frame routing or grants authority.
+    pub(crate) fn enable_monotonic_timestamps(&mut self,card:&impl ControlDevice)->bool {
+        if self.poisoned || !self.events.is_empty() || !self.armed_crtcs.is_empty() {
+            return false;
+        }
+        self.capture_monotonic_timestamps=
+            drm::Device::get_driver_capability(card,drm::DriverCapability::MonotonicTimestamp).ok()==Some(1);
+        self.capture_monotonic_timestamps
+    }
     /// A malformed wait must not leave an outstanding completion usable in
     /// this DRM acquisition epoch. Validate before consuming queued events.
     fn wait_deadline(&mut self, timeout: Duration) -> Result<Instant, String> {
@@ -90,7 +103,7 @@ impl DrmFlipEventRouter {
         }
         self.check_owned_crtc(crtc)?;
         if self.armed_crtcs.contains(&crtc) ||
-           self.events.iter().any(|(pending, _)| *pending == crtc) {
+           self.events.iter().any(|(pending, _, _)| *pending == crtc) {
             self.revoke();
             return Err("DRM CRTC already has an unacknowledged page flip".into());
         }
@@ -119,7 +132,10 @@ impl DrmFlipEventRouter {
         })?;
         for event in events {
             if let control::Event::PageFlip(done)=event {
-                self.enqueue(done.crtc, done.frame)?;
+                let timestamp=if self.capture_monotonic_timestamps {
+                    u64::try_from(done.duration.as_nanos()).ok().filter(|ns|*ns>0)
+                }else{None};
+                self.enqueue_with_timestamp(done.crtc,done.frame,timestamp)?;
             }
         }
         Ok(())
@@ -138,6 +154,10 @@ impl DrmFlipEventRouter {
     /// More than one queued event for the same CRTC is ambiguous when
     /// page_flip has no per-request token exposed by drm-rs 0.14.
     pub fn enqueue(&mut self, crtc: crtc::Handle, frame: u32) -> Result<(), String> {
+        self.enqueue_with_timestamp(crtc,frame,None)
+    }
+
+    fn enqueue_with_timestamp(&mut self,crtc:crtc::Handle,frame:u32,timestamp:Option<u64>)->Result<(),String> {
         if self.poisoned {
             return Err("DRM event router revoked".into());
         }
@@ -154,17 +174,22 @@ impl DrmFlipEventRouter {
         // The per-output NativeFlipLedger performs strict monotonic validation
         // on physical DRM, with a separately QEMU-gated compatibility path.
         if self.events.len() >= MAX_PENDING_CRTC_EVENTS ||
-           self.events.iter().any(|(pending, _)| *pending == crtc) {
+           self.events.iter().any(|(pending, _, _)| *pending == crtc) {
             self.revoke();
             return Err("DRM event router ambiguous or at capacity".into());
         }
-        self.events.push_back((crtc, frame));
+        self.events.push_back((crtc,frame,timestamp));
         Ok(())
     }
 
     /// Consume only the expected output's completion; preserve every other
     /// output's pending event until its caller takes it.
     pub fn take(&mut self, expected: crtc::Handle) -> Result<Option<u32>, String> {
+        Ok(self.take_with_timestamp(expected)?.map(|(frame,_)|frame))
+    }
+
+    pub(crate) fn take_with_timestamp(&mut self,expected:crtc::Handle)
+        ->Result<Option<(u32,Option<u64>)>,String> {
         if self.poisoned {
             return Err("DRM event router revoked".into());
         }
@@ -173,13 +198,13 @@ impl DrmFlipEventRouter {
             self.revoke();
             return Err("DRM page-flip wait without a submitted request".into());
         }
-        let Some(index) = self.events.iter().position(|(crtc,_)| *crtc == expected) else {
+        let Some(index) = self.events.iter().position(|(crtc,_,_)| *crtc == expected) else {
             return Ok(None);
         };
         // Consumption retires the specific CRTC's in-flight ioctl. Another
         // monitor's armed event remains available until separately consumed.
         self.armed_crtcs.retain(|crtc| *crtc != expected);
-        Ok(self.events.remove(index).map(|(_,frame)| frame))
+        Ok(self.events.remove(index).map(|(_,frame,timestamp)| (frame,timestamp)))
     }
 }
 
@@ -308,6 +333,18 @@ mod tests {
         control::from_u32(id).expect("nonzero typed DRM CRTC handle")
     }
 
+    #[test]
+    fn installed_fresh_output_cohort_keeps_timestamps_paired_with_exact_crtc() {
+        let a=crtc(1);let b=crtc(2);let mut router=DrmFlipEventRouter::default();
+        router.bind_active_crtcs(&[a,b]).unwrap();
+        router.arm_flip(a).unwrap();router.arm_flip(b).unwrap();
+        router.enqueue_with_timestamp(b,9,Some(9123)).unwrap();
+        router.enqueue_with_timestamp(a,4,Some(4567)).unwrap();
+        assert_eq!(router.take_with_timestamp(a),Ok(Some((4,Some(4567)))));
+        assert_eq!(router.take_with_timestamp(b),Ok(Some((9,Some(9123)))));
+        router.arm_flip(a).unwrap();router.enqueue(a,5).unwrap();
+        assert_eq!(router.take_with_timestamp(a),Ok(Some((5,None))));
+    }
     #[test]
     fn armed_outputs_track_independent_crtc_consumption_and_revocation() {
         let a=crtc(1);

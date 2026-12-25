@@ -3490,6 +3490,9 @@ fn run_active_multi_shm(
         ActiveScanoutProfile::InstalledSeat=>NativeMultiOutputFlips::capture(&card,&swapchains)?,
     };
     flips.require_startup_epoch(&topology,&timings)?;
+    // Only the independently admitted physical hardware candidate
+    // collects exact verified kernel monotonic presentation timestamps.
+    if physical.is_some() {flips.enable_physical_measurement_trace();}
     if let Some(wake)=display_wake.as_ref() {
         // The freshly acquired real raw cohort has already been checked
         // against the original console. Transfer only the software

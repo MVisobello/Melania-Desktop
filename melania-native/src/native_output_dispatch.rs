@@ -592,6 +592,71 @@ pub(crate) struct InstalledIdleWithdrawal {
     pub(crate) survivor:connector::Handle,
 }
 
+/// Optional physical candidate measurement trace. Kernel timestamps
+/// are admitted only from complete verified real page-flip receipts and
+/// a card advertising DRM_CAP_TIMESTAMP_MONOTONIC. Store them bounded
+/// in memory; emit chunks after retirement instead of printing each frame
+/// inside the timed workload. A missing/nonmonotonic/capped sample is
+/// explicit and invalidates the interval for exact comparative pacing.
+struct PhysicalKmsTrace {
+    epoch:MultiOutputScanoutEpoch,
+    points:std::collections::BTreeMap<(u32,u32),Vec<u64>>,
+    total:usize,
+    lost:u64,
+}
+impl PhysicalKmsTrace {
+    const CAP:usize=65_536;
+    fn new(epoch:MultiOutputScanoutEpoch)->Self {
+        println!("MELANIA_NATIVE_PHYSICAL_KMS_TRACE_BEGIN pid={} epoch={}",
+            std::process::id(),epoch.generation());
+        Self{epoch,points:Default::default(),total:0,lost:0}
+    }
+    fn record(&mut self,connector:u32,crtc:u32,ns:Option<u64>) {
+        let Some(ns)=ns.filter(|ns|*ns>0)else{self.lost=self.lost.saturating_add(1);return;};
+        if connector==0 || crtc==0 || self.total>=Self::CAP ||
+            self.points.get(&(connector,crtc)).and_then(|v|v.last()).is_some_and(|last|ns<=*last) {
+            self.lost=self.lost.saturating_add(1);
+            return;
+        }
+        self.points.entry((connector,crtc)).or_default().push(ns);
+        self.total+=1;
+    }
+}
+impl Drop for PhysicalKmsTrace {
+    fn drop(&mut self) {
+        use std::fmt::Write as _;
+        for (&(connector,crtc),points) in &self.points {
+            for chunk in points.chunks(128) {
+                let mut values=String::new();
+                for (i,ns) in chunk.iter().enumerate() {
+                    if i!=0{values.push(',');}
+                    let _=write!(values,"{ns}");
+                }
+                println!("MELANIA_NATIVE_PHYSICAL_KMS_TIMESTAMPS pid={} epoch={} connector={connector} crtc={crtc} ns={values}",
+                    std::process::id(),self.epoch.generation());
+            }
+        }
+        println!("MELANIA_NATIVE_PHYSICAL_KMS_TRACE_END pid={} epoch={} samples={} lost={}",
+            std::process::id(),self.epoch.generation(),self.total,self.lost);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn installed_fresh_output_cohort_physical_trace_rejects_missing_or_nonmonotonic_samples() {
+    let mut trace=PhysicalKmsTrace::new(MultiOutputScanoutEpoch::allocate().unwrap());
+    trace.record(36,35,Some(100));
+    trace.record(43,42,Some(95)); // independent CRTC timelines
+    trace.record(36,35,Some(110));
+    trace.record(36,35,Some(110));
+    trace.record(43,42,None);
+    trace.record(0,42,Some(120));
+    assert_eq!(trace.points.get(&(36,35)).unwrap(),&vec![100,110]);
+    assert_eq!(trace.points.get(&(43,42)).unwrap(),&vec![95]);
+    assert_eq!(trace.total,3);
+    assert_eq!(trace.lost,3);
+}
+
 /// No modesets, allocation or Wayland releases occur here. Construct ONLY
 /// after the outer libseat owner has acquired the device and allocated
 /// output-sized, distinct scanout FBs. The same FD must be the exclusive
@@ -606,6 +671,7 @@ pub struct NativeMultiOutputFlips<'card,C:ControlDevice> {
     pending_damage: std::collections::BTreeMap<u32,crate::damage_regions::OutputDamageFrame>,
     qemu_counter: bool,
     revoked: bool,
+    physical_trace:Option<PhysicalKmsTrace>,
 }
 
 impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
@@ -676,7 +742,7 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         let mut router=crate::native_drm_flip::DrmFlipEventRouter::default();
         router.bind_active_crtcs(&crtcs)?;
         Ok(Self{card,epoch:MultiOutputScanoutEpoch::allocate()?,outputs,router,damage,scaled_layout,pending_damage:Default::default(),
-            qemu_counter:false,revoked:false})
+            qemu_counter:false,revoked:false,physical_trace:None})
     }
 
     /// The caller is the explicit disposable-QEMU CLI, not a login path.
@@ -746,6 +812,26 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
             return Err("recaptured mode layout does not match the staged logical desktop".into());
         }
         Ok(dispatcher)
+    }
+
+    /// The physical candidate's independently authorized renderer is
+    /// the only caller. VM and stock packages never request this trace.
+    pub(crate) fn enable_physical_measurement_trace(&mut self) {
+        if cfg!(feature="physical-session-candidate") && self.physical_trace.is_none() && !self.revoked &&
+            !self.qemu_counter {
+            let supported=self.router.enable_monotonic_timestamps(self.card);
+            println!("MELANIA_NATIVE_PHYSICAL_KMS_TRACE_SUPPORTED={supported}");
+            if supported {self.physical_trace=Some(PhysicalKmsTrace::new(self.epoch));}
+        }
+    }
+
+    fn transfer_physical_trace(&mut self,next:&mut Self) {
+        if let Some(mut trace)=self.physical_trace.take() {
+            if !next.router.enable_monotonic_timestamps(next.card) {
+                trace.lost=trace.lost.saturating_add(1);
+            }
+            next.physical_trace=Some(trace);
+        }
     }
 
     pub fn revoked(&self)->bool { self.revoked }
@@ -1235,11 +1321,13 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         self.router.receive_ready(self.card)?;
         self.check_deadlines(std::time::Instant::now())?;
         let mut receipts=Vec::new();
+        let mut measured=Vec::new();
+        let trace_enabled=self.physical_trace.is_some();
         for output in &mut self.outputs {
             let Some(pending)=output.pending else {continue;};
             let route=output.route;
             let timing=output.timing;
-            let Some(vblank)=self.router.take(route.crtc)? else {continue;};
+            let Some((vblank,timestamp))=self.router.take_with_timestamp(route.crtc)? else {continue;};
             if std::time::Instant::now()>=pending.deadline ||
                 !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
                     self.card,route.crtc,route.connector,route.original_encoder,pending.fb,
@@ -1262,11 +1350,16 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
             output.pending=None;
             receipts.push(MultiOutputFlipReceipt{connector:route.connector,crtc:route.crtc,
                 framebuffer:pending.fb,generation:pending.generation,vblank});
+            if trace_enabled {measured.push((u32::from(route.connector),u32::from(route.crtc),timestamp));}
         }
         self.check_deadlines(std::time::Instant::now())?;
         // Before exposing the final receipts, verify every now-idle CRTC,
         // including monitors untouched by this scene generation.
         self.verify_quiescent_topology()?;
+        // Never publish timestamps from a partially failed receipt batch.
+        if let Some(trace)=self.physical_trace.as_mut() {
+            for (connector,crtc,ns) in measured {trace.record(connector,crtc,ns);}
+        }
         Ok(receipts)
     }
 }
@@ -1326,6 +1419,7 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
                 return Err("protected raw wake lost complete fresh repaint obligation".into());
             }
             receipt.verify_current(self.card,&mut guard).map_err(|error|error.to_string())?;
+            self.transfer_physical_trace(&mut next);
             *self=next;
             Ok(())
         })();
@@ -1378,6 +1472,7 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
                 return Err("installed modeset adoption lost verified complete repaint obligation".into());
             }
             receipt.verify_current(self.card,&mut guard).map_err(|error|error.to_string())?;
+            self.transfer_physical_trace(&mut next);
             *self=next;
             println!("MELANIA_NATIVE_INSTALLED_RESOLUTION_DISPATCH_ADOPTED generation={} restored={}",
                 receipt.generation,receipt.restored);
@@ -1445,6 +1540,7 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
             retained.ledger=std::mem::take(&mut self.outputs[0].ledger);
             let epoch=next.epoch;
             self.revoke();
+            self.transfer_physical_trace(&mut next);
             *self=next;
             println!("MELANIA_NATIVE_INSTALLED_RECONNECT_DISPATCH_ADOPTED routing_revision={} survivor={} returning={}",
                 epoch.generation(),survivor_id,returning_id);
@@ -1516,6 +1612,7 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
             receipt.verify_survivor_front(self.card,front,&mut guard).map_err(|error|error.to_string())?;
             let epoch=next.epoch;
             self.revoke();
+            self.transfer_physical_trace(&mut next);
             *self=next;
             println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_SURVIVOR_RAW_DISPATCH_ADOPTED generation={} routing_revision={} connector={}",
                 restored.generation,epoch.generation(),raw.id);
@@ -1585,6 +1682,7 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
             next.outputs[0].ledger=std::mem::take(&mut self.outputs[survivor].ledger);
             let epoch=next.epoch;
             self.revoke();
+            self.transfer_physical_trace(&mut next);
             *self=next;
             println!("MELANIA_NATIVE_INSTALLED_WITHDRAWAL_DISPATCH_ADOPTED generation={} routing_revision={} connector={}",
                 receipt.generation,epoch.generation(),raw.id);
