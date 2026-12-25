@@ -127,6 +127,7 @@ struct Client {
     raw_output_invalid:bool,
     raw_kept_proxy:Option<wl_output::WlOutput>,
     raw_kept_connector:Option<u32>,
+    pending_kept_scale:Option<(u32,u32,u32)>,
     gpu_seat:Option<wl_seat::WlSeat>,
     gpu_keyboard_enters:Vec<wl_surface::WlSurface>,
     gpu_pointer_enters:Vec<(wl_surface::WlSurface,f64,f64)>,
@@ -924,22 +925,28 @@ fn installed_lock_keep_raw_before_sleep(state:&mut Client,queue:&mut wayland_cli
     if request(path,ModeCommand::Revert(generation))?!=ModeReply::Rejected{
         return Err("raw sleep accepted stale kept decision".into());}
     state.raw_kept_proxy=Some(proxy.clone());state.raw_kept_connector=Some(choice.connector);
-    verify_installed_raw_kept_wire(state,path)?;
-    println!("MELANIA_QEMU_PACKAGED_APP_DISPLAY_KEPT_RAW frame={index} connector={} raw=800x600@60317 role={}",
-        choice.connector,surface.id().protocol_id());
+    verify_installed_raw_kept_proxy(state)?;
+    // The bridge deliberately invalidates its old ordinary frame boundary
+    // after either Keep or Revert. A fresh catalogue is unavailable until
+    // the *next* real app frame. Frame four proves the fresh catalogue.
+    println!("MELANIA_QEMU_PACKAGED_APP_DISPLAY_KEPT_RAW_DECISION_SETTLED frame={index} generation={generation}");
     std::io::stdout().flush()?;
     Ok(generation)
 }
 
-fn verify_installed_raw_kept_wire(state:&Client,path:&std::path::Path)->Result<(),Box<dyn Error>> {
-    use melania_control::display_catalog::{request,CatalogCommand,CatalogReply};
+fn verify_installed_raw_kept_proxy(state:&Client)->Result<(),Box<dyn Error>> {
     let proxy=state.raw_kept_proxy.as_ref().ok_or("raw sleep lost initial kept output proxy")?;
-    let selected=state.raw_kept_connector.ok_or("raw sleep lost kept connector identity")?;
     if state.raw_output_invalid || state.raw_output_witnesses.len()!=2 ||
         !state.raw_output_witnesses.iter().any(|(_,p,_,mode,_)|p==proxy && *mode==Some((800,600,60317))) ||
         !state.raw_output_witnesses.iter().any(|(_,p,_,mode,_)|p!=proxy && *mode==Some((1280,800,74994))) {
         return Err("raw sleep lost actual kept or original spectator wire mode".into());
     }
+    Ok(())
+}
+fn verify_installed_raw_kept_wire(state:&Client,path:&std::path::Path)->Result<(),Box<dyn Error>> {
+    use melania_control::display_catalog::{request,CatalogCommand,CatalogReply};
+    verify_installed_raw_kept_proxy(state)?;
+    let selected=state.raw_kept_connector.ok_or("raw sleep lost kept connector identity")?;
     let CatalogReply::Catalog{revision,heads:2}=request(path,CatalogCommand::List)? else{
         return Err("raw sleep lost fresh verified dual catalog".into());};
     let mut n=0;
@@ -1041,19 +1048,13 @@ fn installed_lock_display_roundtrip(state:&mut Client,queue:&mut wayland_client:
     }
     if kept_sleep {
         let expected=if keeping {target}else{baseline};
-        let deadline=Instant::now()+Duration::from_secs(10);
-        loop {
-            match request_scale(path,ScaleCommand::Options)? {
-                ScaleReply::Options{connector,current120,..}
-                    if connector==choice.connector && current120==expected=>break,
-                ScaleReply::Rejected if Instant::now()<deadline=>{},
-                _=>return Err("kept sleep scale catalog did not preserve the exact choice".into()),
-            }
-            queue.roundtrip(state)?;
-            if state.frame_done_count!=index || !surface.is_alive(){return Err("kept sleep lost original app".into());}
-            thread::sleep(Duration::from_millis(40));
+        // The freshly settled actual geometry is valid, but the worker's
+        // old frame cannot authorize a second catalogue request. Let the
+        // original app provide its next normal frame; verify the exact
+        // choice from that new acknowledged epoch at frame 4 or 10.
+        if state.pending_kept_scale.replace((index,choice.connector,expected)).is_some(){
+            return Err("overlapping kept-scale verification".into());
         }
-        println!("MELANIA_QEMU_PACKAGED_APP_DISPLAY_KEPT_SCALE frame={index} scale120={expected} role={}",surface.id().protocol_id());
     }
     println!("MELANIA_QEMU_PACKAGED_APP_LOCK_DISPLAY_ROUNDTRIP frame={index} generation={generation} role={}",surface.id().protocol_id());
     std::io::stdout().flush()?;
@@ -1506,6 +1507,47 @@ fn main()->Result<(),Box<dyn Error>> {
             std::io::stdout().flush()?;
             wait_x11_stage("ready\n")?;
         }
+        if let Some((origin,connector,expected))=state.pending_kept_scale.take() {
+            use melania_control::display_catalog::{request_scale,ScaleCommand,ScaleReply};
+            let path=installed_lock_display.as_ref().ok_or("kept sleep lost actual display endpoint")?;
+            if !installed_kept_sleep || index!=origin+1 || !matches!(origin,3|9){
+                return Err("kept sleep lacked the exact next fresh ordinary frame".into());
+            }
+            let deadline=Instant::now()+Duration::from_secs(10);
+            loop {
+                match request_scale(path,ScaleCommand::Options)? {
+                    ScaleReply::Options{connector:seen,current120,..} if seen==connector && current120==expected=>break,
+                    ScaleReply::Rejected if Instant::now()<deadline=>{},
+                    other=>return Err(format!("fresh kept-scale catalogue did not preserve chosen connector/scale: {other:?}").into()),
+                }
+                queue.roundtrip(&mut state)?;
+                if state.frame_done_count!=index || !surface.is_alive(){return Err("kept sleep lost original app".into());}
+                thread::sleep(Duration::from_millis(40));
+            }
+            println!("MELANIA_QEMU_PACKAGED_APP_DISPLAY_KEPT_SCALE frame={origin} scale120={expected} role={}",surface.id().protocol_id());
+            std::io::stdout().flush()?;
+        }
+        if installed_kept_raw_sleep && matches!(index,4|10) {
+            use melania_control::display_catalog::{request,CatalogCommand,CatalogReply};
+            let path=installed_lock_display.as_ref().ok_or("raw sleep lost actual display endpoint")?;
+            let deadline=Instant::now()+Duration::from_secs(10);
+            loop {
+                match request(path,CatalogCommand::List)? {
+                    CatalogReply::Catalog{heads:2,..}=>break,
+                    CatalogReply::Rejected if Instant::now()<deadline=>{},
+                    other=>return Err(format!("fresh kept raw catalog unavailable after original ordinary frame: {other:?}").into()),
+                }
+                queue.roundtrip(&mut state)?;
+                if state.frame_done_count!=index || !surface.is_alive(){return Err("kept raw sleep lost original role".into());}
+                thread::sleep(Duration::from_millis(40));
+            }
+            verify_installed_raw_kept_wire(&state,path)?;
+            if index==4 {
+                println!("MELANIA_QEMU_PACKAGED_APP_DISPLAY_KEPT_RAW frame=3 connector={} raw=800x600@60317 role={}",
+                    state.raw_kept_connector.ok_or("missing original kept connector")?,surface.id().protocol_id());
+                std::io::stdout().flush()?;
+            }
+        }
         if let Some(path)=installed_lock_display.as_ref().filter(|_|matches!(index,3|9)) {
             let stale=if index==9 && installed_wake_pointer {
                 Some((display_sleep_choice.take().ok_or("missing actual pre-sleep catalog")?,
@@ -1522,7 +1564,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 installed_lock_display_roundtrip(&mut state,&mut queue,&surface,path,index,stale,
                     installed_lock_active && index==3,prior_confirmation,installed_kept_sleep)?
             };
-            if installed_kept_raw_sleep && index==9 {verify_installed_raw_kept_wire(&state,path)?;}
+            if installed_kept_raw_sleep && index==9 {verify_installed_raw_kept_proxy(&state)?;}
             if index==3 {display_first_generation=Some(generation);}
             if installed_x11_sleep {
                 println!("MELANIA_QEMU_PACKAGED_APP_X11_SLEEP_DISPLAY_SETTLED frame={index}");
