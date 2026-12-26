@@ -7171,8 +7171,25 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                     state.continuous_frame_count>0 {
                     use melania_native::native_lock_gesture::LockGestureAction;
                     let registry=state.lifecycle.input_registry();
-                    match state.installed_lock_gesture.key(registry,&id,code.checked_sub(8),
-                        pressed,event.count(),event.time()) {
+                    let action=state.installed_lock_gesture.key(registry,&id,code.checked_sub(8),
+                        pressed,event.count(),event.time());
+                    // Only the explicit disposable kept-raw S3 observer:
+                    // report named pre-protection chord edges, never text or
+                    // actual credentials. Physical sessions have no VM opt-in.
+                    if !state.installed_physical_display && state.installed_display_lock_experiment &&
+                        melania_native::native_gbm_scanout::installed_display_kept_raw_sleep_vm_opt_in() {
+                        let edge=match (code.checked_sub(8),pressed) {
+                            (Some(125|126),true)=>Some("META_DOWN"),
+                            (Some(38),true)=>Some("LETTER_DOWN"),
+                            (Some(38),false)=>Some("LETTER_UP"),
+                            (Some(125|126),false)=>Some("META_UP"),
+                            _=>None,
+                        };
+                        if let Some(edge)=edge {
+                            println!("MELANIA_NATIVE_INSTALLED_KEPT_RAW_LOCK_EDGE={edge} count={} action={action:?}",event.count());
+                        }
+                    }
+                    match action {
                         LockGestureAction::Consume=>return,
                         LockGestureAction::Request=>{
                             installed_request=state.installed_lock_gesture.take_request(registry);

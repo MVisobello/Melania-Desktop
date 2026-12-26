@@ -549,9 +549,18 @@ def run_ordinary_packaged_lock(args):
             if ordinary_app_point(still_open) != point or still_open[1:] != before[1:]:
                 raise RuntimeError("awake suspend did not begin with the original desktop")
         else:
+            # A settled raw-mode change makes the TCG display/input loop
+            # briefly slower than the unchanged-mode fixture. Let F7's
+            # release and each physical chord edge reach a separate poll.
+            # The entire chord still remains below the recognizer's 2s limit.
+            if args.ordinary_kept_raw:
+                time.sleep(0.45)
+            edge_gap = 0.25 if args.ordinary_kept_raw else 0.08
             for key, down in (("meta_l", True), ("l", True), ("l", False), ("meta_l", False)):
                 key_edge(args.qmp, key, down)
-                time.sleep(0.08)
+                time.sleep(edge_gap)
+            if args.ordinary_kept_raw:
+                print("MELANIA_QEMU_ORDINARY_LOCK_HOST_RAW_LOCK_CHORD_SENT=true", flush=True)
             wait("PROMPT_READY")
             primary, *secondary = capture("prompt")
             initial_prompt = primary
