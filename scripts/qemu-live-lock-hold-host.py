@@ -159,24 +159,28 @@ def timed_ordinary_credential(qmp, secret):
         raise RuntimeError("private QMP password delivery failed") from None
 
 
-def verify_graphical_primary(size, pixels, rejected=False):
-    """Independent host mask for the upright 1280x800 / 100% fixture."""
-    if size != (1280, 800):
+def verify_graphical_primary(size, pixels, rejected=False, expected_size=(1280, 800)):
+    """Independent host 100% mask at the exact original/kept selected extent."""
+    if size != expected_size or expected_size not in ((1280,800),(800,600)):
         raise RuntimeError("graphical hold has wrong primary extent")
+    width, height = size
+    dx, dy = (width-1280)//2, (height-800)//2
     panel, field, accent, white = (bytes(x) for x in
         ((24, 31, 44), (10, 15, 24),
          (255, 164, 164) if rejected else (138, 187, 255), (249, 250, 252)))
     ink = [0, 0, 0]
-    for y in range(800):
-        row = pixels[(y * 1280) * 3:((y + 1) * 1280) * 3]
+    for py in range(height):
+        y = py-dy
+        row = pixels[(py * width) * 3:((py + 1) * width) * 3]
         if not 338 <= y < 462:
             if any(row):
-                raise RuntimeError(f"graphical hold exposed pixels outside the card at row {y}")
+                raise RuntimeError(f"graphical hold exposed pixels outside the card at row {py}")
             continue
-        if any(row[:494 * 3]) or any(row[786 * 3:]):
-            raise RuntimeError(f"graphical hold exposed pixels beside the card at row {y}")
-        for x in range(494, 786):
-            rgb = row[x * 3:x * 3 + 3]
+        if any(row[:(494+dx) * 3]) or any(row[(786+dx) * 3:]):
+            raise RuntimeError(f"graphical hold exposed pixels beside the card at row {py}")
+        for px in range(494+dx, 786+dx):
+            x = px-dx
+            rgb = row[px * 3:px * 3 + 3]
             if 518 <= x < 762 and 386 <= y < 422:
                 base = field if 520 <= x < 760 and 388 <= y < 420 else accent
             else:
@@ -500,7 +504,8 @@ def run_ordinary_packaged_lock(args):
     deadline = time.monotonic() + args.timeout
     original_count = args.ordinary_output_count
     console_modes = [(1280, 800)] if original_count == 1 else [(1280, 800), (1024, 768)]
-    expected_modes = [(1280, 800), (800, 600)] if args.ordinary_kept_raw else console_modes
+    expected_modes = ([(800,600),(800,600)] if args.ordinary_kept_raw_both else
+                      [(1280,800),(800,600)] if args.ordinary_kept_raw else console_modes)
 
     def wait(step):
         wait_marker(args.serial, f"MELANIA_QEMU_ORDINARY_LOCK_{step}=true", deadline)
@@ -510,7 +515,8 @@ def run_ordinary_packaged_lock(args):
                   for head in range(original_count)]
         actual_modes = [image[0] for image in images]
         if actual_modes != expected_modes and not (
-                allow_console_seed and args.ordinary_kept_raw and actual_modes == console_modes):
+                allow_console_seed and args.ordinary_kept_raw and
+                all(actual in (old,kept) for actual,old,kept in zip(actual_modes,console_modes,expected_modes))):
             raise RuntimeError("ordinary lock changed the original verified monitor modes")
         return images
 
@@ -549,7 +555,7 @@ def run_ordinary_packaged_lock(args):
             wait("PROMPT_READY")
             primary, *secondary = capture("prompt")
             initial_prompt = primary
-            verify_graphical_primary(*primary)
+            verify_graphical_primary(*primary, expected_size=expected_modes[0])
             if any(any(pixels) for _, pixels in secondary):
                 raise RuntimeError("ordinary lock exposed secondary monitor pixels")
         if args.ordinary_s3:
@@ -587,7 +593,7 @@ def run_ordinary_packaged_lock(args):
             try:
                 while True:
                     primary, *secondary = capture("woke-protected", allow_console_seed=True)
-                    if args.ordinary_kept_raw and [image[0] for image in [primary, *secondary]] == console_modes:
+                    if args.ordinary_kept_raw and [image[0] for image in [primary, *secondary]] != expected_modes:
                         # During explicit raw restoration a freshly acquired
                         # console may briefly have its original raw modes.
                         # Wait only for all-black or already known inactive
@@ -616,16 +622,18 @@ def run_ordinary_packaged_lock(args):
                     primary_pending = (not any(primary[1]) or
                                        hashlib.sha256(primary[1]).hexdigest() == inactive[0])
                     if not primary_pending:
-                        verify_graphical_primary(*primary)
+                        verify_graphical_primary(*primary, expected_size=expected_modes[0])
                         if not secondary_inactive:
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_PROTECTED_NOTICE=true", flush=True)
                             wait("S3_INPUT_FENCED")
                             primary, *secondary = capture("woke-locked")
-                            verify_graphical_primary(*primary)
+                            verify_graphical_primary(*primary, expected_size=expected_modes[0])
                             if primary == initial_prompt or any(any(pixels) for _, pixels in secondary):
                                 raise RuntimeError("installed wake did not keep its distinct protected prompt")
                             if args.ordinary_kept_raw:
                                 print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_KEPT_RAW_PIXELS=true", flush=True)
+                                if args.ordinary_kept_raw_both:
+                                    print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_KEPT_RAW_BOTH_PIXELS=true", flush=True)
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_LOCKED_FRAME=true", flush=True)
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_INPUT_FENCED=true", flush=True)
                             time.sleep(10)
@@ -636,7 +644,7 @@ def run_ordinary_packaged_lock(args):
                             wait("S3_PROTECTED_KEY")
                             wait("S3_AUTH_READY")
                             ready, *secondary = capture("woke-auth-ready")
-                            verify_graphical_primary(*ready)
+                            verify_graphical_primary(*ready, expected_size=expected_modes[0])
                             if any(any(pixels) for _, pixels in secondary):
                                 raise RuntimeError("installed wake Ready exposed secondary pixels")
                             # Actual fixture account passwords are 24 hex digits.
@@ -644,14 +652,14 @@ def run_ordinary_packaged_lock(args):
                             type_credential(args.qmp, b"wrong")
                             wait("S3_AUTH_DENIED")
                             denied, *secondary = capture("woke-auth-denied")
-                            verify_graphical_primary(*denied, rejected=True)
+                            verify_graphical_primary(*denied, rejected=True, expected_size=expected_modes[0])
                             if any(any(pixels) for _, pixels in secondary) or denied == ready:
                                 raise RuntimeError("installed wake denial did not preserve protected outputs")
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_PAM_DENIAL_PROTECTED=true", flush=True)
                             press_key(args.qmp, "ret", edge_delay=0.25)
                             wait("S3_AUTH_RETRY_READY")
                             retry, *secondary = capture("woke-auth-retry")
-                            verify_graphical_primary(*retry)
+                            verify_graphical_primary(*retry, expected_size=expected_modes[0])
                             if any(any(pixels) for _, pixels in secondary):
                                 raise RuntimeError("installed wake retry exposed secondary pixels")
                             try:
@@ -722,7 +730,7 @@ def run_ordinary_packaged_lock(args):
             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_WRONG_INPUT_DELIVERED=true", flush=True)
             wait("REJECTED_READY")
             primary, *secondary = capture("rejected")
-            verify_graphical_primary(*primary, rejected=True)
+            verify_graphical_primary(*primary, rejected=True, expected_size=expected_modes[0])
             if any(any(pixels) for _, pixels in secondary):
                 raise RuntimeError("ordinary rejection exposed secondary monitor pixels")
             # Retry binds a fresh editor. Let the neutral key and its
@@ -782,6 +790,8 @@ def main():
                         help="Verify actual installed Settings launched by Start search")
     parser.add_argument("--ordinary-kept-raw", action="store_true",
                         help="Require actual kept secondary 800x600 timing before and after protected S3")
+    parser.add_argument("--ordinary-kept-raw-both", action="store_true",
+                        help="Require real kept 800x600 timing on both original monitors")
     parser.add_argument("--ordinary-output-count", type=int, choices=(1, 2), default=2,
                         help="Expected independently verified ordinary lock output cohort")
     parser.add_argument("--ordinary-s3", action="store_true")
@@ -796,6 +806,8 @@ def main():
         parser.error("--ordinary-s3 requires --ordinary-packaged")
     if args.ordinary_output_count == 1 and (not args.ordinary_packaged or args.ordinary_s3_awake):
         parser.error("single-output witness requires the exact ordinary protected fixture")
+    if args.ordinary_kept_raw_both and not args.ordinary_kept_raw:
+        parser.error("two kept raw timings require ordinary-kept-raw scope")
     if args.ordinary_kept_raw and (not args.ordinary_packaged or not args.ordinary_s3 or
             args.ordinary_s3_awake or args.ordinary_output_count != 2):
         parser.error("kept raw wake witness requires the exact dual protected S3 fixture")

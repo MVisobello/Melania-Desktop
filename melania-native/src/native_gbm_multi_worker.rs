@@ -2861,6 +2861,7 @@ pub fn installed_display_lock_vm_opt_in()->bool {
          (flag(&marker,"mixed-scale-generic-display-lock-s3-revert\n") ||
           flag(&marker,"mixed-scale-generic-display-kept-lock-s3-revert\n") ||
           flag(&marker,"mixed-scale-generic-display-kept-raw-lock-s3-revert\n") ||
+          flag(&marker,"mixed-scale-generic-display-kept-raw-both-lock-s3-revert\n") ||
            single_count && flag(&marker,"mixed-scale-generic-display-single-lock-s3-revert\n") ||
           flag(&marker,"mixed-scale-generic-display-xwayland-lock-s3-revert\n")) &&
              flag(&payload.join("packaged-preview-s3"),"deep\n")) &&
@@ -2885,7 +2886,7 @@ pub fn installed_display_sleep_vm_opt_in()->bool {
         fs::symlink_metadata(path).is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
         matches!(fs::read_to_string(path).ok().as_deref(),
             Some("mixed-scale-generic-display-lock-s3-revert\n"|"mixed-scale-generic-display-kept-lock-s3-revert\n"|"mixed-scale-generic-display-xwayland-lock-s3-revert\n"|"mixed-scale-generic-display-single-lock-s3-revert\n"|
-                "mixed-scale-generic-display-kept-raw-lock-s3-revert\n"))
+                "mixed-scale-generic-display-kept-raw-lock-s3-revert\n"|"mixed-scale-generic-display-kept-raw-both-lock-s3-revert\n"))
 }
 
 /// Scoped protected wake test from an already kept software projection.
@@ -2906,7 +2907,9 @@ pub fn installed_display_kept_raw_sleep_vm_opt_in()->bool {
     let path=Path::new("/mnt/melania-native-package/packaged-preview-mixed-scale");
     installed_display_sleep_vm_opt_in() &&
         fs::symlink_metadata(path).is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o777==0o444) &&
-        fs::read_to_string(path).ok().as_deref()==Some("mixed-scale-generic-display-kept-raw-lock-s3-revert\n")
+        matches!(fs::read_to_string(path).ok().as_deref(),
+            Some("mixed-scale-generic-display-kept-raw-lock-s3-revert\n"|
+                "mixed-scale-generic-display-kept-raw-both-lock-s3-revert\n"))
 }
 
 /// Initial, explicitly isolated X11 + protected-display sleep test.
@@ -4199,8 +4202,10 @@ fn run_active_multi_shm(
                     viewport=GpuViewport::for_verified_installed_horizontal_cohort(flips.scaled_layout().logical().outputs())?;
                     guard()?;
                     resolution_uncertain.store(false,std::sync::atomic::Ordering::Release);
-                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_KEPT_RAW_BLACK_FRONTS={} connector={selected} width={} height={}",
-                        black.len(),wanted.size().0,wanted.size().1);
+                    for &(connector,mode) in &wanted {
+                        println!("MELANIA_NATIVE_INSTALLED_SLEEP_KEPT_RAW_BLACK_FRONTS={} connector={} width={} height={}",
+                            black.len(),u32::from(connector),mode.size().0,mode.size().1);
+                    }
                 }
             } else {
             println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_LIVE_FRONTS_VERIFIED=true");

@@ -31,6 +31,7 @@ combined_display_x11=no
 combined_display_sleep=no
 combined_kept_sleep=no
 combined_kept_raw_sleep=no
+combined_kept_raw_both_sleep=no
 combined_display_active_lock=no
 generic_display=no
 single_display=no
@@ -128,12 +129,15 @@ if [[ -e "$payload/packaged-preview-mixed-scale" ]]; then
          "$(cat "$payload/packaged-preview-s3")" == deep && ! -e "$payload/packaged-preview-s3-awake" ]] ||
         fail combined_lock_requires_the_protected_S3_PAM_fixture
       scale_decision=revert; generic_display=yes; generic_x11=yes; combined_display_lock=yes; combined_display_sleep=yes; combined_display_x11=yes; scene_roles=4 ;;
-    mixed-scale-generic-display-kept-raw-lock-s3-revert)
+    mixed-scale-generic-display-kept-raw-lock-s3-revert|mixed-scale-generic-display-kept-raw-both-lock-s3-revert)
       [[ "$continuity" == YES_DISPOSABLE_QEMU && "$expected_outputs" == 2 &&
          -f "$payload/packaged-preview-s3" && "$(cat "$payload/packaged-preview-s3")" == deep &&
          ! -e "$payload/packaged-preview-s3-awake" ]] ||
         fail combined_lock_requires_the_protected_kept_raw_S3_PAM_fixture
-      scale_decision=revert; generic_display=yes; combined_display_lock=yes; combined_display_sleep=yes; combined_kept_raw_sleep=yes; scene_roles=3 ;;
+      scale_decision=revert; generic_display=yes; combined_display_lock=yes; combined_display_sleep=yes; combined_kept_raw_sleep=yes; scene_roles=3
+      if [[ "$(cat "$payload/packaged-preview-mixed-scale")" == mixed-scale-generic-display-kept-raw-both-lock-s3-revert ]]; then
+        combined_kept_raw_both_sleep=yes
+      fi ;;
     mixed-scale-generic-display-kept-lock-s3-revert)
       [[ "$continuity" == YES_DISPOSABLE_QEMU && -f "$payload/packaged-preview-s3" &&
          "$(cat "$payload/packaged-preview-s3")" == deep && ! -e "$payload/packaged-preview-s3-awake" ]] ||
@@ -539,6 +543,7 @@ if [[ "$expected_outputs" == 2 ]]; then
       if [[ "$combined_kept_raw_sleep" == yes ]]; then
         client_fixture+=(MELANIA_QEMU_PACKAGED_APP_KEPT_RAW_SLEEP=YES_DISPOSABLE_QEMU)
         client_budget=185s
+        if [[ "$combined_kept_raw_both_sleep" == yes ]]; then client_budget=220s; fi
       fi
       if [[ "$combined_display_active_lock" == yes ]]; then
         client_fixture+=(MELANIA_QEMU_PACKAGED_APP_LOCK_DISPLAY_ACTIVE=YES_DISPOSABLE_QEMU)
@@ -799,10 +804,13 @@ if [[ "$expected_outputs" == 2 ]]; then
       # Real original role, actual two roundtrips around the independently
       # observed PAM lock; neither scripted IPC nor the client's marker
       # alone is sufficient to prove a protected display session.
-      awk -v active="$combined_display_active_lock" -v raw="$combined_kept_raw_sleep" '
+      awk -v active="$combined_display_active_lock" -v raw="$combined_kept_raw_sleep" -v both="$combined_kept_raw_both_sleep" '
         /^MELANIA_QEMU_PACKAGED_APP_DISPLAY_KEPT_RAW frame=3 connector=[1-9][0-9]* raw=800x600@60317 role=[1-9][0-9]*$/ {
-          if(raw=="yes" && active=="no"){first=NR; role=$5; f++}else bad=1}
+          if(raw=="yes" && active=="no"){first=NR; role=$5; right=$3; f++}else bad=1}
+        /^MELANIA_QEMU_PACKAGED_APP_DISPLAY_KEPT_RAW_PRIMARY frame=4 connector=[1-9][0-9]* raw=800x600@60317 role=[1-9][0-9]*$/ {
+          if(both!="yes" || $3==right || $5!=role)bad=1; primary=NR; pb++}
         /^MELANIA_QEMU_PACKAGED_APP_DISPLAY_KEPT_RAW_AFTER_WAKE=true$/ {raw_after=NR; rw++}
+        /^MELANIA_QEMU_PACKAGED_APP_DISPLAY_KEPT_RAW_BOTH_AFTER_WAKE=true$/ {both_after=NR; bw++}
         /^MELANIA_QEMU_PACKAGED_APP_LOCK_DISPLAY_ROUNDTRIP frame=3 generation=9223372036854775810 role=[1-9][0-9]*$/ {if(active=="no"){first=NR; role=$4; f++}else bad=1}
         /^MELANIA_QEMU_PACKAGED_APP_LOCK_DISPLAY_ACTIVE_CANDIDATE frame=3 generation=9223372036854775810 role=[1-9][0-9]*$/ {if(active=="yes"){first=NR; role=$4; f++}else bad=1}
         /^MELANIA_QEMU_PACKAGED_APP_ACTIVE_LOCK_READY generation=9223372036854775810 remaining_ms=[1-9][0-9]*$/ {
@@ -812,39 +820,54 @@ if [[ "$expected_outputs" == 2 ]]; then
         /^MELANIA_QEMU_PACKAGED_APP_HELD_AFTER_6=true$/ {held=NR}
         /^MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F9=true$/ {returned=NR}
         /^MELANIA_QEMU_PACKAGED_APP_ACTIVE_LOCK_STALE_DECISION_REJECTED=true$/ {stale=NR; t++}
-        /^MELANIA_QEMU_PACKAGED_APP_LOCK_DISPLAY_ROUNDTRIP frame=9 generation=9223372036854775812 role=[1-9][0-9]*$/ {second=NR; s++; if ($4!=role) bad=1}
+        /^MELANIA_QEMU_PACKAGED_APP_LOCK_DISPLAY_ROUNDTRIP frame=9 generation=922337203685477581[24] role=[1-9][0-9]*$/ {
+          second=NR; s++; if ($4!=role || $3!=(both=="yes"?"generation=9223372036854775814":"generation=9223372036854775812")) bad=1}
         END {exit !(f==1 && s==1 && first<held && held<returned && returned<second &&
             (raw=="yes"?rw==1 && returned<raw_after && raw_after<second:rw==0) &&
+            (both=="yes"?pb==1 && bw==1 && first<primary && primary<held && raw_after<both_after && both_after<second:pb==0 && bw==0) &&
             (active=="yes"?a==1 && t==1 && first<ready && ready<held && returned<stale && stale<second:a==0 && t==0) && !bad)}
       ' "$work/client.log" || fail combined_lock_original_display_roundtrips_missing
       if [[ "$combined_kept_raw_sleep" == yes ]]; then
-        awk '
-          /^MELANIA_NATIVE_INSTALLED_RESOLUTION_KMS generation=9223372036854775810 restored=false crtc=[1-9][0-9]* sequence=[0-9]+$/ {
-            if(raw_crtc[$4]++)bad=1; rc++}
-          /^MELANIA_NATIVE_INSTALLED_RESOLUTION_REPAINT_KMS generation=9223372036854775810 connector=[1-9][0-9]* crtc=[1-9][0-9]* fb=[1-9][0-9]*$/ {
-            if(raw_repaint[$4]++)bad=1; candidate=NR; rp++}
-          /^MELANIA_NATIVE_INSTALLED_RESOLUTION_KEPT connector=[1-9][0-9]* width=800 height=600$/ {kept=NR; k++}
+        awk -v both="$combined_kept_raw_both_sleep" '
+          BEGIN {
+            g1="generation=9223372036854775810";
+            g2="generation=9223372036854775812";
+            s1=(both=="yes"?"generation=9223372036854775814":g2);
+            s2=(both=="yes"?"generation=9223372036854775815":"generation=9223372036854775813");
+            changes=(both=="yes"?2:1)
+          }
+          /^MELANIA_NATIVE_INSTALLED_RESOLUTION_KMS generation=922337203685477581[02] restored=false crtc=[1-9][0-9]* sequence=[0-9]+$/ {
+            if(($2!=g1 && ($2!=g2 || both!="yes")) || raw_crtc[$2,$4]++)bad=1; rc[$2]++}
+          /^MELANIA_NATIVE_INSTALLED_RESOLUTION_REPAINT_KMS generation=922337203685477581[02] connector=[1-9][0-9]* crtc=[1-9][0-9]* fb=[1-9][0-9]*$/ {
+            if(($2!=g1 && ($2!=g2 || both!="yes")) || raw_repaint[$2,$4]++ || !raw_crtc[$2,$4])bad=1;
+            candidate[$2]=NR; rp[$2]++}
+          /^MELANIA_NATIVE_INSTALLED_RESOLUTION_KEPT connector=[1-9][0-9]* width=800 height=600$/ {
+            if(keep_connector[$2]++)bad=1; kept[++k]=NR}
           /^MELANIA_NATIVE_INSTALLED_LOCK_PROMPT_PRESENTED=true$/ {lock=NR; l++}
           /^MELANIA_NATIVE_INSTALLED_SLEEP_KEPT_RAW_SEED_PINNED=true$/ {seed=NR; sd++}
           /^MELANIA_NATIVE_INSTALLED_SLEEP_DRM_RETIRED=true$/ {retired=NR}
           /^MELANIA_NATIVE_INSTALLED_SLEEP_KEPT_RAW_KMS crtc=[1-9][0-9]* sequence=[0-9]+$/ {
-            if(wake_crtc[$2]++)bad=1; if(!raw_crtc[$2])bad=1; events=NR; e++}
-          /^MELANIA_NATIVE_INSTALLED_SLEEP_KEPT_RAW_BLACK_FRONTS=2 connector=[1-9][0-9]* width=800 height=600$/ {black=NR; b++}
+            if(wake_crtc[$2]++)bad=1; if(!raw_crtc[g1,$2] || (both=="yes" && !raw_crtc[g2,$2]))bad=1; events=NR; e++}
+          /^MELANIA_NATIVE_INSTALLED_SLEEP_KEPT_RAW_BLACK_FRONTS=2 connector=[1-9][0-9]* width=800 height=600$/ {
+            if(wake_conn[$2]++ || !keep_connector[$2])bad=1; black=NR; b++}
           /^MELANIA_NATIVE_INSTALLED_SLEEP_KEPT_RAW_BRIDGE_PROTECTED_VERIFIED=true$/ {protected=NR; p++}
           /^MELANIA_NATIVE_INSTALLED_SLEEP_AUTH_DENIED_PROTECTED=true$/ {deny=NR; d++}
           /^MELANIA_NATIVE_INSTALLED_SLEEP_KEPT_RAW_BRIDGE_NORMAL_VERIFIED=true$/ {bridge_normal=NR; bn++}
           /^MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_SESSION_RESTORED=true$/ {normal=NR; n++}
           /^MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=3$/ {second=NR; s++}
           /^MELANIA_NATIVE_INSTALLED_SCALE_SCENE_RESTORED=120,120 roles=3$/ {restore=NR; r++}
-          /^MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_KMS generation=922337203685477581[23] connector=[1-9][0-9]* crtc=[1-9][0-9]* fb=[1-9][0-9]*$/ {
-            if(count[$2,$4]++)bad=1; total[$2]++}
-          END {exit !(rc==2 && rp==2 && k==1 && l==1 && sd==1 && e==2 && b==1 && p==1 && d==1 && bn==1 && n==1 &&
-             s==1 && r==1 && candidate<kept && kept<lock && lock<seed && seed<retired && retired<events &&
+          /^MELANIA_NATIVE_INSTALLED_SCALE_REPAINT_KMS generation=922337203685477581[2345] connector=[1-9][0-9]* crtc=[1-9][0-9]* fb=[1-9][0-9]*$/ {
+            if(($2!=s1 && $2!=s2) || count[$2,$4]++)bad=1; total[$2]++}
+          END {exit !(rc[g1]==2 && rp[g1]==2 && (both=="yes"?rc[g2]==2 && rp[g2]==2 && kept[1]<candidate[g2] && candidate[g2]<kept[2]:rc[g2]==0 && rp[g2]==0) &&
+             k==changes && l==1 && sd==1 && e==2 && b==changes && p==1 && d==1 && bn==1 && n==1 &&
+             s==1 && r==1 && candidate[g1]<kept[1] && kept[changes]<lock && lock<seed && seed<retired && retired<events &&
              events<black && black<protected && protected<deny && deny<bridge_normal && bridge_normal<normal &&
-             normal<second && second<restore && total["generation=9223372036854775812"]==2 &&
-             total["generation=9223372036854775813"]==2 && !bad)}
+             normal<second && second<restore && total[s1]==2 && total[s2]==2 && !bad)}
         ' "$work/render.log" || fail kept_raw_sleep_timing_protected_KMS_or_PAM_order_missing
         printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_DISPLAY_KEPT_RAW_SLEEP_VERIFIED=true' >> "$work/render.log"
+        if [[ "$combined_kept_raw_both_sleep" == yes ]]; then
+          printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_DISPLAY_KEPT_RAW_BOTH_SLEEP_VERIFIED=true' >> "$work/render.log"
+        fi
       elif [[ "$combined_kept_sleep" == yes ]]; then
         awk '
           /^MELANIA_NATIVE_INSTALLED_SCALE_SCENE_CANDIDATE=120,150 roles=3$/ {first=NR; f++}

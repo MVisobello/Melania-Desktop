@@ -127,6 +127,8 @@ struct Client {
     raw_output_invalid:bool,
     raw_kept_proxy:Option<wl_output::WlOutput>,
     raw_kept_connector:Option<u32>,
+    raw_kept_primary_proxy:Option<wl_output::WlOutput>,
+    raw_kept_primary_connector:Option<u32>,
     pending_kept_scale:Option<(u32,u32,u32)>,
     gpu_seat:Option<wl_seat::WlSeat>,
     gpu_keyboard_enters:Vec<wl_surface::WlSurface>,
@@ -848,15 +850,16 @@ fn submit_gpu_resize_buffer(state:&mut Client,queue:&mut wayland_client::EventQu
 /// is not enough: require the actual committed wl_output batch and later
 /// a fresh catalogue while retaining the same live app role.
 fn installed_lock_keep_raw_before_sleep(state:&mut Client,queue:&mut wayland_client::EventQueue<Client>,
-    surface:&wl_surface::WlSurface,path:&std::path::Path,index:u32)->Result<u64,Box<dyn Error>> {
+    surface:&wl_surface::WlSurface,path:&std::path::Path,index:u32,primary:bool)->Result<u64,Box<dyn Error>> {
     use melania_control::{display_catalog::{request as catalog,CatalogCommand,CatalogReply,DisplayChoice,Orientation},
         display_mode::{request,ModeCommand,ModeReply}};
-    let original=(1024,768,74993);
+    if index!=(if primary {4}else{3}) {return Err("unexpected kept raw fixture frame".into());}
+    let original=if primary {(1280,800,74994)}else{(1024,768,74993)};
     let wanted=(800,600,60317);
     let original_proxy=state.raw_output_witnesses.iter()
         .filter(|(_,_,_,mode,_)|*mode==Some(original)).map(|(_,proxy,_,_,done)|(proxy.clone(),*done))
         .collect::<Vec<_>>();
-    let [(proxy,old_done)]=original_proxy.as_slice() else{return Err("raw sleep lacks exact original right wl_output".into());};
+    let [(proxy,old_done)]=original_proxy.as_slice() else{return Err("raw sleep lacks exact selected original wl_output".into());};
     if state.raw_output_invalid || state.raw_output_witnesses.len()!=2 {return Err("raw sleep original cohort is invalid".into());}
     let deadline=Instant::now()+Duration::from_secs(22);
     let revision=loop{
@@ -896,13 +899,13 @@ fn installed_lock_keep_raw_before_sleep(state:&mut Client,queue:&mut wayland_cli
         catalog(path,CatalogCommand::Try(choice))?!=CatalogReply::Rejected {
         return Err("raw sleep accepted stale or duplicate preview".into());
     }
-    let generation=(1u64<<63)+2;
+    let generation=(1u64<<63)+if primary {4}else{2};
     loop {
         queue.roundtrip(state)?;
         if state.raw_output_invalid || state.raw_output_witnesses.len()!=2 ||
             state.frame_done_count!=index || !surface.is_alive(){return Err("raw sleep lost original app/output identity".into());}
         let actual=state.raw_output_witnesses.iter().find(|(_,p,_,_,_)|p==proxy)
-            .ok_or("raw sleep lost original right output")?;
+            .ok_or("raw sleep lost selected original output")?;
         if actual.3==Some(wanted) && actual.4>*old_done &&
             matches!(request(path,ModeCommand::Status)?,ModeReply::Preview{generation:g,remaining_ms}
                 if g==generation && (1..=50000).contains(&remaining_ms)) {
@@ -924,7 +927,15 @@ fn installed_lock_keep_raw_before_sleep(state:&mut Client,queue:&mut wayland_cli
     }
     if request(path,ModeCommand::Revert(generation))?!=ModeReply::Rejected{
         return Err("raw sleep accepted stale kept decision".into());}
-    state.raw_kept_proxy=Some(proxy.clone());state.raw_kept_connector=Some(choice.connector);
+    if primary {
+        if state.raw_kept_proxy.as_ref()==Some(proxy) || state.raw_kept_connector==Some(choice.connector) ||
+            state.raw_kept_primary_proxy.is_some() || state.raw_kept_primary_connector.is_some() {
+            return Err("raw sleep primary selection is not independent of first kept monitor".into());
+        }
+        state.raw_kept_primary_proxy=Some(proxy.clone());state.raw_kept_primary_connector=Some(choice.connector);
+    }else{
+        state.raw_kept_proxy=Some(proxy.clone());state.raw_kept_connector=Some(choice.connector);
+    }
     verify_installed_raw_kept_proxy(state)?;
     // The bridge deliberately invalidates its old ordinary frame boundary
     // after either Keep or Revert. A fresh catalogue is unavailable until
@@ -938,7 +949,10 @@ fn verify_installed_raw_kept_proxy(state:&Client)->Result<(),Box<dyn Error>> {
     let proxy=state.raw_kept_proxy.as_ref().ok_or("raw sleep lost initial kept output proxy")?;
     if state.raw_output_invalid || state.raw_output_witnesses.len()!=2 ||
         !state.raw_output_witnesses.iter().any(|(_,p,_,mode,_)|p==proxy && *mode==Some((800,600,60317))) ||
-        !state.raw_output_witnesses.iter().any(|(_,p,_,mode,_)|p!=proxy && *mode==Some((1280,800,74994))) {
+        !state.raw_output_witnesses.iter().any(|(_,p,_,mode,_)|p!=proxy &&
+            if let Some(primary)=state.raw_kept_primary_proxy.as_ref() {
+                p==primary && *mode==Some((800,600,60317))
+            }else{*mode==Some((1280,800,74994))}) {
         return Err("raw sleep lost actual kept or original spectator wire mode".into());
     }
     Ok(())
@@ -947,6 +961,7 @@ fn verify_installed_raw_kept_wire(state:&Client,path:&std::path::Path)->Result<(
     use melania_control::display_catalog::{request,CatalogCommand,CatalogReply};
     verify_installed_raw_kept_proxy(state)?;
     let selected=state.raw_kept_connector.ok_or("raw sleep lost kept connector identity")?;
+    if state.raw_kept_primary_connector==Some(selected) {return Err("raw sleep duplicate kept catalog identity".into());}
     let CatalogReply::Catalog{revision,heads:2}=request(path,CatalogCommand::List)? else{
         return Err("raw sleep lost fresh verified dual catalog".into());};
     let mut n=0;
@@ -954,7 +969,7 @@ fn verify_installed_raw_kept_wire(state:&Client,path:&std::path::Path)->Result<(
         let CatalogReply::Head{revision:r,connector,current,modes,..}
             =request(path,CatalogCommand::Head{revision,index})? else{return Err("raw sleep catalog head disappeared".into());};
         if r!=revision || current>=modes{return Err("raw sleep stale current catalog row".into());}
-        if connector!=selected{continue;}
+        if connector!=selected && state.raw_kept_primary_connector!=Some(connector){continue;}
         let CatalogReply::Mode{revision:r,connector:id,index:row,width,height,refresh_millihz}
             =request(path,CatalogCommand::Mode{revision,connector,index:current})? else{
             return Err("raw sleep lost fresh kept mode row".into());};
@@ -963,7 +978,7 @@ fn verify_installed_raw_kept_wire(state:&Client,path:&std::path::Path)->Result<(
         }
         n+=1;
     }
-    if n!=1{return Err("raw sleep fresh catalog lost unique selected connector".into());}
+    if n!=(if state.raw_kept_primary_connector.is_some(){2}else{1}){return Err("raw sleep fresh catalog lost exact selected connector set".into());}
     Ok(())
 }
 
@@ -1337,9 +1352,13 @@ fn main()->Result<(),Box<dyn Error>> {
     let installed_kept_raw_sleep=match std::env::var("MELANIA_QEMU_PACKAGED_APP_KEPT_RAW_SLEEP").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if installed_wake_pointer && installed_lock_display.is_some() && !installed_lock_active && !installed_kept_sleep &&
-            std::fs::read_to_string("/mnt/melania-native-package/packaged-preview-mixed-scale").ok().as_deref()==Some("mixed-scale-generic-display-kept-raw-lock-s3-revert\n")=>true,
+            matches!(std::fs::read_to_string("/mnt/melania-native-package/packaged-preview-mixed-scale").ok().as_deref(),
+                Some("mixed-scale-generic-display-kept-raw-lock-s3-revert\n"|"mixed-scale-generic-display-kept-raw-both-lock-s3-revert\n"))=>true,
         _=>return Err("kept raw wake requires explicit single raw protected S3 profile".into()),
     };
+    let installed_kept_raw_both_sleep=installed_kept_raw_sleep &&
+        std::fs::read_to_string("/mnt/melania-native-package/packaged-preview-mixed-scale").ok().as_deref()==
+            Some("mixed-scale-generic-display-kept-raw-both-lock-s3-revert\n");
     let installed_integer_scale=match std::env::var("MELANIA_QEMU_PACKAGED_APP_INTEGER_SCALE").as_deref() {
         Err(std::env::VarError::NotPresent)=>1usize,
         Ok("2") if total==12 && !installed_continuity && !gpu_first && !gpu_second &&
@@ -1527,7 +1546,7 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_PACKAGED_APP_DISPLAY_KEPT_SCALE frame={origin} scale120={expected} role={}",surface.id().protocol_id());
             std::io::stdout().flush()?;
         }
-        if installed_kept_raw_sleep && matches!(index,4|10) {
+        if installed_kept_raw_sleep && (matches!(index,4|10) || installed_kept_raw_both_sleep && index==5) {
             use melania_control::display_catalog::{request,CatalogCommand,CatalogReply};
             let path=installed_lock_display.as_ref().ok_or("raw sleep lost actual display endpoint")?;
             let deadline=Instant::now()+Duration::from_secs(10);
@@ -1546,6 +1565,15 @@ fn main()->Result<(),Box<dyn Error>> {
                 println!("MELANIA_QEMU_PACKAGED_APP_DISPLAY_KEPT_RAW frame=3 connector={} raw=800x600@60317 role={}",
                     state.raw_kept_connector.ok_or("missing original kept connector")?,surface.id().protocol_id());
                 std::io::stdout().flush()?;
+                if installed_kept_raw_both_sleep {
+                    // Frame four established a fresh catalogue after the
+                    // first Keep; change the *other* exact original proxy.
+                    display_first_generation=Some(installed_lock_keep_raw_before_sleep(&mut state,&mut queue,&surface,path,index,true)?);
+                }
+            }else if index==5 && installed_kept_raw_both_sleep {
+                println!("MELANIA_QEMU_PACKAGED_APP_DISPLAY_KEPT_RAW_PRIMARY frame=4 connector={} raw=800x600@60317 role={}",
+                    state.raw_kept_primary_connector.ok_or("missing original primary kept connector")?,surface.id().protocol_id());
+                std::io::stdout().flush()?;
             }
         }
         if let Some(path)=installed_lock_display.as_ref().filter(|_|matches!(index,3|9)) {
@@ -1557,9 +1585,10 @@ fn main()->Result<(),Box<dyn Error>> {
             if installed_kept_raw_sleep && index==9 {
                 verify_installed_raw_kept_wire(&state,path)?;
                 println!("MELANIA_QEMU_PACKAGED_APP_DISPLAY_KEPT_RAW_AFTER_WAKE=true");
+                if installed_kept_raw_both_sleep {println!("MELANIA_QEMU_PACKAGED_APP_DISPLAY_KEPT_RAW_BOTH_AFTER_WAKE=true");}
             }
             let generation=if installed_kept_raw_sleep && index==3 {
-                installed_lock_keep_raw_before_sleep(&mut state,&mut queue,&surface,path,index)?
+                installed_lock_keep_raw_before_sleep(&mut state,&mut queue,&surface,path,index,false)?
             } else {
                 installed_lock_display_roundtrip(&mut state,&mut queue,&surface,path,index,stale,
                     installed_lock_active && index==3,prior_confirmation,installed_kept_sleep)?
