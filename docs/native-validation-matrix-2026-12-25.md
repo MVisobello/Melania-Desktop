@@ -255,10 +255,16 @@ Nuovo fixture dedc: due modalità 800×600@60317 confermate in sequenza su due m
 
 `e20bd026218c6e54512d27fa5811f7c536422521`: correzione selettore del workflow, solo ded8/ded9 single protetto usa il client dedicato, mentre dual lock/kept-mode conserva quello duale originale. Sei percorsi selettore sintetici e YAML passati. Nuova riprova effettiva su revisione consolidata, non avviata sul PC utente.
 
+## Blocco/PAM su singolo monitor completato (26 dicembre, 01:51 CET)
+
+**PASS completo VM** revisione consolidata `e20bd026218c6e54512d27fa5811f7c536422521`, run51872008716 job160371202320 artifact17882052612 (162039 byte; SHA256 `16efe89311fbfa537376911d18ed40d1cd681c8b4552c698372dd1e535b446a4`). Verifica indipendente dell'archivio, hash, checkout, seriale normalizzato e host QMP. Una sola uscita realmente attiva connettore36/CRTC35, originale1280×800@74994, due cambi scala 120→150→120 prima e dopo autentica protezione PAM, reali repaint gen5810/11 fb43 e gen5812/13 fb41. Barra/desktop ricevono otto ACK KMS distinti su extent corretto 1024×640/60, poi1280×800/60. Host click e F7 reali prima del blocco, pixel della schermata protetta verificati; primo input neutro, password errata effettivamente negata, schermata ripristinata per la seconda prova, secondo neutro, password corretta effettivamente accettata, desktop ripristinato, F9 e rilascio postunlock originali. Stesso ruolo app lungo tutti i dodici callback, rimozione portali, console ripristinata, nuova autenticazione Labwc, logout e rimozione pacchetto PAM, guest exit0. Nessuna prova fisica. Supera definitivamente i due precedenti fixture incompleti su monitor singolo.
+
+Nuova prova protetta single S3 ded9 sulla stessa revisione avviata dopo il completamento, in corso. 
+
 ## Collaudi da concludere
 
 - Ripetere scollegamento/ricollegamento sul pacchetto unico con tutte le integrazioni, anche dopo una modifica confermata.
-- Completare PAM/S3 con singolo monitor, conferma risoluzione raw attraverso S3 (risoluzione e frequenza singole già verificate) e regressioni sulla revisione consolidata. Le tre anteprime con monitor selezionato rimosso e le tre con monitor selezionato superstite sono verificate in VM, incluso repaint GTK in quarantena. Recupero da errori GPU effettivi resta fisico.
+- Completare S3 protetta con singolo monitor (blocco/PAM verificato), conferma risoluzione raw attraverso S3 (risoluzione e frequenza singole già verificate) e regressioni sulla revisione consolidata. Le tre anteprime con monitor selezionato rimosso e le tre con monitor selezionato superstite sono verificate in VM, incluso repaint GTK in quarantena. Recupero da errori GPU effettivi resta fisico.
 - Ripetere le regressioni essenziali di hotplug sulla revisione consolidata. Blocco con PAM durante anteprima e ripresa S3 protetta con XWayland sono ora verificati in guest, ma non su hardware fisico.
 - Collaudo fisico unico: avvio opt-in su hardware con DRM reale, modalità indipendenti, HiDPI, input/cursore/finestre, X11 clipboard e resize, sleep reale, errori GPU, hotplug, CPU/GPU/RAM e pacing con confronto Labwc a parità di carico. Il protocollo di misura è predisposto separatamente; non si attribuiscono prestazioni fisiche alla VM.
 
