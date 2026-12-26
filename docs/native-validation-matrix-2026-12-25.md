@@ -249,6 +249,12 @@ Nuovo fixture dedc: due modalità 800×600@60317 confermate in sequenza su due m
 
 `251b62b39c3947f97721107a23199d65d028aead`, run51870432649 job160366073874 SUCCESS: effettiva costruzione/audit dei tre pacchetti e workload, effettiva installazione con apt sul runner GitHub-hosted effimero, status/versioni dpkg esatti e verifica hash/manifest nonroot (`MELANIA_PHYSICAL_CANDIDATE_PACKAGE_VERIFIED=251b62b39c3947f97721107a23199d65d028aead`). Comando candidato non ammesso e wrapper rifiutano con stato78; nessun permesso creato o acquisizione reale. Sessioni display-manager/default immutate prima/dopo installazione e rimozione. `MELANIA_PHYSICAL_CANDIDATE_CI_INSTALLATION_AND_REFUSAL_PASS=true`; artifact17881384655 size10752891 SHA256 `f20c44701e24e5704f74b34dbafc4a95c60932fa532344e662109001b11eb83d`. Non installato sul PC di Maurizio, non consegnato, non prova del rendering/sospensione/performance fisica.
 
+## Seconda prova blocco singolo: pacchetto e renderer avviati, client fixture errato (26 dicembre, 01:36 CET)
+
+**Esito parziale, NON blocco PAM:** revisione `cab491d2e71c0ed284f6d56d1d2f7df628d4fc88` run51870169787 job160365201853 artifact17881823622 (97354 byte, SHA256 `a2adf379c90b81fde0945402c25e5f287812acd1ac4444e5f88d08ab84fd15b0` hash/checkout/seriale/host verificati). Il pacchetto di supporto PAM è stato effettivamente verificato/installato; root ha osservato la tastiera virtio, il renderer nativo ha pubblicato una sola effettiva uscita connettore36 a 1280×800@74994, portali figli esatti verificati, app di prova avviata. Però il workflow passava `qemu-continuous-client` (fixture duale) anziché l'entry point dedicato al protetto singolo in `qemu-continuous-two-windows`; quest'ultimo rifiutava correttamente l'ambiente di opt-in errato. Nessun input/lock reale prima della chiusura del client; console ripristinata ma sequenza Labwc non completata, guest1. 
+
+`e20bd026218c6e54512d27fa5811f7c536422521`: correzione selettore del workflow, solo ded8/ded9 single protetto usa il client dedicato, mentre dual lock/kept-mode conserva quello duale originale. Sei percorsi selettore sintetici e YAML passati. Nuova riprova effettiva su revisione consolidata, non avviata sul PC utente.
+
 ## Collaudi da concludere
 
 - Ripetere scollegamento/ricollegamento sul pacchetto unico con tutte le integrazioni, anche dopo una modifica confermata.
