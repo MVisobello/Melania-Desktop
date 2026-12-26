@@ -804,6 +804,33 @@ fn accepts_managed_role_buffer(expected:Option<(usize,usize)>,actual:(usize,usiz
     expected.is_none_or(|size|size==actual)
 }
 
+/// Wayland frame callbacks carry the current time in milliseconds with
+/// an undefined base, not an assumed 60 Hz frame sequence. Keep the
+/// deterministic disposable test path separate from actual physical time.
+fn installed_client_callback_ms(physical:bool,sequence:u32)->u32 {
+    if !physical {return sequence.saturating_mul(16);}
+    static CLIENT_EPOCH:std::sync::OnceLock<std::time::Instant>=std::sync::OnceLock::new();
+    CLIENT_EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u32
+}
+
+fn installed_client_frame_detail(physical:bool,sequence:u64)->bool {
+    !physical || sequence<=4 || sequence%120==0
+}
+
+#[cfg(test)]
+#[test]
+fn installed_physical_client_callback_uses_monotonic_time_not_frame_count() {
+    assert_eq!(installed_client_callback_ms(false,17),272);
+    let first=installed_client_callback_ms(true,1);
+    std::thread::sleep(std::time::Duration::from_millis(4));
+    let after=installed_client_callback_ms(true,1);
+    assert!(after.wrapping_sub(first)>=3);
+    assert!(installed_client_frame_detail(false,19));
+    assert!(installed_client_frame_detail(true,4));
+    assert!(!installed_client_frame_detail(true,5));
+    assert!(installed_client_frame_detail(true,120));
+}
+
 fn complete_presented_frame(surface:&WlSurface,elapsed_ms:u32)->u32 {
     let mut delivered=0u32;
     with_surface_tree_downward(
@@ -1241,11 +1268,13 @@ impl BridgeState {
                 let (id,_,restore,maximized)=self.native_x11_mode_pending.take().expect("matching X11 mode");
                 self.native_x11_mode_inflight=Some((id,restore,maximized));
             }
-            println!("MELANIA_NATIVE_DIRECT_GPU_TICKET_SUBMITTED={} generation={}",
-                     planned.ticket.sequence,planned.generation);
-            println!("MELANIA_NATIVE_CONTINUOUS_FRAME_SUBMITTED={} generation={}",
-                     planned.ticket.sequence,planned.generation);
-            let _=std::io::stdout().flush();
+            if installed_client_frame_detail(self.installed_physical_display,planned.ticket.sequence as u64) {
+                println!("MELANIA_NATIVE_DIRECT_GPU_TICKET_SUBMITTED={} generation={}",
+                         planned.ticket.sequence,planned.generation);
+                println!("MELANIA_NATIVE_CONTINUOUS_FRAME_SUBMITTED={} generation={}",
+                         planned.ticket.sequence,planned.generation);
+                let _=std::io::stdout().flush();
+            }
             return Ok(());
         }
         let composed=if self.dynamic_window_mode {
@@ -1539,8 +1568,9 @@ impl BridgeState {
             }
             if is_shm_client {
                 self.direct_gpu_shm_inflight.take();
-                println!("MELANIA_NATIVE_RETAINED_SHM_KMS_ACK={}",self.continuous_frame_count);
-                if self.installed_renderer_transport {
+                let detail=installed_client_frame_detail(self.installed_physical_display,self.continuous_frame_count as u64);
+                if detail {println!("MELANIA_NATIVE_RETAINED_SHM_KMS_ACK={}",self.continuous_frame_count);}
+                if self.installed_renderer_transport && detail {
                     #[cfg(all(feature="installed-session-preview",melania_staged_xwayland))]
                     let x11=self.native_x11_roles.iter().any(|(surface,window)|
                         surface==&completed.key && surface.is_alive() && window.alive() &&
@@ -1592,7 +1622,7 @@ impl BridgeState {
             }
             if completed.notify_frame && is_live && !newer_gpu_update {
                 let delivered=complete_presented_frame(
-                    &completed.key,(self.continuous_frame_count as u32).saturating_mul(16)
+                    &completed.key,installed_client_callback_ms(self.installed_physical_display,self.continuous_frame_count as u32)
                 );
                 self.frame_callback_count=self.frame_callback_count.saturating_add(delivered);
             }
@@ -1759,9 +1789,11 @@ impl BridgeState {
                 }
             }
         }
-        println!("MELANIA_NATIVE_CONTINUOUS_KMS_ACK={} generation={}",
-                 self.continuous_frame_count,planned.generation);
-        let _=std::io::stdout().flush();
+        if installed_client_frame_detail(self.installed_physical_display,self.continuous_frame_count as u64) {
+            println!("MELANIA_NATIVE_CONTINUOUS_KMS_ACK={} generation={}",
+                     self.continuous_frame_count,planned.generation);
+            let _=std::io::stdout().flush();
+        }
         if let Some((slot,serial,rect,transport))=self.persistent_xdg_resize_receipt.take() {
             let serial:u32=serial.into();
             println!("MELANIA_NATIVE_PERSISTENT_XDG_RESIZE_PRESENTED={} generation={} slot={slot} serial={serial} transport={transport} x={} y={} w={} h={}",
@@ -6492,7 +6524,7 @@ impl BridgeState {
             // Ordinary callbacks are those of this exact buffer, not later commits.
             if !panel.destroyed && role.is_alive() {
                 for callback in callbacks {
-                    if callback.is_alive(){callback.done((self.continuous_frame_count as u32).saturating_mul(16));}
+                    if callback.is_alive(){callback.done(installed_client_callback_ms(self.installed_physical_display,self.continuous_frame_count as u32));}
                 }
             }
             let same_pending=panel.pending.as_ref().is_some_and(|(_,job)|
@@ -10000,7 +10032,7 @@ fn verify_installed_scale_scene(
     // superseded commit's pacing notification, not any old frame ACK.
     // Fresh ordinary shell pixels still require exact configure ACK and
     // their own KMS receipt; the timer and recovery gates stay unchanged.
-    let callback_time=(state.continuous_frame_count as u32).saturating_mul(16);
+    let callback_time=installed_client_callback_ms(state.installed_physical_display,state.continuous_frame_count as u32);
     for (index,slot,surface,callbacks) in superseded_redraws {
         let layer=state.retained_panel_probe[index].as_ref().ok_or("reflow redraw lost original layer")?;
         if layer.slot!=slot || !layer.mapped || layer.destroyed ||
@@ -10494,7 +10526,7 @@ fn publish_installed_withdrawal_bridge(
     }
     // Only the fresh independently verified survivor repaint can release
     // the previously quarantined same-size shell pixels and callbacks.
-    let callback_time=(state.continuous_frame_count as u32).saturating_mul(16);
+    let callback_time=installed_client_callback_ms(state.installed_physical_display,state.continuous_frame_count as u32);
     if let Some(drain)=state.installed_withdrawal_shell_drain.take() {
         let role=state.retained_panel_probe.get(drain.index).and_then(|entry|entry.as_ref())
             .ok_or("withdrawal lost quarantined shell role")?;

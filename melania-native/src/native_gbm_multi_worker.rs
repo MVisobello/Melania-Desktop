@@ -6196,7 +6196,8 @@ fn run_active_multi_shm(
                 installed_scaled_trace.set(None);
                 submission?;
                 egl_retry_head.set(None);
-                if scaled_installed {
+                let detail=physical.is_none() || identity.sequence<=4 || identity.sequence%120==0;
+                if scaled_installed && detail {
                     println!("MELANIA_NATIVE_INSTALLED_SHM_INTEGER_WORKER_SUBMITTED={} generation={}",identity.sequence,identity.generation);
                 }
                 loop {
@@ -6204,12 +6205,14 @@ fn run_active_multi_shm(
                     presenter.check_deadline(&mut flips,Instant::now())?;
                     if !drm_readable(&card)? {continue;}
                     if let Some(confirmed)=presenter.on_drm_readable_with(&mut flips,&mut scene,&mut guard,|receipt|{
-                        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence={} generation={} connector={} crtc={} fb={}",
-                            identity.sequence,receipt.generation,u32::from(receipt.connector),u32::from(receipt.crtc),
-                            u32::from(receipt.framebuffer));
-                        if profile==ActiveScanoutProfile::InstalledSeat {
-                            println!("MELANIA_NATIVE_INSTALLED_SHM_SCANOUT_TICKET={} {} {}",
-                                identity.epoch,identity.sequence,identity.generation);
+                        if detail {
+                            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence={} generation={} connector={} crtc={} fb={}",
+                                identity.sequence,receipt.generation,u32::from(receipt.connector),u32::from(receipt.crtc),
+                                u32::from(receipt.framebuffer));
+                            if profile==ActiveScanoutProfile::InstalledSeat {
+                                println!("MELANIA_NATIVE_INSTALLED_SHM_SCANOUT_TICKET={} {} {}",
+                                    identity.epoch,identity.sequence,identity.generation);
+                            }
                         }
                         Ok(())
                     })? {
@@ -6297,7 +6300,9 @@ fn run_active_multi_shm(
                     *cache.lock().map_err(|_|"retained dual SHM scene poisoned")?=
                         crate::retained_gpu_layout::ConfirmedShmRecovery::from_confirmed_multihead_shm(&scene);
                 }
-                println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",identity.sequence,identity.generation);
+                if physical.is_none() || identity.sequence<=4 || identity.sequence%120==0 {
+                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",identity.sequence,identity.generation);
+                }
                 acknowledge(&mut stream,identity)?;
                 prior=Some(identity);
             }

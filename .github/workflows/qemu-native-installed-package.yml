@@ -124,6 +124,7 @@ jobs:
             cargo test --locked -p melania-native --lib installed_physical_cohort_bounds
             cargo test --locked -p melania-native --lib installed_fresh_output_cohort
             cargo test --locked -p melania-native --bin melania-native --features installed-session-preview physical_scanout_driver_rejects_virtual_and_nonrendering_names
+            cargo test --locked -p melania-native --bin melania-native --features installed-session-preview installed_physical_client_callback_uses_monotonic_time_not_frame_count
             python3 scripts/test-native-physical-preflight.py
             python3 scripts/test-native-physical-permit.py
             python3 scripts/test-native-physical-candidate-package.py
@@ -275,6 +276,8 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/build-native-physical-workload.sh reports/physical-workload/melania-physical-workload
+          sudo apt-get install -y --no-install-recommends weston
+          bash scripts/smoke-native-physical-workload.sh reports/physical-workload/melania-physical-workload
       - name: Assemble and audit an uninstalled physical candidate bundle
         if: startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a13')
         shell: bash
