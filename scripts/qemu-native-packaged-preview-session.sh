@@ -940,14 +940,19 @@ if [[ "$expected_outputs" == 2 ]]; then
           /^MELANIA_QEMU_PACKAGED_APP_DISPLAY_WAKE_STALE_DECISION_REJECTED=true$/ {decision=NR; dc++}
           END {exit !(sc==1 && rc==1 && dc==1 && seed<f9 && f9<reject && reject<decision && !bad)}
         ' "$work/client.log" || fail combined_protected_display_stale_catalog_or_confirmation
-        awk '
-          /^MELANIA_NATIVE_INSTALLED_SLEEP_DISPLAY_SEED_PINNED revision=[1-9][0-9]* next_generation=9223372036854775812$/ {
-            split($2,p,"="); before=p[2]+0; seed=NR; sc++
+        # Each confirmed raw transaction consumes two generations. The
+        # two-mode fixture must therefore reopen at 5814, not the earlier
+        # one-mode/scale fixture's 5812. Compare the full wire token as a
+        # string (these 64-bit generations exceed awk's exact numeric range).
+        awk -v both="$combined_kept_raw_both_sleep" '
+          BEGIN {expected=(both=="yes"?"next_generation=9223372036854775814":"next_generation=9223372036854775812")}
+          /^MELANIA_NATIVE_INSTALLED_SLEEP_DISPLAY_SEED_PINNED revision=[1-9][0-9]* next_generation=[1-9][0-9]*$/ {
+            split($2,p,"="); before=p[2]+0; if($3!=expected) bad=1; seed=NR; sc++
           }
           /^MELANIA_NATIVE_INSTALLED_SLEEP_DRM_RETIRED=true$/ {retired=NR}
           /^MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_FRAME_BOUND=true$/ {protected=NR}
-          /^MELANIA_NATIVE_INSTALLED_SLEEP_DISPLAY_CHANNEL_REOPENED revision=[1-9][0-9]* next_generation=9223372036854775812$/ {
-            split($2,p,"="); if(p[2]+0!=before+1) bad=1; channel=NR; cc++
+          /^MELANIA_NATIVE_INSTALLED_SLEEP_DISPLAY_CHANNEL_REOPENED revision=[1-9][0-9]* next_generation=[1-9][0-9]*$/ {
+            split($2,p,"="); if(p[2]+0!=before+1 || $3!=expected) bad=1; channel=NR; cc++
           }
           /^MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_SESSION_RESTORED=true$/ {normal=NR}
           END {exit !(sc==1 && cc==1 && seed<retired && retired<protected && protected<channel && channel<normal && !bad)}
