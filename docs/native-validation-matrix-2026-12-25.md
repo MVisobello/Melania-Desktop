@@ -225,10 +225,16 @@ Le revisioni `d6c7c3b5b97f50b04b7725dbbb1aaf0d37d8a4fc` run51860094428 e `6a63cf
 
 `7f8bcb276f15033077ae6e77d957ff6dee074737` run51867775118 in corso: solo percorso fisico tipizzato, clock monotono attuale in ms per i callback frame Wayland anziché contatore×16 (protocollo `wl_surface.frame`, specifica Wayland), diagnostica ripetitiva per-frame ridotta alle prime/quindi periodiche, conservando timestamp completi DRM e prove di transazione. Nessuna prova fisica di prestazione. Client benchmark sottoposto anche a smoke reale Wayland headless Weston, non KMS/reale. Il percorso VM mantiene la diagnostica deterministica.
 
+## Frequenza singola: prova reale VM completata (26 dicembre, 01:08 CET)
+ 
+**PASS completo VM:** exact `7bc5e673c64d9cc38bf04ac2b03e33a60c0c5103`, run51867497943 job160356539765 artifact17881086596 (91086 byte; SHA-256 `b55bf8e46abe97daef41d687c12143aaa75aec1673a8189ae84b36f87d2e2b70`, archivio, checkout, host e seriale verificati indipendentemente). QEMU singolo 1024×768, connettore36/CRTC35. Originale osservato wire 1024×768@74993; catalogo effettivo riga4 originale e riga3 alternativa1024×768@60004. Explicit test gen5810 actual KMS CRTC35 cookie9223372036854775809 seq0/publish 60004, poi effettivo ripristino gen5811 cookie9223372036854775810 seq0/publish74993. Stessa geometria, orientamento normale, nessun reflow o repaint di un cambio risoluzione. Dodici callback originali con scala120, console e portali ritirati, Labwc nuovamente autenticato, client/logout e guest exit0. Sostituisce il precedente fixture che non aveva due frequenze, non è un risultato fisico. 
+
+`7f8bcb276f15033077ae6e77d957ff6dee074737`, run51867775118 job160357415876 SUCCESS, test unitario monotonic callback ok e invocazione fisica non ammessa rifiutata. Workload esterno compilato e realmente eseguito per 5s a 30fps su Weston headless (148 callback ricevuti); smoke del protocollo applicativo, non KMS o confronto fisico. Nuovo test singolo blocco/PAM ded8 sulla stessa revisione in corso.
+
 ## Collaudi da concludere
 
 - Ripetere scollegamento/ricollegamento sul pacchetto unico con tutte le integrazioni, anche dopo una modifica confermata.
-- Completare risoluzione/frequenza e PAM/S3 con singolo monitor, conferma risoluzione raw attraverso S3 e regressioni sulla revisione consolidata. Le tre anteprime con monitor selezionato rimosso e le tre con monitor selezionato superstite sono verificate in VM, incluso repaint GTK in quarantena. Recupero da errori GPU effettivi resta fisico.
+- Completare PAM/S3 con singolo monitor, conferma risoluzione raw attraverso S3 (risoluzione e frequenza singole già verificate) e regressioni sulla revisione consolidata. Le tre anteprime con monitor selezionato rimosso e le tre con monitor selezionato superstite sono verificate in VM, incluso repaint GTK in quarantena. Recupero da errori GPU effettivi resta fisico.
 - Ripetere le regressioni essenziali di hotplug sulla revisione consolidata. Blocco con PAM durante anteprima e ripresa S3 protetta con XWayland sono ora verificati in guest, ma non su hardware fisico.
 - Collaudo fisico unico: avvio opt-in su hardware con DRM reale, modalità indipendenti, HiDPI, input/cursore/finestre, X11 clipboard e resize, sleep reale, errori GPU, hotplug, CPU/GPU/RAM e pacing con confronto Labwc a parità di carico. Il protocollo di misura è predisposto separatamente; non si attribuiscono prestazioni fisiche alla VM.
 
