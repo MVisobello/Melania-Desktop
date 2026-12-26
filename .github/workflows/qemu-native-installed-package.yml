@@ -476,7 +476,12 @@ jobs:
             greetd-empty-shell-lock) shell_startup=AUTH_DISPOSABLE_QEMU ;;
           esac
           packaged_client=target/debug/qemu-continuous-client
-          if [[ "$PROBE_VARIANT" == greetd-packaged-preview-mixed-scale && "${preview_lock:-no}" == no ]]; then
+          if [[ "$PROBE_VARIANT" == greetd-packaged-preview-mixed-scale &&
+                ( "${preview_lock:-no}" == no ||
+                  ( "${preview_outputs:-}" == 1 && "$GITHUB_REF_NAME" =~ /ded[89][0-9a-f]{7,36}$ ) ) ]]; then
+            # The protected single-output client is the dedicated mode of
+            # qemu-continuous-two-windows. The ordinary dual lock/kept-mode
+            # fixture must continue to use qemu-continuous-client.
             packaged_client=target/debug/qemu-continuous-two-windows
           fi
           MELANIA_QEMU_PACKAGED_PREVIEW_MIXED_SCALE="${preview_mixed_scale:-no}" \
