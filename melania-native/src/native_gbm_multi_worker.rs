@@ -3720,6 +3720,9 @@ fn run_active_multi_shm(
         let buffers=std::cell::RefCell::new(&mut buffers);
         let rollback=std::cell::RefCell::new(&mut rollback);
         let staged_resolution_pair=std::cell::Cell::new(None::<(u32,[framebuffer::Handle;2])>);
+        // A protected wake can restage both confirmed raw modes in one
+        // bounded set. Never let this list authorize ordinary rendering.
+        let staged_raw_wake_pairs=std::cell::RefCell::new(Vec::<(u32,[framebuffer::Handle;2])>::new());
         let mut scene=RecoverableLogicalScene::default();
         let mut textures=PreviewTextureCache::empty();
         // Correlate bounded render stages with the exact installed SHM job.
@@ -3744,7 +3747,7 @@ fn run_active_multi_shm(
                         .ok_or("unknown multihead blackout buffer")?;
                     let raw_opaque_stage=matches!(&protected,RenderPass::ProtectedOpaque) &&
                         display_wake.as_ref().is_some_and(|wake|wake.raw.is_some()) &&
-                        staged_resolution_pair.get().is_some_and(|(id,pair)|id==output.id && pair.contains(&fb));
+                        staged_raw_wake_pairs.borrow().iter().any(|(id,pair)|*id==output.id && pair.contains(&fb));
                     if let RenderPass::ProtectedPrompt(plan)=protected {
                         draw_verified_private_prompt(renderer,buffer,size,plan)?;
                     } else {
@@ -4061,15 +4064,22 @@ fn run_active_multi_shm(
                     }
                     guard()?;
                     let (before,before_timings)=inspect_stable_active_outputs_with_timings(&card)?;
-                    let (connector,wanted)=raw.target_after_verified_console(&before,&before_timings,
+                    let wanted=raw.targets_after_verified_console(&before,&before_timings,
                         |mode|crate::outputs::exact_mode_key(&mode))?;
-                    let selected=u32::from(connector);
-                    let route=before.active.iter().find(|route|route.connector==connector)
-                        .ok_or("raw wake lost selected original connector")?;
                     let mut next_pairs=swapchains.clone();
-                    let mut retired_pair=None;
-                    if (route.width,route.height)!=wanted.size() {
-                        let (width,height)=wanted.size();
+                    let mut retired_pairs=Vec::new();
+                    if !staged_raw_wake_pairs.borrow().is_empty() {
+                        return Err("protected raw wake retained a stale staged set".into());
+                    }
+                    // Allocate each changed extent independently, but
+                    // retain all old pairs until the complete new black
+                    // cohort has been presented and reverified.
+                    for &(connector,mode) in &wanted {
+                        let selected=u32::from(connector);
+                        let route=before.active.iter().find(|route|route.connector==connector)
+                            .ok_or("raw wake lost selected original connector")?;
+                        if (route.width,route.height)==mode.size(){continue;}
+                        let (width,height)=mode.size();
                         let bytes=buffers.borrow().iter().try_fold(0u64,|sum,(_,buffer,_)|{
                             let size=buffer.size();
                             sum.checked_add(u64::try_from(size.w).ok()?.checked_mul(u64::try_from(size.h).ok()?)?.checked_mul(4)?)
@@ -4077,7 +4087,7 @@ fn run_active_multi_shm(
                         let extra=u64::from(width).checked_mul(u64::from(height))
                             .and_then(|p|p.checked_mul(8)).ok_or("protected raw wake pair overflow")?;
                         if bytes.checked_add(extra).is_none_or(|total|total>profile.max_buffer_bytes() as u64) {
-                            return Err("protected raw wake retained and new pair exceed allocation budget".into());
+                            return Err("protected raw wake retained and new pairs exceed allocation budget".into());
                         }
                         let mut staged=Vec::new();
                         for _ in 0..2 {
@@ -4092,9 +4102,9 @@ fn run_active_multi_shm(
                         }
                         let previous=next_pairs.iter_mut().find(|(head,_)|*head==connector)
                             .ok_or("protected raw wake lost original selected pair")?;
-                        retired_pair=Some(previous.1);previous.1=pair;
+                        retired_pairs.push(previous.1);previous.1=pair;
                         buffers.borrow_mut().extend(staged);
-                        staged_resolution_pair.set(Some((selected,pair)));
+                        staged_raw_wake_pairs.borrow_mut().push((selected,pair));
                     }
                     let mut targets=Vec::new();
                     for old in &before.active {
@@ -4105,9 +4115,9 @@ fn run_active_multi_shm(
                             .ok_or("protected raw wake no inactive owned target")?;
                         let original=flips.scaled_layout().projections().iter().find(|head|head.native_head().id==id)
                             .copied().ok_or("protected raw wake lost a projected connector")?;
-                        let mapping=if id==selected {
+                        let mapping=if let Some((_,mode))=wanted.iter().find(|(connector,_)|*connector==old.connector) {
                             let head=original.native_head();
-                            let (w,h)=wanted.size();
+                            let (w,h)=mode.size();
                             ScanoutProjection::new(crate::output_scale::ScaledOutput{
                                 physical_width:u32::from(w),physical_height:u32::from(h),..head},
                                 crate::native_mode_preview::OutputOrientation::Normal)
@@ -4126,13 +4136,15 @@ fn run_active_multi_shm(
                     flips.adopt_installed_protected_raw_wake(&raw_receipt,mode_lane.0,&next_pairs,&wake.seed,&mut guard)?;
                     {
                         let mut owners=rollback.borrow_mut();
-                        let owner=owners.iter_mut().find(|owner|owner.connector==connector)
-                            .ok_or("protected raw wake missing original console owner")?;
-                        owner.owned_fbs=next_pairs.iter().find(|(head,_)|*head==connector)
-                            .ok_or("protected raw wake missing adopted owned pair")?.1;
-                        owner.submitted=true;
+                        for &(connector,_) in &wanted {
+                            let owner=owners.iter_mut().find(|owner|owner.connector==connector)
+                                .ok_or("protected raw wake missing original console owner")?;
+                            owner.owned_fbs=next_pairs.iter().find(|(head,_)|*head==connector)
+                                .ok_or("protected raw wake missing adopted owned pair")?.1;
+                            owner.submitted=true;
+                        }
                     }
-                    staged_resolution_pair.set(None);
+                    staged_raw_wake_pairs.borrow_mut().clear();
                     swapchains=next_pairs;
                     // Repaint the complete restored raw cohort black again,
                     // under its real protected-only epoch, before exposing
@@ -4165,22 +4177,23 @@ fn run_active_multi_shm(
                     crate::native_protected_scanout::check_current_protected_fronts(&black,&fronts)?;
                     let (live,live_timings)=inspect_stable_active_outputs_with_timings(&card)?;
                     raw.verify_restored_kept(&live,&live_timings,|mode|crate::outputs::exact_mode_key(&mode))?;
-                    let live_route=live.active.iter().find(|route|route.connector==connector)
-                        .ok_or("protected raw wake lost adopted connector")?;
-                    let crtc=card.get_crtc(live_route.crtc)?;
-                    let current_pair=swapchains.iter().find(|(head,_)|*head==connector)
-                        .ok_or("protected raw wake lost adopted pair for console rollback")?.1;
-                    if !crate::native_kms_scanout::verify_rollback_route(&card,&crtc,connector,live_route.original_encoder,&current_pair)? {
-                        return Err("protected raw wake cannot retain a verified original console rollback witness".into());
-                    }
-                    installed_adopted_refresh.insert(selected,crtc);
-                    if let Some(retired)=retired_pair {
-                        if fronts.iter().any(|(_,_,fb)|retired.iter().any(|old|u32::from(*old)==*fb)) ||
-                            swapchains.iter().any(|(_,pair)|pair.iter().any(|fb|retired.contains(fb))) {
-                            return Err("protected raw wake cannot retire a potentially scanned old pair".into());
+                    for &(connector,_) in &wanted {
+                        let live_route=live.active.iter().find(|route|route.connector==connector)
+                            .ok_or("protected raw wake lost adopted connector")?;
+                        let crtc=card.get_crtc(live_route.crtc)?;
+                        let current_pair=swapchains.iter().find(|(head,_)|*head==connector)
+                            .ok_or("protected raw wake lost adopted pair for console rollback")?.1;
+                        if !crate::native_kms_scanout::verify_rollback_route(&card,&crtc,connector,live_route.original_encoder,&current_pair)? {
+                            return Err("protected raw wake cannot retain a verified original console rollback witness".into());
                         }
-                        buffers.borrow_mut().retain(|(fb,_,_)|!retired.contains(fb));
+                        installed_adopted_refresh.insert(u32::from(connector),crtc);
                     }
+                    if retired_pairs.iter().any(|retired|
+                        fronts.iter().any(|(_,_,fb)|retired.iter().any(|old|u32::from(*old)==*fb)) ||
+                        swapchains.iter().any(|(_,pair)|pair.iter().any(|fb|retired.contains(fb)))) {
+                        return Err("protected raw wake cannot retire a potentially scanned old pair".into());
+                    }
+                    buffers.borrow_mut().retain(|(fb,_,_)|!retired_pairs.iter().any(|pair|pair.contains(fb)));
                     outputs=flips.scaled_layout().outputs().to_vec();
                     modes=flips.active_output_modes()?;
                     viewport=GpuViewport::for_verified_installed_horizontal_cohort(flips.scaled_layout().logical().outputs())?;

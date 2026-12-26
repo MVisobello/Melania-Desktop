@@ -533,7 +533,7 @@ fn protected_raw_targets_are_distinct(
         })
 }
 
-/// Reapply exactly one previously confirmed raw timing only while the
+/// Reapply the complete previously confirmed raw timing change set only while the
 /// freshly acquired renderer remains protected. The caller must pass the
 /// exact just-rendered live black fronts and *new* owned target FBs
 /// already painted using ProtectedOpaque, not retained client pixels.
@@ -573,21 +573,26 @@ pub(crate) fn apply_installed_protected_raw_wake(
     // A conservative first real wake path requires the console and
     // black-owned FBs to share the original (0,0) per-CRTC source viewport.
     // The full timing snapshot (not the display key alone) must match.
-    let (connector,wanted)=seed.target_after_verified_console(
+    let desired=seed.targets_after_verified_console(
         &before,&before_timings,|mode|crate::outputs::exact_mode_key(&mode))?;
-    let route=before.active.iter().find(|r|r.connector==connector)
-        .ok_or("raw wake target connector disappeared")?;
-    let live=before_timings.iter().find(|timing|timing.crtc==route.crtc)
-        .ok_or("raw wake target lost its current CRTC timing")?;
     if before_timings.iter().any(|timing|timing.position!=(0,0)) {
         return Err("raw wake currently requires zero framebuffer source origins".into());
     }
-    let info=card.get_connector(connector,false)?;
-    for mode in [live.mode,wanted] {
-        let key=crate::outputs::exact_mode_key(&mode).ok_or("invalid exact raw wake timing key")?;
-        let mut offerings=info.modes().iter().filter(|offered|crate::outputs::exact_mode_key(offered)==Some(key));
-        if offerings.next()!=Some(&mode) || offerings.any(|offered|offered!=&mode) {
-            return Err("raw wake timing is not uniquely advertised by the fresh connector".into());
+    for &(connector,wanted) in &desired {
+        let route=before.active.iter().find(|r|r.connector==connector)
+            .ok_or("raw wake target connector disappeared")?;
+        let live=before_timings.iter().find(|timing|timing.crtc==route.crtc)
+            .ok_or("raw wake target lost its current CRTC timing")?;
+        let info=card.get_connector(connector,false)?;
+        if info.state()!=connector::State::Connected {
+            return Err("raw wake target is no longer connected".into());
+        }
+        for mode in [live.mode,wanted] {
+            let key=crate::outputs::exact_mode_key(&mode).ok_or("invalid exact raw wake timing key")?;
+            let mut offerings=info.modes().iter().filter(|offered|crate::outputs::exact_mode_key(offered)==Some(key));
+            if offerings.next()!=Some(&mode) || offerings.any(|offered|offered!=&mode) {
+                return Err("raw wake timing is not uniquely advertised by the fresh connector".into());
+            }
         }
     }
     for route in &before.active {
@@ -595,7 +600,8 @@ pub(crate) fn apply_installed_protected_raw_wake(
             return Err("raw wake requires unrotated physical primary planes".into());
         }
     }
-    let desired=[(connector,wanted)];
+    // One protected TEST_ONLY / actual atomic transaction, even when
+    // both previously confirmed monitor timings differ from the console.
     test_proposed_modes(card,targets,&desired,&mut guard)?;
     guard()?;
     crate::native_drm_master::verify_drm_master(card.as_fd())?;

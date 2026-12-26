@@ -389,7 +389,7 @@ pub fn observe_startup_outputs<M:Copy+PartialEq>(
 
 /// Read-only evidence for a settled kept raw mode across protected
 /// sleep. The console is restored on retirement; only after independently
-/// reacquiring that exact console is its one changed raw target eligible
+/// reacquiring that exact console are its changed raw targets eligible
 /// for a new protected modeset. This value does NOT create a lease, own
 /// a framebuffer or authorize any hardware write; the caller must still
 /// check the real advertised full mode, atomic TEST_ONLY, protected
@@ -398,7 +398,7 @@ pub fn observe_startup_outputs<M:Copy+PartialEq>(
 pub struct InstalledKeptRawResumeCohort<M> {
     console:Vec<ObservedStartupOutput<M>>,
     kept:Vec<ObservedStartupOutput<M>>,
-    selected:usize,
+    selected:Vec<usize>,
 }
 impl<M:Copy+PartialEq> InstalledKeptRawResumeCohort<M> {
     fn same_route(a:&ObservedStartupOutput<M>,b:&ObservedStartupOutput<M>)->bool {
@@ -421,36 +421,61 @@ impl<M:Copy+PartialEq> InstalledKeptRawResumeCohort<M> {
         if console.len()!=kept.len() || !matches!(console.len(),1|2) {
             return Err("raw resume did not preserve the original supported complete output cohort".into());
         }
-        let mut selected=None;
+        let mut selected=Vec::new();
         for (index,(old,new)) in console.iter().zip(&kept).enumerate() {
             if !Self::same_route(old,new) {
                 return Err("raw resume encountered a foreign connector/encoder/CRTC".into());
             }
+            // The protected reapply worker uses one zero-offset owned
+            // framebuffer per physical CRTC; reject outside that scope
+            // before retiring the ordinary presentation lease.
+            if old.original.position!=(0,0) || new.original.position!=(0,0) {
+                return Err("raw resume requires exact zero framebuffer source origins".into());
+            }
             if old.original.mode!=new.original.mode {
-                if old.key==new.key || selected.replace(index).is_some() {
-                    return Err("raw resume requires one distinct kept advertised timing".into());
+                if old.key==new.key {
+                    return Err("raw resume timing changed without a distinct advertised key".into());
                 }
+                selected.push(index);
             }else if old.key!=new.key {
                 return Err("raw resume mode key changed without its full timing".into());
             }
         }
-        let selected=selected.ok_or("raw resume has no changed kept timing")?;
+        if selected.is_empty() || selected.len()>2 {
+            return Err("raw resume needs one or two distinct kept raw timings".into());
+        }
         Ok(Self{console,kept,selected})
     }
     /// Independently re-read the restored console before proposing a
     /// target. Actual connector/mode availability is still verified by
     /// the new DRM owner; no old FB/lease or confirmation is carried.
-    pub fn target_after_verified_console(
+    pub fn targets_after_verified_console(
         &self,fresh_routes:&NativeOutputTopology,fresh_timings:&[ActiveOutputTiming<M>],
         key:impl Fn(M)->Option<crate::outputs::ExactModeKey>,
-    )->Result<(connector::Handle,M),String> {
+    )->Result<Vec<(connector::Handle,M)>,String> {
         let fresh=observe_startup_outputs(fresh_routes,fresh_timings,key)?;
         if fresh.len()!=self.console.len() ||
             self.console.iter().zip(&fresh).any(|(old,new)|!Self::same_snapshot(old,new)) {
             return Err("raw resume fresh console differs from the original full route/timing cohort".into());
         }
-        let wanted=&self.kept[self.selected];
-        Ok((wanted.route.connector,wanted.original.mode))
+        let targets=self.selected.iter().map(|&index| {
+            let wanted=&self.kept[index];
+            (wanted.route.connector,wanted.original.mode)
+        }).collect::<Vec<_>>();
+        if targets.is_empty() || targets.len()>fresh.len() {
+            return Err("raw resume lost the complete changed target set".into());
+        }
+        Ok(targets)
+    }
+    #[cfg(test)]
+    fn target_after_verified_console(
+        &self,fresh_routes:&NativeOutputTopology,fresh_timings:&[ActiveOutputTiming<M>],
+        key:impl Fn(M)->Option<crate::outputs::ExactModeKey>,
+    )->Result<(connector::Handle,M),String> {
+        let targets=self.targets_after_verified_console(fresh_routes,fresh_timings,key)?;
+        match targets.as_slice() {
+            [one]=>Ok(*one),_=>Err("this witness requires exactly one changed mode".into())
+        }
     }
     /// Independently verify the newly presented kept full timing cohort.
     /// This is additional readback, not in itself a new KMS completion.
@@ -747,7 +772,15 @@ mod tests {
             &[ta,ActiveOutputTiming{mode:(secondary,99),..tb}],key,true).is_err());
         let both=NativeOutputTopology{active:vec![route(36,35,91,800,600),kept_b]};
         let other=ActiveOutputTiming{crtc:a.crtc,mode:(chosen,4),position:(0,0)};
-        assert!(InstalledKeptRawResumeCohort::prepare_settled(&console,&[ta,tb],&both,&[other,tk],key,true).is_err());
+        let both_seed=InstalledKeptRawResumeCohort::prepare_settled(&console,&[ta,tb],&both,&[other,tk],key,true).unwrap();
+        assert_eq!(both_seed.targets_after_verified_console(&console,&[ta,tb],key).unwrap(),
+            vec![(a.connector,(chosen,4)),(b.connector,(chosen,3))]);
+        assert!(both_seed.target_after_verified_console(&console,&[ta,tb],key).is_err());
+        assert!(both_seed.verify_restored_kept(&both,&[other,tk],key).is_ok());
+        assert!(both_seed.verify_restored_kept(&kept,&[ta,tk],key).is_err());
+        assert!(both_seed.targets_after_verified_console(&fresh,&[tb,ta],key).is_ok());
+        assert!(InstalledKeptRawResumeCohort::prepare_settled(&console,&[ta,tb],&both,
+            &[other,ActiveOutputTiming{position:(1,0),..tk}],key,true).is_err());
         let single=NativeOutputTopology{active:vec![b]};
         let kept_single=NativeOutputTopology{active:vec![kept_b]};
         let one=InstalledKeptRawResumeCohort::prepare_settled(&single,&[tb],&kept_single,&[tk],key,true).unwrap();
