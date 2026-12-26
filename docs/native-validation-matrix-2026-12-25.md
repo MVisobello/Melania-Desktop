@@ -213,6 +213,18 @@ Le revisioni `d6c7c3b5b97f50b04b7725dbbb1aaf0d37d8a4fc` run51860094428 e `6a63cf
 
 `9840e0fdee502e7a47fc5972642273cb22ec2b15`: aggiunti client SHM deterministico per carico comparabile, raccolta cadenza callback distinta da effettive presentazioni, comparatore che rifiuta scope di pacing eterogenei, procedura per un collaudo fisico manuale con permesso local-session e fallback Labwc. Tre test sintetici metriche applicative e sei comparatore PASS; compilazione client e bundle in corso. Nessun dato fisico. Documentazione preliminare `docs/native-physical-candidate-test.md`.
 
+## Frequenza su un monitor: primo fixture senza modalità alternativa (26 dicembre, 00:55 CET)
+ 
+**NON PASS, prima del cambio di frequenza:** exact `b66f2777c5408ed0c9030a51482b2083175db26c`, run 51866125915 job 160352180726 artifact 17879189118 (87933 byte, SHA-256 `0a3839e0cf12090dad0cb1f66a1303187558d5bb9272b6e9aaea4f1da6768663`, archivio/checkout/log verificati). Il singolo connettore36 è realmente attivo a 1280×800@74994, due primi callback effettivi. Il catalogo non contiene un altro refresh per quella dimensione; il client rifiuta il cambio ("single target geometry unavailable in real catalog"), senza prova di modeset né logout Labwc conclusivo. Guest exit1. Non è un errore comprovato del cambio KMS di frequenza.
+
+`7bc5e673c64d9cc38bf04ac2b03e33a60c0c5103` nuovo fixture ded7: soltanto la modalità preferita del dispositivo virtuale viene impostata a 1024×768 tramite proprietà xres/yres del modello QEMU 8.2 (sorgente `include/hw/virtio/virtio-gpu.h` e `hw/display/virtio-gpu-base.c`); EDID QEMU include timing stabilito 1024×768@60 (file `hw/display/edid-generate.c`). Nessuna modalità viene inventata dal compositor. Il client deve osservare in wire l'effettivo modo 1024×768 e il catalogo reale deve includere una frequenza diversa a identica estensione; root associa l'effettivo connettore/rate iniziali alle due vere ricevute atomiche, ai cookie distinti, al ritorno wire e ai dodici callback originali, senza reflow/risoluzione. Bash syntax passata; run 51867497943 in corso.
+
+## Preparazione confronto e callback fisici (26 dicembre, 01:00 CET)
+
+`9840e0fdee502e7a47fc5972642273cb22ec2b15`, run51867286158/job160355855366 SUCCESS: bundle preliminare aggiuntivo **non installato** con workload Wayland SHM compilato, strumenti, manuale e hash interni verificati in CI; artifact17879743157 (10732934 byte, SHA256 `0b176ac8870224fabeb805a9e71e79dd8ad6ca844f66e262a2c10cb2aa842b54`). Il workload esterno misura ricezione callback a cadenza controllata, non KMS. Il confronto non mistura i due tipi di dato. La precedente revisione `094998b8` ha superato la compilazione/diagnostica negativa del percorso di ripresa software fisico (run51866690279).
+
+`7f8bcb276f15033077ae6e77d957ff6dee074737` run51867775118 in corso: solo percorso fisico tipizzato, clock monotono attuale in ms per i callback frame Wayland anziché contatore×16 (protocollo `wl_surface.frame`, specifica Wayland), diagnostica ripetitiva per-frame ridotta alle prime/quindi periodiche, conservando timestamp completi DRM e prove di transazione. Nessuna prova fisica di prestazione. Client benchmark sottoposto anche a smoke reale Wayland headless Weston, non KMS/reale. Il percorso VM mantiene la diagnostica deterministica.
+
 ## Collaudi da concludere
 
 - Ripetere scollegamento/ricollegamento sul pacchetto unico con tutte le integrazioni, anche dopo una modifica confermata.
