@@ -282,6 +282,10 @@ Effettivo right49/CRTC48 800×600@60317 Keep gen5810/frame3, left41/CRTC40 800×
 
 **Pacchetto candidato verificato in CI** sulla stessa esatta revisione, run51885733654 job160415364721 SUCCESS, bundle uninstalled artifact17887464611 (10761267 byte, SHA256 `32ffcb545f12bda60b53cec0d4c19588e3a76233416c0e4644a6650adaa427b0`), hash archivio, BUILD e tutti i singoli file del manifest verificati indipendentemente. Tre .deb amd64 della stessa esatta versione 0.1~vm2+g6841d584e447abfb37666acf203518966e4e3928+physical1, dipendenze coerenti, procedura e strumenti di misura inclusi. Installazione e rimozione in hosted CI, verifica del pacchetto reale e rifiuto ingresso senza autorizzazione confermati. Nessuna installazione o verifica fisica; non consegnare ancora fino alle regressioni essenziali finali. 
 
+## Regressione consolidata XWayland durante hotplug (26 dicembre, 04:43 CET)
+
+**PASS completo VM**, esatta revisione del candidato `6841d584e447abfb37666acf203518966e4e3928`, run51888725859 job160424883467 artifact17888634265 (96380 byte, SHA256 `9b1c7a7b3784f7f97cb593c6d455c4cd77638f274cdf44fd5d341fad33361db7`), hash/checkout/seriale verificati indipendentemente. Vera stessa finestra X11 XID4194316 slot5, posizione592,80 e dimensione184×108 invariati, cinque paint effettivi prima, durante scala, dopo ripristino, dopo reale scollegamento e ricollegamento. CRTC35 connettore36 superstite, secondo43/CRTC42 scollegato, repaint gen5812/fb52, poi effettivo ricollegamento e atomic readback, repaint gen5814 fb52/51, revisione routing3. Stessi ruoli X11 e Wayland, entrambe le superfici shell originali collegate automaticamente e verificate, barra in quarantena prima dell'aggiornamento; dodici callback originali e catalogo fresco rev5. Vera console ripristinata, portali ritirati, Labwc nuovamente autenticato, guest exit0. Nessuna prova fisica. Rimangono regressioni finali S3 protetta con XWayland e blocco durante anteprima sulla stessa revisione; nessuna consegna prima del loro completamento.
+
 ## Collaudi da concludere
 
 - Ripetere scollegamento/ricollegamento sul pacchetto unico con tutte le integrazioni, anche dopo una modifica confermata.
