@@ -192,6 +192,38 @@ lock_archive="$payload/lock-support.deb"
 lock_verifier=/usr/libexec/melania/pam-verifier
 lock_policy=/etc/pam.d/melania-native-lock
 if [[ -e "$lock_archive" || -L "$lock_archive" ]]; then
+  # The root-owned one-output protected VM fixture is independent of
+  # dual-output protection. The package admission must not require two
+  # outputs unconditionally, nor allow arbitrary single-output markers.
+  ordinary_lock_count_ok=no
+  count_file="$payload/packaged-preview-outputs"
+  profile_file="$payload/packaged-preview-mixed-scale"
+  if [[ -f "$count_file" && ! -L "$count_file" &&
+        "$(stat -c '%u:%a' "$count_file")" == 0:444 &&
+        "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-outputs$' "$payload/SHA256SUMS")" == 1 ]]; then
+    case "$(cat "$count_file")" in
+      2) ordinary_lock_count_ok=yes ;;
+      1)
+        if [[ -f "$profile_file" && ! -L "$profile_file" &&
+              "$(stat -c '%u:%a' "$profile_file")" == 0:444 &&
+              "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-mixed-scale$' "$payload/SHA256SUMS")" == 1 ]]; then
+          case "$(cat "$profile_file")" in
+            mixed-scale-generic-display-single-lock-revert)
+              if [[ ! -e "$payload/packaged-preview-s3" && ! -L "$payload/packaged-preview-s3" ]]; then
+                ordinary_lock_count_ok=yes
+              fi ;;
+            mixed-scale-generic-display-single-lock-s3-revert)
+              if [[ -f "$payload/packaged-preview-s3" && ! -L "$payload/packaged-preview-s3" &&
+                 "$(stat -c '%u:%a' "$payload/packaged-preview-s3")" == 0:444 &&
+                 "$(cat "$payload/packaged-preview-s3")" == deep &&
+                 "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-s3$' "$payload/SHA256SUMS")" == 1 &&
+                 ! -e "$payload/packaged-preview-s3-awake" && ! -L "$payload/packaged-preview-s3-awake" ]]; then
+                ordinary_lock_count_ok=yes
+              fi ;;
+          esac
+        fi ;;
+    esac
+  fi
   [[ -f "$lock_archive" && ! -L "$lock_archive" &&
      "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU &&
      ( ! -e "$payload/login-workload" ||
@@ -201,7 +233,7 @@ if [[ -e "$lock_archive" || -L "$lock_archive" ]]; then
          -f "$payload/packaged-preview-lock" && ! -L "$payload/packaged-preview-lock" &&
          "$(stat -c '%u:%a' "$payload/packaged-preview-lock")" == 0:444 &&
          "$(cat "$payload/packaged-preview-lock")" == ordinary-lock &&
-         "$(cat "$payload/packaged-preview-outputs")" == 2 &&
+         "$ordinary_lock_count_ok" == yes &&
          "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-lock$' "$payload/SHA256SUMS")" == 1 ) ) &&
      ! -e "$previous" &&
      "$(grep -Ec '^[a-f0-9]{64}  lock-support[.]deb$' "$payload/SHA256SUMS")" == 1 &&

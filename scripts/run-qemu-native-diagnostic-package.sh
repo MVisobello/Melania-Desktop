@@ -333,7 +333,9 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     install -m 0444 "$root/scripts/qemu-native-packaged-preview-session.sh" payload/login-packaged-preview-session.sh
     install -m 0444 "$preview_shell_deb" payload/packaged-preview-shell.deb
     printf '%s\n' "$preview_outputs" > payload/packaged-preview-outputs
-    if [[ "$preview_scale_decision" == generic-display-single-lock-* ]]; then chmod 0444 payload/packaged-preview-outputs; fi
+    # The ISO preserves Rock Ridge modes; both original single and dual
+    # cohorts must be immutable for the archive's explicit lock admission.
+    chmod 0444 payload/packaged-preview-outputs
     files+=(login-workload login-packaged-preview-session.sh packaged-preview-shell.deb packaged-preview-outputs)
     if [[ "$preview_mixed_scale" == YES_DISPOSABLE_QEMU ]]; then
       printf '%s\n' "mixed-scale-$preview_scale_decision" > payload/packaged-preview-mixed-scale

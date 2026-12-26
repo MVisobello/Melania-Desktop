@@ -284,6 +284,12 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/build-native-physical-candidate-bundle.sh "$GITHUB_SHA" "$RUNNER_TEMP/melania-gtk4-layer-shell/LICENSE" reports/physical-candidate
+      - name: Verify actual installed candidate package set only in disposable CI
+        if: startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a13')
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/smoke-native-physical-candidate-installed.sh reports/physical-candidate "$GITHUB_SHA"
       - uses: actions/upload-artifact@v4
         if: success() && startsWith(github.ref_name, 'probe/packaging/native-greetd-packaged-preview-mixed-scale/dea5a13')
         with:
