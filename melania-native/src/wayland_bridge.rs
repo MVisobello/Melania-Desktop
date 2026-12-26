@@ -13692,16 +13692,20 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     }
                     let raw_fixture=!state.installed_physical_display &&
                         melania_native::native_gbm_scanout::installed_display_kept_raw_sleep_vm_opt_in();
-                    if raw_fixture {
-                        // This explicit VM profile carries actual, settled
-                        // raw timing observations, not the old preview
-                        // commands or a borrowed framebuffer.
+                    let same_raw=installed_same_console_modes(baseline,&live);
+                    // The typed physical bridge carries actual settled
+                    // raw timing observations only after seeing the same
+                    // independently acquired card and original seat. It
+                    // never borrows the disposable VM marker or old FBs.
+                    let physical_raw=state.installed_physical_display && !same_raw;
+                    if raw_fixture || physical_raw {
                         installed_sleep_raw_seed=Some(melania_native::native_output_topology::InstalledKeptRawResumeCohort::prepare_settled(
                             &baseline.0,&baseline.1,&live.0,&live.1,
                             |mode|melania_native::outputs::exact_mode_key(&mode),true)?);
                         println!("MELANIA_NATIVE_INSTALLED_SLEEP_KEPT_RAW_SEED_PINNED=true");
-                    } else if !installed_same_console_modes(baseline,&live) {
-                        return Err("display sleep does not admit a kept raw mode or changed topology yet".into());
+                        if physical_raw {println!("MELANIA_NATIVE_INSTALLED_PHYSICAL_SLEEP_RAW_SEED_PINNED=true");}
+                    } else if !same_raw {
+                        return Err("display sleep does not admit a kept raw mode or changed topology without typed evidence".into());
                     }
                     let layout=&state.verified_shm_outputs.as_ref()
                         .ok_or("display sleep lost original live projections")?.layout;
@@ -13713,7 +13717,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     // separate from the disposable raw-mode fixture; the
                     // earlier real console check is still mandatory.
                     let physical_software=state.installed_physical_display;
-                    let seed=if raw_fixture || physical_software {
+                    let seed=if raw_fixture || physical_raw || physical_software {
                         if layout.outputs().len()!=live.0.active.len() ||
                             layout.outputs().iter().any(|head|live.0.active.iter().filter(|route|
                                 u32::from(route.connector)==head.id &&

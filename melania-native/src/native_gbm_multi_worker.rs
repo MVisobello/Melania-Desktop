@@ -3196,9 +3196,9 @@ pub fn run_physical_protected_wake_with_display(
     seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
-    if mode_lane.0.normal_generation().is_some() || wake.raw.is_some() ||
+    if mode_lane.0.normal_generation().is_some() || mode_lane.0.protected_generation().is_none() ||
          !installed_renderer_environment_isolated(names.iter().map(|key|key.as_os_str())) {
-        return Err("physical display wake requires authenticated protected epoch; raw kept wake is still an isolated fixture".into());
+        return Err("physical display wake requires authenticated protected-only epoch".into());
     }
     physical.recheck(&card)?;
     run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,Some(endpoint.0),Some(expected),
@@ -4061,10 +4061,14 @@ fn run_active_multi_shm(
                     use smithay::backend::allocator::Buffer as _;
                     use crate::native_output_topology::inspect_stable_active_outputs_with_timings;
                     use crate::native_atomic_output_test::{ActiveTarget,apply_installed_protected_raw_wake};
-                    if !installed_display_kept_raw_sleep_vm_opt_in() || physical.is_some() ||
-                        mode_lane.0.protected_generation().is_none() {
-                        return Err("kept raw wake requires explicit protected disposable fixture".into());
+                    if (physical.is_none() && !installed_display_kept_raw_sleep_vm_opt_in()) ||
+                        mode_lane.0.protected_generation().is_none() || mode_lane.0.normal_generation().is_some() {
+                        return Err("kept raw wake requires typed physical authority or explicit protected disposable fixture".into());
                     }
+                    // Verify the exact authenticated acquired real card,
+                    // permit, master and original route set before the
+                    // first protected raw write (never grant via a flag).
+                    if let Some(authority)=physical.as_ref() {authority.recheck(&card)?;}
                     guard()?;
                     let (before,before_timings)=inspect_stable_active_outputs_with_timings(&card)?;
                     let wanted=raw.targets_after_verified_console(&before,&before_timings,
@@ -4201,6 +4205,13 @@ fn run_active_multi_shm(
                     modes=flips.active_output_modes()?;
                     viewport=GpuViewport::for_verified_installed_horizontal_cohort(flips.scaled_layout().logical().outputs())?;
                     guard()?;
+                    if let Some(authority)=physical.as_ref() {
+                        // The complete new black repaint and exact kept
+                        // readback are already proven. Recheck real seat
+                        // and routes again before retiring uncertainty.
+                        authority.recheck(&card)?;
+                        println!("MELANIA_NATIVE_INSTALLED_PHYSICAL_SLEEP_RAW_AUTHORITY_REVERIFIED=true");
+                    }
                     resolution_uncertain.store(false,std::sync::atomic::Ordering::Release);
                     for &(connector,mode) in &wanted {
                         println!("MELANIA_NATIVE_INSTALLED_SLEEP_KEPT_RAW_BLACK_FRONTS={} connector={} width={} height={}",
