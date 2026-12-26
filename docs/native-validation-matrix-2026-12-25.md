@@ -231,6 +231,24 @@ Le revisioni `d6c7c3b5b97f50b04b7725dbbb1aaf0d37d8a4fc` run51860094428 e `6a63cf
 
 `7f8bcb276f15033077ae6e77d957ff6dee074737`, run51867775118 job160357415876 SUCCESS, test unitario monotonic callback ok e invocazione fisica non ammessa rifiutata. Workload esterno compilato e realmente eseguito per 5s a 30fps su Weston headless (148 callback ricevuti); smoke del protocollo applicativo, non KMS o confronto fisico. Nuovo test singolo blocco/PAM ded8 sulla stessa revisione in corso.
 
+## Blocco/PAM su singolo monitor: correzione del fixture (26 dicembre, 01:20 CET)
+
+**NON PASS, non raggiunto accesso nativo:** exact `7f8bcb276f15033077ae6e77d957ff6dee074737`, run51868825872 job160360799216 artifact17881795327 (83199 byte, SHA256 `3ceed6b7344534318a4bd9e13e4ee0fa421fa13d43aec7cf98fe66a599ae1f23`, verificati hash/checkout/seriale/host). Pacchetto nativo verificato, accesso non-VT giustamente rifiutato, guest exit1 perché il controllo preinstallazione dell'archivio PAM richiedeva ancora due uscite per il fixture a una sola uscita. Nessun input o blocco PAM effettivo in questa esecuzione. 
+
+`cab491d2e71c0ed284f6d56d1d2f7df628d4fc88`, run51870169787 riprova: il gate archivio ammette 1 solo con il profilo esatto single-lock-revert localmente immutabile e hashato (senza marker S3), oppure single-lock-s3-revert con marker deep immutabile hashato e senza variante awake. Coorte di due preservata; tutte le verifiche pacchetto, accesso, autorità e PAM restano immutate. Sintassi ed otto test sintetici positivi/negativi del gate superati; collaudo VM effettivo in corso.
+
+## Ripresa protetta di più modalità raw confermate, preparazione (26 dicembre, 01:23–01:30 CET)
+
+La semina raw originariamente ammetteva un solo monitor modificato. La preparazione `afef9677f467d6f317320d1d7780f1effff9828a` estende il piano a uno o due esatti modi raw cambiati sulla stessa coorte originale, senza indurre autorità nuova o conservare i vecchi framebuffer. Il primo compile fallì a causa di un marker diagnostico residuo, corretto in `3f836d0436b1b3bd183c1a52d226f5e115c0d32b` run51870037145 job160364773481 SUCCESS. Test unitario della coorte raw singola e doppia, completo riscontro console indipendente, sorgenti a origine zero, rifiuto modalità/CRTC/encoder estranei, alias e readback parziale. Un unico TEST_ONLY e commit atomico protetto per entrambi i target; ciascuna coppia di FB distinta, budget cumulativo, coppie originarie trattenute fino al nuovo repaint nero completo e verifica ripristino console. 
+
+Nuovo fixture dedc: due modalità 800×600@60317 confermate in sequenza su due monitor effettivi con proxy originali, cataloghi aggiornati su frame reali, distinti gen5810/5812, S3 protetta con due effettivi eventi CRTC e due output nero, PAM/ruolo/input continui, nuovo cambio scala gen5814/15. Nuova maschera screenshot centrata esattamente sul modo 800×600: non si allenta la maschera del fixture precedente. Verifica parser sintetici per uno/due modi e rifiuto evento mancante, ma **nessun runtime raw ancora concluso**. Test dedb (uno cambiato), dedc (due) entrambi necessari.
+
+`04761648935625600bb680d36be35436a0f6f043` run51870515710 job160366350445 SUCCESS, candidato fisico tipizzato predisposto: dopo una modalità raw mantenuta si pinna il reale snapshot originale verificato indipendentemente, con autorità attiva/carta/master/permesso verificati prima del commit protetto e dopo il nuovo repaint nero completo. L'ammissione separata non dipende da marker QEMU, ma **non costituisce collaudo fisico**. Non distribuire questa revisione prima dei specifici collaudi VM e delle regressioni consolidate.
+
+## Pacchetto preliminare installato e rimosso soltanto in CI isolato (26 dicembre, 01:30 CET)
+
+`251b62b39c3947f97721107a23199d65d028aead`, run51870432649 job160366073874 SUCCESS: effettiva costruzione/audit dei tre pacchetti e workload, effettiva installazione con apt sul runner GitHub-hosted effimero, status/versioni dpkg esatti e verifica hash/manifest nonroot (`MELANIA_PHYSICAL_CANDIDATE_PACKAGE_VERIFIED=251b62b39c3947f97721107a23199d65d028aead`). Comando candidato non ammesso e wrapper rifiutano con stato78; nessun permesso creato o acquisizione reale. Sessioni display-manager/default immutate prima/dopo installazione e rimozione. `MELANIA_PHYSICAL_CANDIDATE_CI_INSTALLATION_AND_REFUSAL_PASS=true`; artifact17881384655 size10752891 SHA256 `f20c44701e24e5704f74b34dbafc4a95c60932fa532344e662109001b11eb83d`. Non installato sul PC di Maurizio, non consegnato, non prova del rendering/sospensione/performance fisica.
+
 ## Collaudi da concludere
 
 - Ripetere scollegamento/ricollegamento sul pacchetto unico con tutte le integrazioni, anche dopo una modifica confermata.
