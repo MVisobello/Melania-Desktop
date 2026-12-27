@@ -221,6 +221,10 @@ for marker in 'MELANIA_QEMU_NATIVE_GUEST_EXIT=0' "$proof" "$focused"; do
     exit 1
   fi
 done
+if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
+  grep -qxF 'MELANIA_QEMU_VERIFIED_SCENE_TIMELINE=11' "$normalized"
+  grep -qxF 'MELANIA_NATIVE_SCENE_TIMELINE_CLOCK=CLOCK_MONOTONIC samples=11' "$normalized"
+fi
 if [[ "$guest_arg" == --direct-shm-only ]]; then
   grep -qxF 'MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=1024x768 front_unchanged=true windows=2' "$normalized"
   grep -qxE 'MELANIA_NATIVE_RETAINED_MODE_RENDERED_WHILE_ACTIVE fb=[1-9][0-9]* front=[1-9][0-9]*' "$normalized"

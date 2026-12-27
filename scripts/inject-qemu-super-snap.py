@@ -11,6 +11,14 @@ W,H=1280,800
 BG=(27,33,58)
 EXIT="MELANIA_QEMU_NATIVE_GUEST_EXIT="
 START="MELANIA_QEMU_SUPER_SNAP_STAGE_STARTED=true"
+GESTURE_SECONDS=50
+
+
+def gesture_deadline(boot_deadline: float) -> float:
+    now=time.monotonic()
+    if now>=boot_deadline:
+        raise TimeoutError("VM deadline expired before Super+arrow gesture")
+    return min(boot_deadline,now+GESTURE_SECONDS)
 
 def wait(serial:Path,marker:str,deadline:float)->None:
     while time.monotonic()<deadline:
@@ -89,20 +97,22 @@ def main()->int:
     ap.add_argument("--serial",type=Path,required=True)
     ap.add_argument("--qmp",type=Path,required=True)
     ap.add_argument("--out-dir",type=Path,required=True)
-    ap.add_argument("--timeout",type=float,default=1350)
+    ap.add_argument("--timeout",type=float,default=2350)
     args=ap.parse_args()
-    deadline=time.monotonic()+args.timeout
+    started=time.monotonic()
+    boot_deadline=started+args.timeout
     args.out_dir.mkdir(parents=True,exist_ok=True)
-    wait(args.serial,"MELANIA_NATIVE_SNAP_CLIENT_FRAME1_ACK=true",deadline)
-    # Do not inject a shortcut into an unmapped/unfocused XDG surface:
-    # the real guest must have delivered wl_keyboard focus first.
-    wait(args.serial,"MELANIA_NATIVE_FIRST_COMMITTED_XDG_FOCUSED=1",deadline)
-    wait(args.serial,"MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=1",deadline)
+    # Provisioning belongs to the readiness budget, not the shortcut budget.
+    wait(args.serial,"MELANIA_NATIVE_SNAP_CLIENT_FRAME1_ACK=true",boot_deadline)
+    wait(args.serial,"MELANIA_NATIVE_FIRST_COMMITTED_XDG_FOCUSED=1",boot_deadline)
+    wait(args.serial,"MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=1",boot_deadline)
+    print(f"MELANIA_QEMU_SUPER_SNAP_OBSERVER_READY_ELAPSED_SEC={time.monotonic()-started:.3f}",flush=True)
     screenshot(args.qmp,args.out_dir/"super-snap-original-frame1.ppm",[
         ("original-client",200,200,(180,44,62)),
         ("original-background",40,40,BG),
         ("original-right-background",700,400,BG),
     ])
+    deadline=gesture_deadline(boot_deadline)
     chord(args.qmp,"left")
     wait(args.serial,"MELANIA_NATIVE_SUPER_SNAP_CONFIGURED=Some(LeftHalf) 640x800 at 0,0",deadline)
     wait(args.serial,"MELANIA_NATIVE_SNAP_CLIENT_XDG_HALF_ACK=true",deadline)
@@ -115,6 +125,7 @@ def main()->int:
         ("right-output-background",1100,500,BG),
     ])
     print("MELANIA_QEMU_SUPER_SNAP_HALF_CRTC_PIXELS=true",flush=True)
+    deadline=gesture_deadline(boot_deadline)
     chord(args.qmp,"down")
     wait(args.serial,"MELANIA_NATIVE_SUPER_SNAP_CONFIGURED=None 360x224 at 160,120",deadline)
     wait(args.serial,"MELANIA_NATIVE_SNAP_CLIENT_XDG_RESTORE_ACK=true",deadline)
@@ -128,6 +139,7 @@ def main()->int:
         ("outside-restore-after-bottom",200,344,BG),
     ])
     print("MELANIA_QEMU_SUPER_SNAP_RESTORE_CRTC_PIXELS=true",flush=True)
+    deadline=gesture_deadline(boot_deadline)
     chord_shift(args.qmp,"right")
     wait(args.serial,"MELANIA_NATIVE_SUPER_SNAP_CONFIGURED=Some(RightThird) 427x800 at 853,0",deadline)
     wait(args.serial,"MELANIA_NATIVE_SNAP_CLIENT_XDG_RIGHT_THIRD_ACK=true",deadline)
@@ -140,6 +152,7 @@ def main()->int:
         ("right-third-top",900,10,(190,110,200)),
     ])
     print("MELANIA_QEMU_SUPER_SNAP_RIGHT_THIRD_CRTC_PIXELS=true",flush=True)
+    deadline=gesture_deadline(boot_deadline)
     chord_shift(args.qmp,"down")
     wait(args.serial,"MELANIA_NATIVE_SNAP_CLIENT_XDG_THIRD_RESTORE_ACK=true",deadline)
     wait(args.serial,"MELANIA_NATIVE_SNAP_CLIENT_FRAME5_ACK=true",deadline)
@@ -154,9 +167,11 @@ def main()->int:
     # Keep the live XDG role mapped while Super+Down minimizes its normal
     # state. The F8 key arms the client's shutdown gate BEFORE keyboard focus
     # leaves; it must not remove client-owned pixels before the screenshot.
+    deadline=gesture_deadline(boot_deadline)
     key(args.qmp,"f8",True)
     key(args.qmp,"f8",False)
     wait(args.serial,"MELANIA_NATIVE_SNAP_CLIENT_HOST_RELEASE_ACK=true",deadline)
+    deadline=gesture_deadline(boot_deadline)
     chord(args.qmp,"down")
     wait(args.serial,"MELANIA_NATIVE_MANAGED_XDG_MINIMIZED=true",deadline)
     wait(args.serial,"MELANIA_NATIVE_SNAP_CLIENT_MINIMIZE_KEYBOARD_LEAVE=true",deadline)

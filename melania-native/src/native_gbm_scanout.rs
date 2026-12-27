@@ -26,6 +26,9 @@ use std::{
     thread, time::{Duration, Instant},
 };
 
+#[path = "qemu_scene_timeline.rs"]
+mod qemu_scene_timeline;
+
 /// Exact output state captured on the original owned DRM lease.
 pub type QemuSleepRoute = (
     crate::native_output_topology::NativeOutputTopology,
@@ -1557,6 +1560,14 @@ fn qemu_gpu_scene_stream(
          std::env::var("MELANIA_NATIVE_READY_WAKE_QEMU").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
         return Err("retained roundtrip requires the standard isolated direct SHM guest".into());
     }
+    let mut scene_timeline=match std::env::var("MELANIA_NATIVE_QEMU_SCENE_TIMELINE") {
+        Err(std::env::VarError::NotPresent)=>None,
+        Ok(value) if value=="ALT_SHM_QEMU" && persistent && direct_shm_only &&
+            (boot_w,boot_h)==(1024,768) && !expect_shm_replay &&
+            !retained_roundtrip && sleep_restore.is_none() =>
+                Some(qemu_scene_timeline::Timeline::new()),
+        _=>return Err("scene timeline requires the isolated alternate mode SHM guest".into()),
+    };
     if retained_roundtrip!=mode_receipts.is_some() {
         return Err("retained roundtrip requires a dedicated current-session receipt channel".into());
     }
@@ -2375,11 +2386,12 @@ fn qemu_gpu_scene_stream(
                 return Err("GPU Wayland lost DRM connector/CRTC/mode/FB ownership before submission".into());
             }
             let mut framebuffer=handles[buffer_index];
-            if index==0 {
+            let event_vblank=if index==0 {
                 rollback.require_persistent_master()?;
                 rollback.submitted=true;
                 card.set_crtc(crtc,Some(framebuffer),original.position(),
                               &[connector],Some(mode))?;
+                None
             } else {
                 flip_ledger.begin_flip()
                     .map_err(|err|format!("Wayland GPU duplicate flip: {err:?}"))?;
@@ -2419,7 +2431,8 @@ fn qemu_gpu_scene_stream(
                 )?;
                 flip_ledger.complete_vm_flip(vblank)
                     .map_err(|err|format!("Wayland GPU VBlank mismatch: {err:?}"))?;
-            }
+                Some(vblank)
+            };
             // A kernel page flip event alone is NOT evidence that the desired
             // framebuffer was routed to this physical CRTC/connector.
             wait_for_scanout(&card,crtc,connector,framebuffer)?;
@@ -2436,6 +2449,15 @@ fn qemu_gpu_scene_stream(
                 return Err("GPU Wayland original encoder changed before client ACK".into());
             }
             rollback.require_persistent_master()?;
+            if let (Some(timeline),Some(vblank))=(scene_timeline.as_mut(),event_vblank) {
+                if client_shm.is_some() && !replayed {
+                    if framebuffer==previous_fb {
+                        return Err("verified scene timeline did not switch GBM front".into());
+                    }
+                    timeline.record_scene(index+1,u32::from(connector),u32::from(crtc),
+                        u32::from(framebuffer),vblank)?;
+                }
+            }
             if partial_gpu {
                 let damage=&mut gpu_damage[buffer_index];
                 println!("MELANIA_NATIVE_GPU_PARTIAL_DAMAGE frame={} full={} rects={}",
@@ -2699,6 +2721,9 @@ fn qemu_gpu_scene_stream(
     let restored=rollback.restore();
     attempt?;
     restored?;
+    if let Some(timeline)=scene_timeline {
+        timeline.emit(std::io::stdout().lock())?;
+    }
     if direct_mode {
         let mut final_backings=Vec::new();
         // All draws returned actual GPU completion and the kernel has

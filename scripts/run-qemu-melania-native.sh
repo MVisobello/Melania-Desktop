@@ -306,9 +306,11 @@ python3 "$root/scripts/inject-qemu-authenticated-resize.py" \
   --output "$report/authenticated-resize-frame2.ppm" --timeout 1350 \
   > "$report/qmp-authenticated-resize.log" 2>&1 &
 auth_resize_inject_pid=$!
+# Keep the observer alive for the bounded VM: the first real XDG ACK
+# on a slow TCG boot can arrive after the former 1350s host budget.
 python3 "$root/scripts/inject-qemu-super-snap.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
-  --out-dir "$report" --timeout 1350 \
+  --out-dir "$report" --timeout 2350 \
   > "$report/qmp-super-snap.log" 2>&1 &
 snap_inject_pid=$!
 # Like Alt+Tab, Edge Drop runs after package provisioning and the long
