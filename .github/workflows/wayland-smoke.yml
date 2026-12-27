@@ -109,6 +109,16 @@ jobs:
           XDG_DATA_HOME="${RUNNER_TEMP}/melania-data" bash scripts/install-melania-fluent-icons.sh dist/melania-fluent-icons
           test -f "${RUNNER_TEMP}/melania-data/icons/Melania-Fluent-Light/places/scalable/folder.svg"
           test -f "${RUNNER_TEMP}/melania-data/icons/Melania-Fluent-Light/apps/scalable/computer.svg"
+      - name: Capture the real Files toolbar and themed folder artwork
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          GALLIUM_DRIVER: llvmpipe
+          WINIT_UNIX_BACKEND: x11
+        run: |
+          set -euo pipefail
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 +extension GLX +render -noreset' \
+            timeout --signal=TERM --kill-after=5s 90s \
+            bash scripts/smoke-folder-colors-wayland.sh yellow
       - name: Run real nested session (no host session takeover)
         env:
           LIBGL_ALWAYS_SOFTWARE: '1'
@@ -159,4 +169,5 @@ jobs:
             reports/nested-wayland-panel-top.png
             reports/nested-wayland-wallpaper-live.png
             reports/nested-wayland-file-preview.bmp
+            reports/folder-colors/
           if-no-files-found: warn

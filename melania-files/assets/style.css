@@ -808,3 +808,11 @@ window.melania-files-window.high-contrast .files-toolbar.files-win11-navigation 
   color: #fff;
   border-color: #fff;
 }
+
+/* Native text input stays where it was; only its decorative glyph is drawn
+   above it. Use logical padding so right-to-left input keeps its leading icon. */
+.files-toolbar.files-win11-navigation entry.files-decorated-entry:dir(ltr) { padding-left: 29px; }
+.files-toolbar.files-win11-navigation entry.files-decorated-entry:dir(rtl) { padding-right: 29px; }
+.files-toolbar .files-field-glyph { color: #233d52; }
+window.melania-theme-dark .files-toolbar .files-field-glyph { color: #edf0f4; }
+window.high-contrast .files-toolbar .files-field-glyph { color: #fff; }

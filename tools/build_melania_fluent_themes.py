@@ -16,8 +16,7 @@ import re
 import shutil
 import tarfile
 import xml.etree.ElementTree as ET
-from melania_fluent_artwork import artwork,CORE,REVERSE
-from melania_fluent_reference import artwork as approved_artwork
+from melania_fluent_artwork import artwork,CORE,REVERSE,FOLDER_PALETTES,recolor_yellow_folder
 from melania_fluent_settings_icons import artwork as settings_artwork
 from melania_shell_symbolic_icons import artwork as shell_artwork, SIDEBAR, TRAY, WIDGETS
 
@@ -60,11 +59,11 @@ def _symlink(path:Path,target:Path):
     path.parent.mkdir(parents=True,exist_ok=True)
     path.symlink_to(os.path.relpath(target,path.parent))
 
-def _theme_index(title:str, paths:set[str])->str:
+def _theme_index(title:str, paths:set[str], inherits='Adwaita,hicolor')->str:
     dirs=sorted({str(Path(p).parent) for p in paths})
     result=['[Icon Theme]',f'Name={title}',f'Name[it]={title}',
             'Comment=Original Melania Fluent icons, compatible with the freedesktop icon-name inventory',
-            'Inherits=Adwaita,hicolor','Example=folder','DesktopDefault=48','ToolbarDefault=24',
+            f'Inherits={inherits}','Example=folder','DesktopDefault=48','ToolbarDefault=24',
             'PanelDefault=24',f'Directories={",".join(dirs)}','']
     for directory in dirs:
         size=size_from_path(directory+'/index.svg')
@@ -108,7 +107,43 @@ def original_melania_logo() -> str:
     source = ROOT / 'branding' / 'icons' / 'melania-symbol.svg'
     return source.read_text(encoding='utf8')
 
-def build(dest:Path, paths:list[str], extra_sizes:bool=True)->dict:
+def folder_overlays(dest:Path, paths:list[str])->dict:
+    # Use a sparse freedesktop child theme. All unmodified names, including
+    # both Recycle Bin states and symbolic sidebar glyphs, are inherited.
+    stats={}
+    for theme in THEMES:
+        baseline=dest/theme
+        candidates={}
+        for path in paths:
+            p=Path(path)
+            if p.parts[0]!='places' or 'symbolic' in p.parts or p.stem.endswith('-symbolic'):
+                continue
+            candidates[path]=(baseline/path).read_text(encoding='utf8')
+        for palette, (label, _) in FOLDER_PALETTES.items():
+            name=f'{theme}-folders-{palette}'
+            folder=dest/name
+            overrides=set()
+            for path, svg in candidates.items():
+                changed=recolor_yellow_folder(svg,palette)
+                if changed is None:
+                    continue
+                overrides.add(path)
+                asset=folder/'_melania-assets'/(hashlib.sha256(changed.encode()).hexdigest()[:30]+'.svg')
+                if not asset.exists():
+                    asset.parent.mkdir(parents=True,exist_ok=True)
+                    asset.write_text(changed,encoding='utf8')
+                _symlink(folder/path,asset)
+            if 'places/scalable/folder.svg' in paths and 'places/scalable/folder.svg' not in overrides:
+                raise AssertionError(f'No generic folder override for {name}')
+            if not overrides:
+                continue
+            (folder/'index.theme').write_text(_theme_index(
+                f'{theme.replace("-", " ")} · Cartelle: {label}',overrides,theme),encoding='utf8')
+            stats[name]=len(overrides)
+    return stats
+
+
+def build(dest:Path, paths:list[str], extra_sizes:bool=True, colors:bool=True)->dict:
     for path in paths:validate_name(path)
     unique=set(paths)
     # Additional real-sized paths of essential Melania metaphors, not generic
@@ -117,6 +152,8 @@ def build(dest:Path, paths:list[str], extra_sizes:bool=True)->dict:
         for _label, name, context in CORE:
             for size in (16,24,32,48,64,96,128,256):
                 unique.add(f'{context}/{size}x{size}/{name}.svg')
+    # Project folders are used explicitly by Files and the desktop surface.
+    unique.add('places/scalable/folder-projects.svg')
     # Exact GTK application IDs must exist as real theme entries. Without
     # these names, Start and pinned Files/Settings show missing-image tiles.
     for app_name in ("melania", "start-here", "distributor-logo", "org.melaniadesktop.Preview",
@@ -161,7 +198,6 @@ def build(dest:Path, paths:list[str], extra_sizes:bool=True)->dict:
                      ('melania','start-here','distributor-logo','org.melaniadesktop.Preview') else
                      core_app_icon(name,category,'dark' if variant=='dark' else 'light',size)
                      or shell_artwork(name,category,'dark' if variant=='dark' else 'light',size)
-                     or approved_artwork(name,category,'dark' if variant=='dark' else 'light',size)
                      or settings_artwork(name,category,'dark' if variant=='dark' else 'light',size)
                      or artwork(name,category,'dark' if variant=='dark' else 'light',size))
                 ET.fromstring(svg)
@@ -184,6 +220,7 @@ def build(dest:Path, paths:list[str], extra_sizes:bool=True)->dict:
     for folder in (dark,light,mixed):
         missing=[path for path in paths if not (folder/path).is_file()]
         if missing:raise AssertionError(f'{folder.name}: {len(missing)} broken names; first: {missing[:8]}')
+    stats['folder_overlays']=folder_overlays(dest,paths) if colors else {}
     stats['verified']=True
     stats['themes']=[x.name for x in (light,dark,mixed)]
     (dest/'BUILD-REPORT.json').write_text(json.dumps(stats,ensure_ascii=False,indent=2)+'\n',encoding='utf8')

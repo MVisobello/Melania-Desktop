@@ -11,7 +11,7 @@ class QemuGtkFluentLookup(unittest.TestCase):
         # GTK4 owns the display IconTheme singleton; selecting its theme
         # via set_theme_name() raises a critical. Settings updates the managed
         # resolver and the runtime has_icon() checks remain mandatory.
-        self.assertIn('settings.set_property("gtk-icon-theme-name",selected_theme)', source)
+        self.assertIn('settings.set_property("gtk-icon-theme-name",selected_theme.as_ref())', source)
         self.assertIn('let icons=gtk::IconTheme::for_display(&display)', source)
         self.assertNotIn('icons.set_theme_name(Some(selected_theme))', source)
         self.assertIn('MELANIA_QEMU_VERIFY_FLUENT_LOOKUP', source)

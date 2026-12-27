@@ -22,7 +22,7 @@ SCRIPTS = ("melania-labwc-session", "melania-labwc-control.py",
            "stage-melania-labwc-session.py")
 ASSETS = ("integration/labwc", "branding",
           "melania-panel/assets", "melania-desktop-surface/assets")
-OPTIONAL = ("dist/melania-icon-themes", "dist/melania-fluent-icons")
+OPTIONAL = ("dist/melania-icon-themes",)
 
 
 def copy_file(source: Path, dest: Path, mode: int = 0o644) -> None:
@@ -122,6 +122,10 @@ def build(bin_dir: Path, output: Path, commit: str, *, gtk_layer_shell_lib: Path
         for relative in OPTIONAL:
             if (ROOT / relative).exists():
                 copy_tree(ROOT / relative, prefix / relative)
+        # Generate original artwork directly inside the package, not from an
+        # untrusted prebuilt tree. Only this generator emits relative aliases.
+        subprocess.run(["python3", str(ROOT / "tools/build_melania_fluent_themes.py"),
+                        "--output", str(prefix / "dist/melania-fluent-icons")], check=True)
         # Generate the same validated staging data, but with FINAL installed
         # absolute paths. The package owns the read-only staging files.
         spec = importlib.util.spec_from_file_location(
