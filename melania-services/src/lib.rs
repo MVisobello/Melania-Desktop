@@ -2,6 +2,8 @@
 //! No shell interpolation: all commands and arguments are provided separately.
 //! Backends depend on installed commands (nmcli, bluetoothctl, wpctl,
 //! brightnessctl, powerprofilesctl) and the user's permissions.
+pub mod printing;
+pub mod secret_service;
 use std::fmt;
 use std::process::Command;
 
