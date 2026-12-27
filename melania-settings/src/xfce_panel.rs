@@ -62,7 +62,7 @@ pub fn page()->GtkBox {
     opacity.set_size_request(160,-1);
     opacity.set_valign(gtk::Align::Center);
     body.append(&row("Opacità del pannello",
-        "Dal 40% al 100%. Il valore Aero iniziale è 94%; non modifica le finestre.",
+        "Dal 40% al 100%. In Aero è un limite: il vetro può rendere lo sfondo più trasparente. Icone e finestre non cambiano.",
         &opacity));
 
     let feedback=label("",

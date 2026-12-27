@@ -61,7 +61,7 @@ class VisibleCoreIcons(unittest.TestCase):
         self.assertIn("opacity: 1;",CSS)
 
     def test_large_unboxed_slots_keep_running_and_focus_cues(self):
-        self.assertIn("const TASKBAR_APP_ICON_SIZE: i32 = 38;",PANEL)
+        self.assertIn("const TASKBAR_APP_ICON_SIZE: i32 = 44;",PANEL)
         self.assertEqual(PANEL.count(".set_pixel_size(TASKBAR_APP_ICON_SIZE);"),3)
         skin=CSS.split("/* Unboxed app slots:",1)[1]
         for selector in ("button.melania-pin.melania-icon-only",
@@ -70,9 +70,17 @@ class VisibleCoreIcons(unittest.TestCase):
             self.assertIn(selector,skin)
         for prop in ("background: transparent;","border: 0;",
                      "border-bottom-color: #9ab6cd;","border-bottom-color: #74caff;",
-                     ":focus-visible","min-width: 38px;", "min-height: 38px;"):
+                     ":focus-visible","min-width: 44px;", "min-height: 44px;"):
             self.assertIn(prop,skin)
         self.assertIn(".melania-bar:not(.high-contrast)",skin)
+
+    def test_large_pinned_icons_cannot_expand_into_the_tray(self):
+        bar=PANEL.split("fn taskbar(",1)[1]
+        self.assertIn("pinned_scroll.set_max_content_width(250);",bar)
+        self.assertIn("pinned_scroll.set_overlay_scrolling(true);",bar)
+        self.assertIn("pinned_scroll.set_child(Some(&pinned));",bar)
+        self.assertIn("trailing.set_hexpand(false);",bar)
+        self.assertIn("logo.set_pixel_size(36);",bar)
 
 if __name__ == "__main__":
     unittest.main()
