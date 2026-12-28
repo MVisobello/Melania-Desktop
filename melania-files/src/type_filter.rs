@@ -12,17 +12,19 @@ fn printable_start(key:gdk::Key,modifiers:gdk::ModifierType)->Option<char>{
 pub fn install(listing:&gtk::ScrolledWindow,search:&gtk::Entry,view_strip:&gtk::ScrolledWindow){
     listing.set_focusable(true);
     let list=listing.downgrade();
+    let seen=std::rc::Rc::new(std::cell::Cell::new(false));
     // A real page starts at its listing, not a random toolbar button; don't
     // intercept focus while GTK is already editing an actual text field.
     listing.connect_map(move |_|{
-        let weak=list.clone();
+        let weak=list.clone();let seen=seen.clone();
         glib::idle_add_local_once(move ||{
             if let Some(listing)=weak.upgrade(){
                 if !listing.is_mapped(){return;}
+                let first=!seen.replace(true);
                 let editing=listing.root().and_then(|r|r.downcast::<gtk::Window>().ok())
                     .and_then(|w|gtk::prelude::GtkWindowExt::focus(&w))
                     .is_some_and(|focus|focus.is::<gtk::Editable>()||focus.is::<gtk::TextView>());
-                if !editing{listing.grab_focus();}
+                if first||!editing{listing.grab_focus();}
             }
         });
     });

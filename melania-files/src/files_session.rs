@@ -33,7 +33,7 @@ pub fn report_close_button(header:&gtk::HeaderBar){
     if let Some(button)=locate(header.upcast_ref()){report_control("close",&button);}
 }
 
-enum Write { Preference(bool), Close(Vec<(usize,PathBuf)>,usize), Flush(mpsc::SyncSender<()>) }
+enum Write { Preference(bool,mpsc::SyncSender<std::io::Result<()>>), Close(Vec<(usize,PathBuf)>,usize), Flush(mpsc::SyncSender<()>) }
 pub struct Controller {
     snapshot:RefCell<Option<Session>>,
     enabled:Cell<bool>, skip_save:Cell<bool>, claimed:Cell<bool>,
@@ -50,12 +50,14 @@ impl Controller{
         let writer=path.map(|path|{
             let (tx,rx)=mpsc::channel::<Write>();
             std::thread::spawn(move ||while let Ok(message)=rx.recv(){
-                let snapshot=match message{
-                    Write::Preference(enabled)=>Session{enabled,..Default::default()},
-                    Write::Close(paths,active)=>tab_session::collect(paths,active),
+                let (snapshot,reply)=match message{
+                    Write::Preference(enabled,reply)=>(Session{enabled,..Default::default()},Some(reply)),
+                    Write::Close(paths,active)=>(tab_session::collect(paths,active),None),
                     Write::Flush(ack)=>{let _=ack.send(());continue;},
                 };
-                if tab_session::save(&path,&snapshot).is_err(){eprintln!("Melania Files: salvataggio sessione schede non riuscito.");}
+                let result=tab_session::save(&path,&snapshot);
+                if result.is_err(){eprintln!("Melania Files: salvataggio sessione schede non riuscito.");}
+                if let Some(reply)=reply{let _=reply.send(result);}
             });
             tx
         });
@@ -66,20 +68,39 @@ impl Controller{
         SERVICE.with(|slot|slot.borrow_mut().get_or_insert_with(||Rc::new(Self::new())).clone())
     }
     fn send(&self,message:Write){if let Some(writer)=&self.writer{let _=writer.send(message);}}
-    pub fn set_enabled(&self,value:bool){
-        if self.enabled.replace(value)==value{return;}
+    fn preference(&self,value:bool)->mpsc::Receiver<std::io::Result<()>>{
+        let (reply,receiver)=mpsc::sync_channel(1);
+        self.send(Write::Preference(value,reply));
+        receiver
+    }
+    pub fn set_enabled(&self,value:bool)->Option<mpsc::Receiver<std::io::Result<()>>>{
+        if self.enabled.replace(value)==value{return None;}
         self.skip_save.set(false);
         self.snapshot.borrow_mut().take();
         self.revision.set(self.revision.get().wrapping_add(1));
-        self.send(Write::Preference(value));
+        let receiver=self.preference(value);
         // Update other open windows/tabs. The no-op setter above prevents recursion.
         let mut checks=self.checks.borrow_mut();
         checks.retain(|weak|if let Some(check)=weak.upgrade(){check.set_active(value);true}else{false});
+        Some(receiver)
     }
-    fn forget(&self){
+    fn forget(&self)->mpsc::Receiver<std::io::Result<()>>{
         self.skip_save.set(true);self.snapshot.borrow_mut().take();
         self.revision.set(self.revision.get().wrapping_add(1));
-        self.send(Write::Preference(self.enabled.get()));
+        self.preference(self.enabled.get())
+    }
+    fn show_outcome(self:&Rc<Self>,status:&gtk::Label,receiver:mpsc::Receiver<std::io::Result<()>>,success:&'static str,error:&'static str){
+        status.set_text("Salvataggio preferenza…");
+        let weak=Rc::downgrade(self);let hint=status.downgrade();let revision=self.revision.get();
+        glib::timeout_add_local(Duration::from_millis(40),move ||{
+            let (Some(state),Some(hint))=(weak.upgrade(),hint.upgrade()) else{return glib::ControlFlow::Break;};
+            if state.revision.get()!=revision{return glib::ControlFlow::Break;}
+            match receiver.try_recv(){
+                Ok(Ok(()))=>{hint.set_text(success);glib::ControlFlow::Break},
+                Ok(Err(_))|Err(mpsc::TryRecvError::Disconnected)=>{hint.set_text(error);glib::ControlFlow::Break},
+                Err(mpsc::TryRecvError::Empty)=>glib::ControlFlow::Continue,
+            }
+        });
     }
     /// The first process window consumes the saved snapshot at most once.
     /// Explicit path, URI and detached windows must never restore old tabs.
@@ -134,8 +155,12 @@ impl Controller{
         status.set_wrap(true);status.set_max_width_chars(32);status.set_xalign(0.0);
         let state:Weak<Self>=Rc::downgrade(self);let hint=status.clone();
         enabled.connect_toggled(move |check|if let Some(state)=state.upgrade(){
-            state.set_enabled(check.is_active());
-            hint.set_text(if check.is_active(){"Ripristino attivo alla prossima apertura."}else{"Ripristino disattivato; schede dimenticate."});
+            let active=check.is_active();
+            if let Some(receiver)=state.set_enabled(active){
+                state.show_outcome(&hint,receiver,
+                    if active{"Ripristino attivo alla prossima apertura."}else{"Ripristino disattivato; schede dimenticate."},
+                    if active{"Il ripristino non è stato salvato."}else{"Non è stato possibile cancellare la sessione salvata."});
+            }
         });
         let clear=gtk::Button::with_label("Dimentica ultima sessione");
         clear.set_tooltip_text(Some("La prossima apertura partirà dalla cartella personale; le preferenze delle cartelle restano"));
@@ -143,7 +168,9 @@ impl Controller{
         report_control("clear",&clear);
         let hint=status.clone();let state=Rc::downgrade(self);
         clear.connect_clicked(move |_|if let Some(state)=state.upgrade(){
-            state.forget();hint.set_text("Sessione dimenticata; la prossima apertura partirà da Home.");
+            let receiver=state.forget();
+            state.show_outcome(&hint,receiver,"Sessione dimenticata; la prossima apertura partirà da Home.",
+                "Non è stato possibile cancellare la sessione salvata.");
         });
         parent.append(&status);
     }
