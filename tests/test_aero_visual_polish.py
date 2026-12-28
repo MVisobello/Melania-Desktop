@@ -31,10 +31,17 @@ class AeroVisualPolish(unittest.TestCase):
             alpha=[float(v[3]) for v in stops]
             self.assertTrue(all(a<=b for a,b in zip(alpha,prev)))
             prev=alpha
-            # Worst-case black backdrop; dark title text stays readable.
+            # Worst-case black backdrop. Stronger glass deliberately reveals
+            # far more backdrop, so its title has an opaque local light plate.
             for r,g,b,a,_ in stops:
                 composited=[float(a)*int(c) for c in (r,g,b)]
+                if band in ("high","max"):
+                    self.assertIn('background-color: rgba(235,247,255,.94)',CHROME)
+                    composited=[.94*c+.06*bg for c,bg in zip((235,247,255),composited)]
                 self.assertGreaterEqual(contrast(composited,(23,63,104)),4.5)
+            if band=="max":
+                self.assertLessEqual(min(alpha),.45)
+                self.assertGreaterEqual(.96-min(alpha),.5)
     def test_start_stays_at_approved_glass_and_other_bands_exclude_it(self):
         self.assertIn('rgba(56,102,148,.94),rgba(17,44,74,.94)',PANEL)
         for band in BANDS:

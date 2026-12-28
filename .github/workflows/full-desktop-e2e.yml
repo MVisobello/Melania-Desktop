@@ -67,7 +67,7 @@ jobs:
             libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
             libx11-dev libudev-dev libdbus-1-dev libinput-dev \
             mesa-utils libgl1-mesa-dri xvfb xauth xdotool scrot \
-            python3-pil dbus-user-session dbus-x11 fonts-inter
+            python3-pil python3-gi gir1.2-gtk-4.0 dbus-user-session dbus-x11 fonts-inter
           python3 -c 'from PIL import Image; print("Pillow available")'
       - name: Compile real compositor and all four desktop client binaries
         run: |

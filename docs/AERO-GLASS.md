@@ -8,7 +8,7 @@ contrast disables glass. The existing `blur_strength` key is retained for
 configuration compatibility; on Labwc it controls translucency only.
 
 The shared frame uses a gradual reflection instead of a hard mid-height break;
-all four bands keep dark title text readable. Files and Settings share a lighter
+stronger bands transmit more of the backdrop and retain local light backing for title text. The paired real GTK backdrop-window test measures transferred colored edges, not merely a different gray tint. Files and Settings share a lighter
 body tint, while the taskbar/popup reflection is dark enough for white glyphs.
 The approved Start appearance is unchanged. For a full theme or icon change,
 reopen Files. High contrast preserves an opaque fallback.
