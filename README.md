@@ -26,6 +26,9 @@ risorse.
 ### Scrivania e Start
 - Menu Start a due colonne, categorie, preferiti, ricerca di applicazioni,
   cartelle e impostazioni.
+- Ricerca facoltativa dei nomi di file e cartelle nelle aree personali
+  selezionate: indice locale temporaneo, disattivato inizialmente, senza
+  lettura dei contenuti né trasmissione di dati.
 - Barra delle applicazioni con collegamenti fissati, riordino, gruppi,
   indicatori di attività e anteprime delle finestre dove supportate.
 - Scrivania personalizzabile con sfondi, icone, Cestino recuperabile e
@@ -38,13 +41,20 @@ risorse.
 - Navigazione a schede, preferiti, cronologia di navigazione e ricerca.
 - Viste a icone in tre dimensioni, elenco e dettagli; ordinamento e memoria
   delle preferenze e della posizione di scorrimento per cartella.
+- Raggruppamento per tipo e cronologia locale facoltativa dei file aperti.
+- Navigazione degli archivi ZIP, estrazione di una selezione o dell’intero
+  archivio e compressione di file e cartelle.
 - Pannello dettagli e anteprima rapida delle cartelle.
 - Cassetto temporaneo per raccogliere riferimenti da cartelle diverse,
   copiarli o spostarli con una conferma esplicita.
 - Comandi diretti per creazione, copia, taglia, incolla, rinomina,
   Cestino, proprietà, aggiornamento e apertura del terminale.
-- Operazioni locali senza sovrascrittura involontaria, con annullamento
-  della copia in corso e trascinamento conservativo.
+- Trasferimenti locali con revisione dei conflitti prima delle operazioni:
+  salta, mantieni entrambe le versioni o scegli un nuovo nome.
+- Annulla e Ripristina per copie, spostamenti e rinomine locali supportati,
+  con verifica delle identità e delle modifiche ai file. Cronologia temporanea
+  e limitata; nessuna sovrascrittura involontaria.
+- Trasferimenti annullabili in corso e trascinamento conservativo.
 - Integrazione GIO/GVfs per volumi, percorsi di rete e anteprime supportate.
 
 ### Impostazioni e componenti di sistema
@@ -60,6 +70,8 @@ risorse.
 | Menu Start | Melania Files |
 | :---: | :---: |
 | ![Menu Start Melania](docs/screenshots/start.webp) | ![Melania Files](docs/screenshots/files.webp) |
+| **Ricerca locale dei file** | **Raggruppamento per tipo** |
+| ![Risultato della ricerca locale](docs/screenshots/search.webp) | ![Raggruppamento per tipo in Melania Files](docs/screenshots/groups.webp) |
 
 *Schermate dell'applicazione in esecuzione durante i collaudi, con file di prova.*
 
@@ -104,6 +116,7 @@ La modalità annidata non sostituisce la sessione grafica in uso.
 - [Preparazione e sessione indipendente](docs/SESSIONE-LABWC-MELANIA.md)
 - [Guida alla compilazione e ai controlli](docs/BUILD-VALIDATION.md)
 - [Collaudo nativo e prerequisiti hardware](docs/NATIVE-PHYSICAL-PREFLIGHT.md)
+- [Ricerca locale dei file](docs/START-FILE-SEARCH.md)
 
 ## Sviluppo
 
