@@ -20,7 +20,7 @@ class ExplorerChrome(unittest.TestCase):
         for marker in ('location_switch.add_named(&location_button,Some("browse"))',
                        'location_switch.add_named(&location,Some("edit"))',
                        'location_caption.set_ellipsize(gtk::pango::EllipsizeMode::Start)',
-                       'begin_location_edit(&location_edit,&do_location)',
+                       'begin_location_edit(&toolbar_for_keys)',
                        'if key!=gdk::Key::Escape',
                        'if browser.location_switch.visible_child_name().as_deref()!=Some("edit")'):
             self.assertIn(marker,FILES)
