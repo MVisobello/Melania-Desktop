@@ -670,7 +670,8 @@ window.melania-theme-light .melania-bar .melania-tray-button .melania-tray-symbo
 .melania-bar button.melania-start {
   min-width: 43px;
   min-height: 43px;
-  padding: 1px;
+  /* Preserve the established 60px native GTK panel buffer geometry. */
+  padding: 4px;
   border-radius: 999px;
   /* Luna A already includes its own rim and Aero depth. No second orb. */
   background: transparent;
