@@ -25,6 +25,7 @@ jobs:
         run: |
           xvfb-run -a -s '-screen 0 1280x800x24' dbus-run-session -- bash scripts/smoke-files-session.sh
           grep -Fxq 'MELANIA_FILES_SESSION_REAL=PASS' reports/files-session/result.log
+          grep -Fxq 'MELANIA_FILES_TYPE_FILTER_REAL=PASS' reports/files-session/result.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

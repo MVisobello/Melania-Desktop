@@ -11,7 +11,7 @@ mkdir -p "$out" "$temp/home/Prima" "$temp/home/Seconda" "$temp/home/Terza" "$tem
 chmod 700 "$temp/runtime"
 export HOME="$temp/home" XDG_CONFIG_HOME="$temp/config" XDG_STATE_HOME="$temp/state" XDG_RUNTIME_DIR="$temp/runtime"
 export XDG_DATA_HOME="$temp/data" XDG_CACHE_HOME="$temp/cache"
-export MELANIA_SMOKE_FILES_SESSION=1 MELANIA_SMOKE_FILES_TABS=1 MELANIA_SMOKE_FILES_LISTING=1 GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo
+export MELANIA_SMOKE_FILES_SESSION=1 MELANIA_SMOKE_FILES_TYPE_FILTER=1 MELANIA_SMOKE_FILES_TABS=1 MELANIA_SMOKE_FILES_LISTING=1 GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo
 # Keep the fixture independent of installed favorites, theme and user files.
 printf 'prima\n' >"$HOME/Prima/Prima.txt"
 printf 'seconda\n' >"$HOME/Seconda/Seconda.txt"
@@ -129,3 +129,37 @@ wait_title home
 scrot -z -o "$out/forgotten-tabs.png"
 close_normally
 echo 'MELANIA_FILES_SESSION_REAL=PASS'|tee "$out/result.log"
+
+# Real direct type-to-filter: first character must not be lost, while Ctrl+F
+# remains available. The location entry still receives its own text.
+mkdir -p "$HOME/Filtri"
+printf 'a\n' >"$HOME/Filtri/Alfa.txt"
+printf 'b\n' >"$HOME/Filtri/lfa.txt"
+printf 'g\n' >"$HOME/Filtri/Gamma.txt"
+wait_filter(){
+  local count="$1" chars="$2" before="$3" pattern
+  pattern="^MELANIA_FILES_TYPE_FILTER_RENDERED count=$count query_chars=$chars$"
+  for _ in $(seq 1 80);do [[ "$(grep -c "$pattern" "$log"||true)" -gt "$before" ]]&&return;sleep .1;done
+  fail "Expected current local filter count=$count query_chars=$chars"
+}
+start typefilter "$HOME/Filtri"
+wait_title Filtri
+grep -Fqx 'MELANIA_FILES_TYPE_FILTER_RENDERED count=3 query_chars=0' "$log"||fail "Missing full local listing"
+# The initial page is focused on its listing: no click or Ctrl+F to start.
+before="$(grep -c '^MELANIA_FILES_TYPE_FILTER_RENDERED count=1 query_chars=4$' "$log"||true)"
+xdotool type --clearmodifiers 'Alfa'
+wait_filter 1 4 "$before"
+grep -Fqx 'MELANIA_FILES_TYPE_FILTER_STARTED' "$log"||fail "No genuine direct key route"
+scrot -z -o "$out/direct-type-filter.png"
+before="$(grep -c '^MELANIA_FILES_TYPE_FILTER_RENDERED count=3 query_chars=0$' "$log"||true)"
+xdotool key Escape
+wait_filter 3 0 "$before"
+before="$(grep -c '^MELANIA_FILES_TYPE_FILTER_RENDERED count=1 query_chars=5$' "$log"||true)"
+xdotool key --clearmodifiers ctrl+f
+xdotool type --clearmodifiers 'Gamma'
+wait_filter 1 5 "$before"
+# A shortcut into path editing must not be swallowed by the filter.
+go "$HOME/Prima"
+wait_title Prima
+close_normally
+echo 'MELANIA_FILES_TYPE_FILTER_REAL=PASS'|tee -a "$out/result.log"

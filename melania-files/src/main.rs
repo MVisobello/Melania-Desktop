@@ -7,6 +7,7 @@ mod gio_mount;
 mod folder_hover;
 mod folder_memory;
 mod files_session;
+mod type_filter;
 mod temporary_drawer;
 mod zip_tab;
 mod recent_tab;
@@ -1758,6 +1759,9 @@ fn render_listing(browser: &Browser,dir:&Path,mut entries:Vec<model::Entry>) {
         let _=std::io::stderr().write_all(line.as_bytes());
     }
     // CI-only proof that a real worker result reached the GTK renderer.
+    if std::env::var_os("MELANIA_SMOKE_FILES_TYPE_FILTER").is_some(){
+        eprintln!("MELANIA_FILES_TYPE_FILTER_RENDERED count={count} query_chars={}",browser.search.text().chars().count());
+    }
     if std::env::var_os("MELANIA_SMOKE_FILES_LISTING").is_some() {
         use std::io::Write as _;
         let line=format!("MELANIA_FILES_LISTING_READY count={count}\n");
@@ -1803,6 +1807,7 @@ fn navigate(browser: &Browser, target: PathBuf, keep_history: bool) {
     browser.suppress_search_refresh.set(false);
     refresh(browser);
     watch_directory(browser);
+    browser.scroll.grab_focus();
 }
 
 /// The GTK icon theme resolves these to Melania's compact 16–24 px
@@ -2830,7 +2835,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         if target.is_dir() {
             state.location_switch.set_visible_child_name("browse");
             navigate(&state, target, true);
-            state.location_button.grab_focus();
+            state.scroll.grab_focus();
         } else if target.is_file()&&zip_tab::is_zip(&target){
             finish_location_edit(&state);
             state.location_switch.set_visible_child_name("browse");
@@ -3282,6 +3287,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         glib::Propagation::Proceed
     });
     root.add_controller(key_nav);
+    type_filter::install(&scroll,&browser.search,&view_strip);
     // Drops from GTK/Qt file lists currently negotiate COPY only.
     attach_drop(&scroll, None, browser.clone());
     // Releasing a notebook page must stop outstanding monitor callbacks and
