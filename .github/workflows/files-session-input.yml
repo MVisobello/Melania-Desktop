@@ -1,0 +1,32 @@
+name: Melania Files real session and input
+on:
+  pull_request:
+    paths:
+      - melania-files/**
+      - melania-files-core/**
+      - scripts/smoke-files-session.sh
+      - .github/workflows/files-session-input.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  session:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install disposable GTK and input test dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libgtk-4-dev xvfb xauth xdotool scrot dbus dbus-x11
+      - name: Build actual Files
+        run: cargo build -p melania-files
+      - name: Actual Files session and normal close/restart
+        run: |
+          xvfb-run -a -s '-screen 0 1280x800x24' dbus-run-session -- bash scripts/smoke-files-session.sh
+          grep -Fxq 'MELANIA_FILES_SESSION_REAL=PASS' reports/files-session/result.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: files-session-real
+          path: reports/files-session/

@@ -6,6 +6,7 @@ mod gio_remote;
 mod gio_mount;
 mod folder_hover;
 mod folder_memory;
+mod files_session;
 mod temporary_drawer;
 mod zip_tab;
 mod recent_tab;
@@ -2527,6 +2528,9 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     other_choices.append(&home_button);
     other_choices.append(&recursive_search_button);
     other_choices.append(&gtk::Separator::new(Orientation::Horizontal));
+    files_session::Controller::shared().append_controls(&other_choices);
+    files_session::report_control("more",&more_menu);
+    other_choices.append(&gtk::Separator::new(Orientation::Horizontal));
     other_choices.append(&mark);
     other_choices.append(&unmark);
     other_choices.append(&import_bookmarks);
@@ -3976,6 +3980,7 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
         aero_header.add_css_class("high-contrast");
     }
     window_controls::install(&window, &aero_header);
+    files_session::report_close_button(&aero_header);
     if let Some(band)=appearance.aero_glass_band(){window.add_css_class(band);aero_header.add_css_class(band);}
     // Existing Aero windows update their glass intensity without restart.
     // Keep theme/icon selection at creation; do not make high-contrast glassy.
@@ -4064,6 +4069,17 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
     tabs.append_page(&loading,None::<&gtk::Widget>);
     let tab_headers: Rc<RefCell<Vec<(GtkBox, GtkBox, Label)>>> = Rc::new(RefCell::new(Vec::new()));
     let recently_closed: Rc<RefCell<Vec<ClosedFilesTab>>> = Rc::new(RefCell::new(Vec::new()));
+    let window_closed=Rc::new(Cell::new(false));
+    let closed_flag=window_closed.clone();
+    let closed_tabs=tabs.downgrade();
+    let closed_headers=Rc::downgrade(&tab_headers);
+    window.connect_close_request(move |_|{
+        closed_flag.set(true);
+        if let (Some(tabs),Some(headers))=(closed_tabs.upgrade(),closed_headers.upgrade()){
+            files_session::Controller::shared().closed(&tabs,&headers.borrow());
+        }
+        glib::Propagation::Proceed
+    });
     let next_tab_location: Rc<RefCell<Option<ClosedFilesTab>>> = Rc::new(RefCell::new(None));
     // Accept tab drops on empty titlebar space as well as directly on a tab.
     // The same process-local ticket prevents file-copy drags and external
@@ -4261,6 +4277,11 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
     glib::timeout_add_local_once(Duration::from_millis(55),move || {
         // Only now perform path probes and instantiate the complete browser
         // widget tree. Initial async listing and thumbnails remain separate.
+        if window_closed.get(){return;}
+        let session=files_session::Controller::shared();
+        let saved=session.claim(!detached_window);
+        let finish=move |restored:Option<model::tab_session::Session>|{
+        if window_closed.get(){return;}
         let requested=explicitly_requested;
         let requested_uri=requested.as_deref()
             .filter(|value|value.contains("://")).map(ToOwned::to_owned)
@@ -4270,14 +4291,31 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
             .map(PathBuf::from).filter(|p|p.is_dir()).unwrap_or_else(home);
         let title=starting.file_name().map(|s|s.to_string_lossy().into_owned())
             .filter(|s|!s.is_empty()).unwrap_or_else(||"Home".to_owned());
-        if let Some(uri)=requested_uri {
-            first_remote(uri);
+        if let Some(snapshot)=restored.filter(|s|!s.tabs.is_empty()){
+            let count=snapshot.tabs.len();
+            for location in snapshot.tabs{
+                let path=location.path;
+                let title=path.file_name().map(|name|name.to_string_lossy().into_owned())
+                    .filter(|name|!name.is_empty()).unwrap_or_else(||path.display().to_string());
+                append_browser_tab(&first_tabs,&first_strip,&first_headers,&first_window,
+                    path,first_pending.clone(),shared_drawer.clone(),&title,first_remote.clone(),&first_add,
+                    &recent_first,&next_first);
+            }
+            first_tabs.remove_page(Some(0));
+            first_tabs.set_current_page(Some(snapshot.active.min(count-1) as u32));
+            if std::env::var_os("MELANIA_SMOKE_FILES_SESSION").is_some(){
+                eprintln!("MELANIA_FILES_SESSION_RESTORED count={count} active={}",snapshot.active.min(count-1));
+            }
         }else{
-            append_browser_tab(&first_tabs,&first_strip,&first_headers,&first_window,
-                starting,first_pending,shared_drawer,&title,first_remote.clone(),&first_add,
-                &recent_first,&next_first);
+            if let Some(uri)=requested_uri {
+                first_remote(uri);
+            }else{
+                append_browser_tab(&first_tabs,&first_strip,&first_headers,&first_window,
+                    starting,first_pending,shared_drawer,&title,first_remote.clone(),&first_add,
+                    &recent_first,&next_first);
+            }
+            first_tabs.remove_page(Some(0));
         }
-        first_tabs.remove_page(Some(0));
         if !detached_window {
             if let Ok(uri)=std::env::var("MELANIA_SMOKE_GIO_FILE_URI") {
                 if uri.starts_with("file:///") {first_remote(uri);}
@@ -4286,6 +4324,8 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
         if files_profile_enabled() {
             eprintln!("MELANIA_FILES_FIRST_TAB_MS={}",startup_clock.elapsed().as_millis());
         }
+        };
+        if let Some(saved)=saved{session.validated(saved,finish);}else{finish(None);}
     });
 }
 
@@ -4492,7 +4532,7 @@ fn main() -> gtk::glib::ExitCode {
     let app = Application::builder().application_id("org.melaniadesktop.Files")
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE).build();
     app.connect_activate(build_ui);
-    app.connect_shutdown(|_|{folder_memory::Store::flush();recent_tab::flush();});
+    app.connect_shutdown(|_|{files_session::Controller::flush();folder_memory::Store::flush();recent_tab::flush();});
     app.connect_command_line(|app, command_line| {
         let args=command_line.arguments();
         if args.len()==1 {
