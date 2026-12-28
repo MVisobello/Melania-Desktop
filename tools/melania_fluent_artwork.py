@@ -405,7 +405,13 @@ def _app(kind, compact, name=None):
     # Fill the object itself, never a generic backdrop tile. The physical
     # outline of a photo, calculator or calendar remains part of its silhouette.
     if kind=='system':
-        return _app('settings',compact)
+        # A system-monitor silhouette, intentionally unrelated to the gear
+        # used for Preferences. The activity trace is readable at 18px.
+        return _svg(_shadow(48,85,31)+
+            '<rect x="9" y="17" width="78" height="53" rx="8" fill="url(#a)"/>'+
+            '<rect x="15" y="23" width="66" height="40" rx="4" fill="#173B59"/>'+
+            '<path d="M22 46h13l9-15 13 24 8-9h9" fill="none" stroke="#8EF0C8" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>'+
+            '<path d="M48 70v10M31 82h34" stroke="#749BBE" stroke-width="7" stroke-linecap="round"/>',defs)
     w=6 if compact else 4.5
     motifs={
       'photos':(

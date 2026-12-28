@@ -2606,6 +2606,17 @@ fn setup_melania_icon_theme() {
             let path = icon.file().and_then(|file| file.path()).expect("Luna A must resolve to theme file");
             assert_eq!(std::fs::read(&path).expect("theme SVG must be readable"), include_bytes!("../../branding/icons/approved/melania-start.svg").as_slice());
             eprintln!("MELANIA_APPROVED_START_LOOKUP=LunaA");
+            // The actual Start-category lookups must not use duplicate gear art.
+            let category_art=|name:&str| {
+                let icon=icons.lookup_icon(name,&[],18,1,gtk::TextDirection::None,gtk::IconLookupFlags::empty());
+                let path=icon.file().and_then(|file|file.path()).expect("category icon must resolve to theme file");
+                std::fs::read(path).expect("category artwork readable")
+            };
+            let system_tools=category_art("applications-system");
+            let preferences=category_art("preferences-system");
+            assert_ne!(system_tools,preferences,"system tools and preferences must have distinct artwork");
+            assert!(String::from_utf8_lossy(&system_tools).contains("#8EF0C8"),"system tools should show activity trace");
+            eprintln!("MELANIA_APPROVED_START_CATEGORIES=distinct");
             // The desktop entries on the integration runner provide real
             // Firefox, Chrome, Edge, htop and CMake icons. Verify the actual
             // GIcon lookups used in Start and pins, rather than theme aliases.

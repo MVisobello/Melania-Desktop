@@ -46,6 +46,19 @@ class FluentIconsTest(unittest.TestCase):
         self.assertNotIn('linearGradient',symbolic)
         self.assertNotIn('width="78"',symbolic)
 
+    def test_system_tools_and_preferences_are_different(self):
+        for variant in ('light','dark'):
+            for size in (16,18,24,64,96):
+                system=artwork('applications-system','apps',variant,size)
+                preferences=artwork('preferences-system','apps',variant,size)
+                ET.fromstring(system)
+                self.assertNotEqual(system,preferences)
+                self.assertIn('#8EF0C8',system)
+                self.assertIn('<polygon',preferences)
+                self.assertNotIn('#8EF0C8',preferences)
+        icons=Path(__file__).resolve().parents[1]/'branding/Melania/64x64/apps'
+        self.assertNotEqual((icons/'applications-system.png').read_bytes(),(icons/'preferences-system.png').read_bytes())
+
     def test_projects_show_workflow_and_downloads_are_black(self):
         svg = '{http://www.w3.org/2000/svg}'
         for size in (24, 48, 96):

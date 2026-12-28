@@ -28,6 +28,7 @@ for _ in $(seq 1 240); do
   kill -0 "$pid" || { cat "$log"; exit 1; }
   if grep -Fqx 'MELANIA_PANEL_ICON_THEME_SELECTED=Melania-Fluent-Light' "$log" &&
      grep -Fqx 'MELANIA_APPROVED_START_LOOKUP=LunaA' "$log" &&
+     grep -Fqx 'MELANIA_APPROVED_START_CATEGORIES=distinct' "$log" &&
      grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-desktop' "$log" &&
      grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-archive' "$log" &&
      grep -Fqx 'MELANIA_FILES_TOOLBAR_GLYPHS=14' "$log" &&
