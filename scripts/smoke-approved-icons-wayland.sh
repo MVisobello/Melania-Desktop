@@ -310,8 +310,10 @@ xdotool mousedown 1
 sleep .15
 xdotool mousemove_relative -- 18 18
 sleep .20
+xdotool mousemove 650 550
+sleep .4
 xdotool mousemove 650 620
-sleep .40
+sleep .8
 xdotool mouseup 1
 for _ in $(seq 1 100); do
   grep -Fqx 'MELANIA_DRAWER_DROP_ACCEPTED count=1' "$log" && break

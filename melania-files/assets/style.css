@@ -928,3 +928,7 @@ window.high-contrast .files-drawer {background:#fff;color:#132f48;border-top:2px
 }
 window.melania-theme-dark .files-actions .files-command-divider { background:rgba(185,211,235,.25); }
 window.high-contrast .files-actions .files-command-divider {background:#fff;}
+
+.files-drawer.files-drawer-drop-ready { background:#dceeff; border-top-color:#5397df; }
+window.melania-theme-dark .files-drawer.files-drawer-drop-ready { background:#344c65; }
+window.high-contrast .files-drawer.files-drawer-drop-ready { background:#e3efff; border-top-color:#132f48; }

@@ -188,7 +188,23 @@ impl Drawer {
         let view=self.clone();
         let status=browser.status.clone();
         let drop=gtk::DropTarget::new(gdk::FileList::static_type(),gdk::DragAction::COPY);
+        // Observe drops anywhere in the dock, including the scrolled viewport
+        // and empty space; child icons/buttons must not consume the file offer.
+        drop.set_propagation_phase(gtk::PropagationPhase::Capture);
+        drop.set_preload(true);
+        let panel=self.0.panel.downgrade();
+        let shared=self.0.shared.clone();
+        drop.connect_enter(move |_,_,_|{
+            if shared.busy.get(){return gdk::DragAction::empty();}
+            if let Some(panel)=panel.upgrade(){panel.add_css_class("files-drawer-drop-ready");}
+            if std::env::var_os("MELANIA_SMOKE_DRAWER").is_some(){eprintln!("MELANIA_DRAWER_DROP_ENTER");}
+            gdk::DragAction::COPY
+        });
+        let panel=self.0.panel.downgrade();
+        drop.connect_leave(move |_|if let Some(panel)=panel.upgrade(){panel.remove_css_class("files-drawer-drop-ready");});
+        let panel=self.0.panel.downgrade();
         drop.connect_drop(move |_,value,_,_|{
+            if let Some(panel)=panel.upgrade(){panel.remove_css_class("files-drawer-drop-ready");}
             let Ok(list)=value.get::<gdk::FileList>() else{return false;};
             let paths:Vec<_>=list.files().iter().filter_map(|file|file.path()).collect();
             if paths.is_empty()||view.0.shared.busy.get(){return false;}
