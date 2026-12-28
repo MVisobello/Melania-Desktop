@@ -1,7 +1,8 @@
 //! Notification model and atomic, per-session snapshot for Melania Panel.
 //! Rust-only; the GTK frontend and D-Bus transport are intentionally separate.
+pub mod app_rules;
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, fs::{self, OpenOptions}, io::{self, Write},
+use std::{collections::{VecDeque, BTreeSet}, fs::{self, OpenOptions}, io::{self, Write},
     os::unix::fs::PermissionsExt, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
 
 pub const MAX_HISTORY: usize = 100;
@@ -13,6 +14,8 @@ pub const MAX_SUMMARY: usize = 256;
 pub struct Notice {
     pub id: u32,
     pub app: String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub verified_executable: Option<String>,
     pub summary: String,
     pub body: String,
     pub created_ms: u64,
@@ -25,6 +28,9 @@ pub struct Notice {
 pub struct Snapshot {
     pub generation: u64,
     pub notifications: Vec<Notice>,
+    /// Verified paths of ordinary application senders, never message text.
+    #[serde(default)]
+    pub applications: Vec<String>,
 }
 
 #[derive(Default)]
@@ -32,6 +38,7 @@ pub struct Store {
     next_id: u32,
     generation: u64,
     entries: VecDeque<Notice>,
+    applications: BTreeSet<String>,
 }
 
 /// Text limits count UTF-8 bytes, not Unicode scalar values: this keeps the
@@ -52,20 +59,37 @@ fn timestamp_ms() -> u64 {
 }
 
 impl Store {
+    fn allocate_id(&mut self)->u32 {
+        loop {
+            self.next_id=self.next_id.wrapping_add(1).max(1);
+            if self.entries.iter().all(|e|e.id!=self.next_id){return self.next_id;}
+        }
+    }
+    /// Muted notices are not added to history, never replace another notice,
+    /// and never increase the unread count; the caller receives a valid ID.
+    pub fn discard_notification(&mut self)->u32 {self.allocate_id()}
+    pub fn observe_application(&mut self, executable:&str)->bool{
+        if !app_rules::eligible_executable(executable) ||
+           self.applications.len()>=app_rules::MAX_APPLICATIONS{return false;}
+        if self.applications.insert(executable.to_owned()){
+            self.generation=self.generation.wrapping_add(1);true
+        }else{false}
+    }
+
     /// Unknown replacement IDs are treated as new notifications, as per freedesktop semantics.
     pub fn notify(&mut self, replaces: u32, app: &str, summary: &str, body: &str) -> u32 {
+        self.notify_verified(replaces,app,summary,body,None)
+    }
+    pub fn notify_verified(&mut self, replaces:u32, app:&str, summary:&str, body:&str, executable:Option<&str>)->u32 {
         let id = if replaces != 0 && self.entries.iter().any(|e| e.id == replaces) {
             self.entries.retain(|e| e.id != replaces);
             replaces
         } else {
-            // Never issue zero. Handles wrap-around without reusing a live ID.
-            loop {
-                self.next_id = self.next_id.wrapping_add(1).max(1);
-                if self.entries.iter().all(|e| e.id != self.next_id) {break self.next_id;}
-            }
+            self.allocate_id()
         };
         self.entries.push_front(Notice {
             id, app: normalize(app, MAX_APP, false),
+            verified_executable:executable.filter(|key|app_rules::eligible_executable(key)).map(str::to_owned),
             summary: normalize(summary, MAX_SUMMARY, false),
             body: normalize(body, MAX_TEXT, true), created_ms: timestamp_ms(),
             unread: true,
@@ -96,7 +120,8 @@ impl Store {
     }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot { generation: self.generation,
-            notifications: self.entries.iter().cloned().collect() }
+            notifications: self.entries.iter().cloned().collect(),
+            applications:self.applications.iter().cloned().collect() }
     }
 }
 
@@ -119,7 +144,7 @@ impl NotificationAttention {
         current.notifications.iter().find(|notice|{
             notice.unread && !old.notifications.iter().any(|prior|
                 prior.id==notice.id && prior.created_ms==notice.created_ms &&
-                prior.app==notice.app && prior.summary==notice.summary && prior.body==notice.body)
+                prior.app==notice.app && prior.verified_executable==notice.verified_executable && prior.summary==notice.summary && prior.body==notice.body)
         }).cloned()
     }
 }
@@ -190,6 +215,25 @@ mod tests {
         let mut restarted=Store::default();
         restarted.notify(0,"New daemon","First","body");
         assert!(attention.observe(Some(restarted.snapshot()),false).is_none());
+    }
+    #[test] fn muted_receipt_has_fresh_id_and_no_history() {
+        let mut store=Store::default();
+        assert!(store.observe_application("/usr/bin/mail"));
+        assert!(!store.observe_application("/usr/bin/mail"));
+        let critical=store.notify_verified(0,"Mail","Important","Body",Some("/usr/bin/mail"));
+        let before=store.snapshot();
+        let hidden=store.discard_notification();
+        assert_ne!(hidden,critical);
+        assert_ne!(hidden,0);
+        assert_eq!(before.notifications,store.snapshot().notifications);
+        assert_eq!(store.unread_count(),1);
+        assert_eq!(store.snapshot().applications,["/usr/bin/mail"]);
+    }
+    #[test] fn applications_catalogue_is_bounded_and_excludes_shared_helpers() {
+        let mut store=Store::default();
+        assert!(!store.observe_application("/usr/bin/notify-send"));
+        for i in 0..200 {store.observe_application(&format!("/usr/bin/app-{i}"));}
+        assert_eq!(store.snapshot().applications.len(),app_rules::MAX_APPLICATIONS);
     }
     #[test] fn replace_and_close() {
         let mut store=Store::default();

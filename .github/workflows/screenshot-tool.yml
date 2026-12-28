@@ -1,0 +1,45 @@
+name: Melania screenshot tool real Wayland capture
+on:
+  pull_request:
+    paths:
+      - melania-panel/**
+      - integration/labwc/**
+      - scripts/smoke-screenshot-tool.sh
+      - .github/workflows/screenshot-tool.yml
+  push:
+    branches: [main]
+    paths:
+      - melania-panel/src/screenshot.rs
+      - scripts/smoke-screenshot-tool.sh
+      - .github/workflows/screenshot-tool.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  real-capture:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install real Wayland capture and GTK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libgtk-4-dev libgtk4-layer-shell-dev libwayland-dev libxkbcommon-dev libdbus-1-dev labwc wlrctl grim slurp wl-clipboard xvfb xauth xdotool scrot python3-pil python3-gi gir1.2-gtk-4.0 dbus-x11 libgl1-mesa-dri
+      - name: Compile screenshot tool and verify selection bounds
+        run: |
+          cargo build -p melania-panel --bin melania-panel
+          cargo test -p melania-panel --bin melania-panel screenshot::
+      - name: Capture actual Wayland pixels and crop, copy, save by GTK controls
+        run: |
+          xvfb-run -a -s '-screen 0 1280x800x24' dbus-run-session -- bash scripts/smoke-screenshot-tool.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: melania-screenshot-tool-real
+          path: reports/screenshot-tool/
+          if-no-files-found: warn

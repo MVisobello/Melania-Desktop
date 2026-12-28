@@ -12,6 +12,7 @@ mod battery_indicator;
 mod battery_model;
 mod panel_preferences;
 mod task_preview;
+mod screenshot;
 use gtk::{self, gdk, gio, glib, prelude::*};
 use gtk::{Application, ApplicationWindow, Box as GtkBox, Button, Entry, Image, Label, Orientation, Picture};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -852,6 +853,20 @@ fn start_window(app:&Application)->ApplicationWindow {
         })
     };
     for app in START_BUILTINS {catalog_app_row(app);}
+    {
+        let caption="Cattura schermo";
+        let button=icon_row(caption,"camera-photo","melania-action");
+        let owner=w.downgrade();
+        button.connect_clicked(move |_|{
+            // Same packaged binary in a separate normal Gtk application.
+            match std::env::current_exe().and_then(|exe|Command::new(exe).arg("--screenshot").spawn()){
+                Ok(_)=>{if let Some(owner)=owner.upgrade(){hide_start_surface(&owner);}},
+                Err(e)=>eprintln!("Melania Screenshot launch: {e}"),
+            }
+        });
+        rows.append(&button);
+        searchable.borrow_mut().push((button,caption.to_owned(),"screenshot schermata ritaglio cattura".to_owned(),None,None));
+    }
     // The catalog remains independent of the optional local file index.
     // All Apps is still app-only; indexed names appear only during search.
     for (name,page,keywords) in [
@@ -2199,6 +2214,17 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
         });
     });
     let tools=GtkBox::new(Orientation::Horizontal,6);tools.append(&clear);
+    let settings=Button::with_label("Regole app");
+    settings.add_css_class("melania-action");
+    settings.set_tooltip_text(Some("Configura gli avvisi ordinari delle singole applicazioni"));
+    let center=w.downgrade();
+    settings.connect_clicked(move |_|{
+        match app_command("melania-settings").and_then(|mut cmd|cmd.arg("notifications").spawn()){
+            Ok(_)=>{if let Some(center)=center.upgrade(){hide_popup_surface(&center);}},
+            Err(error)=>eprintln!("Melania Settings notifiche: {error}"),
+        }
+    });
+    tools.append(&settings);
     root.append(&toolbar);root.append(&tools);
     let scroll=gtk::ScrolledWindow::new();scroll.set_vexpand(true);
     scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
@@ -2240,7 +2266,14 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
                     tile.add_css_class("melania-notice");
                     let head=GtkBox::new(Orientation::Horizontal,6);
                     let icon=Image::from_icon_name("application-x-executable-symbolic");icon.set_pixel_size(16);head.append(&icon);
-                    let app_name=label(&notice.app,"melania-notice-app");app_name.set_ellipsize(gtk::pango::EllipsizeMode::End);app_name.set_hexpand(true);head.append(&app_name);
+                    let verified=notice.verified_executable.as_deref();
+                    let source=verified.and_then(|path|std::path::Path::new(path).file_name()).and_then(|name|name.to_str())
+                        .map(str::to_owned).unwrap_or_else(||format!("Non verificata · {}",notice.app));
+                    let app_name=label(&source,"melania-notice-app");
+                    let provenance=if let Some(path)=verified{format!("Eseguibile verificato: {path}\nNome dichiarato: {}",notice.app)}
+                        else{format!("Nome dichiarato dall'origine non verificata: {}",notice.app)};
+                    app_name.set_tooltip_text(Some(&provenance));
+                    app_name.set_ellipsize(gtk::pango::EllipsizeMode::End);app_name.set_hexpand(true);head.append(&app_name);
                     let stretch=GtkBox::new(Orientation::Horizontal,1);
                     stretch.set_hexpand(true);head.append(&stretch);
                     let close=Button::from_icon_name("window-close-symbolic");
@@ -2521,7 +2554,9 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
         }
         if let Some(notice)=attention.observe(snapshot,suppress){
             // Show the originating app only, not potentially private message text.
-            let source:String=notice.app.chars().filter(|ch|!ch.is_control()).take(24).collect();
+            let source:String=notice.verified_executable.as_deref().and_then(|path|std::path::Path::new(path).file_name())
+                .and_then(|name|name.to_str()).unwrap_or("App non verificata")
+                .chars().filter(|ch|!ch.is_control()).take(24).collect();
             preview_label.set_text(&if source.is_empty(){"Nuova notifica".to_owned()}else{format!("Notifica · {source}")});
             preview.set_visible(true);
             preview_until=Some(Instant::now()+Duration::from_secs(5));
@@ -2531,6 +2566,9 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
             let visible=melania_notify_core::visible_unread_count(unread.unwrap_or(0),quiet);
             badge.set_label(&if visible==0 {String::new()}else{visible.to_string()});
             badge.set_visible(visible>0);
+            if std::env::var_os("MELANIA_SMOKE_NOTIFICATION_APPS").is_some(){
+                eprintln!("MELANIA_NOTIFICATION_BADGE_VISIBLE={visible}");
+            }
             button.set_tooltip_text(Some(if quiet {"Centro notifiche · Non disturbare attivo"}else if unread.is_none() {"Centro notifiche · servizio non disponibile"}else{"Centro notifiche"}));
             previous_indicator=Some(indicator);
         }
@@ -2910,6 +2948,7 @@ fn setup_melania_icon_theme() {
 }
 
 fn main()->glib::ExitCode {
+    if std::env::args().nth(1).as_deref()==Some("--screenshot"){return screenshot::run();}
     let app=Application::builder().application_id(APP_ID).build();
     app.connect_activate(build);app.run()
 }

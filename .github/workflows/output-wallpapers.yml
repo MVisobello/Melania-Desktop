@@ -1,0 +1,35 @@
+name: Melania per-output wallpaper pixels
+on:
+  pull_request:
+    paths:
+      - melania-desktop-surface/**
+      - melania-config/src/output_wallpapers.rs
+      - melania-settings/src/xfce_desktop.rs
+      - scripts/smoke-output-wallpapers-labwc.sh
+      - .github/workflows/output-wallpapers.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  real-output-pixels:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install real Wayland and GTK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libgtk-4-dev libgtk4-layer-shell-dev labwc wlr-randr grim python3-pil dbus-x11
+      - name: Verify persistence and build actual desktop and settings
+        run: |
+          cargo test -p melania-config output_wallpapers
+          cargo build -p melania-desktop-surface -p melania-settings
+      - name: Real two-output rendering, spanning seam and hotplug
+        run: dbus-run-session -- bash scripts/smoke-output-wallpapers-labwc.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: melania-output-wallpapers
+          path: reports/output-wallpapers/
