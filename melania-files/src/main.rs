@@ -5,6 +5,7 @@ mod gio_backend;
 mod gio_remote;
 mod gio_mount;
 mod folder_hover;
+mod folder_memory;
 mod temporary_drawer;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -91,6 +92,14 @@ struct Browser {
     tiles: FlowBox,
     view_mode: Rc<Cell<FilesViewMode>>,
     folder_hover: folder_hover::HoverPreview,
+    folder_memory: Rc<folder_memory::Store>,
+    view_controls: Vec<(FilesViewMode,CheckButton)>,
+    sort_control: gtk::DropDown,
+    reverse_control: CheckButton,
+    adjustment: gtk::Adjustment,
+    applying_folder_state: Rc<Cell<bool>>,
+    restoring_scroll: Rc<Cell<bool>>,
+    pending_scroll: Rc<Cell<f64>>,
     drawer: temporary_drawer::Drawer,
     list_header: GtkBox,
     preview_icon: Image,
@@ -1160,7 +1169,67 @@ fn update_toolbar_selection(browser:&Browser){
     }
 }
 
+fn remember_folder(browser:&Browser){
+    if browser.restoring_scroll.get()||!browser.search.text().is_empty(){return;}
+    let state=folder_memory::ViewState::from_scroll(
+        browser.view_mode.get(),browser.sort_by.get(),browser.descending.get(),browser.adjustment.value());
+    browser.folder_memory.remember(&browser.current.borrow(),state);
+    if state.scroll>0&&std::env::var_os("MELANIA_SMOKE_FOLDER_MEMORY").is_some(){
+        eprintln!("MELANIA_FOLDER_SCROLL_REMEMBERED view={} value={}",state.mode.key(),state.scroll);
+    }
+}
+fn remember_explicit_folder_change(browser:&Browser){
+    let saved=folder_memory::ViewState::from_scroll(browser.view_mode.get(),browser.sort_by.get(),browser.descending.get(),0.);
+    browser.folder_memory.remember(&browser.current.borrow(),saved);
+    browser.pending_scroll.set(0.);
+    browser.restoring_scroll.set(true);
+    if std::env::var_os("MELANIA_SMOKE_FOLDER_MEMORY").is_some(){
+        eprintln!("MELANIA_FOLDER_SETTINGS_SAVED view={} sort={} reverse={}",browser.view_mode.get().key(),
+            saved.sort_index(),browser.descending.get());
+    }
+}
+fn apply_folder_state(browser:&Browser,state:folder_memory::ViewState){
+    // Setting controls while navigating never fires a second refresh or
+    // writes the restored preferences back as a new global default.
+    browser.applying_folder_state.set(true);
+    browser.view_mode.set(state.mode);
+    browser.sort_by.set(state.sort);
+    browser.descending.set(state.reverse);
+    if let Some((_,button))=browser.view_controls.iter().find(|(mode,_)|*mode==state.mode){button.set_active(true);}
+    browser.sort_control.set_selected(state.sort_index());
+    browser.reverse_control.set_active(state.reverse);
+    apply_files_view_layout(&browser.tiles,&browser.list_header,state.mode);
+    browser.applying_folder_state.set(false);
+    browser.pending_scroll.set(state.scroll as f64);
+    browser.restoring_scroll.set(true);
+    if std::env::var_os("MELANIA_SMOKE_FOLDER_MEMORY").is_some(){
+        eprintln!("MELANIA_FOLDER_STATE_APPLIED view={} sort={} reverse={} scroll={}",state.mode.key(),state.sort_index(),state.reverse,state.scroll);
+    }
+}
+fn restore_folder_scroll(browser:&Browser,generation:u64){
+    let state=browser.clone();
+    let attempts=Rc::new(Cell::new(0));
+    // The FlowBox's adjustment is reliable only after GTK has allocated the
+    // actual rendered rows. Fence the callback against subsequent navigation.
+    glib::timeout_add_local(Duration::from_millis(100),move ||{
+        if state.listing_generation.get()!=generation{return glib::ControlFlow::Break;}
+        let upper=(state.adjustment.upper()-state.adjustment.page_size()).max(0.);
+        let wanted=state.pending_scroll.get().max(0.);
+        attempts.set(attempts.get()+1);
+        if wanted>upper+1. && attempts.get()<5{return glib::ControlFlow::Continue;}
+        state.adjustment.set_value(wanted.min(upper));
+        state.restoring_scroll.set(false);
+        if std::env::var_os("MELANIA_SMOKE_FOLDER_MEMORY").is_some(){
+            eprintln!("MELANIA_FOLDER_SCROLL_RESTORED view={} value={:.0}",state.view_mode.get().key(),state.adjustment.value());
+        }
+        glib::ControlFlow::Break
+    });
+}
 fn refresh(browser: &Browser) {
+    if !browser.restoring_scroll.get(){
+        browser.pending_scroll.set(browser.adjustment.value());
+        browser.restoring_scroll.set(true);
+    }
     browser.folder_hover.hide();
     if let Some(old)=browser.thumbnail_cancel.borrow_mut().take(){
         old.store(true,Ordering::Release);
@@ -1560,6 +1629,7 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
         if !remaining.is_empty() {
             return glib::ControlFlow::Continue;
         }
+    restore_folder_scroll(&browser,generation);
     if std::env::var_os("MELANIA_SMOKE_FILES_VIEW").is_some(){
         eprintln!("MELANIA_FILES_VIEW_RENDERED mode={} count={count}",view_mode.key());
     }
@@ -1623,6 +1693,7 @@ fn navigate(browser: &Browser, target: PathBuf, keep_history: bool) {
     // The cancellable GIO listing worker reports inaccessible/non-folder paths.
     let previous = browser.current.borrow().clone();
     if target == previous { return; }
+    remember_folder(browser);
     browser.location_switch.set_visible_child_name("browse");
     if keep_history {
         let mut history = browser.back.borrow_mut();
@@ -1630,7 +1701,10 @@ fn navigate(browser: &Browser, target: PathBuf, keep_history: bool) {
         if history.len() > 100 { history.remove(0); }
         browser.forward.borrow_mut().clear();
     }
+    let default=melania_config::load().unwrap_or_default().files_view_mode;
+    let remembered=browser.folder_memory.get(&target).unwrap_or_else(||folder_memory::ViewState::fallback(default));
     *browser.current.borrow_mut() = target;
+    apply_folder_state(browser,remembered);
     *browser.selected.borrow_mut() = None;
     browser.selected_paths.borrow_mut().clear();
     *browser.selection_anchor.borrow_mut() = None;
@@ -2011,7 +2085,10 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     toolbar.append(&search);
     // Native counterparts of the executable UX Lab's view/inspector controls.
     // They are ordinary GTK widgets; no custom compositor support required.
-    let initial_view=melania_config::load().unwrap_or_default().files_view_mode;
+    let folder_memory=folder_memory::Store::shared();
+    let default=melania_config::load().unwrap_or_default().files_view_mode;
+    let initial_folder_state=folder_memory.get(&start_dir).unwrap_or_else(||folder_memory::ViewState::fallback(default));
+    let initial_view=initial_folder_state.mode;
     let view_options=[
         (FilesViewMode::SmallIcons,"Icone piccole","Ctrl+1"),
         (FilesViewMode::MediumIcons,"Icone medie","Ctrl+2"),
@@ -2037,11 +2114,13 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     images_toggle.set_tooltip_text(Some("Mostra solo immagini e cartelle"));
 
     let sort = gtk::DropDown::from_strings(&["Nome", "Data", "Dimensione", "Tipo"]);
+    sort.set_selected(initial_folder_state.sort_index());
     sort.set_tooltip_text(Some("Ordina elementi, mantenendo le cartelle all'inizio"));
 
     let recursive_search_button = Button::with_label("Cerca nelle sottocartelle…");
     recursive_search_button.set_tooltip_text(Some("Ricerca per nome fino a 150 risultati / 120 cartelle; non segue collegamenti"));
     let reverse = CheckButton::with_label("Inverti");
+    reverse.set_active(initial_folder_state.reverse);
 
     let mark = Button::with_label("☆ Preferito");
     mark.set_tooltip_text(Some("Aggiungi la cartella corrente ai preferiti"));
@@ -2158,6 +2237,14 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     hover_toggle.set_active(true);
     hover_toggle.set_tooltip_text(Some("Mostra il contenuto passando sulle icone delle cartelle"));
     view_choices.append(&hover_toggle);
+    let memory_toggle=CheckButton::with_label("Memorizza cartelle");
+    memory_toggle.set_active(folder_memory.enabled());
+    memory_toggle.set_tooltip_text(Some("Ricorda visualizzazione, ordine e scorrimento delle cartelle locali"));
+    view_choices.append(&memory_toggle);
+    let forget_folder=Button::with_label("Dimentica cartella");
+    forget_folder.set_tooltip_text(Some("Ripristina visualizzazione e ordine predefiniti per questa cartella"));
+    view_choices.append(&forget_folder);
+
     // Explorer order: titlebar tabs, address/navigation, then command bar.
     root.append(&toolbar);
     root.append(&actions_scroll);
@@ -2380,6 +2467,9 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         visible_paths: Rc::new(RefCell::new(Vec::new())),
         tile_buttons: Rc::new(RefCell::new(Vec::new())),
         tiles, view_mode: Rc::new(Cell::new(initial_view)), folder_hover, drawer, list_header: list_header.clone(),
+        folder_memory,view_controls:view_options.clone(),sort_control:sort.clone(),reverse_control:reverse.clone(),
+        adjustment:scroll.vadjustment(),applying_folder_state:Rc::new(Cell::new(false)),
+        restoring_scroll:Rc::new(Cell::new(true)),pending_scroll:Rc::new(Cell::new(initial_folder_state.scroll as f64)),
         preview_icon, preview_heading, location, location_caption, location_button, location_switch,
         status, preview, preview_image, search,
         back: Rc::new(RefCell::new(Vec::new())),
@@ -2387,8 +2477,8 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         show_hidden: Rc::new(Cell::new(false)),
         only_images: Rc::new(Cell::new(false)),
         pending: shared_pending,
-        sort_by: Rc::new(Cell::new(model::SortBy::Name)),
-        descending: Rc::new(Cell::new(false)),
+        sort_by: Rc::new(Cell::new(initial_folder_state.sort)),
+        descending: Rc::new(Cell::new(initial_folder_state.reverse)),
         favorites_box: GtkBox::new(Orientation::Vertical, 5),
         bookmarks: Rc::new(RefCell::new(model::bookmarks_path()
             .ok().and_then(|p| model::Bookmarks::read_from(&p).ok()).unwrap_or_default())),
@@ -2418,7 +2508,36 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     if std::env::var_os("MELANIA_SMOKE_FILES_VIEW").is_some(){
         eprintln!("MELANIA_FILES_VIEW_INITIAL={}",initial_view.key());
     }
+    if std::env::var_os("MELANIA_SMOKE_FOLDER_MEMORY").is_some(){
+        eprintln!("MELANIA_FOLDER_STATE_INITIAL view={} sort={} reverse={} scroll={}",initial_view.key(),
+            initial_folder_state.sort_index(),initial_folder_state.reverse,initial_folder_state.scroll);
+    }
     browser.drawer.bind(&browser);
+    let memory_state=browser.clone();
+    browser.adjustment.connect_value_changed(move |_|remember_folder(&memory_state));
+    let memory_state=browser.clone();
+    memory_toggle.connect_toggled(move |check|{
+        let enabled=check.is_active();
+        if enabled==memory_state.folder_memory.enabled(){return;}
+        memory_state.folder_memory.enable(enabled);
+        let save=melania_config::load().and_then(|mut prefs|{
+            prefs.files_remember_folders=enabled;melania_config::save(&prefs)
+        });
+        if let Err(error)=save{memory_state.status.set_text(&format!("Memoria cartelle: {error}"));}
+        if enabled{remember_folder(&memory_state);}
+    });
+    let shared_memory=browser.folder_memory.clone();
+    let memory_toggle_for_map=memory_toggle.clone();
+    root.connect_map(move |_|memory_toggle_for_map.set_active(shared_memory.enabled()));
+    let forget_state=browser.clone();
+    forget_folder.connect_clicked(move |_|{
+        forget_state.folder_memory.forget(&forget_state.current.borrow());
+        let default=melania_config::load().unwrap_or_default().files_view_mode;
+        apply_folder_state(&forget_state,folder_memory::ViewState::fallback(default));
+        refresh(&forget_state);
+        forget_state.status.set_text("Visualizzazione della cartella ripristinata.");
+    });
+
     update_toolbar_selection(&browser);
     if std::env::var_os("MELANIA_SMOKE_FILES_TOOLBAR").is_some(){
         let controls=vec![("cut",cut_button.clone().upcast::<gtk::Widget>()),
@@ -2444,7 +2563,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         let view_state=browser.clone();
         let popup=view_strip.clone();
         button.connect_toggled(move |check|{
-            if !check.is_active(){return;}
+            if !check.is_active()||view_state.applying_folder_state.get(){return;}
             popup.set_visible(false);
             if view_state.view_mode.get()==mode{return;}
             view_state.view_mode.set(mode);
@@ -2456,6 +2575,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
                 melania_config::save(&prefs)
             });
             if let Err(error)=save{view_state.status.set_text(&format!("Vista non salvata: {error}"));}
+            remember_explicit_folder_change(&view_state);
             refresh(&view_state);
         });
     }
@@ -2691,12 +2811,16 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     });
     let state=browser.clone();
     sort.connect_selected_notify(move |sort| {
+        if state.applying_folder_state.get(){return;}
         state.sort_by.set(model::SortBy::from_index(sort.selected()));
+        remember_explicit_folder_change(&state);
         refresh(&state);
     });
     let state=browser.clone();
     reverse.connect_toggled(move |toggle| {
+        if state.applying_folder_state.get(){return;}
         state.descending.set(toggle.is_active());
+        remember_explicit_folder_change(&state);
         refresh(&state);
     });
     let state=browser.clone();
@@ -4189,6 +4313,7 @@ fn main() -> gtk::glib::ExitCode {
     let app = Application::builder().application_id("org.melaniadesktop.Files")
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE).build();
     app.connect_activate(build_ui);
+    app.connect_shutdown(|_|folder_memory::Store::flush());
     app.connect_command_line(|app, command_line| {
         let args=command_line.arguments();
         if args.len()==1 {

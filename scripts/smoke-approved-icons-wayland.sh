@@ -17,7 +17,7 @@ cleanup() {
 }
 trap cleanup EXIT
 export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
-export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1 MELANIA_SMOKE_DRAWER=1 MELANIA_SMOKE_FILES_GRID=1 MELANIA_SMOKE_FILES_TOOLBAR=1
+export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1 MELANIA_SMOKE_DRAWER=1 MELANIA_SMOKE_FILES_GRID=1 MELANIA_SMOKE_FILES_TOOLBAR=1 MELANIA_SMOKE_FOLDER_MEMORY=1
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -p "$HOME/Desktop" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
 printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
@@ -507,6 +507,77 @@ xdotool key --clearmodifiers ctrl+a
 xdotool type --clearmodifiers "$HOME"
 xdotool key --clearmodifiers Return
 sleep .8
+# Per-directory preferences: two disposable directories with different views,
+# sort and scroll. Verify real GTK interactions and on-disk bounded state.
+memory_a="$HOME/Documenti/Memoria-A"; memory_b="$HOME/Documenti/Memoria-B"
+mkdir -p "$memory_a" "$memory_b"
+for n in $(seq -w 1 96); do printf 'fixture\n' > "$memory_a/Elemento-$n.txt"; done
+for n in $(seq -w 1 12); do printf 'fixture\n' > "$memory_b/Altro-$n.txt"; done
+go_location(){
+  xdotool windowfocus --sync "$HOST_WINDOW"
+  xdotool mousemove 410 134 click 1
+  xdotool key --clearmodifiers ctrl+a
+  xdotool type --clearmodifiers "$1"
+  xdotool key --clearmodifiers Return
+}
+go_location "$memory_a"
+for _ in $(seq 1 100); do grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=details count=96' "$log" && break; sleep .1; done
+grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=details count=96' "$log" || { scrot -z -o "$out/melania-folder-memory-a-failure.png"; cat "$log"; exit 1; }
+sleep .5
+# Name header click reverses the order, then real Ctrl+2 chooses medium.
+xdotool mousemove 350 238 click 1
+for _ in $(seq 1 100); do grep -Fqx 'MELANIA_FOLDER_SETTINGS_SAVED view=details sort=0 reverse=true' "$log" && break; sleep .1; done
+grep -Fqx 'MELANIA_FOLDER_SETTINGS_SAVED view=details sort=0 reverse=true' "$log"
+sleep .5
+grid_mouse details 96 1 click 1
+xdotool key --clearmodifiers ctrl+2
+for _ in $(seq 1 100); do grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=medium-icons count=96' "$log" && break; sleep .1; done
+grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=medium-icons count=96' "$log"
+sleep .6
+xdotool mousemove 610 450 click --repeat 6 5
+sleep 1
+state_file="$XDG_STATE_HOME/melania/files-folder-views.v1"
+# Decode only the authorized sandbox fixture directory's persisted record.
+saved_scroll="$(python3 - "$state_file" "$memory_a" <<'PYMEMORY'
+from pathlib import Path
+import os,sys
+p=Path(sys.argv[1])
+key=os.fsencode(sys.argv[2]).hex()
+for line in p.read_text().splitlines():
+    fields=line.split("\t")
+    if len(fields)==5 and fields[0]==key:
+        assert fields[1:4]==['medium-icons','0','1'],fields[1:]
+        n=int(fields[4]);assert n>0,fields[1:]
+        print(n);break
+else: raise AssertionError("directory state missing")
+PYMEMORY
+)"
+[[ "$saved_scroll" =~ ^[1-9][0-9]*$ ]]
+scrot -z -o "$out/melania-files-folder-memory-a.png"
+go_location "$memory_b"
+for _ in $(seq 1 100); do grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=medium-icons count=12' "$log" && break; sleep .1; done
+grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=medium-icons count=12' "$log"
+sleep .4
+grid_mouse medium-icons 12 1 click 1
+xdotool key --clearmodifiers ctrl+1
+for _ in $(seq 1 100); do grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=small-icons count=12' "$log" && break; sleep .1; done
+grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=small-icons count=12' "$log"
+sleep .6
+scrot -z -o "$out/melania-files-folder-memory-b.png"
+go_location "$memory_a"
+for _ in $(seq 1 100); do
+  grep -Fqx "MELANIA_FOLDER_STATE_APPLIED view=medium-icons sort=0 reverse=true scroll=$saved_scroll" "$log" &&
+  grep -Fqx "MELANIA_FOLDER_SCROLL_RESTORED view=medium-icons value=$saved_scroll" "$log" && break
+  sleep .1
+done
+grep -Fqx "MELANIA_FOLDER_STATE_APPLIED view=medium-icons sort=0 reverse=true scroll=$saved_scroll" "$log" || { scrot -z -o "$out/melania-folder-memory-restore-failure.png"; cat "$log"; exit 1; }
+grep -Fqx "MELANIA_FOLDER_SCROLL_RESTORED view=medium-icons value=$saved_scroll" "$log"
+sleep .4
+scrot -z -o "$out/melania-files-folder-memory-restored.png"
+echo 'MELANIA_FOLDER_MEMORY_REAL=PASS' | tee -a "$log"
+go_location "$HOME"
+sleep .8
+
 
 
 # Exercise the real hover of the running Files icon. A private window-only
@@ -627,6 +698,25 @@ for _ in $(seq 1 100); do
 done
 grep -Fqx launched "$tmp/search-launched"
 echo 'MELANIA_START_SEARCH_REAL=PASS' | tee -a "$log"
+# Reopen the real Files program from a fresh process in the isolated
+# Wayland session. Disk persistence must survive normal application shutdown.
+files_pid="$(awk '/MELANIA_CLIENT_STARTED program=.*melania-files pid=/{sub(/.*pid=/,""); print; exit}' "$log")"
+[[ "$files_pid" =~ ^[0-9]+$ ]]
+"$BIN/melania-winctl" close "$files"
+for _ in $(seq 1 100); do ! kill -0 "$files_pid" 2>/dev/null && break; sleep .1; done
+! kill -0 "$files_pid" 2>/dev/null || { cat "$log"; exit 1; }
+before_restart="$(grep -Fc "MELANIA_FOLDER_STATE_INITIAL view=medium-icons sort=0 reverse=true scroll=$saved_scroll" "$log" || true)"
+env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" "$BIN/melania-files" "$memory_a" >>"$log" 2>&1 &
+reopened_pid=$!
+for _ in $(seq 1 100); do
+  [[ "$(grep -Fc "MELANIA_FOLDER_STATE_INITIAL view=medium-icons sort=0 reverse=true scroll=$saved_scroll" "$log" || true)" -gt "$before_restart" ]] && break
+  sleep .1
+done
+[[ "$(grep -Fc "MELANIA_FOLDER_STATE_INITIAL view=medium-icons sort=0 reverse=true scroll=$saved_scroll" "$log" || true)" -gt "$before_restart" ]]
+sleep .8
+scrot -z -o "$out/melania-files-folder-memory-restarted.png"
+echo 'MELANIA_FOLDER_MEMORY_RESTART=PASS' | tee -a "$log"
+
 python3 - "$out" <<'PY'
 from PIL import Image,ImageChops
 from pathlib import Path

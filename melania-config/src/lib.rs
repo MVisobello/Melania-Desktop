@@ -57,6 +57,7 @@ pub struct Preferences {
     /// User can hide only the virtual Trash shortcut without changing any files.
     pub desktop_show_trash: bool,
     pub files_view_mode: FilesViewMode,
+    pub files_remember_folders: bool,
 }
 impl Default for Preferences {
     fn default() -> Self { Self {
@@ -68,7 +69,7 @@ impl Default for Preferences {
         panel_height: 52, panel_position: "bottom".into(),
         panel_auto_hide: false, panel_centered_apps: false, show_battery_percentage: false, panel_opacity: 94,
         desktop_wallpaper: String::new(), desktop_wallpaper_fit: "cover".into(),
-        desktop_show_icons: true, desktop_show_trash: true, files_view_mode: FilesViewMode::Details,
+        desktop_show_icons: true, desktop_show_trash: true, files_view_mode: FilesViewMode::Details, files_remember_folders: true,
     } }
 }
 /// Per-user recent Start launches shared between Panel and Settings.
@@ -202,6 +203,7 @@ impl Preferences {
                     prefs.desktop_wallpaper_fit=v.to_owned(),
                 "desktop_show_icons" => if let Some(b)=as_bool(){prefs.desktop_show_icons=b;},
                 "desktop_show_trash" => if let Some(b)=as_bool(){prefs.desktop_show_trash=b;},
+                "files_remember_folders" => if let Some(b)=as_bool(){prefs.files_remember_folders=b;},
                 "files_view_mode" => if let Some(mode)=FilesViewMode::from_key(v){prefs.files_view_mode=mode;},
                 _ => {}, // future versions can read older/newer files
             }
@@ -209,13 +211,13 @@ impl Preferences {
         prefs
     }
     pub fn to_text(&self) -> String { format!(
-        "# Melania Desktop preferences v1\ndark_mode={}\naero_glass={}\nanimations={}\nsnap_windows={}\npreview_windows={}\ndo_not_disturb={}\nblur_strength={}\nworkspace_count={}\ngroup_windows={}\nreduce_motion={}\nhigh_contrast={}\nicon_theme={}\npanel_height={}\npanel_position={}\npanel_auto_hide={}\npanel_centered_apps={}\nshow_battery_percentage={}\npanel_opacity={}\ndesktop_wallpaper={}\ndesktop_wallpaper_fit={}\ndesktop_show_icons={}\ndesktop_show_trash={}\nfiles_view_mode={}\n",
+        "# Melania Desktop preferences v1\ndark_mode={}\naero_glass={}\nanimations={}\nsnap_windows={}\npreview_windows={}\ndo_not_disturb={}\nblur_strength={}\nworkspace_count={}\ngroup_windows={}\nreduce_motion={}\nhigh_contrast={}\nicon_theme={}\npanel_height={}\npanel_position={}\npanel_auto_hide={}\npanel_centered_apps={}\nshow_battery_percentage={}\npanel_opacity={}\ndesktop_wallpaper={}\ndesktop_wallpaper_fit={}\ndesktop_show_icons={}\ndesktop_show_trash={}\nfiles_view_mode={}\nfiles_remember_folders={}\n",
         self.dark_mode, self.aero_glass, self.animations, self.snap_windows,
         self.preview_windows, self.do_not_disturb, self.blur_strength, self.workspace_count,
         self.group_windows, self.reduce_motion, self.high_contrast, self.icon_theme,
         self.panel_height, self.panel_position, self.panel_auto_hide, self.panel_centered_apps,
         self.show_battery_percentage, self.panel_opacity,
-        self.desktop_wallpaper, self.desktop_wallpaper_fit, self.desktop_show_icons, self.desktop_show_trash, self.files_view_mode.key())
+        self.desktop_wallpaper, self.desktop_wallpaper_fit, self.desktop_show_icons, self.desktop_show_trash, self.files_view_mode.key(),self.files_remember_folders)
     }
     pub fn read_from(path: &Path) -> io::Result<Self> {
         match fs::read_to_string(path) {
