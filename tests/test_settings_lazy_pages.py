@@ -10,14 +10,14 @@ XFCE=(ROOT/"melania-settings/src/xfce_pages.rs").read_text()
 LAZY=(ROOT/"melania-settings/src/lazy_pages.rs").read_text()
 
 class LazySettingsPages(unittest.TestCase):
-    def test_all_25_stable_stack_destinations_remain_registered(self):
+    def test_all_26_stable_stack_destinations_remain_registered(self):
         registry=re.search(r'const SETTINGS_NAVIGATION:.*?= \[(.*?)\];',MAIN,re.S)
         keys=set(re.findall(r'^\s*\("[^"]+",\s*"([^"]+)",\s*"[^"]+"\),',registry.group(1),re.M))
         main_keys=set(re.findall(r'stack\.add_titled\([^;]+?Some\("([^"]+)"\)',MAIN,re.S))
         main_keys.update(re.findall(r'lazy_pages::register\(&stack,\s*"([^"]+)"',MAIN))
         gnome_keys=set(re.findall(r'lazy_pages::register\(stack,\s*"([^"]+)"',GNOME))
         xfce_keys=set(re.findall(r'^\s*\("(xfce-[^"]+)",',XFCE,re.M))
-        self.assertEqual(len(keys),25)
+        self.assertEqual(len(keys),26)
         self.assertEqual(keys,main_keys|gnome_keys|xfce_keys)
         self.assertEqual(len(gnome_keys),12)
         self.assertEqual(len(xfce_keys),5)

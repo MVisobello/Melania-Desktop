@@ -8,15 +8,32 @@ export MELANIA_SETTINGS_AUDIT=1
 log=reports/settings-nav-gtk-audit.log
 : > "$log"
 
+# Local fixture with actual resident memory and measured CPU ticks. It runs
+# only during the monitor check and never supplies fabricated metric values.
+python3 -c 'import time; data=bytearray(16*1024*1024)
+while True:
+    end=time.monotonic()+0.05
+    while time.monotonic()<end:
+        data[0]=(data[0]+1)%256
+    time.sleep(0.02)' &
+fixture_pid=$!
+export MELANIA_MONITOR_TEST_PID="$fixture_pid"
 target/debug/melania-settings system > "$log" 2>&1 &
 pid=$!
-cleanup() { kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; }
+cleanup() {
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  if [ -n "$fixture_pid" ]; then
+    kill "$fixture_pid" 2>/dev/null || true
+    wait "$fixture_pid" 2>/dev/null || true
+  fi
+}
 trap cleanup EXIT
 
 ready=false
 for attempt in $(seq 1 60); do
   kill -0 "$pid" || { cat "$log"; echo "FAIL: Settings exited" >&2; exit 1; }
-  if grep -q '^MELANIA_SETTINGS_PAGES_OK=25$' "$log" &&
+  if grep -q '^MELANIA_SETTINGS_PAGES_OK=26$' "$log" &&
      grep -q '^MELANIA_SETTINGS_ACTIVE_PAGE=system$' "$log"; then
     ready=true
     break
@@ -32,11 +49,11 @@ source=Path("melania-settings/src/main.rs").read_text(encoding="utf-8")
 registry=re.search(r"const SETTINGS_NAVIGATION:.*?= \[(.*?)\];",source,re.S)
 assert registry, "Missing Settings navigation registry"
 names=re.findall(r'^\s*\("[^"]+",\s*"([^"]+)",\s*"[^"]+"\),',registry.group(1),re.M)
-assert len(names)==25 and len(set(names))==25, names
+assert len(names)==26 and len(set(names))==26, names
 print("\n".join(names))
 PY
 )
-selected=(system appearance applications xfce-panel xfce-desktop privacy)
+selected=(system monitor appearance applications xfce-panel xfce-desktop privacy)
 for page in "${destinations[@]}"; do
   # GTK single-instance command-line activation must navigate the existing
   # window, not create a disconnected duplicate.
@@ -52,6 +69,26 @@ for page in "${destinations[@]}"; do
     sleep 0.15
   done
   if [ "$found" != true ]; then cat "$log"; echo "FAIL: navigation did not open $page" >&2; exit 1; fi
+  if [ "$page" = monitor ]; then
+    # Wait for the worker to collect two actual samples and render the
+    # fixture's real PID, nonzero RSS and measured CPU in the process table.
+    for attempt in $(seq 1 60); do
+      if grep -Eq "^MELANIA_MONITOR_SAMPLE_OK pid=$fixture_pid processes=[1-9][0-9]*$" "$log"; then break; fi
+      sleep 0.2
+    done
+    grep -Eq "^MELANIA_MONITOR_SAMPLE_OK pid=$fixture_pid processes=[1-9][0-9]*$" "$log" || { cat "$log"; echo "FAIL: no measured monitor sample" >&2; exit 1; }
+    echo "PASS: real CPU/RAM/process sample rendered"
+  elif [ "$page" = display ]; then
+    # Switching away must release the sampler rather than polling in hidden pages.
+    for attempt in $(seq 1 20); do
+      grep -q '^MELANIA_MONITOR_STOPPED$' "$log" && break
+      sleep 0.15
+    done
+    grep -q '^MELANIA_MONITOR_STOPPED$' "$log"
+    kill "$fixture_pid" 2>/dev/null || true
+    wait "$fixture_pid" 2>/dev/null || true
+    fixture_pid=""
+  fi
   for sample in "${selected[@]}"; do
     if [ "$page" = "$sample" ]; then
       sleep 0.5
@@ -64,7 +101,7 @@ done
 python3 - <<'PY'
 from pathlib import Path
 from PIL import Image, ImageChops, ImageStat
-samples = ["system","appearance","applications","xfce-panel","xfce-desktop","privacy"]
+samples = ["system","monitor","appearance","applications","xfce-panel","xfce-desktop","privacy"]
 images = {}
 for name in samples:
     path=Path(f"reports/settings-audit-{name}.png")
@@ -78,5 +115,5 @@ for name in samples:
 for previous, current in zip(samples,samples[1:]):
     delta=ImageStat.Stat(ImageChops.difference(images[previous],images[current])).mean
     assert sum(delta)/3 > 0.6, f"{previous} and {current} render identically"
-print("PASS: all 25 sidebar destinations navigable; six distinct live GTK pages captured")
+print("PASS: all 26 sidebar destinations navigable; seven distinct live GTK pages captured")
 PY

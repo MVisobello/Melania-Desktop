@@ -19,6 +19,8 @@ mod sensors;
 mod input_controls;
 mod keyboard_shortcuts;
 mod system_integrations;
+mod system_metrics;
+mod system_monitor;
 #[path = "../../branding/window_controls.rs"]
 mod window_controls;
 use gtk::prelude::*;
@@ -396,6 +398,7 @@ fn build_ui(
     workspaces.append(&workspace_feedback);
     stack.add_titled(&workspaces, Some("workspaces"), "Spazi di lavoro");
     lazy_pages::register(&stack,"network","Rete");
+    lazy_pages::register(&stack,"monitor","Monitor di sistema");
     let accessibility = page("Accessibilità");
     accessibility.append(&saved_option(
         "Riduci movimento",
@@ -442,12 +445,12 @@ fn build_ui(
     }
     // Build one selected page at a time, not all 17 expensive GTK/DBus
     // categories before first window paint. Page IDs stay registered in
-    // the Stack so the 25 sidebar entries and CLI deep links never disappear.
+    // the Stack so the 26 sidebar entries and CLI deep links never disappear.
     let deferred:Rc<RefCell<HashSet<String>>>=Rc::new(RefCell::new(HashSet::new()));
     let pending_pages=deferred.clone();
     let catalog=stack.clone();
     let activate_page:Rc<dyn Fn(&str)>=Rc::new(move |key:&str|{
-        let known=key=="network" || gnome_pages::LAZY_PAGE_NAMES.iter().any(|(page,_)|*page==key)
+        let known=key=="network" || key=="monitor" || gnome_pages::LAZY_PAGE_NAMES.iter().any(|(page,_)|*page==key)
             || xfce_pages::LAZY_PAGE_NAMES.iter().any(|(page,_)|*page==key);
         if !known || !pending_pages.borrow_mut().insert(key.to_owned()) {return;}
         let target=key.to_owned();
@@ -458,7 +461,8 @@ fn build_ui(
             let started=Instant::now();
             let content=gnome_pages::build_page(&stack,&target)
                 .or_else(||xfce_pages::build_page(&target))
-                .or_else(||if target=="network" {Some(network_page())}else{None});
+                .or_else(||if target=="network" {Some(network_page())}else{None})
+                .or_else(||if target=="monitor" {Some(system_monitor::page())}else{None});
             if let Some(page)=content {
                 lazy_pages::fill(&stack,&target,page);
                 if std::env::var_os("MELANIA_PROFILE_SETTINGS").is_some() {
@@ -668,11 +672,12 @@ fn setup_melania_icon_theme() {
     }
 }
 
-// Canonical category map: all 25 registered pages have an accessible sidebar
+// Canonical category map: all 26 registered pages have an accessible sidebar
 // entry, and the CLI uses the same names. Legacy XFCE deep links are redirected
 // to these pages rather than opening redundant, unreachable placeholder tabs.
-const SETTINGS_NAVIGATION: [(&str, &str, &str); 25] = [
+const SETTINGS_NAVIGATION: [(&str, &str, &str); 26] = [
     ("Sistema", "system", "computer"),
+    ("Monitor di sistema", "monitor", "applications-system"),
     ("Schermo", "display", "video-display"),
     ("Audio", "audio", "audio-volume-high"),
     ("Alimentazione", "power", "battery"),

@@ -154,7 +154,7 @@ jobs:
           assert brightness(images['dark'])+35 < brightness(images['light']), 'Dark theme still paints light content'
           print('PASS: real Light, Dark, Aero Settings renders', {k:brightness(v) for k,v in images.items()})
           PY
-      - name: Audit all 25 sidebar destinations in running GTK
+      - name: Audit all 26 sidebar destinations in running GTK
         env:
           GDK_BACKEND: x11
           XDG_DATA_HOME: ${{ runner.temp }}/melania-data
