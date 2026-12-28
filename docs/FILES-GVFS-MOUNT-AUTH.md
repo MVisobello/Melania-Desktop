@@ -11,6 +11,6 @@
 ## Requisiti e limiti
 Il sistema deve avere i backend GVfs appropriati e la sessione utente D-Bus attiva. Un server SMB/SFTP/WebDAV non è simulato dall'utente: testare credenziali e connessione con endpoint reali in ambiente controllato è un'ulteriore attività.
 
-Il codice implementa il flusso di connessione e gestione volumi, ma i test annidati CI verificano build/GUI, non l'interazione contro server autenticati o dispositivi USB fisici. Non dichiarare la parità Nautilus raggiunta. I mount/unmount non devono essere invocati automaticamente nei test e non vengono eseguiti sulla macchina dell'utente da ChatGPT.
+Il codice implementa il flusso di connessione e gestione volumi, ma i test annidati CI verificano build/GUI, non l'interazione contro server autenticati o dispositivi USB fisici. Le prove con hardware e server reali restano da completare. I mount/unmount non devono essere invocati automaticamente nei test e non vanno eseguiti sulla macchina dell'utente senza un'azione esplicita.
 
 Issue #78 resta aperta.

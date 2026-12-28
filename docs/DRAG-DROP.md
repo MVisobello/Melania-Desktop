@@ -22,7 +22,7 @@ Melania Compositor (futuro: Smithay data-device + seat focus)
 
 - **Protocollo Wayland**: `wl_data_device_manager`, data source, data offer e data-device focus per seat. Non basta trascinare una finestra: serve routare i dati di DnD e l'icona di trascinamento, incluso touch. In una futura implementazione Smithay useremo il supporto data-device, focus corretto e policy su target e azioni.
 - **GTK4**, come client: `GtkDragSource` prepara `GdkFileList`; `GtkDropTarget` accetta file locali. Le conversioni di formato usano GDK, non formati privati Melania.
-- **XWayland/XDND**: ancora da realizzare (incluso ponte fra clients X11 e Wayland); obiettivo di compatibilità con le app di Cinnamon.
+- **XWayland/XDND**: ancora da realizzare (incluso ponte fra clients X11 e Wayland); obiettivo di compatibilità con le applicazioni X11 e Wayland.
 - **Autenticazione**: nessuna UI client può richiedere al compositore l'accesso a trascinamenti/clipboard altrui; DnD consentito soltanto da gesto utente con input serial valido.
 - **Sicurezza file**: no sovrascrittura; rifiuto della copia di cartella all'interno di se stessa; symlink copiate senza seguirne il target; MOVE del protocollo finalizzato dalla sorgente soltanto dopo il successo della copia; origine rifiutata se sostituita/modificata durante il drag.
 

@@ -30,5 +30,5 @@ Wayland su GitHub Actions.
 **Limitazioni:** la vista elenco mantiene soltanto le icone; i file PDF,
 video e GIF non ottengono miniature, l'anteprima laterale locale continua
 a utilizzare il percorso GTK esistente, la cache e la virtualizzazione
-di directory molto grandi sono da realizzare. La parità con Nautilus
+di directory molto grandi sono da realizzare. La verifica completa delle anteprime
 non è completa e non viene dichiarata.

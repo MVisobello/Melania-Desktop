@@ -102,4 +102,4 @@ conflicting input could change the tiler's layout underneath an in-flight
 group and then publish a stale batch after the new policy had changed.
 The old retained scene remains untouched until the entire group is ready
 or its timeout/VT-loss aborts. This is an explicit safety gate for the
-experimental combined mode, not full COSMIC usability acceptance.
+experimental combined mode, not full usability acceptance.

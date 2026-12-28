@@ -1,19 +1,15 @@
-# COSMIC Comp ↔ Melania Native: parity matrix (2026-11-07)
+# Melania Native — acceptance matrix (2026-11-07)
 
-**Goal:** Melania Native must reach at least the **validated end-user feature parity**
-of [COSMIC Comp](https://github.com/pop-os/cosmic-comp), while retaining the
-Melania UI (Win7-style Start/taskbar and Light/Dark/Aero). This is a living
+**Goal:** validate the native compositor's planned capabilities while retaining
+Melania's own interface and Light/Dark/Aero themes. This is a living
 engineering acceptance matrix, not a release claim.
 
 **Trackers:** [#298 parity epic](https://github.com/MVisobello/Melania-Desktop/issues/298),
 [#24 native P0](https://github.com/MVisobello/Melania-Desktop/issues/24),
 [#296 true GPU Aero blur](https://github.com/MVisobello/Melania-Desktop/issues/296).
 
-## What is being compared
+## Scope and evidence
 
-- **COSMIC Comp** owns Wayland/X11 windows, geometry, outputs, rendering,
-  input, focus, workspaces and presentation. COSMIC Desktop includes *other*
-  processes for panels, settings, launcher, portals, notifications, files, etc.
 - Melania currently has two distinct execution paths:
   melania-compositor is a **working nested winit/Smithay compositor**;
   melania-native has an **isolated native libseat/DRM/KMS/QEMU experimental
@@ -26,9 +22,9 @@ engineering acceptance matrix, not a release claim.
   **Q** integrated native QEMU proof (limited); **U** unverified/incomplete in
   native production; **—** not implemented. A cell may contain several labels.
 
-## Compositor parity baseline
+## Compositor acceptance criteria
 
-| COSMIC Comp capability | Melania evidence / status | Required proof for parity | Priority |
+| Capability | Melania evidence / status | Required proof for acceptance | Priority |
 | --- | --- | --- | --- |
 | Wayland compositor, wl_surface/xdg_toplevel lifecycle | N; Q partial via melania-native/src/wayland_bridge.rs; U | Continuous multi-client native display, destroy/restart, input/render tests | P0 |
 | xdg_popup positioning, authenticated popup grabs, dismissal | N; Q partial; #283 merged | Nested hierarchy, focus and serial tests under normal DRM loop | P0 |
@@ -64,26 +60,21 @@ engineering acceptance matrix, not a release claim.
 | Display zoom/color filters and accessibility compositor effects | — | Actual GPU compositing and keyboard bindings | P1 |
 | Corner preferences, shadows, cosmetic window effects | N Aero alpha with #295 merged; native U | Physical rendering/scale/damage, high-contrast accessibility | P1 |
 
-## COSMIC Desktop features (outside cosmic-comp)
+## Other desktop components
 
-These are separate parity workstreams, not compositor features: application
+These are separate workstreams, not compositor features: application
 launcher and library/search, panels/dock/applets, notifications/OSD,
 file manager, settings, screenshot UI, session greeter/lock UI,
 audio/network/Bluetooth/power controls, accessibility tooling, package store
 and media/text/terminal applications. Melania already has UI work in several
-of these components, but **do not count it as native compositor parity**.
+of these components, but **do not count it as proof of the native compositor**.
 Use separate integration and user acceptance tests.
 
-## COSMIC release vs roadmap
+## Additional roadmap items
 
-As of this audit the reference list above reflects confirmed public
-capabilities, e.g. optional automatic tiling, floating, workspaces,
-multi-display/XWayland, pointer constraints and July 2026 window features.
-The [System76 Epoch 2/3 roadmap](https://system76.com/blog/post/cosmic-epoch-2-and-3-roadmap)
-also names **HDR, Night Light, configurable gestures, session restore and
-desktop animations** as planned work. Track these after verifying a shipped
-implementation; do not falsely mark planned work as already released COSMIC
-functionality.
+HDR, night lighting, configurable gestures, session restoration and
+desktop animations remain candidate features. Record actual verification
+before declaring any of them available.
 
 ## Current implementation: Rust policy plus opt-in QEMU XDG integration
 
@@ -103,7 +94,7 @@ size validation and client wl_shm commit ownership:
 - retained floating geometry in ManagedWindow, restored via XDG configure;
 - reflow of managed windows after toplevel creation, minimize, maximize,
   fullscreen, snap, destroy and GTK layer-shell work-area changes;
-- physical-keyboard policy (normalized libinput evdev codes) for COSMIC
+- physical-keyboard policy (normalized libinput evdev codes) for
   **Super+Y** tiling on/off, **Super+G** floating exception,
   **Super+O** layout orientation; legacy Ctrl+Super+T also toggles.
   All are guarded by a guest-only opt-in and require valid libseat epoch.
@@ -117,7 +108,7 @@ by normal host sessions. The geometry must still be validated against a
 **Not done in this PR:** production multi-output or per-workspace instances,
 interactive tiling-tree split resize, stacked tabs, persistent UI settings,
 full-size DMA-BUF client import, native physical login. This PR is a
-**partial feature implementation**, not completed COSMIC parity.
+**partial feature implementation**, not completion of the native acceptance matrix.
 
 ### Acceptance sequence
 
@@ -135,11 +126,11 @@ full-size DMA-BUF client import, native physical login. This PR is a
 
 ## Native directional tile swapping (2026-11-07)
 
-This follow-on change adds the COSMIC **Super+X, then arrow** workflow
+This follow-on change adds the **Super+X, then arrow** workflow
 to the *real QEMU libseat keyboard path*, rather than offering a decorative
 UI setting. `melania-native/src/tile_swap_shortcuts.rs` tracks the actual
 physical modifier, X and arrow edges (including autorepeat and VT reset),
-and never consumes normal Windows-style Super+arrow snapping when unarmed.
+and never consumes normal Super+arrow snapping when unarmed.
 `auto_tiling.rs` chooses the nearest adjacent eligible tile from a
 fresh validated layout; floating, minimized and XDG-role-excluded windows
 cannot be swapped. The source window remains focused.
@@ -157,7 +148,7 @@ client buffer before old pixels can move.
 verified KMS swapped pixels; dedicated physical hardware proof;
 per-output/per-workspace keyboard swap; graphical swap-preview overlay;
 tab stacks and interactive tiling-resize. The code is not a native login
-feature or proof of complete COSMIC parity.
+feature or proof of complete native acceptance.
 
 ## Evidence required for any green check mark
 
@@ -169,11 +160,3 @@ feature or proof of complete COSMIC parity.
    with GPU, outputs, recovery behavior and artifacts identified.
 4. Fallback labwc stays available; NATIVE_SESSION_READY=false
    until every P0 native session acceptance gate is met.
-
-## Sources
-
-- [COSMIC official product overview](https://system76.com/cosmic)
-- [COSMIC Comp source](https://github.com/pop-os/cosmic-comp)
-- [COSMIC 2026 7-month release features](https://blog.system76.com/blog/post/cosmic-de-first-seven-months)
-- [System76 COSMIC keyboard shortcut reference](https://support.system76.com/support/pop-cosmic-keyboard-shortcuts)
-- [COSMIC Epoch 2/3 roadmap](https://system76.com/blog/post/cosmic-epoch-2-and-3-roadmap)

@@ -1,7 +1,7 @@
 # Melania Desktop — Icon Pack v0.21 (source integration)
 
 L'icona pack **Melania Aero Classic v2** è ora incluso in `branding/Melania-Aero-Classic`.
-Le applicazioni GTK Melania Files, Melania Panel, Melania Settings e Melania Desktop Surface sono configurate per cercare e usare questo tema **solo nei processi Melania**, senza sostituire automaticamente il tema Cinnamon/GNOME dell'utente.
+Le applicazioni GTK Melania Files, Melania Panel, Melania Settings e Melania Desktop Surface sono configurate per cercare e usare questo tema **solo nei processi Melania**, senza sostituire automaticamente il tema del desktop ospitante.
 
 Il precedente tema `branding/Melania` rimane nel progetto e non è stato eliminato.
 

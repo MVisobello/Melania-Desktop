@@ -9,7 +9,7 @@ come casetta blu, Documenti come cartella giallo chiaro e Immagini come vera
 fotografia con paesaggio, non una generica icona app.
 
 Il codice originale vive in `tools/melania_reference_artwork.py`.
-Le forme sono SVG originali vettoriali senza copie della grafica Flat Remix,
+Le forme utilizzano SVG vettoriali della famiglia Melania,
 che continua a servire esclusivamente per la copertura dei nomi.
 
 ## 30 famiglie

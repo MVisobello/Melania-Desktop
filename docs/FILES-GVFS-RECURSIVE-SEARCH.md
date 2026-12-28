@@ -8,6 +8,6 @@ Le schede GVfs offrono **Cerca nelle sottocartelle**, separato dal filtro rapido
 - L'annullamento usa il cancellabile nativo del provider. Se la cartella iniziale non è accessibile, l'errore viene mostrato senza fingere risultati.
 - Le sottocartelle inaccessibili vengono contate e omesse; il numero è mostrato, anziché dichiarare complete le ricerche incomplete.
 - Non sono richiesti né conservati file, contenuti o password. La ricerca non modifica dati remoti.
-- Il tempo di risposta dipende dal backend GVfs e dal server. Non è un servizio di indicizzazione con cache persistente e **non è ancora parità completa con Nautilus**.
+- Il tempo di risposta dipende dal backend GVfs e dal server. Non è un servizio di indicizzazione con cache persistente; richiede ulteriori verifiche di carico e compatibilità.
 
 I test Rust usano cartelle reali `file:///`, nomi nascosti e symlink; la CI GTK/Wayland collauda l'integrazione del desktop. I provider SMB/SFTP/WebDAV reali restano da collaudare separatamente.

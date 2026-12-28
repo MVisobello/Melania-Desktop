@@ -35,12 +35,12 @@ The previous 105-second watchdog demonstrably expired after 46 successful
 kernel-confirmed frames in CI; this change does not waive any ACK, frame,
 rollback, or per-frame validation requirement.
 
-## Why COSMIC remains the architectural reference
+## Architecture
 
 The per-GPU resource owner, per-output renderer, drm-rs pageflip routing,
 Wayland presentation callbacks and session lifecycle are separate
 responsibilities. Melania builds these abstractions in original Rust,
-using Smithay's APIs; no GPL cosmic-comp implementation is imported.
+using Smithay's public APIs.
 
 ## What still prevents a production-native login
 

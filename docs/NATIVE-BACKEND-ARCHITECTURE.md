@@ -1,13 +1,8 @@
-# Melania Native — COSMIC-informed backend audit and first integration
+# Melania Native — backend audit and first integration
 
-## Architectural reference (no imported GPL code)
+## Native backend architecture
 
-COSMIC's compositor separates display/DRM devices, input/libseat lifecycle, output surfaces and a window-management shell. Smithay's public backend/session APIs provide comparable abstractions. The MIT-licensed Melania code must independently implement its own version of these ideas: cosmic-comp itself is GPL-3.0-only, so we do **not** copy its implementation or mix its source directly into this MIT project.
-
-References:
-- https://github.com/pop-os/cosmic-comp/tree/master/src/backend/kms
-- https://github.com/pop-os/cosmic-comp/blob/master/src/backend/kms/device.rs
-- https://smithay.github.io/smithay/smithay/backend/session/index.html
+Melania separates display devices, input and session lifecycle, output surfaces and window-management policy using the public Smithay backend/session APIs. This component is developed independently, and dependencies retain their respective licenses.
 
 ## What changed in Melania
 

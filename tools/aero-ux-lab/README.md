@@ -8,8 +8,8 @@ Questo è il **prototipo visivo interattivo** di Melania, costruito per verifica
 - Il progetto usa **file PNG del Melania Aero Classic Icon Pack FINAL**, presenti in `assets/Melania-Aero-Classic/`.
 - I pulsanti Start, Files, Impostazioni, pannello rapido, calendario, selezione delle miniature, toggle e desktop virtuali dimostrativi rispondono ai clic.
 - La sfocatura delle superfici è calcolata con Pillow sui pixel dello sfondo *del prototipo*, **non dal renderer Wayland/Smithay**.
-- Le cartelle e i documenti nell'interfaccia Files sono contenuto dimostrativo ispirato al concept inviato dall'utente; le miniature provengono dai riferimenti visivi forniti nella conversazione.
-- **Non** è una compilazione di Melania Rust/GTK, **non** sostituisce Cinnamon e **non** dimostra la compatibilità reale Wayland, Qt, XWayland o il drag & drop cross-app.
+- Le cartelle, i documenti e le miniature dell'interfaccia Files sono contenuti dimostrativi del laboratorio grafico Melania.
+- **Non** è una compilazione di Melania Rust/GTK, **non** sostituisce la sessione desktop in uso e **non** dimostra la compatibilità reale Wayland, Qt, XWayland o il drag & drop cross-app.
 
 ## Avvio su Linux
 

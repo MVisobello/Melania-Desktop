@@ -2,14 +2,14 @@
 
 ## Delivery objective
 
-A desktop cannot be a credible XFCE/Cinnamon replacement if a single taskbar or desktop-surface crash logs the user out and interrupts all applications. Stage 100 replaces the former Bash kill-check supervisor with a **Rust** supervisor for Melania's independently launched labwc-backed Wayland session.
+A desktop session must remain usable when a taskbar or desktop-surface component crashes, without logging out the user or interrupting other applications. Stage 100 replaces the former Bash kill-check supervisor with a **Rust** supervisor for Melania's independently launched labwc-backed Wayland session.
 
 This is the shortest practical route to an everyday Melania shell while the experimental DRM/KMS Smithay backend is made production-ready separately.
 
 ## Behavior
 
 - The tiny `scripts/melania-labwc-supervisor` wrapper handles only session-local D-Bus portal environment updates and then **execs** `melania-session-supervisor`.
-- The Rust supervisor validates a private user-owned XDG runtime and the exact user-owned `labwc` PID. It cannot manage unrelated XFCE/Cinnamon processes.
+- The Rust supervisor validates a private user-owned XDG runtime and the exact user-owned `labwc` PID. It cannot manage unrelated host desktop processes.
 - It starts the private Wayland window-control adapter, then Melania Desktop Surface, Panel and notifications. It checks the adapter's actual Unix socket before starting the GTK shell.
 - A single unexpected exit of **Panel**, **Desktop Surface** or **window-control adapter** schedules a restart after 650 ms, without terminating the compositor or already running user applications. A maximum of three restarts within sixty seconds prevents endless crash loops.
 - Notifications may restart, but after repeated failures are disabled with an explicit diagnostic rather than tearing down all graphical apps.
@@ -31,4 +31,4 @@ This makes the tested **labwc-backed** Melania session more robust. It is not a 
 
 ### Try on a spare account before switching login manager
 
-From the repository, build the relevant Rust workspaces and run `bash scripts/melania-labwc-session --check`, then stage with `--stage`. Test `--nested-test` first. The login-manager entry is **only staged** in the checkout; installation into `/usr/share/wayland-sessions` is a separate, explicit administrator step. Keep an existing XFCE/Cinnamon option for rollback.
+From the repository, build the relevant Rust workspaces and run `bash scripts/melania-labwc-session --check`, then stage with `--stage`. Test `--nested-test` first. The login-manager entry is **only staged** in the checkout; installation into `/usr/share/wayland-sessions` is a separate, explicit administrator step. Keep an existing working desktop session for rollback.

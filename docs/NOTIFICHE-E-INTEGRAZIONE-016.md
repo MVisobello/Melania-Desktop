@@ -13,7 +13,7 @@ Applicazione Linux → session D-Bus → melania-notifyd → Store Rust
 melania-panel (GTK/Layer Shell) ← file JSON privato ←┘
 ```
 
-Per evitare conflitti con GNOME, KDE o Cinnamon, **non** eseguire il servizio notifiche nella sessione principale finché Melania non è pronta. Lo script `run-melania-v016-nested.sh` crea un bus D-Bus **isolato**.
+Per evitare conflitti con i servizi di notifica del desktop ospitante, **non** eseguire il servizio notifiche nella sessione principale finché Melania non è pronta. Lo script `run-melania-v016-nested.sh` crea un bus D-Bus **isolato**.
 
 ## IPC compositor ↔ taskbar
 

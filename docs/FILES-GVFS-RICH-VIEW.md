@@ -1,6 +1,6 @@
 # Melania Files — rich GVfs view and metadata (1 Nov 2026)
 
-This change adds Nautilus-like file browsing capabilities to **existing network tabs** without replacing the Melania theme and tabs.
+This change adds advanced file browsing capabilities to **existing network tabs** without replacing the Melania theme and tabs.
 
 - **Name / last modification / size / MIME type** sorting on GIO metadata with folders always first; optional descending order and filtering.
 - **Hidden** toggle and Ctrl+H for GVfs listings, matching the local view's behavior. No symbolic-link traversal for metadata queries.
@@ -11,4 +11,4 @@ This change adds Nautilus-like file browsing capabilities to **existing network 
 
 ## Limits
 
-Providers may omit timestamps, MIME values or access rights: treat missing metadata as unavailable rather than making claims. Remote monitors depend on GVfs backend support and can be unavailable. This is tested with Rust and a real local GIO file URI nested Wayland GUI, **not** with real SMB/SFTP/WebDAV servers. Full Nautilus parity remains in issue #78.
+Providers may omit timestamps, MIME values or access rights: treat missing metadata as unavailable rather than making claims. Remote monitors depend on GVfs backend support and can be unavailable. This is tested with Rust and a real local GIO file URI nested Wayland GUI, **not** with real SMB/SFTP/WebDAV servers. Additional compatibility work remains in issue #78.

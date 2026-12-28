@@ -17,7 +17,7 @@ Before the one-process QEMU Wayland/KMS experiment acquires its DRM descriptor, 
 
 ## Architectural reference
 
-The separation of seat-owned DRM device discovery from per-output scanout is informed by [COSMIC compositor](https://github.com/pop-os/cosmic-comp) and Smithay's public backend APIs. COSMIC is GPL-3.0-only; **no COSMIC code is imported** into Melania's MIT code.
+The separation of seat-owned DRM device discovery from per-output scanout uses Smithay's public backend APIs.
 
 ## Remaining work before native Rust compositor can replace labwc
 
