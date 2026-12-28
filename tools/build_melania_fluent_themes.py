@@ -194,7 +194,7 @@ def build(dest:Path, paths:list[str], extra_sizes:bool=True, colors:bool=True)->
         for _label, name, context in CORE:
             for size in (16,24,32,48,64,96,128,256):
                 unique.add(f'{context}/{size}x{size}/{name}.svg')
-    for category, names in (("apps", ("melania", "melania-start", "start-here", "melania-classic")),
+    for category, names in (("apps", ("melania", "melania-start", "start-here", "melania-classic", "melania-start-favorites")),
                             ("places", ("folder-desktop", "user-desktop", "folder-archive", "folder-archivio"))):
         for name in names:
             for size in ("scalable", "16x16", "24x24", "32x32", "48x48", "64x64", "96x96", "128x128", "256x256"):

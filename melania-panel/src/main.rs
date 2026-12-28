@@ -197,6 +197,7 @@ fn packaged_core_app_icon(name: &str) -> Option<Image> {
         "applications-office" => include_bytes!("../../branding/Melania/64x64/apps/applications-office.png"),
         "applications-science" => include_bytes!("../../branding/Melania/64x64/apps/accessories-calculator.png"),
         "applications-system" => include_bytes!("../../branding/Melania/64x64/apps/applications-system.png"),
+        "melania-start-favorites" => include_bytes!("../../branding/Melania/64x64/apps/melania-start-favorites.png"),
         "applications-other" => include_bytes!("../../branding/Melania/64x64/apps/system-file-manager.png"),
         "wine" => include_bytes!("../../branding/Melania/64x64/apps/system-software-install.png"),
         "preferences-system" => include_bytes!("../../branding/Melania/64x64/apps/preferences-system.png"),
@@ -605,7 +606,7 @@ fn start_window(app:&Application)->ApplicationWindow {
     let nav=GtkBox::new(Orientation::Vertical,5);
     nav.add_css_class("melania-launcher-nav");
     let browse=icon_row("Tutte le app","view-grid-symbolic","melania-launcher-nav-item");
-    let back=icon_row("Preferiti","starred-symbolic","melania-launcher-nav-item");
+    let back=icon_row("Preferiti","melania-start-favorites","melania-launcher-nav-item");
     nav.append(&browse);
     nav.append(&back);
     nav.append(&label("Categorie","melania-launcher-category-heading"));
@@ -2617,6 +2618,11 @@ fn setup_melania_icon_theme() {
             assert_ne!(system_tools,preferences,"system tools and preferences must have distinct artwork");
             assert!(String::from_utf8_lossy(&system_tools).contains("#8EF0C8"),"system tools should show activity trace");
             eprintln!("MELANIA_APPROVED_START_CATEGORIES=distinct");
+            let favorites=category_art("melania-start-favorites");
+            assert_ne!(favorites,preferences,"favorites must not use a gear");
+            assert_ne!(favorites,system_tools,"favorites must not use a monitor");
+            assert!(String::from_utf8_lossy(&favorites).contains("#FFD45B"),"favorites should show the original gold star");
+            eprintln!("MELANIA_APPROVED_START_FAVORITES=gold-star");
             // The desktop entries on the integration runner provide real
             // Firefox, Chrome, Edge, htop and CMake icons. Verify the actual
             // GIcon lookups used in Start and pins, rather than theme aliases.

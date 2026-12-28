@@ -28,7 +28,7 @@ class ClassicStartLayout(unittest.TestCase):
         self.assertIn('],486,484,0,"melania-start",0)',start)
         self.assertIn('root.first_child()?.downcast::<Entry>().ok()',PANEL)
         self.assertIn('icon_row("Tutte le app","view-grid-symbolic","melania-launcher-nav-item")',start)
-        self.assertIn('icon_row("Preferiti","starred-symbolic","melania-launcher-nav-item")',start)
+        self.assertIn('icon_row("Preferiti","melania-start-favorites","melania-launcher-nav-item")',start)
         self.assertLess(start.index('layout.append(&nav);'),start.index('layout.append(&body);'))
         self.assertIn('target.set_visible_child_name(if typed || !search_pref.get()',start)
         self.assertIn('reopened.set_visible_child_name("catalog");',start)
