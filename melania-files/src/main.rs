@@ -728,6 +728,9 @@ fn open_trash_window(browser: Option<&Browser>) {
     outer.append(&close);
     window.set_child(Some(&outer));
     window.present();
+    if std::env::var_os("MELANIA_SMOKE_APPROVED_ICONS").is_some() {
+        eprintln!("MELANIA_FILES_TRASH_WINDOW_PRESENTED");
+    }
     let (tx,rx)=std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {let _=tx.send(read_trash_entries());});
     let state=browser.cloned();

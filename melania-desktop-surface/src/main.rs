@@ -206,6 +206,9 @@ fn trash_button(status: &Label) -> Button {
     let launch = {
         let feedback = status.clone();
         move || {
+            if std::env::var_os("MELANIA_SMOKE_APPROVED_ICONS").is_some() {
+                eprintln!("MELANIA_DESKTOP_TRASH_OPEN_REQUEST");
+            }
             if let Err(error) = Command::new("melania-files").arg("trash:///").spawn() {
                 feedback.set_text(&format!("Impossibile aprire il Cestino: {error}"));
             }
@@ -213,8 +216,13 @@ fn trash_button(status: &Label) -> Button {
     };
     let click = gtk::GestureClick::new();
     click.set_button(1);
+    // Observe the double click before GtkButton's internal click gesture.
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
     let open = launch.clone();
-    click.connect_pressed(move |_, count, _, _| { if count == 2 { open(); } });
+    click.connect_pressed(move |gesture, count, _, _| {
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        if count == 2 { open(); }
+    });
     button.add_controller(click);
     let keys = gtk::EventControllerKey::new();
     keys.connect_key_pressed(move |_, key, _, _| {
@@ -371,7 +379,10 @@ fn build(app: &Application) {
     message.set_margin_bottom(70);
     overlay.add_overlay(&message);
     // The only built-in desktop shortcut occupies the first grid cell.
-    grid.insert(&trash_button(&message), 0);
+    let trash_row=gtk::FlowBoxChild::new();
+    trash_row.set_child(Some(&trash_button(&message)));
+    trash_row.set_visible(initial_prefs.desktop_show_trash);
+    grid.insert(&trash_row, 0);
     // Real live reload: Settings writes the shared per-user XDG file, and
     // this desktop changes only its own layer (never the host wallpaper).
     // Retain all GTK updates on the main thread.
@@ -379,6 +390,7 @@ fn build(app: &Application) {
     let live_prefs=current_prefs.clone();
     let live_picture=wallpaper.clone();
     let live_icons=layer.clone();
+    let live_trash=trash_row.clone();
     gtk::glib::timeout_add_local(Duration::from_millis(700),move ||{
         if let Ok(next)=melania_config::load() {
             let mut prior=live_prefs.borrow_mut();
@@ -391,6 +403,12 @@ fn build(app: &Application) {
             }
             if prior.desktop_show_icons!=next.desktop_show_icons {
                 live_icons.set_visible(next.desktop_show_icons);
+            }
+            if prior.desktop_show_trash!=next.desktop_show_trash {
+                live_trash.set_visible(next.desktop_show_trash);
+                if std::env::var_os("MELANIA_SMOKE_APPROVED_ICONS").is_some() {
+                    eprintln!("MELANIA_DESKTOP_TRASH_VISIBLE={}",live_trash.is_visible());
+                }
             }
             *prior=next;
         }
@@ -527,6 +545,19 @@ fn build(app: &Application) {
         }
     });
     view_items.append(&show_icons);
+    let show_trash=gtk::CheckButton::with_label("Mostra il Cestino");
+    show_trash.set_active(current_prefs.borrow().desktop_show_trash);
+    let trash_status=message.clone();
+    show_trash.connect_toggled(move |check|{
+        if let Ok(mut prefs)=melania_config::load(){
+            if prefs.desktop_show_trash==check.is_active(){return;}
+            prefs.desktop_show_trash=check.is_active();
+            if let Err(error)=melania_config::save(&prefs){
+                trash_status.set_text(&format!("Cestino: {error}"));
+            }
+        }
+    });
+    view_items.append(&show_trash);
     context_page(&context_stack,"view","Visualizza",&view_items);
     let page=context_stack.clone();view.connect_clicked(move |_|page.set_visible_child_name("view"));
     context_items.append(&view);
@@ -622,8 +653,17 @@ fn build(app: &Application) {
             }
         }
         show_icons.set_active(layer.is_visible());
-        context_stack.set_visible_child_name("main");
         let theme=melania_config::load().unwrap_or_default();
+        show_trash.set_active(theme.desktop_show_trash);
+        // Right-clicking the Trash itself goes straight to the visibility
+        // controls; hiding the shortcut never touches the GIO trash contents.
+        let mut hit=menu_desktop.pick(x,y,gtk::PickFlags::DEFAULT);
+        let mut on_trash=false;
+        while let Some(widget)=hit {
+            if widget.has_css_class("melania-desktop-trash"){on_trash=true;break;}
+            hit=widget.parent();
+        }
+        context_stack.set_visible_child_name(if on_trash {"view"} else {"main"});
         if theme.appearance_theme()=="light"{menu.add_css_class("melania-context-light");}else{menu.remove_css_class("melania-context-light");}
         menu.set_margin_start((x as i32).clamp(0,(menu_desktop.width()-290).max(0)));
         menu.set_margin_top((y as i32).clamp(0,(menu_desktop.height()-415).max(0)));

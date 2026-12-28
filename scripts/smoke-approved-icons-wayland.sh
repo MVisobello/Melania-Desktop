@@ -67,9 +67,27 @@ for _ in $(seq 1 100); do
   [[ "$trash" =~ ^[0-9]+$ ]] && break
   sleep .15
 done
-[[ "$trash" =~ ^[0-9]+$ ]] || { cat "$log"; exit 1; }
+[[ "$trash" =~ ^[0-9]+$ ]] || { cat "$log"; "$BIN/melania-winctl" list; exit 1; }
+grep -Fqx 'MELANIA_DESKTOP_TRASH_OPEN_REQUEST' "$log" || { cat "$log"; exit 1; }
+grep -Fqx 'MELANIA_FILES_TRASH_WINDOW_PRESENTED' "$log" || { cat "$log"; exit 1; }
 scrot -z -o "$out/melania-desktop-trash-window.png"
 "$BIN/melania-winctl" close "$trash"
+# Hide only the virtual shortcut through the same persistent setting used
+# by the real desktop menu and Settings page. No content is modified.
+printf '\ndesktop_show_trash=false\n' >> "$XDG_CONFIG_HOME/melania/settings.conf"
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_DESKTOP_TRASH_VISIBLE=false' "$log" && break
+  sleep .15
+done
+grep -Fqx 'MELANIA_DESKTOP_TRASH_VISIBLE=false' "$log" || { cat "$log"; exit 1; }
+sleep 1
+scrot -z -o "$out/melania-first-boot-trash-hidden.png"
+sed -i 's/^desktop_show_trash=false$/desktop_show_trash=true/' "$XDG_CONFIG_HOME/melania/settings.conf"
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_DESKTOP_TRASH_VISIBLE=true' "$log" && break
+  sleep .15
+done
+grep -Fqx 'MELANIA_DESKTOP_TRASH_VISIBLE=true' "$log" || { cat "$log"; exit 1; }
 # Real files added later must remain visible and never replace the first icon.
 mkdir -p "$HOME/Desktop/Archivio" "$HOME/Desktop/Desktop" "$HOME/Desktop/Immagini" "$HOME/Desktop/Progetti"
 for _ in $(seq 1 100); do
@@ -94,6 +112,12 @@ files=Image.open(out/'melania-luna-a-archive-copper-files.png').convert('RGB')
 start=Image.open(out/'melania-luna-a-start.png').convert('RGB')
 desktop=Image.open(out/'melania-luna-a-desktop.png').convert('RGB')
 assert files.size==desktop.size==start.size==(1280,800)
+fresh=Image.open(out/'melania-first-boot-desktop.png').convert('RGB')
+hidden=Image.open(out/'melania-first-boot-trash-hidden.png').convert('RGB')
+assert fresh.size==hidden.size==(1280,800)
+delta=ImageChops.difference(fresh.crop((12,15,140,130)),hidden.crop((12,15,140,130)))
+assert sum(1 for p in delta.getdata() if max(p)>12)>=300, 'Trash visibility did not change desktop pixels'
+
 assert sum(1 for p in ImageChops.difference(files,desktop).getdata() if max(p)>12)>=100000, 'Files did not minimize'
 difference=ImageChops.difference(desktop.crop((0,100,540,748)),start.crop((0,100,540,748)))
 changed=sum(1 for r,g,b in difference.getdata() if max(r,g,b)>12)
