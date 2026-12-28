@@ -172,7 +172,7 @@ fn portal(target:Option<u32>,cancel:&AtomicBool)->Result<Vec<u8>,String>{
         }
         if cancel.load(Ordering::Acquire){return Err("Cattura annullata.".into());}
         let unique=conn.unique_name().ok_or("Identità del bus mancante.")?;
-        let sender=unique.trim_start_matches(':').replace('.','_');
+        let sender=unique.trim_start_matches(':').replace('.',"_");
         let token=format!("melania_{}_{}",std::process::id(),std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
         let path=format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
@@ -227,6 +227,21 @@ fn monitors()->Vec<Rect>{
         let rect=Rect{x:geometry.x(),y:geometry.y(),w:geometry.width(),h:geometry.height()};
         rect.dimensions().then_some(rect)
     }).collect()
+}
+fn screen_size_allowed()->bool{
+    let Some(display)=gdk::Display::default()else{return false;};
+    let list=display.monitors();
+    if list.n_items()==0||list.n_items()>16{return false;}
+    let rects=monitors();
+    if rects.len()!=list.n_items() as usize{return false;}
+    let Some(scale)=(0..list.n_items()).filter_map(|i|list.item(i)?.downcast::<gdk::Monitor>().ok().map(|m|m.scale_factor())).max()else{return false;};
+    if scale<1||scale>8{return false;}
+    let x1=rects.iter().map(|r|r.x as i64).min().unwrap();
+    let y1=rects.iter().map(|r|r.y as i64).min().unwrap();
+    let x2=rects.iter().map(|r|r.x as i64+r.w as i64).max().unwrap();
+    let y2=rects.iter().map(|r|r.y as i64+r.h as i64).max().unwrap();
+    let w=(x2-x1)*scale as i64;let h=(y2-y1)*scale as i64;
+    w>0&&h>0&&w<=16384&&h<=16384&&w*h<=MAX_PIXELS as i64
 }
 fn fit(view_w:f64,view_h:f64,w:i32,h:i32)->Option<(f64,f64,f64)>{
     if view_w<=0.0||view_h<=0.0||w<=0||h<=0{return None;}
@@ -286,7 +301,7 @@ fn build(app:&gtk::Application){
     let root=gtk::Box::new(gtk::Orientation::Vertical,12);set_margins(&root,14);
     let row=gtk::Box::new(gtk::Orientation::Horizontal,8);
     let mut sources=vec![];let mut labels=vec![];
-    if local_labwc()&&has_program("grim"){
+    if local_labwc()&&has_program("grim")&&screen_size_allowed(){
         sources.push(Source::All);labels.push("Tutti gli schermi".to_owned());
         for (i,rect) in monitors().into_iter().enumerate(){
             sources.push(Source::Monitor(rect));labels.push(format!("Monitor {} · {}×{}",i+1,rect.w,rect.h));
@@ -297,8 +312,10 @@ fn build(app:&gtk::Application){
     labels.extend(["Scelta interattiva del portale".into(),"Finestra (portale)".into(),"Area (portale)".into()]);
     let refs:Vec<_>=labels.iter().map(String::as_str).collect();
     let picker=gtk::DropDown::from_strings(&refs);picker.set_hexpand(true);
+    let source_label=gtk::Label::with_mnemonic("_Sorgente");
+    source_label.set_mnemonic_widget(Some(&picker));
     let capture=gtk::Button::with_mnemonic("_Cattura");capture.add_css_class("suggested-action");
-    row.append(&picker);row.append(&capture);root.append(&row);
+    row.append(&source_label);row.append(&picker);row.append(&capture);root.append(&row);
     let instruction=gtk::Label::new(Some("Scegli una sorgente e premi Cattura. Trascina un rettangolo sull’immagine per ritagliarla. L’ombra della finestra dipende dal portale."));
     instruction.set_wrap(true);instruction.set_xalign(0.0);root.append(&instruction);
     let overlay=gtk::Overlay::new();overlay.set_vexpand(true);overlay.set_hexpand(true);
@@ -397,6 +414,9 @@ fn build(app:&gtk::Application){
     let parent=window.clone();let selector=picker.clone();let capture_cancel=cancel.clone();
     capture.connect_clicked(move |button|{
         let Some(source)=sources.get(selector.selected() as usize).cloned()else{return;};
+        if !matches!(source,Source::Portal(_)) && !screen_size_allowed(){
+            status_c.set_text("Configurazione schermi oltre il limite di cattura locale.");return;
+        }
         if let Source::Monitor(rect)=source{
             if !monitors().contains(&rect){status_c.set_text("Configurazione schermi cambiata. Riapri Cattura schermo.");return;}
         }
