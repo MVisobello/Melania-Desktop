@@ -17,7 +17,7 @@ import shutil
 import tarfile
 import xml.etree.ElementTree as ET
 from melania_fluent_artwork import artwork,CORE,REVERSE,FOLDER_PALETTES,recolor_yellow_folder
-from melania_fluent_settings_icons import artwork as settings_artwork
+from melania_fluent_settings_icons import artwork as settings_artwork, NAMES as SETTINGS_NAMES
 from melania_shell_symbolic_icons import artwork as shell_artwork, SIDEBAR, TRAY, WIDGETS
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -155,6 +155,36 @@ def folder_overlays(dest:Path, paths:list[str])->dict:
     return stats
 
 
+# App identifiers are not fallback drawing requests. Apps install their own
+# icons (including Flatpak, Snap, deb and AppImage desktop-entry icon paths).
+# Do not hide them behind theme-generated browser clones or monograms.
+# Retain the shell's standard semantic names, never third-party product IDs.
+GENERIC_APP_PREFIXES = ('applications-', 'preferences-', 'accessories-',
+                        'utilities-', 'system-', 'x-office-', 'help-',
+                        'org.melaniadesktop.', 'melania-')
+GENERIC_APP_NAMES = frozenset((
+    'melania', 'start-here', 'distributor-logo', 'web-browser',
+    'internet-web-browser', 'internet-mail', 'email', 'mail-client',
+    'file-manager', 'folder-manager', 'image-viewer', 'text-editor',
+    'calculator', 'calendar', 'terminal', 'office', 'document-viewer',
+    'document-open-recent', 'application-x-executable', 'application-default-icon',
+    'application-default-symbolic', 'application-pdf', 'view-grid', 'starred',
+    'avatar-default', 'dialog-question', 'dialog-information', 'dialog-error',
+    'dialog-warning', 'dialog-password',
+)) | frozenset(name for _, name, context in CORE if context == 'apps') | frozenset(SETTINGS_NAMES) | frozenset(SIDEBAR) | frozenset(TRAY) | frozenset(WIDGETS)
+
+def is_generic_app_name(name: str) -> bool:
+    base = name.removesuffix('-symbolic')
+    return name in GENERIC_APP_NAMES or base in GENERIC_APP_NAMES or base.startswith(GENERIC_APP_PREFIXES)
+
+def split_app_icon_paths(paths: set[str]) -> tuple[set[str], set[str]]:
+    """Account for every name, without shipping fake application artwork."""
+    app_specific = {Path(p).stem for p in paths if Path(p).parts[0]=='apps'
+                    and not is_generic_app_name(Path(p).stem)}
+    delegated = {p for p in paths if Path(p).parts[0] in ('apps', 'panel')
+                 and Path(p).stem in app_specific}
+    return paths - delegated, delegated
+
 def build(dest:Path, paths:list[str], extra_sizes:bool=True, colors:bool=True)->dict:
     for path in paths:validate_name(path)
     unique=set(paths)
@@ -187,13 +217,15 @@ def build(dest:Path, paths:list[str], extra_sizes:bool=True, colors:bool=True)->
     for name in WIDGETS:
         for size in ("scalable", "16x16", "24x24"):
             unique.add(f"actions/{size}/{name}.svg")
-    paths=sorted(unique)
+    generated, delegated=split_app_icon_paths(unique)
+    paths=sorted(generated)
     if dest.exists():
         raise FileExistsError(f'Output already exists; remove knowingly: {dest}')
     light,dark,mixed=[dest/x for x in THEMES]
     for base in (light,dark,mixed):base.mkdir(parents=True,exist_ok=True)
     known_assets={}
     stats={'paths_per_theme':len(paths),'reference_paths':len(unique),
+           'delegated_application_paths':len(delegated),
            'curated_families':len(CORE),'asset_files':0,'light_shared':0}
     for variant,root in (('dark',dark),('light',light)):
         for path in paths:
@@ -239,6 +271,14 @@ def build(dest:Path, paths:list[str], extra_sizes:bool=True, colors:bool=True)->
         missing=[path for path in paths if not (folder/path).is_file()]
         if missing:raise AssertionError(f'{folder.name}: {len(missing)} broken names; first: {missing[:8]}')
     stats['folder_overlays']=folder_overlays(dest,paths) if colors else {}
+    # Exact accounting, including intentionally absent vendor identifiers.
+    # The source inventories are preserved; GTK resolves the latter through
+    # the installed application, Adwaita/hicolor or an absolute desktop icon.
+    assert len(paths) + len(delegated) == len(unique)
+    for folder in (dark,light,mixed):
+        if any((folder/path).exists() for path in delegated):
+            raise AssertionError(f'{folder.name}: third-party icon shadowed')
+    (dest/'APPLICATION-ICON-DELEGATION.txt').write_text('\n'.join(sorted(delegated))+'\n',encoding='utf8')
     stats['verified']=True
     stats['themes']=[x.name for x in (light,dark,mixed)]
     (dest/'BUILD-REPORT.json').write_text(json.dumps(stats,ensure_ascii=False,indent=2)+'\n',encoding='utf8')

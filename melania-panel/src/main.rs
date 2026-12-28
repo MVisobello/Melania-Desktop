@@ -250,16 +250,8 @@ fn taskbar_app_icon(app_id: &str) -> Image {
     if lower.contains("melania") && lower.contains("settings") {
         return icon_with_fallback("org.melaniadesktop.Settings","preferences-system");
     }
-    if lower=="nautilus" || lower=="nemo" {
-        return icon_with_fallback("system-file-manager","folder");
-    }
-    // Prefer the current GTK theme, including the bundled Melania icon pack:
-    // the theme can resolve most app IDs without enumerating desktop launchers.
-    if gdk::Display::default().map(|display|
-        gtk::IconTheme::for_display(&display).has_icon(app_id)
-    ).unwrap_or(false) {
-        return Image::from_icon_name(app_id);
-    }
+    // Prefer installed desktop entry art for third-party applications;
+    // resolve exact application IDs first, not semantic theme lookalikes.
     // A full GIO desktop-app enumeration is expensive. Taskbar refreshes
     // must not repeat it for each window, especially during session startup.
     // Cache successful icon lookups on the GTK main thread for this session.
@@ -2614,6 +2606,23 @@ fn setup_melania_icon_theme() {
             let path = icon.file().and_then(|file| file.path()).expect("Luna A must resolve to theme file");
             assert_eq!(std::fs::read(&path).expect("theme SVG must be readable"), include_bytes!("../../branding/icons/approved/melania-start.svg").as_slice());
             eprintln!("MELANIA_APPROVED_START_LOOKUP=LunaA");
+            // The desktop entries on the integration runner provide real
+            // Firefox, Chrome, Edge, htop and CMake icons. Verify the actual
+            // GIcon lookups used in Start and pins, rather than theme aliases.
+            let apps=gio::AppInfo::all();
+            let mut seen=std::collections::HashSet::new();
+            for (name, prefix) in [("Firefox","firefox"),("Chrome","google chrome"),
+                                   ("Edge","microsoft edge"),("Htop","htop"),("CMake","cmake")] {
+                let app=apps.iter().find(|app| app.should_show() && app.name().to_ascii_lowercase().starts_with(prefix))
+                    .unwrap_or_else(||panic!("real application missing in screenshot lane: {name}"));
+                let app_icon=app.icon().expect("installed app has an icon");
+                let paint=icons.lookup_by_gicon(&app_icon,48,1,gtk::TextDirection::None,gtk::IconLookupFlags::empty());
+                let file=paint.file().and_then(|file|file.path()).expect("installed app icon resolves to a real file");
+                assert!(!file.to_string_lossy().contains("Melania-Fluent"),"synthetic app icon shadows {name}: {file:?}");
+                let bytes=std::fs::read(&file).expect("application icon is readable");
+                assert!(!bytes.is_empty() && seen.insert(bytes),"application artwork is absent or identical: {name}");
+                eprintln!("MELANIA_APPROVED_APP_ICON={name}");
+            }
         }
         if std::env::var("MELANIA_QEMU_VERIFY_FLUENT_LOOKUP").as_deref()
             ==Ok("YES_DISPOSABLE_QEMU") {

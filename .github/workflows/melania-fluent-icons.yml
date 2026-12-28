@@ -20,6 +20,7 @@ on:
       - 'branding/coverage/**'
       - 'branding/icons/approved/**'
       - 'tests/test_approved_melania_icons.py'
+      - 'tests/test_melania_application_icons.py'
       - '.github/workflows/melania-fluent-icons.yml'
   pull_request:
     paths:
@@ -40,6 +41,7 @@ on:
       - 'branding/coverage/**'
       - 'branding/icons/approved/**'
       - 'tests/test_approved_melania_icons.py'
+      - 'tests/test_melania_application_icons.py'
       - '.github/workflows/melania-fluent-icons.yml'
   workflow_dispatch:
 
@@ -67,6 +69,8 @@ jobs:
         run: python3 tools/test_melania_fluent_core_contrast.py
       - name: Verify the independent folder palette and sparse inheritance
         run: python3 tests/test_melania_folder_colors.py
+      - name: Verify that third-party product icons are not shadowed
+        run: python3 tests/test_melania_application_icons.py
       - name: Validate the approved Luna A and semantic folder icons
         run: python3 tests/test_approved_melania_icons.py
       - name: Build all variants using the full identifier manifests
@@ -78,7 +82,10 @@ jobs:
           from pathlib import Path
           report=json.loads(Path('dist/melania-fluent-icons/BUILD-REPORT.json').read_text())
           assert report['verified'] is True
-          assert report['paths_per_theme'] >= 20000
+          assert report['reference_paths'] >= 20000
+          assert report['paths_per_theme'] + report['delegated_application_paths'] == report['reference_paths']
+          assert report['paths_per_theme'] >= 12000
+          assert report['delegated_application_paths'] > 5000
           assert len(report['themes']) == 3
           assert len(report['folder_overlays']) == 18
           print(report)
@@ -105,7 +112,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist/melania-fluent-icons
-          tar -cf ../Melania-Fluent-Themes.tar Melania-Fluent-* BUILD-REPORT.json
+          tar -cf ../Melania-Fluent-Themes.tar Melania-Fluent-* BUILD-REPORT.json APPLICATION-ICON-DELEGATION.txt
           cd ..
           xz -T2 -6 Melania-Fluent-Themes.tar
           ls -lh Melania-Fluent-Themes.tar.xz

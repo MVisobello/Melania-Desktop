@@ -18,7 +18,7 @@ No host desktop preferences are changed. Use Melania Settings → Appearance to 
 
 ## Coverage and art completeness
 
-The package inherits the full icon-name inventory already catalogued in Melania plus explicit 16/24/32/48/64/96/128/256 SVG paths for the selected main icons. `BUILD-REPORT.json` records verified path resolution. **Technical coverage does not mean each alias is a separately hand-drawn illustration.** The main icons have dedicated artwork; unknown app identifiers receive differentiated fallback icons and other names use semantic family artwork. These should be refined further in future releases.
+The source inventories remain intact, with explicit 16/24/32/48/64/96/128/256 SVG paths for the main Melania icons. `BUILD-REPORT.json` accounts for every identifier: the shell and generic semantic icons are rendered; third-party app identifiers are intentionally delegated (listed in `APPLICATION-ICON-DELEGATION.txt`). Firefox, Chrome, Chromium, Edge, htop, CMake, LibreOffice, GIMP, VLC, Steam and other installed programs keep the icons supplied by their desktop entries and installed icon themes. The active theme inherits Adwaita and hicolor, so no artificial clone or monogram hides those icons. No third-party artwork is copied into the pack; generic missing icons remain a last resort.
 
 ## Build from sources
 

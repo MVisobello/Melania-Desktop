@@ -37,6 +37,9 @@ done
 MELANIA_CONTROL_SOCKET="$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'melania-*control.sock' -print -quit)"
 export MELANIA_CONTROL_SOCKET
 test -S "$MELANIA_CONTROL_SOCKET"
+for app in Firefox Chrome Edge Htop CMake; do
+  grep -Fqx "MELANIA_APPROVED_APP_ICON=$app" "$log" || { cat "$log"; exit 1; }
+done
 files=''
 for _ in $(seq 1 100); do
   files="$("$BIN/melania-winctl" list | awk -F '\t' '/Melania Files/ {print $1;exit}')"
