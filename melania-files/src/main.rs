@@ -1022,8 +1022,12 @@ fn start_listing_worker(browser: &Browser) {
         match receiver.try_recv() {
             Ok((request,result,elapsed)) => {
                 if files_profile_enabled() && tab.listing_generation.get()==request.generation {
-                    eprintln!("MELANIA_FILES_SCAN_MS={} path={}",
-                        elapsed.as_millis(), request.directory.display());
+                    // A single short write keeps this profiling record intact
+                    // when compositor and multiple GTK clients share stderr.
+                    use std::io::Write as _;
+                    let record=format!("MELANIA_FILES_SCAN_MS={} path={}\n",
+                        elapsed.as_millis(),request.directory.display());
+                    let _=std::io::stderr().lock().write_all(record.as_bytes());
                 }
                 tab.listing_running.set(false);
                 if tab.listing_generation.get()==request.generation {
