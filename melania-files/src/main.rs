@@ -702,9 +702,12 @@ fn restore_trash_item(uri: &str, original: &Path) -> Result<(), String> {
 
 /// Native, recoverable Trash listing instead of delegating trash:/// to a
 /// different file manager. GIO I/O stays off the GTK thread.
-fn open_trash_window(browser: &Browser) {
+fn open_trash_window(browser: Option<&Browser>) {
     let window=gtk::Window::builder().title("Cestino — Melania Files")
         .default_width(650).default_height(510).build();
+    if let Some(app)=gio::Application::default().and_downcast::<Application>() {
+        window.set_application(Some(&app));
+    }
     let outer=GtkBox::new(Orientation::Vertical, 9);
     outer.set_margin_top(12);
     outer.set_margin_bottom(12);
@@ -727,7 +730,7 @@ fn open_trash_window(browser: &Browser) {
     window.present();
     let (tx,rx)=std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {let _=tx.send(read_trash_entries());});
-    let state=browser.clone();
+    let state=browser.cloned();
     glib::timeout_add_local(Duration::from_millis(50),move || match rx.try_recv() {
         Ok(Ok((entries,truncated))) => {
             let len=entries.len();
@@ -771,7 +774,7 @@ fn open_trash_window(browser: &Browser) {
                             Ok(Ok(()))=>{
                                 list.remove(&row);
                                 status.set_text("File ripristinato nel percorso originale senza sovrascritture.");
-                                refresh(&browser);
+                                if let Some(browser)=&browser {refresh(browser);}
                                 glib::ControlFlow::Break
                             }
                             Ok(Err(message))=>{
@@ -2252,7 +2255,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     open_trash.set_child(Some(&trash_row));
     open_trash.set_tooltip_text(Some("Visualizza e ripristina file direttamente dal Cestino GIO"));
     let trash_browser=browser.clone();
-    open_trash.connect_clicked(move |_| open_trash_window(&trash_browser));
+    open_trash.connect_clicked(move |_| open_trash_window(Some(&trash_browser)));
     sidebar.append(&open_trash);
     sidebar.append(&browser.mounts_box);
     repaint_volumes(&browser);
@@ -3825,6 +3828,12 @@ fn main() -> gtk::glib::ExitCode {
         // process's startup argv. This also avoids GApplication rejecting files.
         for arg in args.iter().skip(1) {
             let Some(value)=arg.to_str() else {return glib::ExitCode::FAILURE;};
+            if value=="trash:///" {
+                melania_config::gtk_font::apply_default("Files");
+                setup_melania_icon_theme();
+                open_trash_window(None);
+                continue;
+            }
             let requested=if value.contains("://"){value.to_owned()}else{
                 let path=PathBuf::from(value);
                 let path=if path.is_absolute(){path}else{

@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export MELANIA_ROOT="$ROOT"
 BIN="$ROOT/target/debug"
+export PATH="$BIN:$PATH"
 mkdir -p "$ROOT/reports/approved-icons"
 out="$ROOT/reports/approved-icons"
 tmp="$(mktemp -d)"
@@ -16,7 +17,7 @@ trap cleanup EXIT
 export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
 export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
-mkdir -p "$HOME/Desktop/Archivio" "$HOME/Desktop/Desktop" "$HOME/Desktop/Immagini" "$HOME/Desktop/Progetti" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
+mkdir -p "$HOME/Desktop" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
 printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
 printf 'icon_theme=Melania-Fluent-Light\naero_glass=true\n' > "$XDG_CONFIG_HOME/melania/settings.conf"
 printf 'Materiale dimostrativo\n' > "$HOME/Note.txt"
@@ -33,6 +34,7 @@ for _ in $(seq 1 240); do
      grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-desktop' "$log" &&
      grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-archive' "$log" &&
      grep -Fqx 'MELANIA_FILES_TOOLBAR_GLYPHS=14' "$log" &&
+     grep -Fqx 'MELANIA_DESKTOP_TRASH first=true files=0' "$log" &&
      grep -q '^MELANIA_FILES_LISTING_READY count=[1-9]' "$log"; then found=1; break; fi
   sleep .15
 done
@@ -54,6 +56,28 @@ done
 sleep 2
 scrot -z -o "$out/melania-luna-a-archive-copper-files.png"
 "$BIN/melania-winctl" minimize "$files"
+sleep 1
+# A fresh empty profile gets exactly one virtual system shortcut.
+scrot -z -o "$out/melania-first-boot-desktop.png"
+test -z "$(find "$HOME/Desktop" -mindepth 1 -maxdepth 1 -print -quit)"
+xdotool mousemove 70 70 click --repeat 2 --delay 100 1
+trash=''
+for _ in $(seq 1 100); do
+  trash="$("$BIN/melania-winctl" list | awk -F '\t' '/Cestino — Melania Files/ {print $1;exit}')"
+  [[ "$trash" =~ ^[0-9]+$ ]] && break
+  sleep .15
+done
+[[ "$trash" =~ ^[0-9]+$ ]] || { cat "$log"; exit 1; }
+scrot -z -o "$out/melania-desktop-trash-window.png"
+"$BIN/melania-winctl" close "$trash"
+# Real files added later must remain visible and never replace the first icon.
+mkdir -p "$HOME/Desktop/Archivio" "$HOME/Desktop/Desktop" "$HOME/Desktop/Immagini" "$HOME/Desktop/Progetti"
+for _ in $(seq 1 100); do
+  if grep -Fqx 'MELANIA_DESKTOP_TRASH first=true files=4' "$log"; then break; fi
+  sleep .15
+done
+grep -Fqx 'MELANIA_DESKTOP_TRASH first=true files=4' "$log" || { cat "$log"; exit 1; }
+test "$(find "$HOME/Desktop" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 4
 sleep 1
 scrot -z -o "$out/melania-luna-a-desktop.png"
 # Actual Start button press in the taskbar on the 1280x800 isolated host.
