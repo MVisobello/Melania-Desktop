@@ -6,6 +6,7 @@ on:
       - .github/workflows/full-desktop-e2e.yml
       - scripts/smoke-full-desktop-wayland.sh
       - scripts/smoke-approved-icons-wayland.sh
+      - scripts/smoke-files-media-wayland.sh
       - tools/build_melania_fluent_themes.py
       - tools/melania_fluent_artwork.py
       - tools/melania_fluent_settings_icons.py
@@ -16,6 +17,7 @@ on:
       - melania-desktop-surface/**
       - melania-panel/**
       - melania-files/**
+      - melania-files-core/**
       - melania-settings/**
       - melania-control/**
       - melania-config/**
@@ -26,6 +28,7 @@ on:
       - .github/workflows/full-desktop-e2e.yml
       - scripts/smoke-full-desktop-wayland.sh
       - scripts/smoke-approved-icons-wayland.sh
+      - scripts/smoke-files-media-wayland.sh
       - tools/build_melania_fluent_themes.py
       - tools/melania_fluent_artwork.py
       - tools/melania_fluent_settings_icons.py
@@ -36,6 +39,7 @@ on:
       - melania-desktop-surface/**
       - melania-panel/**
       - melania-files/**
+      - melania-files-core/**
       - melania-settings/**
       - melania-control/**
       - melania-config/**
@@ -67,7 +71,9 @@ jobs:
             libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
             libx11-dev libudev-dev libdbus-1-dev libinput-dev \
             mesa-utils libgl1-mesa-dri xvfb xauth xdotool scrot \
-            python3-pil python3-gi gir1.2-gtk-4.0 dbus-user-session dbus-x11 fonts-inter
+            python3-pil python3-gi gir1.2-gtk-4.0 dbus-user-session dbus-x11 fonts-inter \
+            libgtk-4-media-gstreamer gstreamer1.0-tools gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good pulseaudio pulseaudio-utils
           python3 -c 'from PIL import Image; print("Pillow available")'
       - name: Compile real compositor and all four desktop client binaries
         run: |
@@ -96,6 +102,21 @@ jobs:
         with:
           name: melania-approved-icons-live-screens
           path: reports/approved-icons/
+          if-no-files-found: warn
+      - name: Play real local audio and video in the Files inspector
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s '-screen 0 1280x800x24' \
+            dbus-run-session -- bash scripts/smoke-files-media-wayland.sh
+          grep -Fqx 'MELANIA_FILES_MEDIA_REAL=PASS' reports/files-media/files-media.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: melania-files-media-live-screens
+          path: reports/files-media/
           if-no-files-found: warn
       - name: Full real nested desktop, actual window pixels, input and clean quit
         env:

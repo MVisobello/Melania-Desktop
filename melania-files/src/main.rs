@@ -11,6 +11,7 @@ mod zip_tab;
 mod recent_tab;
 mod transfer_review;
 mod history_ui;
+mod media_inspector;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use melania_transfer as transfer;
@@ -119,6 +120,7 @@ struct Browser {
     status: Label,
     preview: Label,
     preview_image: Picture,
+    media_preview: media_inspector::Inspector,
     search: Entry,
     back: Rc<RefCell<Vec<PathBuf>>>,
     forward: Rc<RefCell<Vec<PathBuf>>>,
@@ -1222,6 +1224,8 @@ fn activate_local_entry(browser:&Browser,path:&Path,folder:bool){
 
 fn update_toolbar_selection(browser:&Browser){
     let count=browser.selected_paths.borrow().len();
+    let media_selection=if count==1{browser.selected_paths.borrow().iter().next().cloned()}else{None};
+    browser.media_preview.retain(media_selection.as_deref());
     for control in &browser.selection_commands{control.set_sensitive(count>0);}
     // No selection opens the current directory's properties. A multi-file
     // summary can be added later; never silently show only one of many files.
@@ -1294,6 +1298,7 @@ fn restore_folder_scroll(browser:&Browser,generation:u64){
     });
 }
 fn refresh(browser: &Browser) {
+    browser.media_preview.clear();
     if !browser.restoring_scroll.get(){
         browser.pending_scroll.set(browser.adjustment.value());
         browser.restoring_scroll.set(true);
@@ -1564,6 +1569,7 @@ fn render_listing(browser: &Browser,dir:&Path,mut entries:Vec<model::Entry>) {
             // GtkButton emits clicked only after an actual completed click,
             // not after a drag. Single click remains selection-only.
             if twice&&!mode.intersects(gdk::ModifierType::CONTROL_MASK|gdk::ModifierType::SHIFT_MASK){
+                state.media_preview.suspend();
                 activate_local_entry(&state,&selected_path,folder);
                 return;
             }
@@ -1634,6 +1640,9 @@ fn render_listing(browser: &Browser,dir:&Path,mut entries:Vec<model::Entry>) {
             } else {
                 state.preview_image.set_visible(false);
                 state.preview_image.set_filename(None::<&Path>);
+            }
+            if !folder&&state.selected.borrow().as_ref()==Some(&selected_path){
+                state.media_preview.select(&selected_path);
             }
         });
         // Nautilus-like secondary-click menu attached to the real tile.
@@ -2462,6 +2471,9 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     preview.set_xalign(0.0);
     preview.add_css_class("files-info");
     inspector.append(&preview);
+    let media_preview=media_inspector::Inspector::new(&inspector);
+    let media_for_unmap=media_preview.clone();
+    inspector_scroll.connect_unmap(move |_|media_for_unmap.suspend());
     let properties_button = Button::with_label("Proprietà del file");
     inspector.append(&properties_button);
     let open = Button::with_label("Apri con l'app predefinita");
@@ -2588,7 +2600,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         restoring_scroll:Rc::new(Cell::new(true)),pending_scroll:Rc::new(Cell::new(initial_folder_state.scroll as f64)),
         location_edit_scroll:Rc::new(Cell::new(None)),
         preview_icon, preview_heading, location, location_caption, location_button, location_switch,
-        status, preview, preview_image, search,
+        status, preview, preview_image, media_preview, search,
         back: Rc::new(RefCell::new(Vec::new())),
         forward: Rc::new(RefCell::new(Vec::new())),
         show_hidden: Rc::new(Cell::new(false)),

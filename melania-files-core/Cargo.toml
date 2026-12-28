@@ -8,3 +8,5 @@ license.workspace = true
 melania-transfer = { path = "../melania-transfer" }
 # ZIP stored/deflated only; no external executables or optional native decoders.
 zip = { version = "=9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Linux open flags and mount identity for local-only bounded media snapshots.
+libc = "0.2"
