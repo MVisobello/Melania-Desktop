@@ -5,6 +5,11 @@ on:
     paths:
       - .github/workflows/full-desktop-e2e.yml
       - scripts/smoke-full-desktop-wayland.sh
+      - scripts/smoke-approved-icons-wayland.sh
+      - tools/build_melania_fluent_themes.py
+      - tools/melania_fluent_artwork.py
+      - tools/melania_fluent_settings_icons.py
+      - branding/icons/approved/**
       - scripts/check-real-desktop-preview.py
       - tests/test_full_desktop_ci.py
       - melania-compositor/**
@@ -20,6 +25,11 @@ on:
     paths:
       - .github/workflows/full-desktop-e2e.yml
       - scripts/smoke-full-desktop-wayland.sh
+      - scripts/smoke-approved-icons-wayland.sh
+      - tools/build_melania_fluent_themes.py
+      - tools/melania_fluent_artwork.py
+      - tools/melania_fluent_settings_icons.py
+      - branding/icons/approved/**
       - scripts/check-real-desktop-preview.py
       - tests/test_full_desktop_ci.py
       - melania-compositor/**
@@ -71,6 +81,22 @@ jobs:
           done
           bash -n scripts/smoke-full-desktop-wayland.sh
           python3 -m unittest discover -s tests -p test_full_desktop_ci.py -v
+      - name: Generate the full approved Melania Fluent theme before GTK tests
+        run: python3 tools/build_melania_fluent_themes.py --output dist/melania-fluent-icons
+      - name: Verify the approved icons in real GTK and capture Start and Files
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s '-screen 0 1280x800x24' \
+            dbus-run-session -- bash scripts/smoke-approved-icons-wayland.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: melania-approved-icons-live-screens
+          path: reports/approved-icons/
+          if-no-files-found: warn
       - name: Full real nested desktop, actual window pixels, input and clean quit
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"

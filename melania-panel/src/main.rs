@@ -1929,18 +1929,24 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
     }
     let menu=Button::new();menu.add_css_class("melania-start");
     let logo=if gdk::Display::default()
-        .map(|display| gtk::IconTheme::for_display(&display).has_icon("melania"))
+        .map(|display| gtk::IconTheme::for_display(&display).has_icon("melania-start"))
         .unwrap_or(false) {
-        Image::from_icon_name("melania")
+        Image::from_icon_name("melania-start")
     } else {
-        let icon=std::env::var_os("MELANIA_ROOT").map(PathBuf::from)
-            .filter(|root|root.is_absolute())
-            .map(|root|root.join("melania-panel/assets/icon.png"))
-            .filter(|path|path.is_file())
-            .unwrap_or_else(||PathBuf::from(ICON));
-        Image::from_file(icon)
+        let bytes = glib::Bytes::from_static(include_bytes!("../assets/start-luna-a.png"));
+        match gdk::Texture::from_bytes(&bytes) {
+            Ok(texture) => Image::from_paintable(Some(&texture)),
+            Err(_) => {
+                let icon = std::env::var_os("MELANIA_ROOT").map(PathBuf::from)
+                    .filter(|root| root.is_absolute())
+                    .map(|root| root.join("melania-panel/assets/start-luna-a.png"))
+                    .filter(|path| path.is_file())
+                    .unwrap_or_else(|| PathBuf::from(ICON));
+                Image::from_file(icon)
+            },
+        }
     };
-    logo.set_pixel_size(30);menu.set_child(Some(&logo));menu.set_tooltip_text(Some("Menu Melania"));
+    logo.set_pixel_size(40);menu.set_child(Some(&logo));menu.set_tooltip_text(Some("Menu Melania"));
     menu.set_size_request(43,43); // only Start is circular; other task buttons stay rectangular.
     let sm=start.clone();let qs=quick.clone();let nt=notifications.clone();
     menu.connect_clicked(move |_|{hide_popup_surface(&nt);toggle_surface(&sm,&qs);});
@@ -2429,6 +2435,12 @@ fn setup_melania_icon_theme() {
     // keep its runtime lookup below to verify that Fluent icons are present.
     if let Some(display)=gtk::gdk::Display::default() {
         let icons=gtk::IconTheme::for_display(&display);
+        if std::env::var_os("MELANIA_SMOKE_APPROVED_ICONS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            let icon = icons.lookup_icon("melania-start", &[], 40, 1, gtk::TextDirection::None, gtk::IconLookupFlags::empty());
+            let path = icon.file().and_then(|file| file.path()).expect("Luna A must resolve to theme file");
+            assert_eq!(std::fs::read(&path).expect("theme SVG must be readable"), include_bytes!("../../branding/icons/approved/melania-start.svg").as_slice());
+            eprintln!("MELANIA_APPROVED_START_LOOKUP=LunaA");
+        }
         if std::env::var("MELANIA_QEMU_VERIFY_FLUENT_LOOKUP").as_deref()
             ==Ok("YES_DISPOSABLE_QEMU") {
             // This is a runtime GTK4 icon lookup, not a manifest/filename

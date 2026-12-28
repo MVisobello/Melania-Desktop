@@ -34,6 +34,7 @@ BUNDLE_NAME = "melania-nested-preview"
 # the portable archive runs without the source repository.
 PREVIEW_APP_ICONS = (
     "melania.svg",
+    "melania-start.svg",
     "org.melaniadesktop.Files.svg",
     "org.melaniadesktop.Settings.svg",
 )
@@ -135,7 +136,8 @@ def stage(bin_dir: Path, output_dir: Path, commit: str, *,
     # Validate all inputs before creating the output tree.
     sources = {name: input_file(bin_dir / name, executable=True) for name in BINARIES}
     preview_apps = {
-        name: input_file(ROOT / "branding/Melania/scalable/apps" / name)
+        name: input_file(ROOT / "branding/icons/approved/melania-start.svg"
+                         if name == "melania-start.svg" else ROOT / "branding/Melania/scalable/apps" / name)
         for name in PREVIEW_APP_ICONS
     }
     # A Mint-compatible build may ship ONLY the GTK4 layer-shell bridge built

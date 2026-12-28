@@ -39,3 +39,6 @@ The builder never reads the SVG/PNG content in a reference archive; it reads fil
 ## Included sizes
 
 SVG icons can be scaled to any size. For core icons the theme also provides explicit 16, 24, 32, 48, 64, 96, 128, and 256 pixel paths and a simplified small-size treatment. System symbolic icons are distinct in Light and Dark.
+## Approved Luna A and semantic folder colors (28 December 2026)
+
+The exact author-approved SVGs are tracked in `branding/icons/approved/`: `melania-start.svg` (Luna A), `folder-desktop.svg` (green) and `folder-archive.svg` (copper). The Fluent generator uses the exact same artwork in every size and variant. `melania` and `start-here` resolve to Luna A; `melania-classic` retains the historical symbol, as do the existing application/distributor logo IDs. `folder-archive` and `folder-archivio` are dedicated names. Files and Desktop select these icons for folders named Archivio/Archive and Desktop/Scrivania; generic folders retain their palette. The new Start button includes a compiled PNG fallback for isolated diagnostic packages without Fluent assets. The packaged Labwc preview builds and includes the full vector theme. No compositor, login policy, default session or existing physical diagnostic candidate is modified by this visual integration.

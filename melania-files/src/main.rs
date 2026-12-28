@@ -214,6 +214,8 @@ fn entry_icon(path: &Path, is_dir: bool) -> &'static str {
     if is_dir {
         let folder = path.file_name().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
         return match folder.as_str() {
+            "archivio"|"archive"|"archives" => "folder-archive",
+            "desktop"|"scrivania" => "folder-desktop",
             "documenti"|"documents" => "folder-documents",
             "immagini"|"pictures"|"images" => "folder-pictures",
             "musica"|"music" => "folder-music",
@@ -3612,6 +3614,17 @@ fn setup_melania_icon_theme() {
     if let Some(settings)=gtk::Settings::default() {
         settings.set_property("gtk-icon-theme-name",
             melania_config::resolved_icon_theme(&prefs));
+    }
+    if std::env::var_os("MELANIA_SMOKE_APPROVED_ICONS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let display = gtk::gdk::Display::default().expect("approved icon smoke requires GTK display");
+        let icons = gtk::IconTheme::for_display(&display);
+        for (name, expected) in [("folder-archive", include_bytes!("../../branding/icons/approved/folder-archive.svg").as_slice()),
+                                 ("folder-desktop", include_bytes!("../../branding/icons/approved/folder-desktop.svg").as_slice())] {
+            let icon = icons.lookup_icon(name, &[], 48, 1, gtk::TextDirection::None, gtk::IconLookupFlags::empty());
+            let path = icon.file().and_then(|file| file.path()).expect("approved folder must resolve to theme file");
+            assert_eq!(std::fs::read(&path).expect("theme SVG must be readable"), expected, "wrong artwork for {name}");
+            eprintln!("MELANIA_APPROVED_FOLDER_LOOKUP={name}");
+        }
     }
 }
 

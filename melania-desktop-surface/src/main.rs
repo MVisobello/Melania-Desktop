@@ -66,6 +66,8 @@ fn icon_name(path: &Path) -> &'static str {
     if path.is_dir() {
         let folder = path.file_name().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
         return match folder.as_str() {
+            "archivio"|"archive"|"archives" => "folder-archive",
+            "desktop"|"scrivania" => "folder-desktop",
             "documenti"|"documents" => "folder-documents",
             "immagini"|"pictures"|"images" => "folder-pictures",
             "musica"|"music" => "folder-music",
