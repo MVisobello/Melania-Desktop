@@ -30,6 +30,7 @@ for _ in $(seq 1 240); do
      grep -Fqx 'MELANIA_APPROVED_START_LOOKUP=LunaA' "$log" &&
      grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-desktop' "$log" &&
      grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-archive' "$log" &&
+     grep -Fqx 'MELANIA_FILES_TOOLBAR_GLYPHS=14' "$log" &&
      grep -q '^MELANIA_FILES_LISTING_READY count=[1-9]' "$log"; then found=1; break; fi
   sleep .15
 done

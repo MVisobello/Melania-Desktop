@@ -18,7 +18,7 @@ import tarfile
 import xml.etree.ElementTree as ET
 from melania_fluent_artwork import artwork,CORE,REVERSE,FOLDER_PALETTES,recolor_yellow_folder
 from melania_fluent_settings_icons import artwork as settings_artwork, NAMES as SETTINGS_NAMES
-from melania_shell_symbolic_icons import artwork as shell_artwork, SIDEBAR, TRAY, WIDGETS
+from melania_shell_symbolic_icons import artwork as shell_artwork, SIDEBAR, TRAY, WIDGETS, FILES_TOOLBAR_NAMES
 
 ROOT=Path(__file__).resolve().parents[1]
 COVERAGE=ROOT/'branding'/'coverage'
@@ -214,7 +214,7 @@ def build(dest:Path, paths:list[str], extra_sizes:bool=True, colors:bool=True)->
     for name in TRAY:
         for size in ("scalable", "16x16", "24x24"):
             unique.add(f"status/{size}/{name}.svg")
-    for name in WIDGETS:
+    for name in (*WIDGETS, *FILES_TOOLBAR_NAMES):
         for size in ("scalable", "16x16", "24x24"):
             unique.add(f"actions/{size}/{name}.svg")
     generated, delegated=split_app_icon_paths(unique)

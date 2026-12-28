@@ -1524,11 +1524,36 @@ fn navigate(browser: &Browser, target: PathBuf, keep_history: bool) {
 
 /// The GTK icon theme resolves these to Melania's compact 16–24 px
 /// vector navigation icons (with the distro icon theme as a fallback).
+/// Dedicated outline artwork has an explicit ink color, independent of GTK's
+/// symbolic recoloring or the alternate bundled icon theme. The standard
+/// names remain the fallback when the selected pack is not installed.
+fn files_toolbar_icon_name(standard: &str) -> String {
+    let action=match standard {
+        "go-previous-symbolic"=>"back", "go-next-symbolic"=>"forward", "go-up-symbolic"=>"up",
+        "folder-symbolic"=>"folder", "system-search-symbolic"=>"search", "list-add-symbolic"=>"new",
+        "edit-copy-symbolic"=>"copy", "edit-paste-symbolic"=>"paste", "edit-cut-symbolic"=>"cut",
+        "document-edit-symbolic"=>"rename", "user-trash-symbolic"=>"trash",
+        "view-sort-ascending-symbolic"=>"sort", "view-list-symbolic"=>"view", "view-more-symbolic"=>"more",
+        _=>return standard.to_owned(),
+    };
+    let prefs=melania_config::load().unwrap_or_default();
+    let tone=if prefs.high_contrast {"contrast"} else if prefs.appearance_theme()=="dark" {"dark"} else {"light"};
+    let name=format!("melania-files-{action}-{tone}");
+    if gdk::Display::default().is_some_and(|display| gtk::IconTheme::for_display(&display).has_icon(&name)) {
+        name
+    } else { standard.to_owned() }
+}
+fn files_toolbar_icon(standard: &str) -> Image {
+    let image=Image::from_icon_name(&files_toolbar_icon_name(standard));
+    image.set_pixel_size(22);
+    image.add_css_class("files-toolbar-glyph");
+    image
+}
+
 fn navigation_icon_button(icon_name: &str, tooltip: &str) -> Button {
     let button=Button::new();
     button.add_css_class("files-nav-button");
-    let image=Image::from_icon_name(icon_name);
-    image.set_pixel_size(20);
+    let image=files_toolbar_icon(icon_name);
     button.set_child(Some(&image));
     button.set_tooltip_text(Some(tooltip));
     button
@@ -1536,7 +1561,12 @@ fn navigation_icon_button(icon_name: &str, tooltip: &str) -> Button {
 
 /// Keep icons for primary commands and readable labels for menu items.
 fn file_command_button(title: &str, icon_name: &str, tooltip: &str, show_label: bool) -> Button {
-    let button=if show_label { Button::with_label(title) } else { Button::from_icon_name(icon_name) };
+    let button=Button::new();
+    let image=files_toolbar_icon(icon_name);
+    if show_label {
+        let row=GtkBox::new(Orientation::Horizontal, 8);
+        row.append(&image);row.append(&Label::new(Some(title)));button.set_child(Some(&row));
+    } else {button.set_child(Some(&image));}
     button.add_css_class("files-command");
     if !show_label {button.add_css_class("files-command-icon");}
     button.set_tooltip_text(Some(tooltip));
@@ -1783,7 +1813,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let location=Entry::builder().placeholder_text("Digita un percorso o un indirizzo").build();
     location.set_hexpand(true);
     location.set_width_chars(12);
-    location.set_icon_from_icon_name(gtk::EntryIconPosition::Primary,Some("folder-symbolic"));
+    location.set_icon_from_icon_name(gtk::EntryIconPosition::Primary,Some(&files_toolbar_icon_name("folder-symbolic")));
     location.add_css_class("files-win11-address");
     let location_switch=gtk::Stack::new();
     location_switch.set_hexpand(true);
@@ -1792,7 +1822,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     location_button.add_css_class("files-location-display");
     location_button.set_tooltip_text(Some("Modifica il percorso (Ctrl+L)"));
     let location_row=GtkBox::new(Orientation::Horizontal,8);
-    location_row.append(&Image::from_icon_name("folder-symbolic"));
+    location_row.append(&files_toolbar_icon("folder-symbolic"));
     let location_caption=Label::new(None);
     location_caption.set_xalign(0.0);
     location_caption.set_ellipsize(gtk::pango::EllipsizeMode::Start);
@@ -1811,7 +1841,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let search=Entry::builder().placeholder_text("Cerca nella cartella").build();
     search.set_width_chars(13);
     search.set_max_width_chars(17);
-    search.set_icon_from_icon_name(gtk::EntryIconPosition::Primary,Some("system-search-symbolic"));
+    search.set_icon_from_icon_name(gtk::EntryIconPosition::Primary,Some(&files_toolbar_icon_name("system-search-symbolic")));
     search.add_css_class("files-win11-search");
     search.set_tooltip_text(Some("Cerca nella cartella (Ctrl+F)"));
     toolbar.append(&search);
@@ -1858,7 +1888,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     new_menu.add_css_class("files-command");
     new_menu.set_tooltip_text(Some("Crea una cartella, un file vuoto o da modello"));
     let new_label = GtkBox::new(Orientation::Horizontal, 6);
-    new_label.append(&Image::from_icon_name("list-add-symbolic"));
+    new_label.append(&files_toolbar_icon("list-add-symbolic"));
     new_label.append(&Label::new(Some("Nuovo")));
     new_menu.set_child(Some(&new_label));
     let new_choices = GtkBox::new(Orientation::Vertical, 6);
@@ -1872,7 +1902,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     sort_menu.add_css_class("files-command");
     sort_menu.set_tooltip_text(Some("Ordina i file"));
     sort_menu.add_css_class("files-command-icon");
-    sort_menu.set_icon_name("view-sort-ascending-symbolic");
+    sort_menu.set_child(Some(&files_toolbar_icon("view-sort-ascending-symbolic")));
     let sort_choices = GtkBox::new(Orientation::Vertical, 7);
     sort_choices.add_css_class("files-command-menu");
     let sort_popover = gtk::Popover::new();
@@ -1883,7 +1913,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     view_menu.add_css_class("files-command");
     view_menu.set_tooltip_text(Some("Visualizzazione e dettagli"));
     view_menu.add_css_class("files-command-icon");
-    view_menu.set_icon_name("view-list-symbolic");
+    view_menu.set_child(Some(&files_toolbar_icon("view-list-symbolic")));
     let view_choices = GtkBox::new(Orientation::Vertical, 7);
     view_choices.add_css_class("files-command-menu");
     let view_popover = gtk::Popover::new();
@@ -1894,7 +1924,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     more_menu.add_css_class("files-command");
     more_menu.set_tooltip_text(Some("Altre operazioni e strumenti"));
     more_menu.add_css_class("files-command-icon");
-    more_menu.set_icon_name("view-more-symbolic");
+    more_menu.set_child(Some(&files_toolbar_icon("view-more-symbolic")));
     let other_choices = GtkBox::new(Orientation::Vertical, 6);
     other_choices.add_css_class("files-command-menu");
     let other_popover = gtk::Popover::new();
@@ -2034,7 +2064,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     rename_menu.add_css_class("files-command");
     rename_menu.set_tooltip_text(Some("Rinomina (F2)"));
     rename_menu.add_css_class("files-command-icon");
-    rename_menu.set_icon_name("document-edit-symbolic");
+    rename_menu.set_child(Some(&files_toolbar_icon("document-edit-symbolic")));
     let rename_choices = GtkBox::new(Orientation::Vertical, 6);
     rename_choices.add_css_class("files-command-menu");
     rename_choices.append(&Label::new(Some("Nuovo nome")));
@@ -3625,6 +3655,18 @@ fn setup_melania_icon_theme() {
             assert_eq!(std::fs::read(&path).expect("theme SVG must be readable"), expected, "wrong artwork for {name}");
             eprintln!("MELANIA_APPROVED_FOLDER_LOOKUP={name}");
         }
+        let mut distinct=std::collections::HashSet::new();
+        for standard in ["go-previous-symbolic", "go-next-symbolic", "go-up-symbolic", "folder-symbolic",
+                         "system-search-symbolic", "list-add-symbolic", "edit-copy-symbolic", "edit-paste-symbolic",
+                         "edit-cut-symbolic", "document-edit-symbolic", "user-trash-symbolic",
+                         "view-sort-ascending-symbolic", "view-list-symbolic", "view-more-symbolic"] {
+            let name=files_toolbar_icon_name(standard);
+            assert!(name.starts_with("melania-files-"),"original toolbar glyph missing: {standard}");
+            let icon=icons.lookup_icon(&name, &[], 22, 1, gtk::TextDirection::None, gtk::IconLookupFlags::empty());
+            let path=icon.file().and_then(|file|file.path()).expect("toolbar glyph must resolve to a file");
+            assert!(distinct.insert(std::fs::read(path).expect("toolbar glyph readable")),"duplicate toolbar glyph: {name}");
+        }
+        eprintln!("MELANIA_FILES_TOOLBAR_GLYPHS=14");
     }
 }
 
