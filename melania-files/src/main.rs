@@ -9,6 +9,7 @@ mod folder_memory;
 mod temporary_drawer;
 mod zip_tab;
 mod recent_tab;
+mod collections_tab;
 mod transfer_review;
 mod history_ui;
 use gtk::prelude::*;
@@ -2790,6 +2791,15 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let open_recent=browser.open_remote.clone();
     recent.connect_clicked(move |_|open_recent(recent_tab::URI.to_owned()));
     sidebar.append(&recent);
+    let collections=Button::new();
+    let collection_row=GtkBox::new(Orientation::Horizontal,9);
+    collection_row.append(&sidebar_place_icon("folder-saved-search"));
+    let caption=Label::new(Some("Raccolte"));caption.set_xalign(0.);collection_row.append(&caption);
+    collections.set_child(Some(&collection_row));
+    collections.set_tooltip_text(Some("Crea raccolte locali per tipo di file, senza spostare i documenti"));
+    let open_collections=browser.open_remote.clone();
+    collections.connect_clicked(move |_|open_collections(collections_tab::URI.to_owned()));
+    sidebar.append(&collections);
     sidebar.append(&browser.mounts_box);
     repaint_volumes(&browser);
     let volumes = gio::VolumeMonitor::get();
@@ -3343,7 +3353,7 @@ const MAX_RECENT_FILES_TABS: usize = 16;
 
 impl ClosedFilesTab {
     fn from_location(location: &str) -> Option<Self> {
-        if location==recent_tab::URI||zip_tab::path_from_uri(location).is_some(){return Some(Self::Remote(location.to_owned()));}
+        if location==recent_tab::URI||location==collections_tab::URI||zip_tab::path_from_uri(location).is_some(){return Some(Self::Remote(location.to_owned()));}
         if location.contains("://") {
             let file = gio::File::for_uri(location);
             if file.uri().as_str() == location {
@@ -3612,6 +3622,10 @@ fn append_remote_tab(
         let title=Label::new(Some("File recenti"));title.set_tooltip_text(Some(uri));
         let child=recent_tab::create(open_location);
         append_file_page(notebook,tab_strip,headers,window,title,child,"document-open-recent",new_button,recently_closed,next_tab_location);
+    }else if uri==collections_tab::URI{
+        let title=Label::new(Some("Raccolte"));title.set_tooltip_text(Some(uri));
+        let child=collections_tab::create(open_location);
+        append_file_page(notebook,tab_strip,headers,window,title,child,"folder-saved-search",new_button,recently_closed,next_tab_location);
     }else if let Some(path)=zip_tab::path_from_uri(uri){
         let title=Label::new(Some(&path.file_name().unwrap_or_default().to_string_lossy()));
         title.set_tooltip_text(Some(uri));

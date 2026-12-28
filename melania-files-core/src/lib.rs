@@ -1,6 +1,7 @@
 //! Filesystem model for Melania Files: bounded directory listings, predictable
 //! filtering/sorting, and durable bookmarks. No GTK and no compositor required.
 //! Never follow symlinks during directory classification or metadata inspection.
+pub mod collections;
 pub mod nautilus_features;
 pub mod batch_rename;
 pub mod zip_archive;

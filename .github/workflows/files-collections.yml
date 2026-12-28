@@ -1,0 +1,34 @@
+name: Melania Files real local collections
+on:
+  pull_request:
+    paths:
+      - melania-files/**
+      - melania-files-core/**
+      - scripts/smoke-files-collections.sh
+      - .github/workflows/files-collections.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  collections:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Disposable GTK test dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libgtk-4-dev xvfb xauth xdotool scrot dbus dbus-x11 desktop-file-utils libglib2.0-bin
+      - name: Build Files and run collection core tests
+        run: |
+          cargo test -p melania-files-core collections::
+          cargo build -p melania-files
+      - name: Real collection creation, filter, default app and removal
+        run: |
+          xvfb-run -a -s '-screen 0 1280x800x24' dbus-run-session -- bash scripts/smoke-files-collections.sh
+          grep -Fxq 'MELANIA_FILES_COLLECTIONS_REAL=PASS' reports/files-collections/result.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: files-collections-real
+          path: reports/files-collections/

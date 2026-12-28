@@ -6,5 +6,6 @@ license.workspace = true
 
 [dependencies]
 melania-transfer = { path = "../melania-transfer" }
+libc = "0.2"
 # ZIP stored/deflated only; no external executables or optional native decoders.
 zip = { version = "=9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
