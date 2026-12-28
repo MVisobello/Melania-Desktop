@@ -4,6 +4,7 @@ mod window_controls;
 mod gio_backend;
 mod gio_remote;
 mod gio_mount;
+mod folder_hover;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use melania_transfer as transfer;
@@ -88,6 +89,7 @@ struct Browser {
     tile_buttons: Rc<RefCell<Vec<(PathBuf, Button)>>>,
     tiles: FlowBox,
     view_mode: Rc<Cell<FilesViewMode>>,
+    folder_hover: folder_hover::HoverPreview,
     list_header: GtkBox,
     preview_icon: Image,
     preview_heading: Label,
@@ -1116,6 +1118,7 @@ fn begin_location_edit(view: &gtk::Stack, entry: &Entry) {
 }
 
 fn refresh(browser: &Browser) {
+    browser.folder_hover.hide();
     if let Some(old)=browser.thumbnail_cancel.borrow_mut().take(){
         old.store(true,Ordering::Release);
     }
@@ -1321,6 +1324,9 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
         browser.tile_buttons.borrow_mut().push((path.clone(), button.clone()));
         attach_drag(&button, path.clone(), browser.clone());
         if folder { attach_drop(&button, Some(path.clone()), browser.clone()); }
+        if folder && !entry.is_symlink && !list_mode {
+            browser.folder_hover.attach(&button,path.clone(),browser.show_hidden.get());
+        }
         let state = browser.clone();
         // One click selects, the second activates. Do not navigate on the first click:
         // that would make multi-selection and drag & drop difficult to use.
@@ -2070,6 +2076,10 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     view_choices.append(&inspector_toggle);
     view_choices.append(&hidden_toggle);
     view_choices.append(&images_toggle);
+    let hover_toggle=CheckButton::with_label("Anteprima cartelle");
+    hover_toggle.set_active(true);
+    hover_toggle.set_tooltip_text(Some("Mostra il contenuto passando sulle icone delle cartelle"));
+    view_choices.append(&hover_toggle);
     // Explorer order: titlebar tabs, address/navigation, then command bar.
     root.append(&toolbar);
     root.append(&actions_scroll);
@@ -2132,7 +2142,18 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     apply_files_view_layout(&tiles,&list_header,initial_view);
     scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
     scroll.set_child(Some(&tiles));
-    center_panel.append(&scroll);
+    let folder_overlay=gtk::Overlay::new();
+    folder_overlay.set_hexpand(true);
+    folder_overlay.set_vexpand(true);
+    folder_overlay.set_child(Some(&scroll));
+    let folder_hover=folder_hover::HoverPreview::new(&folder_overlay);
+    let hover_for_toggle=folder_hover.clone();
+    hover_toggle.connect_toggled(move |check|hover_for_toggle.set_enabled(check.is_active()));
+    let hover_for_scroll=folder_hover.clone();
+    scroll.vadjustment().connect_value_changed(move |_|hover_for_scroll.hide());
+    let hover_for_unmap=folder_hover.clone();
+    folder_overlay.connect_unmap(move |_|hover_for_unmap.hide());
+    center_panel.append(&folder_overlay);
     let inspector = GtkBox::new(Orientation::Vertical, 14);
     inspector.add_css_class("files-preview");
     inspector.set_size_request(220, -1);
@@ -2266,7 +2287,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         selection_anchor: Rc::new(RefCell::new(None)),
         visible_paths: Rc::new(RefCell::new(Vec::new())),
         tile_buttons: Rc::new(RefCell::new(Vec::new())),
-        tiles, view_mode: Rc::new(Cell::new(initial_view)), list_header: list_header.clone(),
+        tiles, view_mode: Rc::new(Cell::new(initial_view)), folder_hover, list_header: list_header.clone(),
         preview_icon, preview_heading, location, location_caption, location_button, location_switch,
         status, preview, preview_image, search,
         back: Rc::new(RefCell::new(Vec::new())),

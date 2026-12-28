@@ -882,3 +882,21 @@ window.melania-theme-dark .files-grid-large .files-tile { box-shadow: none; bord
 window.melania-theme-dark .files-grid-small .files-tile:hover,
 window.melania-theme-dark .files-grid-medium .files-tile:hover,
 window.melania-theme-dark .files-grid-large .files-tile:hover { background: rgba(102,170,235,.16); border-color: transparent; }
+
+/* Attached folder preview, visible only while dwelling over a folder icon. */
+.files-folder-hover {
+  padding: 11px 12px;
+  background: linear-gradient(180deg,#f8fbff,#e6f0fa);
+  border: 1px solid #b4cbe0;
+  border-radius: 12px;
+  color: #173c60;
+  box-shadow: 0 3px 12px rgba(20,54,88,.25);
+}
+.files-folder-hover-title { color:#143f6c; font-weight:700; font-size:15px; }
+.files-folder-hover-sub { color:#31577b; font-size:12px; }
+.files-folder-hover-caption { font-size:11px; }
+.files-folder-hover-photo { border-radius: 5px; }
+window.melania-theme-dark .files-folder-hover {background:#292f38;color:#e3ecf5;border-color:#637b96;}
+window.melania-theme-dark .files-folder-hover-title,
+window.melania-theme-dark .files-folder-hover-sub {color:#e3ecf5;}
+window.high-contrast .files-folder-hover {background:#fff;color:#132f48;border:2px solid #132f48;box-shadow:none;}

@@ -17,12 +17,26 @@ cleanup() {
 }
 trap cleanup EXIT
 export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
-export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1
+export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -p "$HOME/Desktop" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
 printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
 printf 'icon_theme=Melania-Fluent-Light\naero_glass=true\n' > "$XDG_CONFIG_HOME/melania/settings.conf"
 printf 'Materiale dimostrativo\n' > "$HOME/Note.txt"
+# Real image fixtures in the hovered folder; no external photos or fake preview.
+python3 - "$HOME/Immagini" <<'PYHOVER'
+from PIL import Image,ImageDraw
+from pathlib import Path
+import sys
+folder=Path(sys.argv[1])
+for i in range(12):
+    im=Image.new("RGB",(112,84),"#1291d8")
+    d=ImageDraw.Draw(im)
+    d.rectangle((15,18,70,70),fill="#f3a322")
+    d.rectangle((70,10,106,64),fill="#d64152")
+    im.save(folder/f"Foto-{i:02}.png")
+PYHOVER
+
 # An actual installed desktop entry that records its launch, plus a competing
 # description-only match. Neither fixture starts a network app or touches host files.
 mkdir -p "$XDG_DATA_HOME/applications"
@@ -209,6 +223,28 @@ choose_view() {
 }
 choose_view 2 medium-icons
 choose_view 3 large-icons
+# Hover the actual Immagini folder in the 3-column large icon grid. The
+# fixture scan and 3 real thumbnails must finish before the captured pixels.
+xdotool mousemove 640 195
+sleep .15
+xdotool mousemove 596 460
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_FOLDER_HOVER_READY count=12 shown=3 thumbnails=3' "$log" && break
+  sleep .15
+done
+grep -Fqx 'MELANIA_FOLDER_HOVER_READY count=12 shown=3 thumbnails=3' "$log" || { scrot -z -o "$out/melania-folder-hover-failure.png"; cat "$log"; exit 1; }
+sleep .5
+scrot -z -o "$out/melania-files-anteprima-cartella.png"
+xdotool mousemove 640 195
+for _ in $(seq 1 30); do
+  grep -Fqx 'MELANIA_FOLDER_HOVER_HIDDEN' "$log" && break
+  sleep .1
+done
+grep -Fqx 'MELANIA_FOLDER_HOVER_HIDDEN' "$log" || { cat "$log"; exit 1; }
+sleep .3
+scrot -z -o "$out/melania-files-anteprima-cartella-chiusa.png"
+echo 'MELANIA_FOLDER_HOVER_REAL=PASS' | tee -a "$log"
+
 # Opening another real tab must use the persisted last view; close it again.
 xdotool windowfocus --sync "$HOST_WINDOW"
   xdotool mousemove 320 260 click 1
@@ -369,6 +405,15 @@ for name in ('small-icons','medium-icons','large-icons','list','details'):
     assert bright >= len(pixels)*0.75, ('closed view selector left a transparent gap',name,bright)
 print('MELANIA_FILES_VIEW_STRIP_COLLAPSE=PASS')
 
+folder_open=Image.open(out/'melania-files-anteprima-cartella.png').convert('RGB')
+folder_closed=Image.open(out/'melania-files-anteprima-cartella-chiusa.png').convert('RGB')
+area=(250,215,942,672)
+delta=ImageChops.difference(folder_open.crop(area),folder_closed.crop(area))
+assert sum(1 for p in delta.getdata() if max(p)>12)>=3000,'folder hover did not visibly appear and disappear'
+def orange(im):
+    return sum(1 for r,g,b in im.crop(area).getdata() if r>200 and 110<g<195 and b<90)
+assert orange(folder_open)>=orange(folder_closed)+400,'real hover thumbnails not visible'
+print('MELANIA_FOLDER_HOVER_PIXELS=PASS')
 thumb=Image.open(out/'melania-taskbar-anteprima-finestra.png').convert('RGB')
 delta=ImageChops.difference(files.crop((5,465,365,740)),thumb.crop((5,465,365,740)))
 assert sum(1 for p in delta.getdata() if max(p)>12)>=3000, 'real taskbar preview was not visible'
