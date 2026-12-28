@@ -81,6 +81,8 @@ WIDGETS = {
     "go-home-symbolic": '<path d="m3 11 9-7 9 7v9H3v-9Z"/><path d="M9 20v-6h6v6"/>',
     "view-refresh-symbolic": '<path d="M20 10a8 8 0 1 0 1 6M20 4v6h-6"/>',
     "document-properties-symbolic": '<path d="M5 3h10l4 4v14H5Z M15 3v5h4"/><circle cx="12" cy="12" r="0.7"/><path d="M12 15v3"/>',
+    "archive-create-symbolic": '<path d="M4 5h16v6H4zM5 11v9h14v-9M9 15h6"/><path d="M12 2v6m-2-2 2 2 2-2"/>',
+    "archive-extract-symbolic": '<path d="M4 5h16v6H4zM5 11v9h14v-9M9 15h6"/><path d="M12 8V2m-2 2 2-2 2 2"/>',
     "utilities-terminal-symbolic": '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/>',
 }
 
@@ -105,6 +107,8 @@ FILES_COMMANDS = {
     "more": '<circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/>',
     "refresh": '<path d="M20 6v6h-6M20 12a8 8 0 1 0-2 5.3"/>',
     "properties": '<path d="M5 3h10l4 4v14H5Z M15 3v5h4"/><circle cx="12" cy="12" r="0.7"/><path d="M12 15v3"/>',
+    "compress": '<path d="M4 8h16v5H4zM5 13v8h14v-8M9 16h6M12 2v5m-2-2 2 2 2-2"/>',
+    "extract": '<path d="M4 8h16v5H4zM5 13v8h14v-8M9 16h6M12 7V2m-2 2 2-2 2 2"/>',
     "terminal": '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/>',
 }
 FILES_TOOLBAR_NAMES = tuple(f"melania-files-{command}-{tone}" for command in FILES_COMMANDS

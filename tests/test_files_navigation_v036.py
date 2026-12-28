@@ -18,11 +18,14 @@ class Files036(unittest.TestCase):
             self.assertIn(marker, SOURCE)
 
     def test_single_click_selects_double_click_opens(self):
-        click=SOURCE[SOURCE.index('button.connect_clicked(move |_| {'):SOURCE.index('let activation = gtk::GestureClick::new()')]
+        click=SOURCE[SOURCE.index('button.connect_clicked(move |_| {'):SOURCE.index('// Nautilus-like secondary-click')]
         self.assertIn('state.selected_paths.borrow_mut()', click)
         self.assertNotIn('navigate(', click)
-        self.assertIn('if count != 2 { return; }', SOURCE)
-        self.assertIn('navigate(&active_browser, active_path.clone(), true)', SOURCE)
+        self.assertIn('if twice&&!mode.intersects', click)
+        self.assertIn('pointer_double.set(count==2)', SOURCE)
+        self.assertIn('drag.connect_drag_begin(move |_,_|cancel_click.set(false))', SOURCE)
+        self.assertIn('activate_local_entry(&state,&selected_path,folder)', SOURCE)
+        self.assertIn('if folder{navigate(browser,path.to_path_buf(),true);}', SOURCE)
         self.assertIn('gio::AppInfo::launch_default_for_uri', SOURCE)
 
     def test_filtered_selection_is_pruned(self):

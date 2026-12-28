@@ -12,9 +12,9 @@ from build_melania_fluent_themes import build, THEMES
 
 class FilesToolbar(unittest.TestCase):
     def test_artwork_is_original_distinct_and_color_is_explicit(self):
-        self.assertEqual(len(FILES_COMMANDS),17)
-        self.assertEqual(len(set(FILES_COMMANDS.values())),17)
-        self.assertEqual(len(FILES_TOOLBAR_NAMES),51)
+        self.assertEqual(len(FILES_COMMANDS),19)
+        self.assertEqual(len(set(FILES_COMMANDS.values())),19)
+        self.assertEqual(len(FILES_TOOLBAR_NAMES),57)
         for name in FILES_TOOLBAR_NAMES:
             self.assertFalse(name.endswith('-symbolic'))
             for size in (16,24,96):
@@ -40,8 +40,8 @@ class FilesToolbar(unittest.TestCase):
         for marker in ('files_toolbar_icon_name(', 'image.set_pixel_size(22)',
                        'rename_menu.set_child(Some(&files_toolbar_icon(',
                        'sort_menu.set_child(Some(&files_toolbar_icon(',
-                       'MELANIA_FILES_TOOLBAR_GLYPHS=17', 'copy_button.connect_clicked',
+                       'MELANIA_FILES_TOOLBAR_GLYPHS=19', 'copy_button.connect_clicked',
                        'paste_button.connect_clicked','rename_button.connect_clicked'):
             self.assertIn(marker,files)
-        self.assertIn('MELANIA_FILES_TOOLBAR_GLYPHS=17',(ROOT/'scripts/smoke-approved-icons-wayland.sh').read_text())
+        self.assertIn('MELANIA_FILES_TOOLBAR_GLYPHS=19',(ROOT/'scripts/smoke-approved-icons-wayland.sh').read_text())
 if __name__=='__main__':unittest.main()
