@@ -262,7 +262,7 @@ fn entry_icon(path: &Path, is_dir: bool) -> &'static str {
 /// Offer local files to GTK/Qt/Wayland applications that accept GDK file lists.
 /// COPY only for this pre-alpha; MOVE cannot be enabled safely until source
 /// deletion and MIME/action negotiation have been tested end-to-end.
-fn attach_drag(widget: &impl IsA<gtk::Widget>, path: PathBuf, browser: Browser) {
+fn attach_drag(widget: &impl IsA<gtk::Widget>, path: PathBuf, browser: Browser) -> gtk::DragSource {
     let source = gtk::DragSource::new();
     source.set_actions(gdk::DragAction::COPY);
     let origin = path.clone();
@@ -282,7 +282,8 @@ fn attach_drag(widget: &impl IsA<gtk::Widget>, path: PathBuf, browser: Browser) 
     source.connect_drag_end(move |_, _, _| {
         status.set_text("Trascinamento terminato. L'originale non viene cancellato.");
     });
-    widget.add_controller(source);
+    widget.add_controller(source.clone());
+    source
 }
 
 /// Run a validated local COPY off GTK's main thread. A cancelled copy rolls
@@ -1484,7 +1485,10 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
             button.add_css_class("files-tile-selected");
         }
         browser.tile_buttons.borrow_mut().push((path.clone(), button.clone()));
-        attach_drag(&button, path.clone(), browser.clone());
+        let drag=attach_drag(&button, path.clone(), browser.clone());
+        let double_click=Rc::new(Cell::new(false));
+        let cancel_click=double_click.clone();
+        drag.connect_drag_begin(move |_,_|cancel_click.set(false));
         if folder { attach_drop(&button, Some(path.clone()), browser.clone()); }
         if folder && !entry.is_symlink && !list_mode {
             browser.folder_hover.attach(&button,path.clone(),browser.show_hidden.get());
@@ -1496,13 +1500,24 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
         let modifiers = Rc::new(Cell::new(gdk::ModifierType::empty()));
         let modifier_capture = gtk::GestureClick::new();
         modifier_capture.set_button(gdk::BUTTON_PRIMARY);
+        modifier_capture.set_propagation_phase(gtk::PropagationPhase::Capture);
         let captured = modifiers.clone();
-        modifier_capture.connect_pressed(move |gesture, _, _, _| {
+        let pointer_double=double_click.clone();
+        modifier_capture.connect_pressed(move |gesture,count,_,_|{
             captured.set(gesture.current_event_state());
+            pointer_double.set(count==2);
+            // Observe only; never claim the press, because it may start DnD.
         });
         button.add_controller(modifier_capture);
         button.connect_clicked(move |_| {
             let mode = modifiers.get();
+            let twice=double_click.replace(false);
+            // GtkButton emits clicked only after an actual completed click,
+            // not after a drag. Single click remains selection-only.
+            if twice&&!mode.intersects(gdk::ModifierType::CONTROL_MASK|gdk::ModifierType::SHIFT_MASK){
+                activate_local_entry(&state,&selected_path,folder);
+                return;
+            }
             let mut selection = state.selected_paths.borrow_mut();
             if mode.contains(gdk::ModifierType::SHIFT_MASK) {
                 let anchor = state.selection_anchor.borrow().clone();
@@ -1572,20 +1587,6 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
                 state.preview_image.set_filename(None::<&Path>);
             }
         });
-        let activation = gtk::GestureClick::new();
-        activation.set_button(gdk::BUTTON_PRIMARY);
-        activation.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let active_path = path.clone();
-        let active_browser = browser.clone();
-        // GtkButton's own click gesture can reset a bubble-phase secondary
-        // gesture before its release. Capture the genuine second press before
-        // the button consumes it; the first click remains selection-only.
-        activation.connect_pressed(move |gesture, count, _, _| {
-            if count != 2 { return; }
-            gesture.set_state(gtk::EventSequenceState::Claimed);
-            activate_local_entry(&active_browser,&active_path,folder);
-        });
-        button.add_controller(activation);
         // Nautilus-like secondary-click menu attached to the real tile.
         // Never delete permanently as a fallback when Trash is unavailable.
         let popover = gtk::Popover::new();
