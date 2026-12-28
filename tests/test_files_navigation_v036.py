@@ -22,7 +22,8 @@ class Files036(unittest.TestCase):
         self.assertIn('state.selected_paths.borrow_mut()', click)
         self.assertNotIn('navigate(', click)
         self.assertIn('if count != 2 { return; }', SOURCE)
-        self.assertIn('navigate(&active_browser, active_path.clone(), true)', SOURCE)
+        self.assertIn('activate_local_entry(&active_browser,&active_path,folder)', SOURCE)
+        self.assertIn('if folder{navigate(browser,path.to_path_buf(),true);}', SOURCE)
         self.assertIn('gio::AppInfo::launch_default_for_uri', SOURCE)
 
     def test_filtered_selection_is_pruned(self):

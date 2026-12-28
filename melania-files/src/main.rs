@@ -1574,10 +1574,15 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
         });
         let activation = gtk::GestureClick::new();
         activation.set_button(gdk::BUTTON_PRIMARY);
+        activation.set_propagation_phase(gtk::PropagationPhase::Capture);
         let active_path = path.clone();
         let active_browser = browser.clone();
-        activation.connect_released(move |_, count, _, _| {
+        // GtkButton's own click gesture can reset a bubble-phase secondary
+        // gesture before its release. Capture the genuine second press before
+        // the button consumes it; the first click remains selection-only.
+        activation.connect_pressed(move |gesture, count, _, _| {
             if count != 2 { return; }
+            gesture.set_state(gtk::EventSequenceState::Claimed);
             activate_local_entry(&active_browser,&active_path,folder);
         });
         button.add_controller(activation);

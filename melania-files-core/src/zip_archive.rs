@@ -1,7 +1,7 @@
 //! Safe local ZIP browsing and cancellable streaming operations. No archive
 //! path is executed, no archive is mounted, and no existing output is replaced.
 use std::{collections::{BTreeMap,BTreeSet}, fs, io::{self,Read,Seek,SeekFrom,Write},
-    path::{Component,Path,PathBuf}, sync::atomic::{AtomicBool,Ordering},time::SystemTime};
+    path::{Component,Path,PathBuf}, sync::atomic::{AtomicBool,AtomicU64,Ordering},time::SystemTime};
 use zip::{ZipArchive,ZipWriter,CompressionMethod,write::SimpleFileOptions};
 
 const MAX_COMPRESSED:u64=512*1024*1024;
@@ -11,6 +11,29 @@ const MAX_CENTRAL:u64=32*1024*1024;
 const MAX_ENTRIES:usize=10_000;
 const MAX_PATH:usize=4096;
 const MAX_DEPTH:usize=32;
+static NEXT_STAGE:AtomicU64=AtomicU64::new(0);
+fn new_output(output:&Path)->io::Result<(PathBuf,String)>{
+    let parent=output.parent().ok_or_else(||invalid("Destinazione non valida"))?.canonicalize()?;
+    let name=output.file_name().and_then(|name|name.to_str()).filter(|name|!name.is_empty()&&name.trim()==*name&&
+        !matches!(*name,"."|"..")).ok_or_else(||invalid("Nome destinazione non valido"))?.to_owned();
+    match fs::symlink_metadata(parent.join(&name)){
+        Ok(_)=>return Err(io::Error::new(io::ErrorKind::AlreadyExists,"La destinazione esiste già")),
+        Err(error) if error.kind()!=io::ErrorKind::NotFound=>return Err(error),
+        _=>{}
+    }
+    let nanos=SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let stage=parent.join(format!(".melania-zip-{}-{nanos}-{}",std::process::id(),NEXT_STAGE.fetch_add(1,Ordering::Relaxed)));
+    Ok((stage,name))
+}
+fn publish(stage:&Path,name:&str,created:&Stamp,stop:&AtomicBool)->io::Result<()>{
+    cancelled(stop)?;
+    if !created.same_object(&Stamp::new(&fs::symlink_metadata(stage)?)){
+        return Err(invalid("Destinazione temporanea modificata"));
+    }
+    // Existing Linux renameat2(RENAME_NOREPLACE) primitive. The incomplete
+    // output remains hidden until all bytes and CRC checks have succeeded.
+    melania_transfer::rename_local(stage,name).map(|_|())
+}
 
 fn invalid(message:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,message)}
 fn zip_error(error:zip::result::ZipError)->io::Error{io::Error::new(io::ErrorKind::InvalidData,error)}
@@ -170,14 +193,15 @@ pub fn extract(path:&Path,original:&ArchiveIndex,output:&Path,selection:&[PathBu
         selection.iter().any(|p|m.path==*p||m.path.starts_with(p))).collect();
     if selected.is_empty()&&!selection.is_empty(){return Err(invalid("Selezione non più disponibile"));}
     cancelled(stop)?;
+    let (stage,name)=new_output(output)?;
     let mut builder=fs::DirBuilder::new();
     #[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
-    builder.create(output)?; // refuses existing paths including symlinks
-    let created=Stamp::new(&fs::symlink_metadata(output)?);
+    builder.create(&stage)?; // private temporary directory, never follows existing links
+    let created=Stamp::new(&fs::symlink_metadata(&stage)?);
     let result=(||{
         for member in selected{
             cancelled(stop)?;
-            let target=output.join(&member.path);
+            let target=stage.join(&member.path);
             if member.directory{fs::create_dir_all(&target)?;continue;}
             if let Some(parent)=target.parent(){fs::create_dir_all(parent)?;}
             let mut options=fs::OpenOptions::new();options.create_new(true).write(true);
@@ -187,10 +211,10 @@ pub fn extract(path:&Path,original:&ArchiveIndex,output:&Path,selection:&[PathBu
             stream(&mut entry,&mut out,member.size,stop)?;
             out.sync_all()?;
         }
-        Ok(())
+        publish(&stage,&name,&created,stop)
     })();
-    if result.is_err()&&fs::symlink_metadata(output).is_ok_and(|m|m.is_dir()&&!m.file_type().is_symlink()&&created.same_object(&Stamp::new(&m))){
-        let _=fs::remove_dir_all(output);
+    if result.is_err()&&fs::symlink_metadata(&stage).is_ok_and(|m|m.is_dir()&&!m.file_type().is_symlink()&&created.same_object(&Stamp::new(&m))){
+        let _=fs::remove_dir_all(&stage);
     }
     result
 }
@@ -233,9 +257,10 @@ pub fn compress(sources:&[PathBuf],output:&Path,stop:&AtomicBool)->io::Result<()
         gather(source,&root,PathBuf::from(name),&mut items,&mut total,stop)?;
     }
     cancelled(stop)?;
+    let (stage,name)=new_output(output)?;
     let mut options=fs::OpenOptions::new();options.create_new(true).write(true).read(true);
     #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
-    let file=options.open(output)?;
+    let file=options.open(&stage)?;
     let created=Stamp::new(&file.metadata()?);
     let result=(||{
         let mut zip=ZipWriter::new(file);
@@ -256,10 +281,11 @@ pub fn compress(sources:&[PathBuf],output:&Path,stop:&AtomicBool)->io::Result<()
         }
         let file=zip.finish().map_err(zip_error)?;file.sync_all()?;
         if file.metadata()?.len()>MAX_COMPRESSED{return Err(invalid("ZIP finale oltre 512 MiB"));}
-        Ok(())
+        drop(file);
+        publish(&stage,&name,&created,stop)
     })();
-    if result.is_err()&&fs::symlink_metadata(output).is_ok_and(|m|m.is_file()&&created.same_object(&Stamp::new(&m))){
-        let _=fs::remove_file(output);
+    if result.is_err()&&fs::symlink_metadata(&stage).is_ok_and(|m|m.is_file()&&created.same_object(&Stamp::new(&m))){
+        let _=fs::remove_file(&stage);
     }
     result
 }
@@ -327,6 +353,7 @@ mod tests{
         stop.store(true,Ordering::Release);
         assert!(extract(&archive,&index,&root.join("cancelled"),&[],&stop).is_err());
         assert!(!root.join("cancelled").exists());
+        assert!(!fs::read_dir(&root).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".melania-zip-")));
         fs::remove_dir_all(root).unwrap();
     }
 }

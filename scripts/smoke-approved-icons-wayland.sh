@@ -602,7 +602,7 @@ xdotool key --clearmodifiers ctrl+5
 for _ in $(seq 1 100); do grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=details count=2' "$log" && break; sleep .1; done
 grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=details count=2' "$log"
 sleep .5
-grid_mouse details 2 2 click --repeat 2 1
+grid_mouse details 2 2 click --repeat 2 --delay 100 1
 for _ in $(seq 1 100); do grep -Fqx 'MELANIA_ZIP_TAB_RENDER depth=0 count=2' "$log" && break; sleep .1; done
 grep -Fqx 'MELANIA_ZIP_TAB_RENDER depth=0 count=2' "$log" || { scrot -z -o "$out/melania-zip-open-failure.png"; cat "$log"; exit 1; }
 sleep .5
@@ -614,7 +614,7 @@ zip_click(){
   shift
   xdotool mousemove "$((x+59))" "$((y+57))" "$@"
 }
-zip_click row0 click --repeat 2 1
+zip_click row0 click --repeat 2 --delay 100 1
 for _ in $(seq 1 100); do grep -Fqx 'MELANIA_ZIP_TAB_RENDER depth=1 count=1' "$log" && break; sleep .1; done
 grep -Fqx 'MELANIA_ZIP_TAB_RENDER depth=1 count=1' "$log"
 sleep .4
