@@ -15,7 +15,8 @@ cleanup(){
 trap cleanup EXIT
 trap 'rc=$?; echo "Screenshot integration failed at line $LINENO (rc=$rc): $BASH_COMMAND" >&2; scrot -o "$out/failure.png" 2>/dev/null || true' ERR
 set -x
-mkdir -m 700 "$tmp/runtime" "$tmp/config" "$tmp/data"
+mkdir -m 700 "$tmp/runtime" "$tmp/config" "$tmp/data" "$tmp/home"
+export HOME="$tmp/home"
 export XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"
 export MELANIA_EXTERNAL_COMPOSITOR=labwc MELANIA_NESTED_SESSION=1 XDG_SESSION_TYPE=wayland
 export WLR_BACKENDS=x11 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe GSK_RENDERER=cairo GTK_A11Y=none GDK_BACKEND=wayland
@@ -200,15 +201,27 @@ assert 10<w<full.width//2 and 10<h<full.height,(full.size,crop.size)
 red=sum(abs(r-222)<=4 and abs(g-62)<=4 and abs(b-56)<=4 for r,g,b in crop.getdata())
 assert red>w*h*.95,"crop must contain actual red pixels"
 PY
-# Exercise the real chooser; save is a new destination, never overwrite.
+# Exercise the real native chooser; use its default PNG name in this
+# disposable home directory. No test-only save API or destination injection.
 xdotool key alt+p
-sleep .65
-xdotool key ctrl+l
-xdotool type --clearmodifiers "$tmp/saved.png"
-xdotool key Return
-for _ in {1..80};do [[ -s "$tmp/saved.png" ]]&&break;sleep .1;done
-test -s "$tmp/saved.png"
-cp "$tmp/saved.png" "$out/saved.png"
+for _ in {1..80};do
+  if wlrctl toplevel list 2>/dev/null | grep -q 'Salva cattura PNG';then break;fi
+  sleep .1
+done
+wlrctl toplevel list | grep -q 'Salva cattura PNG'
+scrot -o "$out/capture-ui-save-chooser.png"
+# The chooser is modal with an explicit Save mnemonic. If GTK's platform
+# implementation ignores that mnemonic, Return on the actual default chooser
+# action also accepts the new filename, never an existing destination.
+xdotool key alt+s
+sleep .6
+if [[ ! -s "$HOME/Cattura.png" ]];then
+  wlrctl toplevel list | grep -q 'Salva cattura PNG'
+  xdotool key Return
+fi
+for _ in {1..80};do [[ -s "$HOME/Cattura.png" ]]&&break;sleep .1;done
+test -s "$HOME/Cattura.png"
+cp "$HOME/Cattura.png" "$out/saved.png"
 python3 - "$out/saved.png" "$out/crop.png" <<'PY'
 from PIL import Image,ImageChops
 import sys

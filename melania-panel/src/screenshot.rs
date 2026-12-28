@@ -349,8 +349,14 @@ fn build(app:&gtk::Application){
     let state=Rc::new(RefCell::new(ImageState::new()));
     controls_enabled(&state.borrow(),&crop,&copy,&save,&reset);
     let cancel=Arc::new(AtomicBool::new(false));
-    let closing=cancel.clone();window.connect_close_request(move |_|{
-        closing.store(true,Ordering::Release);glib::Propagation::Proceed
+    // Native dialogs are not ordinary GTK toplevels owned by the application.
+    // Keep an explicit reference until the response or the editor closes.
+    let pending_save=Rc::new(RefCell::new(None::<gtk::FileChooserNative>));
+    let closing=cancel.clone();let closing_save=pending_save.clone();window.connect_close_request(move |_|{
+        closing.store(true,Ordering::Release);
+        let chooser=closing_save.borrow_mut().take();
+        if let Some(chooser)=chooser{chooser.destroy();}
+        glib::Propagation::Proceed
     });
     let draw_state=state.clone();
     area.set_draw_func(move |_,cr,w,h|{
@@ -406,10 +412,15 @@ fn build(app:&gtk::Application){
     });
     let s=state.clone();let status_c=status.clone();let parent=window.clone();
     save.connect_clicked(move |_|{
+        if pending_save.borrow().is_some(){return;}
         let Some(pixbuf)=s.borrow().current.clone()else{return;};
-        let chooser=gtk::FileChooserNative::new(Some("Salva cattura PNG"),Some(&parent),gtk::FileChooserAction::Save,Some("Salva"),Some("Annulla"));
+        let chooser=gtk::FileChooserNative::new(Some("Salva cattura PNG"),Some(&parent),gtk::FileChooserAction::Save,Some("_Salva"),Some("_Annulla"));
+        chooser.set_modal(true);
+        // Start in a local folder the user can recognize; the chooser still
+        // controls the selected destination, and save_new never overwrites it.
+        let _=chooser.set_current_folder(Some(&gio::File::for_path(glib::home_dir())));
         chooser.set_current_name("Cattura.png");
-        let status=status_c.clone();
+        let status=status_c.clone();let retained=pending_save.clone();
         chooser.connect_response(move |chooser,response|{
             if response==gtk::ResponseType::Accept{
                 let result=(||{
@@ -419,8 +430,10 @@ fn build(app:&gtk::Application){
                 })();
                 status.set_text(&match result{Ok(())=>"Cattura salvata.".into(),Err(e)=>e});
             }
+            retained.borrow_mut().take();
             chooser.destroy();
-        });chooser.show();
+        });
+        *pending_save.borrow_mut()=Some(chooser.clone());chooser.show();
     });
     let s=state.clone();let picture_c=picture.clone();let area_c=area.clone();let status_c=status.clone();
     let (crop_c,copy_c,save_c,reset_c)=(crop.clone(),copy.clone(),save.clone(),reset.clone());
