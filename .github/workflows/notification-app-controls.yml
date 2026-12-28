@@ -1,0 +1,66 @@
+name: Melania application notification controls
+on:
+  pull_request:
+    paths:
+      - .github/workflows/notification-app-controls.yml
+      - scripts/smoke-notification-app-controls-wayland.sh
+      - melania-notify-core/**
+      - melania-notifyd/**
+      - melania-settings/**
+      - melania-panel/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/notification-app-controls.yml
+      - scripts/smoke-notification-app-controls-wayland.sh
+      - melania-notify-core/**
+      - melania-notifyd/**
+      - melania-settings/**
+      - melania-panel/**
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  real-notifications:
+    name: Actual D-Bus and GTK controls in an isolated Wayland session
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install real desktop testing libraries
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-4-dev libgtk4-layer-shell-dev \
+            libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libx11-dev libudev-dev libdbus-1-dev libinput-dev \
+            mesa-utils libgl1-mesa-dri xvfb xauth xdotool scrot libnotify-bin \
+            dbus-user-session dbus-x11 fonts-inter
+      - name: Build actual shell, Settings and notification services
+        run: |
+          cargo build -p melania-compositor -p melania-desktop-surface -p melania-panel \
+            -p melania-settings -p melania-control -p melania-notifyd -p melania-notifyctl
+          cargo test -p melania-notify-core
+      - name: Generate the approved icons
+        run: python3 tools/build_melania_fluent_themes.py --output dist/melania-fluent-icons
+      - name: Real preference switches and notification delivery
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          mkdir -p reports/notification-app-controls
+          set -o pipefail
+          xvfb-run -a -s '-screen 0 1280x800x24' dbus-run-session -- \
+            bash scripts/smoke-notification-app-controls-wayland.sh \
+            2>&1 | tee reports/notification-app-controls/real-test.log
+          grep -Fqx 'MELANIA_NOTIFICATION_APP_CONTROLS_REAL=PASS' reports/notification-app-controls/real-test.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: melania-notification-app-controls-real
+          path: reports/notification-app-controls/
+          if-no-files-found: warn
