@@ -56,7 +56,7 @@ o della sessione di login dell'host.
   tema, a eccezione del pannello che osserva le preferenze.
 
 **Non implementato:** il *backdrop blur* vero e proprio. Per un Aero Glass
-come quello di Windows 7 occorre che il compositore catturi il contenuto
+effettivo occorre che il compositore catturi il contenuto
 **dietro** la superficie traslucida, lo sfumi (due passaggi di blur orizzontale
 e verticale su GPU), poi ricomponga la superficie cliente rispettando
 alpha, damage, ordine delle finestre, input e sessione. Gli shader

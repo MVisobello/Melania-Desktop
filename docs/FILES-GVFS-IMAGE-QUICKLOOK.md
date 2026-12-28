@@ -15,4 +15,4 @@ La finestra **Anteprima** (tasto **F3**) distingue in base al tipo MIME visualiz
 
 I test Rust coprono PNG reali, contenuto dei pixel, dimensioni e formati non validi. Il test SFTP usa un server OpenSSH locale autenticato del runner e un PNG generato nello stesso test, controllando dimensioni e pixel attraverso il backend GIO. Linux/GTK e Wayland devono risultare verdi prima del merge.
 
-**Non è un decoder sandboxato**: per file non attendibili sarebbe preferibile un processo isolato per la decodifica. Mancano ancora miniature per file di una directory, PDF/video, caching thumbnails e test di interoperabilità SMB/WebDAV. L'obiettivo di parità con Nautilus resta nella issue #78.
+**Non è un decoder sandboxato**: per file non attendibili sarebbe preferibile un processo isolato per la decodifica. Mancano ancora miniature per file di una directory, PDF/video, caching thumbnails e test di interoperabilità SMB/WebDAV. I lavori residui sono nella issue #78.

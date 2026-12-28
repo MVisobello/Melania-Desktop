@@ -1,22 +1,12 @@
-# Parità funzionale delle Impostazioni: XFCE 4.20 → Melania
+# Melania Impostazioni — matrice funzionale
 
-**Obiettivo di prodotto:** includere in Melania tutte le preferenze utili
-presenti in XFCE 4.20, senza adottarne la grafica e senza imporre
-`xfconf`, `xfwm4`, `xfdesktop` o `xfce4-panel` al sistema Melania.
+**Obiettivo di prodotto:** offrire un catalogo coerente di preferenze per l'intera sessione Melania, usando le API di sistema disponibili senza imporre componenti estranei.
 
-Fonti di riferimento: https://xfce.org/about/tour ,
-https://xfce.org/download/changelogs/4.20 ,
-https://xfce.readthedocs.io/latest/ .
-
-L'interfaccia rimane GNOME-like con categorie a sinistra e contenuto a
-destra. Il catalogo XFCE espone **24 aree**, comprese quelle per cui non
-esiste ancora un backend Melania. Ogni pagina separa funzioni realmente
-operative dalle opzioni non implementate: nessun interruttore fittizio.
-La corrispondenza non va confusa con parità già ottenuta.
+L'interfaccia presenta categorie a sinistra e contenuto a destra. Il catalogo comprende 24 aree; ogni pagina distingue controlli realmente operativi e opzioni da implementare.
 
 ## Funzioni già collegate
 
-| Famiglia XFCE | Disponibilità attuale Melania |
+| Area | Disponibilità attuale Melania |
 |---|---|
 | Aspetto / icone | Tema Light/Dark/Aero e tema icone Melania |
 | Gestore finestre | Snap, anteprime e gruppi nella barra (parziali) |
@@ -74,7 +64,7 @@ ospitante. L'override `MELANIA_WALLPAPER` resta prioritario per i
 collaudi isolati. Le preferenze di monitor multipli, disposizione
 manuale delle icone e rotazione ciclica restano da sviluppare.
 
-## Parità ancora da sviluppare
+## Funzioni ancora da sviluppare
 
 - Desktop: sfondo per monitor/spazio, disposizione manuale delle icone, rotazione sfondi.
 - Finestre: focus, decorazioni, scorciatoie personalizzate e opzioni compositor.
@@ -90,9 +80,9 @@ manuale delle icone e rotazione ciclica restano da sviluppare.
 - Stampanti, ICC/colord, XDG portal, varie azioni hardware.
 - Editor di preferenze con validazione, import/export e ripristino ai valori iniziali.
 
-## Criterio per dichiarare "stesse impostazioni di XFCE"
+## Criterio di completamento delle impostazioni
 
-Ogni singola opzione XFCE dovrà avere: controllo GTK reale, backend che
+Ogni singola opzione dovrà avere: controllo GTK reale, backend che
 applica la modifica nella sessione Melania o servizio Linux pertinente,
 persistenza, indicazione degli effetti immediati o al riavvio, test di
 regressione e verifica nella sessione Wayland. **Una pagina nel catalogo
@@ -107,7 +97,7 @@ La pagina **Sessione e avvio** ora consente di aggiungere voci per applicazioni 
 
 ## Incremento: override di sistema e gestore file
 
-La pagina Sessione e avvio mostra ora le applicazioni di autostart presenti nelle directory XDG di sistema, purché valide e applicabili alla sessione Melania. La disattivazione crea un file personale `Hidden=true` con marcatore Melania nella directory autostart; la riattivazione elimina **solo** override riconosciuti come generati da Melania. Le configurazioni personali non gestite da Melania e i file di sistema non vengono alterati. La gestione riguarda la sessione Melania e non un ambiente Cinnamon/XFCE ospitante.
+La pagina Sessione e avvio mostra ora le applicazioni di autostart presenti nelle directory XDG di sistema, purché valide e applicabili alla sessione Melania. La disattivazione crea un file personale `Hidden=true` con marcatore Melania nella directory autostart; la riattivazione elimina **solo** override riconosciuti come generati da Melania. Le configurazioni personali non gestite da Melania e i file di sistema non vengono alterati. La gestione riguarda la sessione Melania e non l'ambiente desktop ospitante.
 
 Applicazioni preferite aggiunge la selezione tramite GIO dell'associazione XDG `inode/directory` per l'apertura delle cartelle; non promette di cambiare le applicazioni che ignorano l'associazione.
 

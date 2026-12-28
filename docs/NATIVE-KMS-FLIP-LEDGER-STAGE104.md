@@ -40,5 +40,4 @@ All experimental hardware operations still run only with the original
 QEMU/TTY1/explicit opt-in guards. The production Melania desktop continues
 to use the labwc fallback and `NATIVE_SESSION_READY=false`.
 
-COSMIC informs the per-output, kernel-event architecture only; all Rust here
-is original Melania MIT code, not copied from GPL COSMIC sources.
+The per-output architecture is driven by actual kernel events.

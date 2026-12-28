@@ -19,7 +19,7 @@ Questa distribuzione include il sorgente completo del progetto Melania precedent
 1. **Rust/GTK non compilato in questo ambiente**: Cargo e gli header GTK 4 non sono disponibili. Le nuove funzioni sono presenti nel codice ma richiedono una build e test funzionali prima dell'uso su dati importanti.
 2. Gli **spostamenti** restano locali, sullo stesso filesystem, atomici per singolo file. Un MOVE fra filesystem e lo spostamento DnD fra applicazioni non sono abilitati.
 3. Il cancellamento della copia prova a eliminare gli output creati; **la pulizia è best effort** in caso di errori di filesystem, permessi o interventi di processi concorrenti. Verificare eventuali residui.
-4. SMB/SFTP/WebDAV richiedono ancora il passaggio del backend a `gio::File`/GVfs; il progetto non offre ancora parità completa con Nautilus.
+4. SMB/SFTP/WebDAV richiedono ancora il passaggio del backend a `gio::File`/GVfs; questi scenari richiedono ulteriori verifiche.
 5. Il prototipo X11 continua a mostrare l'interfaccia dimostrativa e non rappresenta l'esecuzione dei nuovi componenti Rust.
 
 ## Test

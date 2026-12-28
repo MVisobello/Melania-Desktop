@@ -22,4 +22,4 @@ Stage97 proved the real Smithay `xdg_toplevel.set_minimized` and Melania Panel `
 
 ## Still not a standard desktop session
 
-This proves one specific QEMU VirtIO GPU window transition and real scanout. It does not implement DRM/GBM reacquisition across VT pause/resume, robust multi-output modesetting, a production window manager, screen locking and login integration, Xwayland or the complete XFCE feature set. `NATIVE_SESSION_READY=false` and the production login gate remain unchanged.
+This proves one specific QEMU VirtIO GPU window transition and real scanout. It does not implement DRM/GBM reacquisition across VT pause/resume, robust multi-output modesetting, a production window manager, screen locking and login integration, Xwayland or the complete desktop feature set. `NATIVE_SESSION_READY=false` and the production login gate remain unchanged.

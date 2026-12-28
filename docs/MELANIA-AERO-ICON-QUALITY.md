@@ -3,9 +3,9 @@
 ## Obiettivo
 
 Tre temi installabili: **Melania Light**, **Melania Dark** e **Melania Light on Dark Panel**.
-Identità di Melania Desktop ispirata al realismo leggero e alle superfici Aero di
-Windows 7, con disegni originali. Flat Remix fornisce unicamente l'inventario
-di nomi e cartelle per la compatibilità; nessuna grafica viene importata.
+L'identità grafica Melania unisce realismo leggero, superfici Aero, dettagli
+misurati e disegni dedicati. Gli inventari di compatibilità riguardano
+nomi e cartelle, non l'importazione di illustrazioni.
 
 ## Cosa è stato aggiornato
 
@@ -15,7 +15,7 @@ di nomi e cartelle per la compatibilità; nessuna grafica viene importata.
   multimediali e codice, con famiglie cromatiche distinte.
 - Computer, notebook, monitor, stampante, tastiera, mouse, dischi e USB.
 - Cestino vuoto/pieno, server, gruppo di lavoro, ricerca salvata e dischi ottici.
-- Comandi di Files/Explorer con forme autonome senza tasselli quadrati.
+- Comandi di Melania Files con forme autonome senza tasselli quadrati.
 - Indicatori Wi-Fi, audio, batteria, Bluetooth e rete con alto contrasto Light/Dark.
 - Icone categoria distinte (internet, office, sviluppo, grafica, sistema,
   giochi, istruzione ecc.), invece di un unico pittogramma generico.

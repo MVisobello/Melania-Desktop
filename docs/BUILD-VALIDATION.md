@@ -6,7 +6,7 @@ It separates four types of evidence:
 
 1. Offline manifest/asset audit (`scripts/audit-build.py`).
 2. GTK-independent legacy UX preview tests (`python3 -m unittest …`).
-3. Actual Rust compilation/tests (`scripts/verify-rust-linux.sh`) — **not run in ChatGPT environment** due to unavailable toolchain and DNS.
+3. Actual Rust compilation/tests (`scripts/verify-rust-linux.sh`) — **not run in the historical verification environment** due to unavailable toolchain and DNS.
 4. Actual nested Wayland compositor socket/IPC startup (`scripts/smoke-nested-wayland.sh`) — **not run here**; requires built binaries plus X11/Wayland host.
 
 A GREEN offline audit DOES NOT imply any Rust code compiles.
@@ -39,7 +39,7 @@ The last command deliberately tests **only compositor startup, socket creation a
 
 When this repository is uploaded to GitHub, `.github/workflows/linux-verify.yml` runs separate steps for Rust-only modules, GTK applications and Smithay. Compiler errors are preserved as build artifacts, so they can be corrected systematically. A separate job retains the X11 Tkinter-based demo tests to avoid confusing it with Wayland.
 
-## Known blockers in ChatGPT runtime (2026-10-29)
+## Historical build-environment blockers (2026-10-29)
 
 - `cargo`: unavailable
 - `rustc`: unavailable

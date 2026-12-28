@@ -15,4 +15,4 @@ La scheda GIO/GVfs di Melania Files dispone ora di **Annulla rinomina** e **Ripe
 
 I test Rust verificano rinomina, annullamento e ripetizione con file reali, protezione collisioni e sostituzione successiva dell'oggetto originale; i test Python controllano il wiring della GUI. Build GTK e sessioni Wayland sono richieste prima del merge.
 
-Il supporto è **condizionato agli attributi del provider**. Non è garantito che SFTP/SMB/WebDAV li forniscano. Un controllo identità + rinomina remota può comunque avere una finestra di gara (TOCTOU) se il server non implementa l'operazione in modo atomico. Non dichiarare ancora parità Nautilus.
+Il supporto è **condizionato agli attributi del provider**. Non è garantito che SFTP/SMB/WebDAV li forniscano. Un controllo identità + rinomina remota può comunque avere una finestra di gara (TOCTOU) se il server non implementa l'operazione in modo atomico. Il supporto rimane condizionato al provider.

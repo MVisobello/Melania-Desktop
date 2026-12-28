@@ -1,6 +1,6 @@
-# COSMIC group-aware auto-tiling — model transaction (Stage131)
+# Melania group-aware auto-tiling — model transaction (Stage131)
 
-COSMIC places multiple tabbed windows in **one** tiling slot. This Rust
+Tabbed windows occupy **one** tiling slot. This Rust
 policy adapter takes the current one-workspace `AutoTiling` and `TabGroups`
 states, clones the tiler, excludes hidden group members **on the clone only**,
 and returns one placement per active group plus the complete list of

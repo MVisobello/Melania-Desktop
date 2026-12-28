@@ -33,9 +33,7 @@ does not replace the active compositor on the host.
 
 ## Architecture/licensing
 
-Inspired by COSMIC's output-event-driven architecture and Smithay's
-`DrmDeviceNotifier` design, without importing or copying GPL-3.0-only
-COSMIC source. All implementation here is original MIT Melania Rust.
+The component implements device notification and presentation handling in Melania Rust using Smithay's public `DrmDeviceNotifier` API.
 
 ## Explicit limits
 

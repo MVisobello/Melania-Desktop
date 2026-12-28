@@ -6,7 +6,7 @@ L'autore ha approvato **l'immagine del 30 ottobre 2026** (mappamondo azzurro per
 - `tools/melania_fluent_reference.py`: 36 immagini effettivamente visibili nell'immagine approvata, estratte e convertite in PNG con alpha (160 colori, 192×192 pixel), incorporate nelle icone SVG.
 - `tools/build_melania_fluent_themes.py`: usa **prima** gli asset approvati e solo dopo la famiglia di disegni generati dal modulo `melania_fluent_artwork`.
 - `tools/test_melania_fluent_reference.py`: testa dimensioni, PNG integrati, SVG e alias essenziali.
-- Inventari `branding/coverage/reference-{dark,light}-paths.txt`: solo nomi dei file, non disegni Flat Remix.
+- Inventari `branding/coverage/reference-{dark,light}-paths.txt`: solo identificatori di compatibilità, non illustrazioni di terzi.
 - Varianti `Melania-Fluent-Light`, `Melania-Fluent-Dark` e `Melania-Fluent-Light-on-Dark-Panel`. Le icone simboliche e di sistema restano vettoriali e con contrasto specifico per tema.
 - `melania-config` usa ora **Melania-Fluent-Light** come predefinito. `melania-settings` espone tutti e 6 i temi, compresi quelli Aero precedenti.
 

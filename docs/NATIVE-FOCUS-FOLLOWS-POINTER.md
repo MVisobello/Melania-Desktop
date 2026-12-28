@@ -1,5 +1,5 @@
 # Native focus-follows-pointer (QEMU opt-in)
-This implements a COSMIC-style *sloppy focus* policy on the real Smithay
+This implements a configurable *focus follows pointer* policy on the real Smithay
 Wayland keyboard seat, driven by real libinput relative or absolute motion.
 The default remains **click-to-focus** (no behavior change for existing users).
 
@@ -21,7 +21,7 @@ Held buttons reset on device removal, libseat pause and udev GPU loss.
 **Acceptance boundary:** Pure Rust policy unit tests and structural
 input-wiring regressions are present. Full independent QEMU USB mouse motion
 → two real Wayland toplevels → observed keyboard-enter transitions, and
-physical multi-monitor/VT testing remain to be done. Do not claim COSMIC
+physical multi-monitor/VT testing remain to be done. Do not claim complete
 parity or enable `NATIVE_SESSION_READY` from this feature alone. Preserve labwc.
 
 ## Stage130 integrated QEMU acceptance (new, pending final CI)

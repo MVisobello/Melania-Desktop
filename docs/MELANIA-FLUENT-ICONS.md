@@ -1,6 +1,6 @@
 # Melania Fluent — icon pack for Melania Desktop
 
-The three icon variants are original illustrations **inspired by the Windows 11 / Fluent visual language**: compact colored special folders, approachable shapes, 2–3 color ramps, restrained shadows, geometric monochrome toolbar and system icons. These are **not Microsoft icons** and do not include proprietary Windows resources. The Flat Remix coverage is used for file and icon identifiers only — no Flat Remix artwork is copied.
+Melania Fluent defines three variants of the project's visual identity: compact colored special folders, approachable shapes, two or three color ramps, restrained shadows, and geometric monochrome toolbar and system icons. Its compatibility inventories cover icon identifiers; they are not sources of third-party artwork.
 
 ## Themes
 

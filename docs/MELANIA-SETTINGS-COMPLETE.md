@@ -1,4 +1,4 @@
-# Melania Desktop — Impostazioni GNOME-like e controlli finestra Windows 7
+# Melania Desktop — Impostazioni e controlli delle finestre
 
 Questa revisione completa l'interfaccia **GTK 4 reale**, senza sostituirla con screenshot o un prototipo Tk.
 
@@ -14,16 +14,15 @@ Le pagine di hardware ancora prive del relativo backend sono **informative** e n
 
 ## Barra del titolo
 
-La finestra Impostazioni mantiene il drag nativo `GtkHeaderBar`. I tre controlli personalizzati evocano Windows 7 (azzurri con gradienti; chiusura rossa) e chiamano le vere API GTK `minimize`, `maximize`, `unmaximize` e `close`. Il pulsante centrale modifica simbolo in base allo stato massimizzato. Melania Files mantiene i `windowcontrols` GTK nativi con lo stesso stile visivo attraverso `branding/window-chrome-win7.css`.
+La finestra Impostazioni mantiene il drag nativo `GtkHeaderBar`. I tre controlli personalizzati Melania (azzurri con gradienti; chiusura rossa) chiamano le vere API GTK `minimize`, `maximize`, `unmaximize` e `close`. Il pulsante centrale modifica simbolo in base allo stato massimizzato. Melania Files mantiene i `windowcontrols` GTK nativi con lo stesso stile visivo attraverso `branding/window-chrome-win7.css`.
 
 ## Icone
 
-Il tema principale resta **Melania Fluent Light**, con Dark e Light on Dark Panel. L'icona di categoria **Ufficio** è il disegno SVG originale e neutrale già presente in `tools/melania_office_artwork.py` (documenti, foglio, presentazione), senza il marchio Microsoft Office. Le icone delle applicazioni reali restano indipendenti.
+Il tema principale resta **Melania Fluent Light**, con Dark e Light on Dark Panel. L'icona di categoria **Ufficio** è il disegno SVG originale e neutrale già presente in `tools/melania_office_artwork.py` (documenti, foglio, presentazione), con un'identità neutrale. Le icone delle applicazioni reali restano indipendenti.
 
 ## Verifiche
 
-I file modificati sono sulla branch `feature/settings-gnome-complete-pages`.
 La pipeline `.github/workflows/linux-verify.yml` controlla il codice GTK e Rust; `wayland-smoke.yml` la sessione annidata.
 La nuova pipeline `.github/workflows/settings-visual.yml` costruisce il vero programma GTK e acquisisce su display virtuale gli screenshot delle pagine Sistema e Aspetto. Queste immagini sono **catture dell'applicazione**, non concept art.
 
-La revisione non modifica il tema GTK dell'host, GNOME, Cinnamon o le configurazioni hardware di Linux.
+La revisione non modifica il tema GTK dell'host o le configurazioni hardware di Linux.

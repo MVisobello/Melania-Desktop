@@ -8,4 +8,4 @@ La prova viene eseguita dal workflow `.github/workflows/files-gvfs-sftp.yml`, ch
 
 ## Limiti
 
-Il test verifica **SFTP con chiave SSH su loopback**, non la compatibilità con tutti i server SFTP, SMB o WebDAV, né le richieste di password e i dialoghi grafici su desktop reale. La compatibilità con server autentici e la parità Nautilus richiedono ulteriori prove documentate nella issue #78.
+Il test verifica **SFTP con chiave SSH su loopback**, non la compatibilità con tutti i server SFTP, SMB o WebDAV, né le richieste di password e i dialoghi grafici su desktop reale. La compatibilità con server autentici richiede ulteriori prove documentate nella issue #78.

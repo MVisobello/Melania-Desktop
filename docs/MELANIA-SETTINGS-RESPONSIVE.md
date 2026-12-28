@@ -1,13 +1,13 @@
 # Melania Settings — navigazione compatta e stato rete
 
-Questa revisione prosegue la UI GTK4 già ispirata a GNOME e mantiene **intatti** icon pack Fluent, pulsanti Windows 7, pannello e impostazioni host Linux.
+Questa revisione prosegue la UI GTK4 Melania e mantiene **intatti** icon pack Fluent, pulsanti delle finestre, pannello e impostazioni host Linux.
 
 ## Finestra stretta
 
 - Il nuovo pulsante `☰` nella `GtkHeaderBar` mostra/nasconde la sidebar: è un vero `GtkRevealer` e non un'immagine.
 - `Ctrl+B` attiva lo stesso comportamento anche se il focus è in un controllo delle Impostazioni (scope GTK Managed).
 - L'area principale rimane scorrevole e utilizza una larghezza minima meno rigida.
-- Il programma non forza la risoluzione del monitor e non cambia configurazioni di GNOME, Cinnamon o altri ambienti desktop.
+- Il programma non forza la risoluzione del monitor e non cambia configurazioni dell'ambiente desktop ospitante.
 - Su schermi molto stretti, il pannello laterale può essere nascosto manualmente. **Non** si dichiara di avere un breakpoint automatico ancora non implementato.
 
 ## Stato della rete

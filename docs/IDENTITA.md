@@ -21,7 +21,7 @@ Colori guida: blu vivo `#1672F4`, blu profondo `#094CD4`, navy `#0A1E37`, azzurr
 ## Principi visivi
 
 - Aspetto Aero contemporaneo, con materiali vetrosi e ombre misurate.
-- Menu Start, taskbar e icone con memoria muscolare di Windows 7, senza loghi Windows.
+- Menu Start, barra delle applicazioni e icone Melania con una navigazione riconoscibile e coerente.
 - Pannello rapido compatto in basso a destra, notifiche e calendario separabili.
 - **Impostazioni**, non «Pannello di controllo».
 - Melania Files: griglia contenuti, area di navigazione, pannello dettagli.

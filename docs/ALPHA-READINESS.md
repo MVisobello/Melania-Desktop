@@ -16,7 +16,7 @@ This checklist distinguishes **automated evidence** from **manual validation**. 
 - [ ] Test Start keyboard activation, typing into search, power menu and focus.
 - [ ] Test panel layout at top/bottom, tray toggles and clock alignment at different scales.
 - [ ] Test Files: tabs, copy/move, rename, delete, drag-and-drop, GVfs mounts and permissions.
-- [ ] Test Settings navigation: every page accessible, changes persist, XFCE-equivalent options audited.
+- [ ] Test Settings navigation: every page accessible, changes persist, settings catalogue audited.
 - [ ] Test Light, Dark and Aero themes, icon coverage and window controls.
 - [ ] Check multi-monitor, HiDPI, keyboard layouts and failure recovery.
 - [ ] Record known limitations and provide an uninstall/rollback procedure.
