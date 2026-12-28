@@ -24,7 +24,7 @@ dal sistema Linux Mint. La build riduce la necessità di librerie extra,
 
 ## Prova nella macchina virtuale Mint
 
-Apri una sessione grafica Cinnamon/Xfce/MATE nella VM, poi scarica
+Apri una sessione grafica funzionante nella VM, poi scarica
 l'artifact `melania-nested-preview-mint22-linux-x86_64` dal workflow
 **Melania Linux Mint 22 compatibility preview** di GitHub Actions.
 

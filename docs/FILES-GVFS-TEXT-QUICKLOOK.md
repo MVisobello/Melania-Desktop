@@ -13,4 +13,4 @@ La scheda file di rete può mostrare un'**anteprima rapida di sola lettura** tra
 
 ## Limiti
 
-Non sono ancora presenti anteprime immagine, video, PDF o miniature di sistema. La funzione è una base sicura verso Quick Look, **non** un sistema completo di anteprime equivalente a Nautilus. Vedere issue #78.
+Non sono ancora presenti anteprime immagine, video, PDF o miniature di sistema. La funzione è una base sicura verso Quick Look, **non** un sistema completo di anteprime. Vedere issue #78.

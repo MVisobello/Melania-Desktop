@@ -1,13 +1,12 @@
-# Melania Desktop — Best of Cinnamon, XFCE, GNOME and COSMIC
+# Melania Desktop — roadmap di prodotto
 Data di valutazione: 30 ottobre 2026
 Stato: decisioni architetturali e milestone; non dichiarare implementate le funzionalità qui pianificate.
 
 ## Principio di prodotto
 
-**Cinnamon come comportamento predefinito; XFCE come disciplina delle risorse;
-GNOME come metodo di navigazione; COSMIC per i flussi avanzati.**
-Melania rimane un DE indipendente Rust, GTK4, Wayland/Smithay, con identità
-Aero Glass e shell tradizionale. Non sarà una copia estetica dei quattro DE.
+Melania Desktop propone un ambiente familiare, leggero, leggibile e adatto
+a flussi di lavoro avanzati. L'architettura è Rust, GTK4 e Wayland/Smithay,
+con un'identità Aero Glass e una shell coerente.
 
 Principi inderogabili:
 1. Barra delle applicazioni, menu Melania e icone desktop tradizionali sempre disponibili.
@@ -19,29 +18,29 @@ Principi inderogabili:
 5. Le funzioni di shell/compositor non devono mettere a rischio i dati utente.
 6. Distinguere una demo Tk da un componente reale Rust/GTK/Wayland.
 
-## Matrice di selezione funzionale
+## Matrice delle funzionalità
 
-| Sottosistema | Cosa prendiamo | Ispirazione | Decisione |
-|---|---|---|---|
-| Desktop | icone, click destro, trascinamento sicuro, ordinamento | Cinnamon/Nemo, XFCE | P0 |
-| Menu Start | categorie, ricerca istantanea, preferiti, app recenti | Cinnamon + ricerca GNOME/COSMIC | P0 |
-| Taskbar | finestre raggruppate, pinnate, tooltip, anteprime, tray | Cinnamon + XFCE | P0 |
-| Settings | sezioni ricercabili, impostazioni oneste, backup/reset | GNOME/COSMIC/Cinnamon | P0 |
-| Files | schede, rete, ricerca, rinomina multipla, preview, proprietà | Nemo, Thunar, Nautilus | P0-P1 |
-| Window management | snap ai bordi, massimizza, minimizza, alt-tab | Cinnamon/XFCE | P0 |
-| Workspaces | conteggio fisso e panoramica; dinamici opzionali | GNOME/COSMIC | P0/P1 |
-| Quick settings | Wi-Fi, Bluetooth, audio, luminosità, energia | GNOME | P0/P1 |
-| Sistema | notifiche D-Bus, sessione, blocco, avvio automatico | XFCE/GNOME | P1 |
-| Accessibilità | ingrandimento, alto contrasto, lettore schermo, navigazione tastiera | GNOME | P1 |
-| Ricerca globale | applicazioni + file indicizzati + impostazioni | GNOME/COSMIC | P1 |
-| Scorciatoie | editor, conflitti, layout, gesti trackpad | GNOME/COSMIC | P1 |
-| Finestre avanzate | auto-tiling per workspace, stack a schede, focus hints | COSMIC | P2 |
-| Personalizzazione | colore accent, densità, temi e layout predefiniti | COSMIC/Cinnamon | P1-P2 |
-| Pannelli/plugin | aggiungi, sposta, ordina componenti | Cinnamon/XFCE | P2 |
-| File manager esteso | dispositivi, rete SMB/SFTP, undo operazioni, monitor | Nemo/Thunar/Nautilus | P2 |
-| Multischermo | scala, disposizione, DPI, mapping workspace | GNOME/COSMIC | P2 |
-| Sessione | logout, shutdown, ripristino finestre, lock screen | XFCE/GNOME | P2 |
-| App store / update | frontend PackageKit/Flatpak, senza duplicare backend | COSMIC | P3 |
+| Sottosistema | Funzionalità | Priorità |
+| --- | --- | --- |
+| Desktop | icone, click destro, trascinamento sicuro, ordinamento | P0 |
+| Menu Start | categorie, ricerca istantanea, preferiti, app recenti | P0 |
+| Taskbar | finestre raggruppate, pinnate, tooltip, anteprime, tray | P0 |
+| Settings | sezioni ricercabili, impostazioni oneste, backup/reset | P0 |
+| Files | schede, rete, ricerca, rinomina multipla, preview, proprietà | P0-P1 |
+| Window management | snap ai bordi, massimizza, minimizza, alt-tab | P0 |
+| Workspaces | conteggio fisso e panoramica; dinamici opzionali | P0/P1 |
+| Quick settings | Wi-Fi, Bluetooth, audio, luminosità, energia | P0/P1 |
+| Sistema | notifiche D-Bus, sessione, blocco, avvio automatico | P1 |
+| Accessibilità | ingrandimento, alto contrasto, lettore schermo, navigazione tastiera | P1 |
+| Ricerca globale | applicazioni + file indicizzati + impostazioni | P1 |
+| Scorciatoie | editor, conflitti, layout, gesti trackpad | P1 |
+| Finestre avanzate | auto-tiling per workspace, stack a schede, focus hints | P2 |
+| Personalizzazione | colore accent, densità, temi e layout predefiniti | P1-P2 |
+| Pannelli/plugin | aggiungi, sposta, ordina componenti | P2 |
+| File manager esteso | dispositivi, rete SMB/SFTP, undo operazioni, monitor | P2 |
+| Multischermo | scala, disposizione, DPI, mapping workspace | P2 |
+| Sessione | logout, shutdown, ripristino finestre, lock screen | P2 |
+| App store / update | frontend PackageKit/Flatpak, senza duplicare backend | P3 |
 
 ### Da NON imitare
 
@@ -65,7 +64,7 @@ Principi inderogabili:
 - `melania-workspaces`: modello reale di assegnazione finestre, numeri fissi;
   workspace dinamici non ancora presenti.
 - `melania-files`: già esteso rispetto alla prima versione, ma non
-  equivalente a un sostituto completo e collaudato di Nemo/Thunar/Nautilus.
+  un gestore file completo collaudato in tutti gli scenari previsti.
 - `melania-notifyd`: notifica freedesktop e snapshot di sessione in sviluppo.
 - Aero GPU: GLSL presente ma compositing background blur da completare.
 
@@ -125,12 +124,12 @@ Limitazioni M1:
 - Avvio automatico XDG, session restore opt-in, login manager lasciato al sistema.
 - Indice delle preferenze cercabili, diagnostica e reset della sola sessione Melania.
 
-## Milestone 4 — Window Management COSMIC
+## Milestone 4 — Gestione avanzata delle finestre
 
 - Auto-tiling OFF per default e attivazione per workspace.
 - Stack di finestre come gruppo di tab (con gestione focus e DnD sicuri).
 - Snap Assist per scegliere seconda finestra, separato dal file DnD.
-- Overlay panoramica in stile GNOME, senza rimuovere la taskbar.
+- Panoramica delle finestre, senza rimuovere la barra delle applicazioni.
 - Workspace dinamici opzionali SOLO dopo test su finestre trasferite,
   chiuse, minimizzate, monitor secondario, sospensione.
 - Compositor GLES con backdrop capture e separable blur, frame pacing,
@@ -155,15 +154,4 @@ Limitazioni M1:
   frame-time e responsiveness su CPU lenta.
 - Livello qualità accessibilità con tastiera senza puntatore.
 - Versione pre-alpha fino a prova end-to-end su sessione reale.
-- Non pubblicare promesse equivalenza completa con i quattro DE.
-
-## Riferimenti consultati (funzionalità, non codice copiato)
-
-- Linux Mint Cinnamon Developer Guide:
-  https://linuxmint-developer-guide.readthedocs.io/en/latest/cinnamon.html
-- Cinnamon Spices: https://cinnamon-spices.linuxmint.com/
-- XFCE Documentation: https://xfce.readthedocs.io/latest/
-- GNOME Help Multitasking: https://help.gnome.org/gnome-help/multitasking.html.it
-- GNOME Quick Settings: https://help.gnome.org/gnome-help/shell-introduction.html
-- System76 COSMIC guide: https://support.system76.com/support/pop-basics
-- Fedora COSMIC Spin: https://fedoraproject.org/spins/cosmic/
+- Non dichiarare complete funzionalità che non hanno superato le verifiche.

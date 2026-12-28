@@ -2,9 +2,7 @@
 
 This milestone addresses the main distinction between our earlier QEMU
 CPU/dumb-buffer compositor proof and a hardware-backed Wayland compositor.
-The implementation is **original Rust/Smithay code**, architecturally
-informed by COSMIC's separation between output scenes, GPU renderer,
-DRM pageflip events and seat ownership. No COSMIC GPL source was copied.
+The implementation separates output scenes, GPU rendering, DRM page-flip events and seat ownership in Rust using Smithay.
 
 ## Actual pixel path
 

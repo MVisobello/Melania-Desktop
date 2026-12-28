@@ -11,7 +11,7 @@ Set di icone proprietario per Melania Desktop: look Aero moderno, riconoscibile,
 - Icone a 16 e 24 px disegnate in forma semplificata: non si riduce soltanto la grafica grande.
 - Anteprime `branding/melania-icons-banner.png` e `branding/anteprima-melania-icons.png`.
 
-## Come installare (senza modificare Cinnamon)
+## Come installare (senza modificare il desktop ospitante)
 Dalla cartella principale del progetto:
 
 ```bash
@@ -19,7 +19,7 @@ Dalla cartella principale del progetto:
 ./scripts/install-melania-icons.sh --check
 ```
 
-Il tema viene copiato in `${XDG_DATA_HOME:-~/.local/share}/icons/Melania`. L'impostazione del tema in Cinnamon **non viene cambiata** automaticamente.
+Il tema viene copiato in `${XDG_DATA_HOME:-~/.local/share}/icons/Melania`. L'impostazione del tema nel desktop ospitante **non viene cambiata** automaticamente.
 
 Se vuoi scegliere Melania come tema icone per *tutto* il desktop GTK corrente, dopo aver valutato l'effetto sulle altre applicazioni:
 
@@ -50,7 +50,7 @@ Nel codice `melania-files`, `melania-desktop-surface`, `melania-panel` e `melani
 Le icone vengono referenziate per nome freedesktop (ad es. `folder-documents`, `application-pdf`, `network-wireless`). Le icone di programmi esterni non disegnati da Melania vengono cercate nei temi ereditati: non vengono sostituite arbitrariamente.
 
 ## Regole per i prossimi disegni
-- Mai usare materiale protetto di Microsoft, Apple o altri produttori.
+- Non incorporare materiale proprietario o di terzi senza la relativa autorizzazione.
 - Le silhouette devono essere riconoscibili a 16 px.
 - Privilegiare blu, azzurro, ardesia e variazioni cromatiche funzionali (verde fogli di calcolo, rosa PDF, viola fotografie).
 - Accessibilità: le icone non devono essere l'unico indicatore di stato; prevedere testo, tooltip e focus tastiera.

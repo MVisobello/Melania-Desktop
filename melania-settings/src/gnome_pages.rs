@@ -663,6 +663,74 @@ pub fn build_page(stack:&Stack, key:&str)->Option<GtkBox> {
         });
         privacy.append(&erase_recent);
         privacy.append(&erase_feedback);
+        group(&privacy, "Ricerca file nel menu Start");
+        privacy.append(&info_row("system-search", "Indice locale facoltativo",
+            "Cerca soltanto nomi di file e cartelle nelle aree selezionate. L’indice resta in memoria; nessun contenuto viene letto o trasmesso. Cartelle nascoste, collegamenti e volumi remoti sono esclusi."));
+        let index_prefs=melania_config::load().unwrap_or_default();
+        let enable=gtk::CheckButton::with_label("Abilita ricerca file nel menu Start");
+        enable.set_active(index_prefs.start_file_search);
+        privacy.append(&enable);
+        let scopes=GtkBox::new(Orientation::Vertical,5);
+        scopes.set_sensitive(index_prefs.start_file_search);
+        let feedback=label("", "settings-action-feedback");
+        for (caption,_,bit) in melania_config::START_FILE_SCOPES{
+            let check=gtk::CheckButton::with_label(caption);
+            check.set_active(index_prefs.start_file_scopes&bit!=0);
+            let message=feedback.clone();
+            check.connect_toggled(move |check|{
+                let result=melania_config::load().and_then(|mut prefs|{
+                    if check.is_active(){prefs.start_file_scopes|=bit;}else{prefs.start_file_scopes&=!bit;}
+                    melania_config::save(&prefs)
+                });
+                message.set_text(&match result{Ok(())=>"Cartelle di ricerca aggiornate.".into(),
+                    Err(error)=>format!("Preferenza non salvata: {error}")});
+            });
+            scopes.append(&check);
+        }
+        privacy.append(&scopes);
+        let refresh=Button::with_label("Aggiorna indice alla prossima ricerca");
+        refresh.add_css_class("settings-save");refresh.set_halign(Align::Start);
+        refresh.set_sensitive(index_prefs.start_file_search);
+        let scopes_for_enable=scopes.clone();let refresh_for_enable=refresh.clone();
+        let message=feedback.clone();
+        enable.connect_toggled(move |check|{
+            let enabled=check.is_active();
+            let result=melania_config::load().and_then(|mut prefs|{prefs.start_file_search=enabled;melania_config::save(&prefs)});
+            match result{
+                Ok(())=>{
+                    scopes_for_enable.set_sensitive(enabled);refresh_for_enable.set_sensitive(enabled);
+                    message.set_text(if enabled{"Ricerca file disponibile dalle prossime ricerche nel menu Start."}
+                        else{"Ricerca file disattivata; l’indice in memoria viene cancellato."});
+                },
+                Err(error)=>message.set_text(&format!("Preferenza non salvata: {error}")),
+            }
+        });
+        let message=feedback.clone();
+        refresh.connect_clicked(move |_|{
+            let result=melania_config::load().and_then(|mut prefs|{prefs.start_file_index_revision=prefs.start_file_index_revision.wrapping_add(1);melania_config::save(&prefs)});
+            message.set_text(&match result{Ok(())=>"Indice da ricostruire alla prossima ricerca.".into(),
+                Err(error)=>format!("Impossibile aggiornare la preferenza: {error}")});
+        });
+        privacy.append(&refresh);privacy.append(&feedback);
+        if std::env::var_os("MELANIA_SMOKE_START_FILE_INDEX").is_some(){
+            // Real control geometry for the isolated GTK integration test,
+            // updated after scrolling; no test-only activation route.
+            let weak=enable.downgrade();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(180),move ||{
+                if let Some(check)=weak.upgrade(){
+                    if check.is_mapped(){
+                        if let Some(window)=check.root().and_then(|r|r.downcast::<gtk::Window>().ok()){
+                            if let Some(rect)=check.compute_bounds(&window){
+                                use std::io::Write;
+                                let _=std::io::stderr().lock().write_all(format!("MELANIA_SETTINGS_INDEX_CONTROL enable {} {}\n",
+                                    (rect.x()+rect.width()/2.) as i32,(rect.y()+rect.height()/2.) as i32).as_bytes());
+                            }
+                        }
+                    }
+                    gtk::glib::ControlFlow::Continue
+                }else{gtk::glib::ControlFlow::Break}
+            });
+        }
         Some(privacy)
         },
         "region" => {

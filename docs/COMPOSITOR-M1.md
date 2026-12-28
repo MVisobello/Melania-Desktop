@@ -13,7 +13,7 @@ Su Linux con X11 o Wayland già funzionante, installa Rust/Cargo, git, librerie 
 ./scripts/bootstrap-nested-compositor.sh
 ```
 
-Lo script scarica **Smithay v0.7.0** in `.build/` e avvia `smallvil -c` con il client GTK di Melania come programma di test. Smallvil è mantenuto dal progetto Smithay, non è KDE, GNOME o Cinnamon. Il codice non viene distribuito nel nostro archivio; durante l'installazione è necessario Internet.
+Lo script scarica **Smithay v0.7.0** in `.build/` e avvia `smallvil -c` con il client GTK di Melania come programma di test. Smallvil è mantenuto dal progetto Smithay. Il codice non viene distribuito nel nostro archivio; durante l'installazione è necessario Internet.
 
 Se il backend di `smallvil` fallisce, consulta l'output e i prerequisiti hardware/driver (EGL/Wayland). **Non** avviare dalla schermata di login né cancellare la sessione preesistente.
 

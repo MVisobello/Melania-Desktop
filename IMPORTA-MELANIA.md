@@ -4,7 +4,7 @@ Il repository e' privato. L'accesso di scrittura e' stato verificato tramite il 
 
 ## Un solo caricamento (senza scompattare)
 
-1. Scarica `Melania-Desktop-v0.38-Git-Initial.bundle` dal messaggio ChatGPT. Dimensione: circa 14 MB.
+1. Scarica `Melania-Desktop-v0.38-Git-Initial.bundle` dalla distribuzione del progetto. Dimensione: circa 14 MB.
 2. Apri `https://github.com/MVisobello/Melania-Desktop/upload/main`.
 3. Seleziona dal telefono/computer il file **con lo stesso nome**, senza rinominarlo e senza estrarlo.
 4. In basso seleziona `Commit directly to the main branch` e conferma.

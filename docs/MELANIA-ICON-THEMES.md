@@ -1,12 +1,10 @@
 # Melania — pacchetti icone Light, Dark, Light on Dark Panel
 
 ## Identità originale
-Il riferimento Flat Remix Yellow (archivio del 19 novembre 2025) serve **solo a
-catalogare nomi, contesti e collegamenti**. Non sono stati copiati SVG, PNG,
-disegni, palette o gradienti da Flat Remix.
+Gli inventari di copertura servono esclusivamente per verificare gli identificatori di compatibilità e non incorporano disegni, palette o gradienti di terzi.
 
 La grafica di Melania usa le risorse già presenti in
-`branding/Melania-Aero-Classic` e `branding/Melania` (cartelle Windows 7/Aero,
+`branding/Melania-Aero-Classic` e `branding/Melania` (cartelle Aero,
 riflessi, dispositivi, categorie, logo della mezzaluna) integrate da simboli
 vettoriali originali generati in blu/vetro. Le icone terze già incorporate nel
 precedente pack Melania rimangono provenienti da *quel pack*; rispettare le
@@ -24,7 +22,7 @@ Il builder usa un inventario testuale dei nomi derivato dal riferimento:
 - Gli alias duplicati usano link simbolici ai file SVG Melania: la compatibilità
   dei nomi **non implica** che ogni alias abbia un disegno unico fatto a mano.
   Le icone mancanti vengono risolte con motivi vettoriali di Melania.
-- L'inventario e i test sono indipendenti dai file grafici Flat Remix.
+- L'inventario e i test sono indipendenti da risorse grafiche esterne.
 
 ## Varianti di tema freedesktop
 
@@ -52,7 +50,7 @@ bash scripts/install-melania-icon-variants.sh
 
 L'installazione avviene solo in
 `$XDG_DATA_HOME/icons` (predefinito `~/.local/share/icons`).
-Non modifica GNOME, Cinnamon, XFCE, KDE o le preferenze del desktop host.
+Non modifica le preferenze del desktop ospitante.
 
 In Melania: **Impostazioni → Aspetto → Pacchetto icone Melania** e selezionare
 la variante. La finestra Settings applica subito la selezione se le icone
@@ -68,7 +66,7 @@ estrarre in una cartella e passare il percorso allo script d'installazione.
 
 ## Criteri di qualità
 - Copertura di tutti i percorsi degli inventari in ogni variante.
-- Esame XML SVG (nessun collegamento a icone Flat Remix).
+- Esame XML SVG (nessun collegamento a illustrazioni esterne).
 - Differenza di leggibilità delle icone d'azione light/dark.
 - Logo e cartelle originarie Melania mantenuti.
 - Installazione isolata senza modificare il tema del desktop host.

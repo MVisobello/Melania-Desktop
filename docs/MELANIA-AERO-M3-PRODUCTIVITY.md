@@ -2,7 +2,7 @@
 
 ## Decisioni che NON cambiano
 - Nome e marchio Melania: mezzaluna blu e punto; nessuna sostituzione.
-- Desktop in stile Windows 7 Aero, barra in basso, menu Start classico,
+- Scrivania Melania Aero, barra in basso, menu Start classico,
   file manager a finestre tradizionali e trasparenze azzurre.
 - Il codice Rust/GTK4/Wayland-Smithay è la base reale, il Tk UX-Lab non lo è.
 - Ripristino, drag-and-drop, clipboard, trash, scorciatoie già funzionanti,
@@ -10,9 +10,9 @@
 - GPU backdrop blur reale e animazioni del compositore NON vengono spacciati
   come completati da una modifica CSS GTK.
 
-## Modifiche M3 — ispirazione ai quattro desktop
+## Modifiche M3 — produttività e navigazione
 
-### Cinnamon/XFCE: taskbar non invasiva
+### Barra delle applicazioni non invasiva
 - Preferenza persistente `group_windows` (predefinita `false` per non
   cambiare la barra che l'utente ha approvato).
 - Modalità raggruppata opzionale per app-id: finestra singola mantiene
@@ -24,7 +24,7 @@
 - La lista delle finestre è ospitata in uno scroller orizzontale GTK invece
   di occupare sempre tutta la larghezza, mantenendo i controlli tray.
 
-### GNOME/COSMIC: ricerca unificata conservando Start classico
+### Ricerca unificata nel menu Start
 - Ricerca Start per le app .desktop già disponibili (GIO).
 - Ricerca di sezioni reali di Melania Settings: `appearance`, `desktop`,
   `workspaces`, `network`, `accessibility`, `system`.
@@ -78,9 +78,9 @@
 
 ## Da completare — deliberatamente non dichiarato pronto
 - Anteprime thumbnail delle finestre vere dal compositor.
-- Tiling COSMIC, panoramica GNOME, workspace dinamici, plugin isolati.
+- Tiling automatico, panoramica delle finestre, spazi dinamici e plugin isolati.
 - Funzioni di rete/audio/schermo via D-Bus complete e collaudate.
 - Ricerca globale indicizzata del contenuto dei file.
 - Gestione multi-monitor avanzata, recupero sessione, GPU backdrop blur.
 
-Vedere `docs/MELANIA-BEST-OF-FOUR-ROADMAP.md` per le milestone rimanenti.
+Vedere `docs/MELANIA-PRODUCT-ROADMAP.md` per le milestone rimanenti.

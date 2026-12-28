@@ -10,7 +10,7 @@ Sorgenti **pre-alpha**. Non ancora compilati e verificati con Cargo/GTK/Smithay.
 
 Il repository GitHub di destinazione deve essere **privato** e idealmente vuoto, con nome `Melania-Desktop`.
 
-Dopo aver consentito a ChatGPT GitHub App l'accesso al nuovo repository, sara' possibile caricare i sorgenti dal collegamento GitHub. La connessione del solo profilo OAuth non basta: l'app deve avere accesso al repository.
+Per pubblicare i sorgenti serve un account GitHub con autorizzazione di scrittura sul repository.
 
 Per caricare da Linux con un client Git autenticato:
 

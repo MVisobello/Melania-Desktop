@@ -1,7 +1,7 @@
 # Stage 108 — persistent DRM idle and actual reused GBM scanout
 
 Melania continues its original Rust/Smithay native compositor development
-with COSMIC Comp as an **architecture reference**, not copied GPL source.
+using its own persistent GPU resource lifecycle.
 
 ## Bug fixed: idle compositor could quit after twelve seconds
 

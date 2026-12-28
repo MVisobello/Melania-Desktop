@@ -25,7 +25,7 @@ Il DnD di `melania-files` e `wl_data_device` rimane separato dal trascinamento d
 ## Prova su Linux
 
 1. `./scripts/check-melania-v08.sh` — esegue test e compilazione;
-2. `./scripts/run-melania-v08.sh` — avvia la sessione annidata, senza sostituire Cinnamon;
+2. `./scripts/run-melania-v08.sh` — avvia la sessione annidata, senza sostituire la sessione ospitante;
 3. In un altro terminale: `./scripts/melania-winctl.sh list` e `./scripts/melania-winctl.sh minimize 1`, poi `activate 1`.
 
 **Non eseguito qui:** mancano toolchain Rust e SDK GTK 4. Le operazioni sopra sono istruzioni per il collaudo e non un risultato già ottenuto.

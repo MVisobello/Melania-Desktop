@@ -60,6 +60,10 @@ pub struct Preferences {
     pub files_remember_folders: bool,
     pub files_group_by_type: bool,
     pub files_track_recent: bool,
+    /// Optional filename-only Start index. No scan unless explicitly enabled.
+    pub start_file_search: bool,
+    pub start_file_scopes: u8,
+    pub start_file_index_revision: u32,
 }
 impl Default for Preferences {
     fn default() -> Self { Self {
@@ -72,8 +76,15 @@ impl Default for Preferences {
         panel_auto_hide: false, panel_centered_apps: false, show_battery_percentage: false, panel_opacity: 94,
         desktop_wallpaper: String::new(), desktop_wallpaper_fit: "cover".into(),
         desktop_show_icons: true, desktop_show_trash: true, files_view_mode: FilesViewMode::Details, files_remember_folders: true, files_group_by_type: false, files_track_recent: true,
+        start_file_search:false,start_file_scopes:1,start_file_index_revision:0,
     } }
 }
+/// Only these explicit local user-directory categories are indexable. A zero
+/// mask is valid and means no selected directories (not an unrestricted search).
+pub const START_FILE_SCOPES:[(&str,&str,u8);6]=[
+    ("Documenti","DOCUMENTS",1),("Download","DOWNLOAD",2),("Scrivania","DESKTOP",4),
+    ("Immagini","PICTURES",8),("Musica","MUSIC",16),("Video","VIDEOS",32),
+];
 /// Per-user recent Start launches shared between Panel and Settings.
 /// This does not touch GNOME/XFCE/KDE recent documents or system settings.
 pub fn recent_apps_path() -> Option<PathBuf> {
@@ -208,6 +219,9 @@ impl Preferences {
                 "files_remember_folders" => if let Some(b)=as_bool(){prefs.files_remember_folders=b;},
                 "files_group_by_type" => if let Some(b)=as_bool(){prefs.files_group_by_type=b;},
                 "files_track_recent" => if let Some(b)=as_bool(){prefs.files_track_recent=b;},
+                "start_file_search" => if let Some(b)=as_bool(){prefs.start_file_search=b;},
+                "start_file_scopes" => if let Ok(mask)=v.parse::<u8>(){if mask<=63{prefs.start_file_scopes=mask;}},
+                "start_file_index_revision" => if let Ok(revision)=v.parse::<u32>(){prefs.start_file_index_revision=revision;},
                 "files_view_mode" => if let Some(mode)=FilesViewMode::from_key(v){prefs.files_view_mode=mode;},
                 _ => {}, // future versions can read older/newer files
             }
@@ -215,13 +229,14 @@ impl Preferences {
         prefs
     }
     pub fn to_text(&self) -> String { format!(
-        "# Melania Desktop preferences v1\ndark_mode={}\naero_glass={}\nanimations={}\nsnap_windows={}\npreview_windows={}\ndo_not_disturb={}\nblur_strength={}\nworkspace_count={}\ngroup_windows={}\nreduce_motion={}\nhigh_contrast={}\nicon_theme={}\npanel_height={}\npanel_position={}\npanel_auto_hide={}\npanel_centered_apps={}\nshow_battery_percentage={}\npanel_opacity={}\ndesktop_wallpaper={}\ndesktop_wallpaper_fit={}\ndesktop_show_icons={}\ndesktop_show_trash={}\nfiles_view_mode={}\nfiles_remember_folders={}\nfiles_group_by_type={}\nfiles_track_recent={}\n",
+        "# Melania Desktop preferences v1\ndark_mode={}\naero_glass={}\nanimations={}\nsnap_windows={}\npreview_windows={}\ndo_not_disturb={}\nblur_strength={}\nworkspace_count={}\ngroup_windows={}\nreduce_motion={}\nhigh_contrast={}\nicon_theme={}\npanel_height={}\npanel_position={}\npanel_auto_hide={}\npanel_centered_apps={}\nshow_battery_percentage={}\npanel_opacity={}\ndesktop_wallpaper={}\ndesktop_wallpaper_fit={}\ndesktop_show_icons={}\ndesktop_show_trash={}\nfiles_view_mode={}\nfiles_remember_folders={}\nfiles_group_by_type={}\nfiles_track_recent={}\nstart_file_search={}\nstart_file_scopes={}\nstart_file_index_revision={}\n",
         self.dark_mode, self.aero_glass, self.animations, self.snap_windows,
         self.preview_windows, self.do_not_disturb, self.blur_strength, self.workspace_count,
         self.group_windows, self.reduce_motion, self.high_contrast, self.icon_theme,
         self.panel_height, self.panel_position, self.panel_auto_hide, self.panel_centered_apps,
         self.show_battery_percentage, self.panel_opacity,
-        self.desktop_wallpaper, self.desktop_wallpaper_fit, self.desktop_show_icons, self.desktop_show_trash, self.files_view_mode.key(),self.files_remember_folders,self.files_group_by_type,self.files_track_recent)
+        self.desktop_wallpaper, self.desktop_wallpaper_fit, self.desktop_show_icons, self.desktop_show_trash, self.files_view_mode.key(),self.files_remember_folders,self.files_group_by_type,self.files_track_recent,
+        self.start_file_search,self.start_file_scopes,self.start_file_index_revision)
     }
     pub fn read_from(path: &Path) -> io::Result<Self> {
         match fs::read_to_string(path) {
@@ -450,5 +465,19 @@ mod tests {
         p.write_to(&path).unwrap();
         assert_eq!(Preferences::read_from(&path).unwrap(), p);
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod start_index_preferences_tests {
+    use super::*;
+    #[test]fn index_is_opt_in_and_mask_is_validated(){
+        let default=Preferences::default();
+        assert!(!default.start_file_search);assert_eq!(default.start_file_scopes,1);
+        let selected=Preferences::from_text("start_file_search=true\nstart_file_scopes=5\nstart_file_index_revision=9\n");
+        assert!(selected.start_file_search);assert_eq!(selected.start_file_scopes,5);assert_eq!(selected.start_file_index_revision,9);
+        assert_eq!(Preferences::from_text(&selected.to_text()),selected);
+        assert_eq!(Preferences::from_text("start_file_scopes=255").start_file_scopes,1);
+        assert_eq!(Preferences::from_text("start_file_scopes=0").start_file_scopes,0);
     }
 }

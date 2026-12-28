@@ -57,8 +57,7 @@ The new path is **not installable as a native login compositor**:
   session. Those require dedicated implementation and physical hardware QA.
 
 The current practical Melania session still uses labwc. Leave
-`NATIVE_SESSION_READY=false`. No COSMIC GPL source is imported; Melania
-uses Smithay public APIs and original MIT-licensed Rust.
+`NATIVE_SESSION_READY=false`. Melania uses Smithay public APIs and Rust.
 
 ### Seat epoch during shutdown
 

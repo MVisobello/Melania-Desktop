@@ -17,7 +17,7 @@ cleanup() {
 }
 trap cleanup EXIT
 export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
-export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1 MELANIA_SMOKE_DRAWER=1 MELANIA_SMOKE_FILES_GRID=1 MELANIA_SMOKE_FILES_TOOLBAR=1 MELANIA_SMOKE_FOLDER_MEMORY=1 MELANIA_SMOKE_FILES_ZIP=1 MELANIA_SMOKE_FILES_GROUPS=1 MELANIA_SMOKE_FILES_RECENT=1 MELANIA_SMOKE_FILES_CONFLICTS=1 MELANIA_SMOKE_FILES_HISTORY=1
+export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1 MELANIA_SMOKE_DRAWER=1 MELANIA_SMOKE_FILES_GRID=1 MELANIA_SMOKE_FILES_TOOLBAR=1 MELANIA_SMOKE_FOLDER_MEMORY=1 MELANIA_SMOKE_FILES_ZIP=1 MELANIA_SMOKE_FILES_GROUPS=1 MELANIA_SMOKE_FILES_RECENT=1 MELANIA_SMOKE_FILES_CONFLICTS=1 MELANIA_SMOKE_FILES_HISTORY=1 MELANIA_SMOKE_START_FILE_INDEX=1
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -p "$HOME/Desktop" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
 printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
@@ -1031,6 +1031,105 @@ for _ in $(seq 1 100); do
 done
 grep -Fqx launched "$tmp/search-launched"
 echo 'MELANIA_START_SEARCH_REAL=PASS' | tee -a "$log"
+# Test the optional file-name index using explicit fixture scope only.
+printf 'file di prova\n' > "$HOME/Documenti/Caffè-progetto-indice.txt"
+mkdir -p "$HOME/Documenti/.segreta"
+printf 'non indicizzare\n' > "$HOME/Documenti/.segreta/Nascondizefiro.txt"
+printf 'fuori scope\n' > "$HOME/Download/Fuorizefiro.txt"
+ln -s "$HOME/Download" "$HOME/Documenti/Collegamento"
+# Register an actual local MIME handler to verify opening a selected result,
+# rather than merely asserting a synthetic search event.
+printf '#!/bin/sh\nprintf "%%s\\n" "$1" > "%s"\n' "$tmp/index-opened" > "$tmp/index-launch"
+chmod 700 "$tmp/index-launch"
+cat > "$XDG_DATA_HOME/applications/melania-index-fixture.desktop" <<EOFINDEX
+[Desktop Entry]
+Type=Application
+Name=Melania Index Test
+NoDisplay=true
+Exec=$tmp/index-launch %f
+MimeType=text/plain;
+Terminal=false
+EOFINDEX
+printf '[Default Applications]\ntext/plain=melania-index-fixture.desktop;\n' > "$XDG_CONFIG_HOME/mimeapps.list"
+xdotool windowfocus --sync "$HOST_WINDOW"
+xdotool mousemove 32 773 click 1
+sleep .5
+search 'caffe-progetto-indice' '^MELANIA_START_RESULTS query=caffe-progetto-indice count=0 first=-$'
+test "$(grep -Fc MELANIA_FILE_INDEX_BUILD_BEGIN "$log" || true)" -eq 0
+# Open the real Settings page from the existing launcher. Toggle its actual
+# GTK checkbox; verify the saved configuration, not a simulated preference.
+search 'privacy' '^MELANIA_START_RESULTS query=privacy count=[1-9][0-9]* first=Impostazioni · Privacy e sicurezza$'
+xdotool key Return
+settings_id=''
+for _ in $(seq 1 100); do
+  settings_id="$("$BIN/melania-winctl" list | awk -F '\t' 'index($4,"Melania — Impostazioni"){print $1;exit}')"
+  [[ "$settings_id" =~ ^[0-9]+$ ]] && break
+  sleep .1
+done
+[[ "$settings_id" =~ ^[0-9]+$ ]] || { scrot -z -o "$out/melania-index-settings-failure.png";cat "$log";exit 1; }
+"$BIN/melania-winctl" activate "$settings_id"
+xdotool windowfocus --sync "$HOST_WINDOW"
+sleep .7
+# Position the page so the real index toggle is visible. The Settings
+# content is scrollable; marker coordinates reflect current allocation.
+xdotool mousemove 850 550 click --repeat 4 --delay 100 5
+sleep .5
+read -r ix iy < <(awk '$1=="MELANIA_SETTINGS_INDEX_CONTROL"&&$2=="enable"{x=$3;y=$4}END{print x,y}' "$log")
+[[ "$ix" =~ ^[0-9]+$ && "$iy" =~ ^-?[0-9]+$ ]]
+scrot -z -o "$out/melania-settings-indice-file.png"
+# Usual nested placement: second toplevel with the verified transient
+# cascade offset. Read the actual screenshot on failure.
+xdotool mousemove "$((ix+92))" "$((iy+90))" click 1
+for _ in $(seq 1 100); do grep -Fqx 'start_file_search=true' "$XDG_CONFIG_HOME/melania/settings.conf" && break;sleep .1;done
+grep -Fqx 'start_file_search=true' "$XDG_CONFIG_HOME/melania/settings.conf" ||
+  { scrot -z -o "$out/melania-index-enable-failure.png";cat "$log";exit 1; }
+grep -Fqx 'start_file_scopes=1' "$XDG_CONFIG_HOME/melania/settings.conf"
+"$BIN/melania-winctl" close "$settings_id"
+sleep .7
+xdotool windowfocus --sync "$HOST_WINDOW"
+xdotool mousemove 32 773 click 1
+sleep .5
+indexed_search(){
+  local query="$1" count="$2" seq=""
+  search "$query" "^MELANIA_START_RESULTS query=$query count=0 first=-$"
+  # Wait for the result of the final actual entry edit, not an earlier
+  # partial query or stale zero result.
+  seq="$(sed -n 's/^MELANIA_FILE_INDEX_REQUEST sequence=//p' "$log" | tail -1)"
+  [[ "$seq" =~ ^[0-9]+$ ]]
+  for _ in $(seq 1 125); do
+    grep -Eq "^MELANIA_FILE_INDEX_RESULTS sequence=$seq count=$count roots=1 limited=false$" "$log" && break
+    sleep .1
+  done
+  grep -Eq "^MELANIA_FILE_INDEX_RESULTS sequence=$seq count=$count roots=1 limited=false$" "$log" ||
+    { scrot -z -o "$out/melania-index-search-failure.png";cat "$log";exit 1; }
+}
+indexed_search 'nascondizefiro' 0
+indexed_search 'fuorizefiro' 0
+indexed_search 'caffe-progetto-indice' 1
+sleep .4
+scrot -z -o "$out/melania-start-ricerca-file.png"
+# With no app/catalog match, Enter invokes the real indexed file button.
+xdotool key Return
+for _ in $(seq 1 100); do [[ -f "$tmp/index-opened" ]] && break; sleep .1; done
+test "$(cat "$tmp/index-opened")" = "$HOME/Documenti/Caffè-progetto-indice.txt"
+grep -Fqx 'MELANIA_FILE_INDEX_OPENED' "$log"
+# Disable live through the persisted preference and prove the same query no
+# longer exposes results or launches the handler. Settings enable above used
+# the actual checkbox, this change exercises the live preference watcher.
+sed -i 's/^start_file_search=true$/start_file_search=false/' "$XDG_CONFIG_HOME/melania/settings.conf"
+sleep .8
+before_build="$(grep -Fc MELANIA_FILE_INDEX_BUILD_BEGIN "$log" || true)"
+rm -f "$tmp/index-opened"
+xdotool windowfocus --sync "$HOST_WINDOW"
+xdotool mousemove 32 773 click 1
+sleep .6
+search 'caffe-progetto-indice' '^MELANIA_START_RESULTS query=caffe-progetto-indice count=0 first=-$'
+xdotool key Return
+sleep .4
+test ! -e "$tmp/index-opened"
+test "$(grep -Fc MELANIA_FILE_INDEX_BUILD_BEGIN "$log" || true)" -eq "$before_build"
+xdotool key Escape
+echo 'MELANIA_START_FILE_INDEX_REAL=PASS' | tee -a "$log"
 # Reopen the real Files program from a fresh process in the isolated
 # Wayland session. Disk persistence must survive normal application shutdown.
 files_pid="$(awk '/MELANIA_CLIENT_STARTED program=.*melania-files pid=/{sub(/.*pid=/,""); print; exit}' "$log")"

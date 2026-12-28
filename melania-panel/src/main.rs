@@ -6,6 +6,8 @@ mod session_actions;
 mod start_history;
 mod start_favorites;
 mod start_search;
+mod file_index;
+mod start_file_search;
 mod battery_indicator;
 mod battery_model;
 mod panel_preferences;
@@ -672,6 +674,7 @@ fn start_window(app:&Application)->ApplicationWindow {
     let empty=label("Nessun risultato.","melania-launcher-hint");
     let rows=GtkBox::new(Orientation::Vertical,2);
     apps_box.append(&rows);
+    let file_results=start_file_search::FileResults::new(&w,&apps_box,&empty,&prefs);
     apps_box.append(&empty);
     scroll.set_child(Some(&apps_box));
     catalog.append(&scroll);
@@ -717,7 +720,7 @@ fn start_window(app:&Application)->ApplicationWindow {
         let rows_box=rows.clone();
         let first_search_result=first_search_result.clone();
         let search_ordered=search_ordered.clone();
-        let catalog_ready=catalog_ready.clone();
+        let catalog_ready=catalog_ready.clone();let file_results=file_results.clone();
         Rc::new(move ||{
             let term=query.text().trim().to_lowercase();
             let filter=category.get();
@@ -773,6 +776,7 @@ fn start_window(app:&Application)->ApplicationWindow {
                 "Ricerca applicazioni in corso…"
             }else{"Nessun risultato."});
             empty.set_visible(visible==0);
+            file_results.update(&term,visible!=0);
             if std::env::var_os("MELANIA_SMOKE_START_SEARCH").is_some() && catalog_ready.get() && !term.is_empty(){
                 let first=matches_ranked.first().map(|&(_,i)|rows[i].1.as_str()).unwrap_or("-");
                 eprintln!("MELANIA_START_RESULTS query={term} count={visible} first={first}");
@@ -815,10 +819,10 @@ fn start_window(app:&Application)->ApplicationWindow {
         filter();
     });
     let first_for_enter=first_search_result.clone();
-    let ready_for_enter=catalog_ready.clone();
+    let ready_for_enter=catalog_ready.clone();let file_for_enter=file_results.clone();
     query.connect_activate(move |entry|{
         if entry.text().trim().is_empty() || !ready_for_enter.get(){return;}
-        let first=first_for_enter.borrow().clone();
+        let first=first_for_enter.borrow().clone().or_else(||file_for_enter.first());
         if let Some(button)=first {button.emit_clicked();}
     });
     let reopened=body.clone();let reset_category=category.clone();
@@ -847,14 +851,15 @@ fn start_window(app:&Application)->ApplicationWindow {
         })
     };
     for app in START_BUILTINS {catalog_app_row(app);}
-    // Search exposes actual settings routes and XDG folders, not speculative
-    // indexed content. All Apps stays an app-only catalog.
+    // The catalog remains independent of the optional local file index.
+    // All Apps is still app-only; indexed names appear only during search.
     for (name,page,keywords) in [
         ("Aspetto","appearance","tema aero glass colori trasparenza scuro"),
         ("Schermo","display","risoluzione rotazione monitor"),
         ("Rete e Bluetooth","network","wifi wi-fi bluetooth connessione"),
         ("Accessibilità","accessibility","contrasto animazioni"),
         ("Sistema","system","informazioni sistema"),
+        ("Privacy e sicurezza","privacy","privacy indice file indicizzazione ricerca locale"),
     ] {
         let caption=format!("Impostazioni · {name}");
         let button=icon_row(&caption,"preferences-system","melania-action");

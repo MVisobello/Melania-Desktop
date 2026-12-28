@@ -2,7 +2,7 @@
 
 ## Goal
 
-Make the already tested labwc-backed Melania environment selectable at the login manager while retaining Cinnamon/XFCE as fallbacks. The experimental native Rust DRM compositor is NOT installed as a production login session.
+Make the already tested labwc-backed Melania environment selectable at the login manager while retaining an existing session as fallback. The experimental native Rust DRM compositor is NOT installed as a production login session.
 
 The system-wide entry is a root-owned generic launcher with no embedded user checkout path. Each account registers its own compiled Melania checkout in a private configuration file.
 
@@ -33,7 +33,7 @@ The system-wide entry is a root-owned generic launcher with no embedded user che
 
    Exactly two new system paths are used: /usr/local/libexec/melania-labwc-launch and /usr/share/wayland-sessions/org.melaniadesktop.Labwc.desktop. Other installed desktop entries are untouched.
 
-6. Log out and select Melania Desktop (Labwc) in your login screen. Keep Cinnamon/XFCE as a selectable fallback and use a spare account for the first independent login test.
+6. Log out and select Melania Desktop (Labwc) in your login screen. Keep an existing session as a selectable fallback and use a spare account for the first independent login test.
 
 ## Optional precompiled checkout (Ubuntu 26.04 ABI, x86_64)
 
@@ -84,4 +84,4 @@ The --status mode inspects registration without modification. Install and uninst
 - Register-user is not allowed with sudo. All system changes require an explicit separate administrator action.
 - Running this process never changes the default login choice, existing desktop config, native Rust compositor readiness or host services.
 - The CI tests use a disposable fake filesystem root and user config and exercise real generic Bash launching, collisions, symlinks and idempotent removal. Nothing is installed in the CI runner's /usr.
-- Real physical hardware login, multi-monitor operation, suspend/resume, extensive X11 application support and long-duration stability are still separate acceptance gates. This is a controlled opt-in, NOT certification of full XFCE parity.
+- Real physical hardware login, multi-monitor operation, suspend/resume, extensive X11 application support and long-duration stability are still separate acceptance gates. This is a controlled opt-in, NOT certification of a complete physical desktop session.

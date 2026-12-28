@@ -1,9 +1,6 @@
 # Melania Native — Stage 107: kernel-backed per-output routing baseline
 
-COSMIC Comp is used as an **architectural reference**, not a source-code
-donor: its Rust/Smithay design separates GPU ownership, connectors, CRTCs,
-per-output render surfaces and output reconfiguration. Melania implements
-its own logic using the public drm-rs and Smithay APIs under its own license.
+Melania separates GPU ownership, connectors, CRTCs, per-output render surfaces and output reconfiguration using the public drm-rs and Smithay APIs.
 
 ## Implemented
 
@@ -44,5 +41,4 @@ simultaneously. A production backend still needs:
 5. long-running QEMU and physical-GPU testing.
 
 Keep the existing stable labwc session and
-`NATIVE_SESSION_READY=false`. No source is copied from cosmic-comp
-(GPL-3.0-only).
+`NATIVE_SESSION_READY=false`.

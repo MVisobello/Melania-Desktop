@@ -1,6 +1,6 @@
 # Melania Desktop — sessione Wayland autonoma con labwc
 
-Questa via realizza una sessione indipendente da Cinnamon usando il backend
+Questa via realizza una sessione indipendente dal desktop ospitante usando il backend
 Wayland/DRM/VT già funzionante di labwc/wlroots. Desktop, barra, Start,
 file manager, impostazioni e notifiche restano applicazioni Melania.
 Il compositore Smithay/Rust prosegue separatamente, senza esporre una sessione
@@ -16,9 +16,9 @@ nativa incompleta al display manager.
    già compilata per Melania (non modificare librerie di sistema).
 4. Eseguire: bash scripts/melania-labwc-session --check
 5. Eseguire: bash scripts/melania-labwc-session --stage
-6. Dentro Cinnamon, provare: bash scripts/melania-labwc-session --nested-test
+6. Dentro una sessione grafica esistente, provare: bash scripts/melania-labwc-session --nested-test
 
-La prova annidata non sostituisce Cinnamon né acquisisce il DRM/VT principale.
+La prova annidata non sostituisce la sessione ospitante né acquisisce il DRM/VT principale.
 Crea sempre un bus D-Bus privato anche se avviata da una sessione grafica
 già attiva; non aggiorna l'ambiente di attivazione D-Bus dell'host.
 Il comando --stage genera le voci nella directory target/melania-labwc-session
@@ -39,9 +39,9 @@ corrispondano alla build selezionata. Dopo un cambio di build ripetere
 `--stage` prima di `--check-login`. Usare l'installatore reversibile,
 non copiare direttamente la voce di staging nel display manager.
 
-Uscire da Cinnamon e scegliere Melania Desktop (Labwc) se il display manager
-supporta le sessioni Wayland. La sessione Cinnamon preesistente resta intatta.
-Per tornare alla condizione originale, selezionare Cinnamon dal login;
+Uscire dalla sessione grafica corrente e scegliere Melania Desktop (Labwc) se il display manager
+supporta le sessioni Wayland. La sessione preesistente resta intatta.
+Per tornare alla condizione originale, selezionare la sessione precedente dal login;
 per rimuovere la nuova voce usare:
 
 ```bash
@@ -68,7 +68,7 @@ selezionato soltanto quando `XDG_CURRENT_DESKTOP=Melania:labwc`. Il backend
 GTK fornisce selezione file e altre interfacce standard, mentre il backend
 wlroots gestisce Screenshot e ScreenCast. L'ambiente Wayland della sessione
 è importato nel bus D-Bus per attivare i portali corretti, senza scrivere
-configurazioni di Cinnamon o imporre un servizio utente globale.
+configurazioni del desktop ospitante o imporre un servizio utente globale.
 
 Su Mint 22 installare facoltativamente:
 
@@ -85,7 +85,7 @@ tocco per clic, scorrimento naturale, pulsante mouse primario e velocità
 del puntatore (-100…100). Il servizio Rust `melania-inputctl` scrive
 impostazioni utente validate e un file `rc.xml` generato
 **soltanto in** `~/.config/melania/labwc/`. Non altera mai
-`~/.config/labwc`, Cinnamon, XFCE o i parametri libinput globali.
+`~/.config/labwc`, il desktop ospitante o i parametri libinput globali.
 
 Solo la sessione autonoma Melania impiega il file generato. Il comando
 `melania-inputctl apply` salva e chiede `labwc --reconfigure`,
@@ -94,7 +94,7 @@ senza riavviare il desktop. L'anteprima annidata continua a usare
 La configurazione per singolo dispositivo, gesture avanzate e
 calibrazione touch non sono ancora complete.
 
-## Limitazioni e verifica prima di sostituire Cinnamon
+## Limitazioni e verifica prima di adottare Melania come sessione principale
 
 Il launcher è una prima implementazione: la sessione completa deve ancora
 essere avviata e collaudata su un Linux Mint reale prima di dichiararla pronta.
@@ -106,7 +106,7 @@ Decorazioni e gestione finestre sono temporaneamente quelle di labwc.
 
 Servono ancora prove di browser/XWayland, multi-monitor, sospensione e resume,
 hotplug, schermata di blocco, portali e condivisione schermo, notifiche,
-audio, stampa e ritorno a Cinnamon senza perdita di dati.
+audio, stampa e ritorno alla sessione precedente senza perdita di dati.
 Non impostare Melania come sessione predefinita finché queste verifiche
 non hanno avuto esito positivo.
 
@@ -114,7 +114,7 @@ non hanno avuto esito positivo.
 
 La sessione vera richiede i pacchetti `swaylock` e `swayidle`.
 Il programma Rust `melania-sessionctl` verifica di essere dentro una
-sessione Wayland labwc indipendente: rifiuta Cinnamon, la prova annidata,
+sessione Wayland labwc indipendente: rifiuta la sessione ospitante, la prova annidata,
 i test e le sessioni senza permesso esplicito. `swaylock -f` registra
 un autentico blocco tramite ext-session-lock/PAM; **non** è un overlay GTK.
 
