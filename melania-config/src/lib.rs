@@ -74,8 +74,10 @@ pub fn bundled_icon_paths() -> Vec<PathBuf> {
     // at CARGO_MANIFEST_DIR. Search the bundled XDG icon directory first.
     if let Some(data) = std::env::var_os("MELANIA_BUNDLE_DATA_DIR")
         .filter(|v| !v.is_empty()) {
-        let icons = PathBuf::from(data).join("icons");
-        if icons.is_dir() { paths.push(icons); }
+        let data = PathBuf::from(data);
+        for icons in [data.join("icons"), data.join("dist/melania-fluent-icons")] {
+            if icons.is_dir() { paths.push(icons); }
+        }
     }
     // A precompiled labwc build may run from a different checkout path
     // than the CI compiler's CARGO_MANIFEST_DIR.

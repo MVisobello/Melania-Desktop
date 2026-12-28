@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Real GTK icon resolution and real compositor pixels, inside an isolated Xvfb session.
+set -euo pipefail
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export MELANIA_ROOT="$ROOT"
+BIN="$ROOT/target/debug"
+mkdir -p "$ROOT/reports/approved-icons"
+out="$ROOT/reports/approved-icons"
+tmp="$(mktemp -d)"
+pid=''
+cleanup() {
+  if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+  rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
+export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1
+mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+mkdir -p "$HOME/Desktop/Archivio" "$HOME/Desktop/Desktop" "$HOME/Desktop/Immagini" "$HOME/Desktop/Progetti" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
+printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
+printf 'icon_theme=Melania-Fluent-Light\naero_glass=true\n' > "$XDG_CONFIG_HOME/melania/settings.conf"
+printf 'Materiale dimostrativo\n' > "$HOME/Note.txt"
+log="$out/approved-icons.log"
+"$BIN/melania-compositor" --command "$BIN/melania-desktop-surface" --command "$BIN/melania-panel" --command "$BIN/melania-files" >"$log" 2>&1 &
+pid=$!
+found=0
+for _ in $(seq 1 240); do
+  kill -0 "$pid" || { cat "$log"; exit 1; }
+  if grep -Fqx 'MELANIA_PANEL_ICON_THEME_SELECTED=Melania-Fluent-Light' "$log" &&
+     grep -Fqx 'MELANIA_APPROVED_START_LOOKUP=LunaA' "$log" &&
+     grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-desktop' "$log" &&
+     grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-archive' "$log" &&
+     grep -q '^MELANIA_FILES_LISTING_READY count=[1-9]' "$log"; then found=1; break; fi
+  sleep .15
+done
+[[ "$found" == 1 ]] || { cat "$log"; exit 1; }
+MELANIA_CONTROL_SOCKET="$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'melania-*control.sock' -print -quit)"
+export MELANIA_CONTROL_SOCKET
+test -S "$MELANIA_CONTROL_SOCKET"
+for app in Firefox Chrome Edge Htop CMake; do
+  grep -Fqx "MELANIA_APPROVED_APP_ICON=$app" "$log" || { cat "$log"; exit 1; }
+done
+files=''
+for _ in $(seq 1 100); do
+  files="$("$BIN/melania-winctl" list | awk -F '\t' '/Melania Files/ {print $1;exit}')"
+  [[ "$files" =~ ^[0-9]+$ ]] && break
+  sleep .1
+done
+[[ "$files" =~ ^[0-9]+$ ]]
+"$BIN/melania-winctl" activate "$files"
+sleep 2
+scrot -z -o "$out/melania-luna-a-archive-copper-files.png"
+"$BIN/melania-winctl" minimize "$files"
+sleep 1
+scrot -z -o "$out/melania-luna-a-desktop.png"
+# Actual Start button press in the taskbar on the 1280x800 isolated host.
+xdotool mousemove 32 773 click 1
+sleep 1
+grep -Fqx 'MELANIA_APPROVED_START_LAYOUT=two-columns' "$log" || { cat "$log"; exit 1; }
+scrot -z -o "$out/melania-luna-a-start.png"
+python3 - "$out" <<'PY'
+from PIL import Image,ImageChops
+from pathlib import Path
+import sys
+out=Path(sys.argv[1])
+files=Image.open(out/'melania-luna-a-archive-copper-files.png').convert('RGB')
+start=Image.open(out/'melania-luna-a-start.png').convert('RGB')
+desktop=Image.open(out/'melania-luna-a-desktop.png').convert('RGB')
+assert files.size==desktop.size==start.size==(1280,800)
+assert sum(1 for p in ImageChops.difference(files,desktop).getdata() if max(p)>12)>=100000, 'Files did not minimize'
+difference=ImageChops.difference(desktop.crop((0,100,540,748)),start.crop((0,100,540,748)))
+changed=sum(1 for r,g,b in difference.getdata() if max(r,g,b)>12)
+assert changed>=5000, ('Start click did not reveal the actual menu',changed)
+for x0,x1 in ((20,220),(235,470)):
+    delta=ImageChops.difference(desktop.crop((x0,380,x1,690)),start.crop((x0,380,x1,690)))
+    assert sum(1 for p in delta.getdata() if max(p)>12)>=3000, ('Missing real Start column',x0,x1)
+# Warm copper and green pixels from the approved folder icons must be visible.
+# Full window includes desktop icons and the actual Files listing, not mocked art.
+pixels=list(files.getdata())
+copper=sum(1 for r,g,b in pixels if 135<=r<=230 and 70<=g<=165 and 48<=b<=140 and r>g+28 and g>b+8)
+green=sum(1 for r,g,b in pixels if 35<=r<=170 and 105<=g<=235 and 30<=b<=150 and g>r+22 and g>b+20)
+assert copper>=30 and green>=30, (copper,green)
+print(f'PASS: captured genuine approved-icon GTK desktop pixels: copper={copper}, green={green}')
+PY
+echo 'MELANIA_APPROVED_ICONS_SCREENSHOTS=PASS' | tee -a "$log"

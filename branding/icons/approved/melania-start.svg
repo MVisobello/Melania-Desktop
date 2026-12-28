@@ -1,0 +1,4 @@
+<?xml version='1.0' encoding='utf-8'?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96" role="img" aria-label="Luna A – pulsante Start Melania"><title>Luna A – pulsante Start Melania</title><defs><linearGradient id="orb" x2="0.25" y2="1"><stop stop-color="#236cae" /><stop offset=".48" stop-color="#154b89" /><stop offset="1" stop-color="#102c58" /></linearGradient>
+ <linearGradient id="silver" x2="0" y2="1"><stop stop-color="#ffffff" /><stop offset="1" stop-color="#b9ecff" /></linearGradient>
+ </defs><circle cx="48" cy="48" r="44" fill="url(#orb)" stroke="#77c6fa" stroke-width="2" /><path d="M7 39C12 18 28 7 48 7S83 21 89 39" stroke="#e9faff" stroke-opacity=".35" stroke-width="2" fill="none" /><path d="M54 19A30 30 0 1 0 78 61A25 25 0 0 1 54 19Z" fill="url(#silver)" /><circle cx="69" cy="36" r="6.4" fill="#7bdcff" /></svg>

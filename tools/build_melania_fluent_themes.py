@@ -16,9 +16,8 @@ import re
 import shutil
 import tarfile
 import xml.etree.ElementTree as ET
-from melania_fluent_artwork import artwork,CORE,REVERSE
-from melania_fluent_reference import artwork as approved_artwork
-from melania_fluent_settings_icons import artwork as settings_artwork
+from melania_fluent_artwork import artwork,CORE,REVERSE,FOLDER_PALETTES,recolor_yellow_folder
+from melania_fluent_settings_icons import artwork as settings_artwork, NAMES as SETTINGS_NAMES
 from melania_shell_symbolic_icons import artwork as shell_artwork, SIDEBAR, TRAY, WIDGETS
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -60,11 +59,11 @@ def _symlink(path:Path,target:Path):
     path.parent.mkdir(parents=True,exist_ok=True)
     path.symlink_to(os.path.relpath(target,path.parent))
 
-def _theme_index(title:str, paths:set[str])->str:
+def _theme_index(title:str, paths:set[str], inherits='Adwaita,hicolor')->str:
     dirs=sorted({str(Path(p).parent) for p in paths})
     result=['[Icon Theme]',f'Name={title}',f'Name[it]={title}',
             'Comment=Original Melania Fluent icons, compatible with the freedesktop icon-name inventory',
-            'Inherits=Adwaita,hicolor','Example=folder','DesktopDefault=48','ToolbarDefault=24',
+            f'Inherits={inherits}','Example=folder','DesktopDefault=48','ToolbarDefault=24',
             'PanelDefault=24',f'Directories={",".join(dirs)}','']
     for directory in dirs:
         size=size_from_path(directory+'/index.svg')
@@ -108,7 +107,85 @@ def original_melania_logo() -> str:
     source = ROOT / 'branding' / 'icons' / 'melania-symbol.svg'
     return source.read_text(encoding='utf8')
 
-def build(dest:Path, paths:list[str], extra_sizes:bool=True)->dict:
+def approved_ui_icon(name: str, category: str) -> str | None:
+    """Use Maurizio's exact approved SVGs; no palette transform or recreation."""
+    if category == "apps" and name in ("melania", "melania-start", "start-here"):
+        asset = "melania-start"
+    elif category == "places" and name in ("folder-desktop", "user-desktop", "desktop"):
+        asset = "folder-desktop"
+    elif category == "places" and name in ("folder-archive", "folder-archivio"):
+        asset = "folder-archive"
+    else:
+        return None
+    return (ROOT / "branding/icons/approved" / f"{asset}.svg").read_text(encoding="utf8")
+
+def folder_overlays(dest:Path, paths:list[str])->dict:
+    # Use a sparse freedesktop child theme. All unmodified names, including
+    # both Recycle Bin states and symbolic sidebar glyphs, are inherited.
+    stats={}
+    for theme in THEMES:
+        baseline=dest/theme
+        candidates={}
+        for path in paths:
+            p=Path(path)
+            if p.parts[0]!='places' or 'symbolic' in p.parts or p.stem.endswith('-symbolic'):
+                continue
+            candidates[path]=(baseline/path).read_text(encoding='utf8')
+        for palette, (label, _) in FOLDER_PALETTES.items():
+            name=f'{theme}-folders-{palette}'
+            folder=dest/name
+            overrides=set()
+            for path, svg in candidates.items():
+                changed=recolor_yellow_folder(svg,palette)
+                if changed is None:
+                    continue
+                overrides.add(path)
+                asset=folder/'_melania-assets'/(hashlib.sha256(changed.encode()).hexdigest()[:30]+'.svg')
+                if not asset.exists():
+                    asset.parent.mkdir(parents=True,exist_ok=True)
+                    asset.write_text(changed,encoding='utf8')
+                _symlink(folder/path,asset)
+            if 'places/scalable/folder.svg' in paths and 'places/scalable/folder.svg' not in overrides:
+                raise AssertionError(f'No generic folder override for {name}')
+            if not overrides:
+                continue
+            (folder/'index.theme').write_text(_theme_index(
+                f'{theme.replace("-", " ")} · Cartelle: {label}',overrides,theme),encoding='utf8')
+            stats[name]=len(overrides)
+    return stats
+
+
+# App identifiers are not fallback drawing requests. Apps install their own
+# icons (including Flatpak, Snap, deb and AppImage desktop-entry icon paths).
+# Do not hide them behind theme-generated browser clones or monograms.
+# Retain the shell's standard semantic names, never third-party product IDs.
+GENERIC_APP_PREFIXES = ('applications-', 'preferences-', 'accessories-',
+                        'utilities-', 'system-', 'x-office-', 'help-',
+                        'org.melaniadesktop.', 'melania-')
+GENERIC_APP_NAMES = frozenset((
+    'melania', 'start-here', 'distributor-logo', 'web-browser',
+    'internet-web-browser', 'internet-mail', 'email', 'mail-client',
+    'file-manager', 'folder-manager', 'image-viewer', 'text-editor',
+    'calculator', 'calendar', 'terminal', 'office', 'document-viewer',
+    'document-open-recent', 'application-x-executable', 'application-default-icon',
+    'application-default-symbolic', 'application-pdf', 'view-grid', 'starred',
+    'avatar-default', 'dialog-question', 'dialog-information', 'dialog-error',
+    'dialog-warning', 'dialog-password',
+)) | frozenset(name for _, name, context in CORE if context == 'apps') | frozenset(SETTINGS_NAMES) | frozenset(SIDEBAR) | frozenset(TRAY) | frozenset(WIDGETS)
+
+def is_generic_app_name(name: str) -> bool:
+    base = name.removesuffix('-symbolic')
+    return name in GENERIC_APP_NAMES or base in GENERIC_APP_NAMES or base.startswith(GENERIC_APP_PREFIXES)
+
+def split_app_icon_paths(paths: set[str]) -> tuple[set[str], set[str]]:
+    """Account for every name, without shipping fake application artwork."""
+    app_specific = {Path(p).stem for p in paths if Path(p).parts[0]=='apps'
+                    and not is_generic_app_name(Path(p).stem)}
+    delegated = {p for p in paths if Path(p).parts[0] in ('apps', 'panel')
+                 and Path(p).stem in app_specific}
+    return paths - delegated, delegated
+
+def build(dest:Path, paths:list[str], extra_sizes:bool=True, colors:bool=True)->dict:
     for path in paths:validate_name(path)
     unique=set(paths)
     # Additional real-sized paths of essential Melania metaphors, not generic
@@ -117,6 +194,13 @@ def build(dest:Path, paths:list[str], extra_sizes:bool=True)->dict:
         for _label, name, context in CORE:
             for size in (16,24,32,48,64,96,128,256):
                 unique.add(f'{context}/{size}x{size}/{name}.svg')
+    for category, names in (("apps", ("melania", "melania-start", "start-here", "melania-classic")),
+                            ("places", ("folder-desktop", "user-desktop", "folder-archive", "folder-archivio"))):
+        for name in names:
+            for size in ("scalable", "16x16", "24x24", "32x32", "48x48", "64x64", "96x96", "128x128", "256x256"):
+                unique.add(f"{category}/{size}/{name}.svg")
+    # Project folders are used explicitly by Files and the desktop surface.
+    unique.add('places/scalable/folder-projects.svg')
     # Exact GTK application IDs must exist as real theme entries. Without
     # these names, Start and pinned Files/Settings show missing-image tiles.
     for app_name in ("melania", "start-here", "distributor-logo", "org.melaniadesktop.Preview",
@@ -133,13 +217,15 @@ def build(dest:Path, paths:list[str], extra_sizes:bool=True)->dict:
     for name in WIDGETS:
         for size in ("scalable", "16x16", "24x24"):
             unique.add(f"actions/{size}/{name}.svg")
-    paths=sorted(unique)
+    generated, delegated=split_app_icon_paths(unique)
+    paths=sorted(generated)
     if dest.exists():
         raise FileExistsError(f'Output already exists; remove knowingly: {dest}')
     light,dark,mixed=[dest/x for x in THEMES]
     for base in (light,dark,mixed):base.mkdir(parents=True,exist_ok=True)
     known_assets={}
     stats={'paths_per_theme':len(paths),'reference_paths':len(unique),
+           'delegated_application_paths':len(delegated),
            'curated_families':len(CORE),'asset_files':0,'light_shared':0}
     for variant,root in (('dark',dark),('light',light)):
         for path in paths:
@@ -157,11 +243,11 @@ def build(dest:Path, paths:list[str], extra_sizes:bool=True)->dict:
             if not contrast:design='color'
             key=(category,name,design,'compact' if size<=24 else 'full')
             if key not in known_assets:
-                svg=(original_melania_logo() if category == 'apps' and name in
-                     ('melania','start-here','distributor-logo','org.melaniadesktop.Preview') else
+                svg=(approved_ui_icon(name, category) or
+                     (original_melania_logo() if category == 'apps' and name in
+                      ('melania-classic','distributor-logo','org.melaniadesktop.Preview') else None) or
                      core_app_icon(name,category,'dark' if variant=='dark' else 'light',size)
                      or shell_artwork(name,category,'dark' if variant=='dark' else 'light',size)
-                     or approved_artwork(name,category,'dark' if variant=='dark' else 'light',size)
                      or settings_artwork(name,category,'dark' if variant=='dark' else 'light',size)
                      or artwork(name,category,'dark' if variant=='dark' else 'light',size))
                 ET.fromstring(svg)
@@ -184,6 +270,15 @@ def build(dest:Path, paths:list[str], extra_sizes:bool=True)->dict:
     for folder in (dark,light,mixed):
         missing=[path for path in paths if not (folder/path).is_file()]
         if missing:raise AssertionError(f'{folder.name}: {len(missing)} broken names; first: {missing[:8]}')
+    stats['folder_overlays']=folder_overlays(dest,paths) if colors else {}
+    # Exact accounting, including intentionally absent vendor identifiers.
+    # The source inventories are preserved; GTK resolves the latter through
+    # the installed application, Adwaita/hicolor or an absolute desktop icon.
+    assert len(paths) + len(delegated) == len(unique)
+    for folder in (dark,light,mixed):
+        if any((folder/path).exists() for path in delegated):
+            raise AssertionError(f'{folder.name}: third-party icon shadowed')
+    (dest/'APPLICATION-ICON-DELEGATION.txt').write_text('\n'.join(sorted(delegated))+'\n',encoding='utf8')
     stats['verified']=True
     stats['themes']=[x.name for x in (light,dark,mixed)]
     (dest/'BUILD-REPORT.json').write_text(json.dumps(stats,ensure_ascii=False,indent=2)+'\n',encoding='utf8')
