@@ -17,7 +17,7 @@ cleanup() {
 }
 trap cleanup EXIT
 export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
-export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1 MELANIA_SMOKE_DRAWER=1 MELANIA_SMOKE_FILES_GRID=1
+export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1 MELANIA_SMOKE_DRAWER=1 MELANIA_SMOKE_FILES_GRID=1 MELANIA_SMOKE_FILES_TOOLBAR=1
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -p "$HOME/Desktop" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
 printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
@@ -25,6 +25,16 @@ printf 'icon_theme=Melania-Fluent-Light\naero_glass=true\n' > "$XDG_CONFIG_HOME/
 printf 'Materiale dimostrativo\n' > "$HOME/Note.txt"
 printf 'Traccia dimostrativa\n' > "$HOME/Musica/Traccia.txt"
 printf '%%PDF-1.4 fixture\n' > "$HOME/Musica/Preventivo.pdf"
+printf 'toolbar-fixture\n' > "$HOME/Documenti/Toolbar.txt"
+mkdir -p "$tmp/toolbar-bin"
+cat > "$tmp/toolbar-bin/x-terminal-emulator" <<'TERMINAL_FIXTURE'
+#!/bin/sh
+pwd > "$MELANIA_SMOKE_TERMINAL_RECORD"
+TERMINAL_FIXTURE
+chmod 700 "$tmp/toolbar-bin/x-terminal-emulator"
+export MELANIA_SMOKE_TERMINAL_RECORD="$tmp/terminal-working-directory"
+export PATH="$tmp/toolbar-bin:$PATH"
+
 # Real image fixtures in the hovered folder; no external photos or fake preview.
 python3 - "$HOME/Immagini" <<'PYHOVER'
 from PIL import Image,ImageDraw
@@ -74,7 +84,7 @@ for _ in $(seq 1 240); do
      grep -Fqx 'MELANIA_APPROVED_START_FAVORITES=gold-star' "$log" &&
      grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-desktop' "$log" &&
      grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-archive' "$log" &&
-     grep -Fqx 'MELANIA_FILES_TOOLBAR_GLYPHS=14' "$log" &&
+     grep -Fqx 'MELANIA_FILES_TOOLBAR_GLYPHS=17' "$log" &&
      grep -Fqx 'MELANIA_FILES_SIDEBAR_COLOR_ICONS=10' "$log" &&
      grep -Fqx 'MELANIA_DESKTOP_TRASH first=true files=0' "$log" &&
      grep -q '^MELANIA_FILES_LISTING_READY count=[1-9]' "$log"; then found=1; break; fi
@@ -188,7 +198,9 @@ if [[ -z "$HOST_WINDOW" ]]; then
 fi
 [[ -n "$HOST_WINDOW" ]]
 xdotool windowfocus --sync "$HOST_WINDOW"
-xdotool mousemove 1065 185 click 1
+read -r view_x view_y < <(awk '$1=="MELANIA_TOOLBAR_GEOMETRY" && $2=="view" {x=$3;y=$4} END {print x,y}' "$log")
+[[ "$view_x" =~ ^[0-9]+$ && "$view_y" =~ ^[0-9]+$ ]]
+xdotool mousemove "$((view_x+59))" "$((view_y+57))" click 1
 for _ in $(seq 1 100); do
   grep -Fqx 'MELANIA_FILES_VIEW_MENU_VISIBLE' "$log" && break
   sleep .1
@@ -291,6 +303,26 @@ for _ in $(seq 1 100); do
 done
 grep -Fqx 'MELANIA_DRAWER_VISIBLE count=1' "$log" || { scrot -z -o "$out/melania-drawer-collect-failure.png"; cat "$log"; exit 1; }
 test -f "$HOME/Note.txt"
+# Also exercise a genuine same-surface GDK FileList drop onto the drawer.
+# Duplicates remain one reference, and the original stays on disk.
+grid_mouse small-icons 8 8
+xdotool mousedown 1
+sleep .15
+xdotool mousemove_relative -- 18 18
+sleep .20
+xdotool mousemove 650 550
+sleep .4
+xdotool mousemove 650 620
+sleep .8
+xdotool mouseup 1
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_DRAWER_DROP_ACCEPTED count=1' "$log" && break
+  sleep .1
+done
+grep -Fqx 'MELANIA_DRAWER_DROP_ACCEPTED count=1' "$log" || { scrot -z -o "$out/melania-drawer-drop-failure.png"; cat "$log"; exit 1; }
+sleep .5
+test -f "$HOME/Note.txt"
+test "$(grep '^MELANIA_DRAWER_VISIBLE count=' "$log" | tail -1)" = 'MELANIA_DRAWER_VISIBLE count=1'
 # Open a second real tab; the first collected reference must survive it.
 xdotool key --clearmodifiers ctrl+t
 sleep .8
@@ -325,7 +357,11 @@ drawer_click() {
   local name="$1" x y
   read -r x y < <(awk -v key="$name" '$1=="MELANIA_DRAWER_GEOMETRY" && $2==key {x=$3;y=$4} END {print x,y}' "$log")
   [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]]
-  xdotool mousemove "$((x+59))" "$((y+57))" click 1
+  xdotool mousemove "$((x+59))" "$((y+57))"
+  sleep .25
+  xdotool mousedown 1
+  sleep .10
+  xdotool mouseup 1
 }
 drawer_confirm() {
   local moving="$1" destination="$2" marker count
@@ -374,8 +410,18 @@ cmp "$HOME/Documenti/Note.txt" "$HOME/Archivio/Note.txt"
 cmp "$HOME/Documenti/Traccia.txt" "$HOME/Archivio/Traccia.txt"
 cmp "$HOME/Documenti/Preventivo.pdf" "$HOME/Archivio/Preventivo.pdf"
 test "$(grep '^MELANIA_DRAWER_VISIBLE count=' "$log" | tail -1)" = 'MELANIA_DRAWER_VISIBLE count=0'
-sleep .4
+sleep .5
+"$BIN/melania-winctl" activate "$files"
+xdotool windowfocus --sync "$HOST_WINDOW"
 drawer_click close
+for _ in $(seq 1 50); do
+  grep -Fqx 'MELANIA_DRAWER_CLOSED' "$log" && break
+  sleep .1
+done
+grep -Fqx 'MELANIA_DRAWER_CLOSED' "$log" || { scrot -z -o "$out/melania-drawer-close-failure.png"; cat "$log"; exit 1; }
+grep -Fqx 'MELANIA_DRAWER_HIDDEN' "$log"
+sleep .3
+scrot -z -o "$out/melania-files-cassetto-chiuso.png"
 xdotool key --clearmodifiers ctrl+w
 sleep .5
 # Restore original fixture shape and view for the independent following
@@ -386,6 +432,86 @@ xdotool windowfocus --sync "$HOST_WINDOW"
 sleep .8
 choose_view 5 details
 echo 'MELANIA_DRAWER_REAL=PASS' | tee -a "$log"
+# Direct toolbar actions: real GTK geometry and selection-sensitive controls.
+toolbar_click(){
+  local name="$1" x y
+  read -r x y < <(awk -v key="$name" '$1=="MELANIA_TOOLBAR_GEOMETRY" && $2==key {x=$3;y=$4} END {print x,y}' "$log")
+  [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]]
+  xdotool mousemove "$((x+59))" "$((y+57))" click 1
+}
+# Refresh regenerates the currently rendered directory without changing path.
+before="$(grep -Fc 'MELANIA_FILES_VIEW_RENDERED mode=details count=8' "$log")"
+toolbar_click refresh
+for _ in $(seq 1 100); do
+  [[ "$(grep -Fc 'MELANIA_FILES_VIEW_RENDERED mode=details count=8' "$log")" -gt "$before" ]] && break
+  sleep .1
+done
+[[ "$(grep -Fc 'MELANIA_FILES_VIEW_RENDERED mode=details count=8' "$log")" -gt "$before" ]]
+grep -Fqx 'MELANIA_TOOLBAR_SELECTION count=0 actions=false' "$log"
+sleep .4
+scrot -z -o "$out/melania-files-toolbar-no-selection.png"
+# The real command must launch the configured executable in the correct
+# working directory, not interpolate or execute any filename.
+toolbar_click terminal
+for _ in $(seq 1 100); do [[ -s "$MELANIA_SMOKE_TERMINAL_RECORD" ]] && break; sleep .1; done
+test "$(cat "$MELANIA_SMOKE_TERMINAL_RECORD")" = "$HOME"
+# Real Properties opens the actual properties window for the visible
+# selected Archivio folder. Assert a NEW selection event, not an earlier one.
+before_selection="$(grep -Fc 'MELANIA_TOOLBAR_SELECTION count=1 actions=true' "$log")"
+grid_mouse details 8 1 click 1
+[[ "$(grep -Fc 'MELANIA_TOOLBAR_SELECTION count=1 actions=true' "$log")" -gt "$before_selection" ]]
+sleep .3
+scrot -z -o "$out/melania-files-toolbar-expanded.png"
+toolbar_click properties
+properties_id=''
+for _ in $(seq 1 100); do
+  properties_id="$("$BIN/melania-winctl" list | awk -F '\t' '/Proprietà — Melania Files/ {print $1;exit}')"
+  [[ "$properties_id" =~ ^[0-9]+$ ]] && break
+  sleep .1
+done
+[[ "$properties_id" =~ ^[0-9]+$ ]]
+sleep .3
+scrot -z -o "$out/melania-files-toolbar-properties.png"
+"$BIN/melania-winctl" close "$properties_id"
+"$BIN/melania-winctl" activate "$files"
+xdotool windowfocus --sync "$HOST_WINDOW"
+# Explicitly navigate via address bar, then Cut/Paste rather than keyboard
+# shortcuts. The test only touches its disposable source and destination.
+xdotool mousemove 410 134 click 1
+xdotool key --clearmodifiers ctrl+a
+xdotool type --clearmodifiers "$HOME/Documenti"
+xdotool key --clearmodifiers Return
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=details count=4' "$log" && break
+  sleep .1
+done
+grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=details count=4' "$log" || { scrot -z -o "$out/melania-toolbar-navigation-failure.png"; cat "$log"; exit 1; }
+sleep .4
+grid_mouse details 4 3 click 1
+toolbar_click cut
+test -f "$HOME/Documenti/Toolbar.txt"
+xdotool mousemove 410 134 click 1
+xdotool key --clearmodifiers ctrl+a
+xdotool type --clearmodifiers "$HOME/Download"
+xdotool key --clearmodifiers Return
+sleep .8
+toolbar_click paste
+for _ in $(seq 1 100); do [[ -f "$HOME/Download/Toolbar.txt" ]] && break; sleep .1; done
+test ! -e "$HOME/Documenti/Toolbar.txt"
+test "$(cat "$HOME/Download/Toolbar.txt")" = toolbar-fixture
+# Trash is actually recoverable, not permanent deletion.
+grid_mouse details 1 1 click 1
+toolbar_click trash
+for _ in $(seq 1 100); do [[ ! -e "$HOME/Download/Toolbar.txt" ]] && break; sleep .1; done
+test ! -e "$HOME/Download/Toolbar.txt"
+test "$(cat "$XDG_DATA_HOME/Trash/files/Toolbar.txt")" = toolbar-fixture
+echo 'MELANIA_TOOLBAR_DIRECT_REAL=PASS' | tee -a "$log"
+xdotool mousemove 410 134 click 1
+xdotool key --clearmodifiers ctrl+a
+xdotool type --clearmodifiers "$HOME"
+xdotool key --clearmodifiers Return
+sleep .8
+
 
 # Exercise the real hover of the running Files icon. A private window-only
 # capture must arrive asynchronously, disappear on leave, and honor opt-out.

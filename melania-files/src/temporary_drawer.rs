@@ -101,18 +101,40 @@ impl Drawer {
             inner.shared.open.set(!inner.shared.open.get());inner.shared.sync();
         });
         let weak=Rc::downgrade(&inner);
-        inner.close.connect_clicked(move |_|if let Some(inner)=weak.upgrade(){
-            inner.shared.open.set(false);inner.shared.sync();
+        inner.close.connect_clicked(move |_|if let Some(inner)=weak.upgrade(){Self::close_inner(&inner);});
+        // Closing the dock is reversible and does not touch files. Handle a
+        // real pointer press directly; a transient dismissal can cause the
+        // nested backend to lose the corresponding button-release event.
+        // GtkButton's normal clicked signal still supports keyboard activation.
+        let press=gtk::GestureClick::new();
+        press.set_button(gdk::BUTTON_PRIMARY);
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak=Rc::downgrade(&inner);
+        press.connect_pressed(move |gesture,_,_,_|{
+            if let Some(inner)=weak.upgrade(){
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                Self::close_inner(&inner);
+            }
         });
+        inner.close.add_controller(press);
         let view=Self(inner);
         view.render();
         view
+    }
+    fn close_inner(inner:&Rc<Inner>){
+        if !inner.shared.open.replace(false){return;}
+        inner.shared.sync();
+        if std::env::var_os("MELANIA_SMOKE_DRAWER").is_some(){eprintln!("MELANIA_DRAWER_CLOSED");}
     }
     pub fn panel(&self)->&GtkBox{&self.0.panel}
     pub fn toggle(&self)->&Button{&self.0.toggle}
     fn render(&self){
         let s=&self.0;
+        let was_visible=s.panel.is_visible();
         s.panel.set_visible(s.shared.open.get());
+        if was_visible&&!s.shared.open.get()&&std::env::var_os("MELANIA_SMOKE_DRAWER").is_some(){
+            eprintln!("MELANIA_DRAWER_HIDDEN");
+        }
         if s.shared.open.get(){s.toggle.add_css_class("files-view-menu-open");}
         else{s.toggle.remove_css_class("files-view-menu-open");}
         let items=s.shared.items.borrow().clone();
@@ -188,10 +210,29 @@ impl Drawer {
         let view=self.clone();
         let status=browser.status.clone();
         let drop=gtk::DropTarget::new(gdk::FileList::static_type(),gdk::DragAction::COPY);
+        // Observe drops anywhere in the dock, including the scrolled viewport
+        // and empty space; child icons/buttons must not consume the file offer.
+        drop.set_propagation_phase(gtk::PropagationPhase::Capture);
+        drop.set_preload(true);
+        let panel=self.0.panel.downgrade();
+        let shared=self.0.shared.clone();
+        drop.connect_enter(move |_,_,_|{
+            if shared.busy.get(){return gdk::DragAction::empty();}
+            if let Some(panel)=panel.upgrade(){panel.add_css_class("files-drawer-drop-ready");}
+            if std::env::var_os("MELANIA_SMOKE_DRAWER").is_some(){eprintln!("MELANIA_DRAWER_DROP_ENTER");}
+            gdk::DragAction::COPY
+        });
+        let panel=self.0.panel.downgrade();
+        drop.connect_leave(move |_|if let Some(panel)=panel.upgrade(){panel.remove_css_class("files-drawer-drop-ready");});
+        let panel=self.0.panel.downgrade();
         drop.connect_drop(move |_,value,_,_|{
+            if let Some(panel)=panel.upgrade(){panel.remove_css_class("files-drawer-drop-ready");}
             let Ok(list)=value.get::<gdk::FileList>() else{return false;};
             let paths:Vec<_>=list.files().iter().filter_map(|file|file.path()).collect();
             if paths.is_empty()||view.0.shared.busy.get(){return false;}
+            if std::env::var_os("MELANIA_SMOKE_DRAWER").is_some(){
+                eprintln!("MELANIA_DRAWER_DROP_ACCEPTED count={}",paths.len());
+            }
             view.add_paths(paths,status.clone());true
         });
         self.0.panel.add_controller(drop);
