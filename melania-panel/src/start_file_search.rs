@@ -127,7 +127,7 @@ impl FileResults{
         let policy=Policy::from_preferences(prefs);
         let inner=Rc::new(Inner{owner:owner.downgrade(),section,rows,hint,empty:empty.clone(),
             first:RefCell::new(None),policy:Cell::new(policy),query:RefCell::new(String::new()),
-            apps:Cell::new(false),ready:Cell::new(false),sequence:Cell::new(0),polling:Cell::new(false),
+            apps:Cell::new(false),sequence:Cell::new(0),polling:Cell::new(false),
             activating:Cell::new(false),worker:Worker::new(policy)});
         ACTIVE.with(|active|*active.borrow_mut()=Some(Rc::downgrade(&inner)));
         Self(inner)
