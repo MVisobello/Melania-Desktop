@@ -337,13 +337,16 @@ fn build_ui(
     appearance.append(&icon_row);
     appearance.append(&section("Effetti visivi"));
     appearance.append(&text("Intensità vetro (trasparenza)", "settings-row-title"));
-    appearance.append(&text("Trasparenza disponibile; sfocatura GPU nativa in sviluppo, sperimentale nel compositore nested.", "settings-row-description"));
+    appearance.append(&text("Regola dal vetro quasi opaco al vetro più trasparente. Il testo e le icone restano nitidi. Su Labwc la trasparenza non sfoca lo sfondo; sfocatura GPU nativa in sviluppo.", "settings-row-description"));
     let blur = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
     blur.set_value(prefs.borrow().blur_strength as f64);
+    blur.set_draw_value(true);
+    blur.add_mark(0.0,gtk::PositionType::Bottom,Some("Quasi opaco"));
+    blur.add_mark(100.0,gtk::PositionType::Bottom,Some("Più trasparente"));
     blur.add_css_class("settings-intensity");
     blur.set_tooltip_text(Some("Regola la trasparenza del vetro, non la sfocatura dello sfondo."));
     appearance.append(&blur);
-    let save_blur = Button::with_label("Salva intensità");
+    let save_blur = Button::with_label("Applica intensità");
     let slider = blur.clone();
     let preferences = prefs.clone();
     let update_blur_style = apply_style.clone();

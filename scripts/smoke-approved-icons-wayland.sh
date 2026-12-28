@@ -9,13 +9,15 @@ mkdir -p "$ROOT/reports/approved-icons"
 out="$ROOT/reports/approved-icons"
 tmp="$(mktemp -d)"
 pid=''
+backdrop_pid=''
 cleanup() {
+  if [[ -n "$backdrop_pid" ]]; then kill "$backdrop_pid" 2>/dev/null || true; wait "$backdrop_pid" 2>/dev/null || true; fi
   if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   rm -rf -- "$tmp"
 }
 trap cleanup EXIT
 export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
-export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1
+export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -p "$HOME/Desktop" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
 printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
@@ -75,8 +77,92 @@ for _ in $(seq 1 100); do
   sleep .1
 done
 [[ "$files" =~ ^[0-9]+$ ]]
+# Map a real separate GTK window with a high-chroma geometric background.
+# This is a controlled test fixture, not a redrawn screenshot or fake UI.
+python3 - "$tmp/aero-backdrop.png" <<'PYBACKDROP'
+from PIL import Image,ImageDraw
+import sys
+im=Image.new("RGB",(1280,800))
+d=ImageDraw.Draw(im)
+colors=["#E04747","#25BAF0"]
+for x in range(0,1280,80):
+    d.rectangle((x,0,x+79,799),fill=colors[(x//80)%2])
+im.save(sys.argv[1])
+PYBACKDROP
+cat > "$tmp/aero-backdrop.py" <<'PYBACKDROP'
+import gi,sys
+gi.require_version("Gtk","4.0")
+from gi.repository import Gtk
+path=sys.argv[1]
+app=Gtk.Application(application_id="org.melaniadesktop.AeroBackdropTest")
+def activate(app):
+    window=Gtk.ApplicationWindow(application=app,title="Aero Backdrop Test")
+    window.set_decorated(False)
+    picture=Gtk.Picture.new_for_filename(path)
+    picture.set_content_fit(Gtk.ContentFit.FILL)
+    window.set_child(picture)
+    window.set_default_size(1280,800)
+    window.maximize()
+    window.present()
+app.connect("activate",activate)
+app.run([])
+PYBACKDROP
+WAYLAND_DISPLAY="$(sed -n 's/^Melania nested Wayland ready: WAYLAND_DISPLAY=//p' "$log" | head -n1)"
+export WAYLAND_DISPLAY
+test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+/usr/bin/python3 "$tmp/aero-backdrop.py" "$tmp/aero-backdrop.png" >> "$log" 2>&1 &
+backdrop_pid=$!
+backdrop=''
+for _ in $(seq 1 100); do
+  backdrop="$("$BIN/melania-winctl" list | awk -F '\t' '/Aero Backdrop Test/ {print $1;exit}')"
+  [[ "$backdrop" =~ ^[0-9]+$ ]] && break
+  sleep .15
+done
+[[ "$backdrop" =~ ^[0-9]+$ ]] || { cat "$log"; exit 1; }
+"$BIN/melania-winctl" activate "$backdrop"
+sleep 1
+scrot -z -o "$out/melania-aero-backdrop-reale.png"
 "$BIN/melania-winctl" activate "$files"
 sleep 2
+# Real open-window Aero intensity changes. Screenshot both ends and the
+# opaque high-contrast fallback, using the same persisted preference as Settings.
+printf '\nblur_strength=0\nhigh_contrast=false\n' >> "$XDG_CONFIG_HOME/melania/settings.conf"
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_FILES_GLASS_LIVE=glass-low' "$log" && break
+  sleep .15
+done
+grep -Fqx 'MELANIA_FILES_GLASS_LIVE=glass-low' "$log" || { cat "$log"; exit 1; }
+sleep .8
+scrot -z -o "$out/melania-aero-quasi-opaco.png"
+sed -i 's/^blur_strength=0$/blur_strength=100/' "$XDG_CONFIG_HOME/melania/settings.conf"
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_FILES_GLASS_LIVE=glass-max' "$log" && break
+  sleep .15
+done
+grep -Fqx 'MELANIA_FILES_GLASS_LIVE=glass-max' "$log" || { cat "$log"; exit 1; }
+sleep .8
+scrot -z -o "$out/melania-aero-trasparente.png"
+sed -i 's/^high_contrast=false$/high_contrast=true/' "$XDG_CONFIG_HOME/melania/settings.conf"
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_FILES_GLASS_LIVE=none' "$log" && break
+  sleep .15
+done
+grep -Fqx 'MELANIA_FILES_GLASS_LIVE=none' "$log" || { cat "$log"; exit 1; }
+sleep .8
+scrot -z -o "$out/melania-aero-alto-contrasto.png"
+sed -i -e 's/^blur_strength=100$/blur_strength=70/' -e 's/^high_contrast=true$/high_contrast=false/' "$XDG_CONFIG_HOME/melania/settings.conf"
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_FILES_GLASS_LIVE=glass-high' "$log" && break
+  sleep .15
+done
+grep -Fqx 'MELANIA_FILES_GLASS_LIVE=glass-high' "$log" || { cat "$log"; exit 1; }
+sleep .8
+scrot -z -o "$out/melania-aero-vetro-predefinito-con-sfondo.png"
+"$BIN/melania-winctl" close "$backdrop"
+wait "$backdrop_pid" || true
+backdrop_pid=''
+"$BIN/melania-winctl" activate "$files"
+sleep 1
 scrot -z -o "$out/melania-luna-a-archive-copper-files.png"
 "$BIN/melania-winctl" minimize "$files"
 sleep 1
@@ -152,6 +238,7 @@ search() {
   cat "$log"; return 1
 }
 search 'firef' '^MELANIA_START_RESULTS query=firef count=[1-9][0-9]* first=Firefox'
+sleep .4
 scrot -z -o "$out/melania-start-search-firefox.png"
 search 'risoluzione' '^MELANIA_START_RESULTS query=risoluzione count=[1-9][0-9]* first=Impostazioni · Schermo$'
 search 'documenti' '^MELANIA_START_RESULTS query=documenti count=[1-9][0-9]* first=Cartella · Documenti$'
@@ -160,6 +247,7 @@ xdotool key Return
 test ! -e "$tmp/search-launched"
 search 'probe zeta' '^MELANIA_START_RESULTS query=probe zeta count=2 first=Zeta Melania Search Probe$'
 search 'ZETA MELANIA SEARCH PROBE' '^MELANIA_START_RESULTS query=zeta melania search probe count=2 first=Zeta Melania Search Probe$'
+sleep .4
 scrot -z -o "$out/melania-start-search-ranked.png"
 xdotool key Return
 for _ in $(seq 1 100); do
@@ -177,6 +265,37 @@ files=Image.open(out/'melania-luna-a-archive-copper-files.png').convert('RGB')
 start=Image.open(out/'melania-luna-a-start.png').convert('RGB')
 desktop=Image.open(out/'melania-luna-a-desktop.png').convert('RGB')
 assert files.size==desktop.size==start.size==(1280,800)
+# Fixed window geometry comes from the actual 1280x800 nested window.
+low=Image.open(out/'melania-aero-quasi-opaco.png').convert('RGB')
+high=Image.open(out/'melania-aero-trasparente.png').convert('RGB')
+contrast=Image.open(out/'melania-aero-alto-contrasto.png').convert('RGB')
+assert low.size==high.size==contrast.size==(1280,800)
+# Check transmission of the same high-chroma edges through the actual frame.
+# A global gray tint alone cannot transfer the alternating red/blue pattern.
+from PIL import ImageStat
+backdrop=Image.open(out/'melania-aero-backdrop-reale.png').convert('RGB')
+a=(675,82,700,98); b=(750,82,775,98)
+def edge(im):
+    x=ImageStat.Stat(im.crop(a)).mean
+    y=ImageStat.Stat(im.crop(b)).mean
+    return sum(abs(p-q) for p,q in zip(x,y))
+raw,opaque,clear=edge(backdrop),edge(low),edge(high)
+assert raw>=180, ('actual background fixture did not map',raw)
+assert clear>=raw*.30 and clear>=opaque+35, ('background pattern not transmitted',raw,opaque,clear)
+print(f'MELANIA_AERO_BACKDROP_TRANSMISSION=PASS raw={raw:.1f} quasi_opaco={opaque:.1f} trasparente={clear:.1f}')
+
+for name,box in [('titlebar',(700,65,950,105)),('commands',(400,167,900,205)),('taskbar',(220,747,900,780))]:
+    delta=ImageChops.difference(low.crop(box),high.crop(box))
+    changed=sum(1 for p in delta.getdata() if max(p)>8)
+    assert changed>=200, (name,'glass must visibly respond',changed)
+# The content pane is not faded along with the chrome.
+center=(440,270,500,630)
+delta=ImageChops.difference(low.crop(center),high.crop(center))
+assert sum(1 for p in delta.getdata() if max(p)>8) <= 150, 'file-list content unexpectedly faded'
+delta=ImageChops.difference(high.crop((700,65,950,105)),contrast.crop((700,65,950,105)))
+assert sum(1 for p in delta.getdata() if max(p)>8)>=200, 'high contrast did not replace glass'
+print('MELANIA_AERO_GLASS_PIXELS=PASS')
+
 fresh=Image.open(out/'melania-first-boot-desktop.png').convert('RGB')
 hidden=Image.open(out/'melania-first-boot-trash-hidden.png').convert('RGB')
 assert fresh.size==hidden.size==(1280,800)

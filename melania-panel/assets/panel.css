@@ -1335,10 +1335,10 @@ window.melania-theme-aero:not(.melania-high-contrast) .melania-panel.melania-not
   border: 1px solid rgba(220,244,255,.78);
   box-shadow: inset 0 1px rgba(255,255,255,.83), inset 0 9px 16px rgba(219,244,255,.13);
 }
-window.melania-theme-aero.glass-low:not(.melania-high-contrast) .melania-panel { background: linear-gradient(to bottom,rgba(110,162,210,.96),rgba(20,54,93,.96)); }
-window.melania-theme-aero.glass-medium:not(.melania-high-contrast) .melania-panel { background: linear-gradient(to bottom,rgba(110,162,210,.91),rgba(20,54,93,.91)); }
-window.melania-theme-aero.glass-high:not(.melania-high-contrast) .melania-panel { background: linear-gradient(to bottom,rgba(110,162,210,.84),rgba(20,54,93,.84)); }
-window.melania-theme-aero.glass-max:not(.melania-high-contrast) .melania-panel { background: linear-gradient(to bottom,rgba(110,162,210,.76),rgba(20,54,93,.76)); }
+window.melania-theme-aero.glass-low:not(.melania-high-contrast) .melania-panel:not(.melania-start-panel) { background: linear-gradient(to bottom,rgba(85,139,188,.96) 0%,rgba(43,87,132,.96) 24%,rgba(18,51,87,.96) 70%,rgba(12,36,65,.96) 100%); }
+window.melania-theme-aero.glass-medium:not(.melania-high-contrast) .melania-panel:not(.melania-start-panel) { background: linear-gradient(to bottom,rgba(85,139,188,.91) 0%,rgba(43,87,132,.91) 24%,rgba(18,51,87,.91) 70%,rgba(12,36,65,.91) 100%); }
+window.melania-theme-aero.glass-high:not(.melania-high-contrast) .melania-panel:not(.melania-start-panel) { background: linear-gradient(to bottom,rgba(85,139,188,.84) 0%,rgba(43,87,132,.84) 24%,rgba(18,51,87,.84) 70%,rgba(12,36,65,.84) 100%); }
+window.melania-theme-aero.glass-max:not(.melania-high-contrast) .melania-panel:not(.melania-start-panel) { background: linear-gradient(to bottom,rgba(85,139,188,.76) 0%,rgba(43,87,132,.76) 24%,rgba(18,51,87,.76) 70%,rgba(12,36,65,.76) 100%); }
 window.melania-theme-aero:not(.melania-high-contrast) .melania-quick-modern button.melania-quick-tile { background: #345675; color: #f5f8ff; }
 window.melania-theme-aero:not(.melania-high-contrast) .melania-quick-modern button.melania-quick-active { background: #a4d5fb; color: #173a59; }
 window.melania-theme-aero:not(.melania-high-contrast) .melania-notifications-modern .melania-notice { background: #284868; }

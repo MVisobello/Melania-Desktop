@@ -3369,6 +3369,49 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
     }
     window_controls::install(&window, &aero_header);
     if let Some(band)=appearance.aero_glass_band(){window.add_css_class(band);aero_header.add_css_class(band);}
+    // Existing Aero windows update their glass intensity without restart.
+    // Keep theme/icon selection at creation; do not make high-contrast glassy.
+    if appearance.aero_glass_band().is_some() {
+        let config_path=melania_config::config_path().ok();
+        let weak_window=window.downgrade();
+        let weak_header=aero_header.downgrade();
+        let mut previous=appearance.aero_glass_band();
+        let mut last_stamp=None;
+        glib::timeout_add_local(Duration::from_millis(700),move ||{
+            let (Some(window),Some(header))=(weak_window.upgrade(),weak_header.upgrade())else{
+                return glib::ControlFlow::Break;
+            };
+            // Only read the small preference file after a changed inode/mtime.
+            use std::os::unix::fs::MetadataExt;
+            let stamp=config_path.as_ref().and_then(|path|fs::metadata(path).ok())
+                .map(|m|(m.ino(),m.len(),m.mtime(),m.mtime_nsec()));
+            if stamp==last_stamp {return glib::ControlFlow::Continue;}
+            last_stamp=stamp;
+            if let Ok(prefs)=melania_config::load(){
+                // Keep the original window's appearance until it is reopened
+                // (including its named icons). Intensity and accessibility
+                // still take effect immediately within that Aero appearance.
+                let mut live=appearance.clone();
+                live.blur_strength=prefs.blur_strength;
+                live.high_contrast=prefs.high_contrast;
+                let band=live.aero_glass_band();
+                if band!=previous{
+                    for class in ["glass-low","glass-medium","glass-high","glass-max"]{
+                        window.remove_css_class(class);header.remove_css_class(class);
+                    }
+                    if let Some(class)=band{window.add_css_class(class);header.add_css_class(class);}
+                    // The high-contrast fallback is opaque.
+                    if band.is_none(){window.add_css_class("high-contrast");header.add_css_class("high-contrast");}
+                    else {window.remove_css_class("high-contrast");header.remove_css_class("high-contrast");}
+                    previous=band;
+                    if std::env::var_os("MELANIA_SMOKE_AERO_INTENSITY").is_some(){
+                        eprintln!("MELANIA_FILES_GLASS_LIVE={}",band.unwrap_or("none"));
+                    }
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
     // Override GTK HeaderBar's automatic centered window-title widget:
     // the tabs ARE the titlebar, never add a duplicate app title.
     let no_title = GtkBox::new(Orientation::Horizontal, 0);
