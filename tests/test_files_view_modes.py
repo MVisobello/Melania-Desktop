@@ -15,8 +15,10 @@ class ViewModes(unittest.TestCase):
         self.assertIn('FilesViewMode::from_key(v)',CONF)
         self.assertIn('self.files_view_mode.key()',CONF)
         self.assertIn('prefs.files_view_mode=mode;',FILES)
-        self.assertIn('root.append(&view_revealer)',FILES)
-        self.assertIn('gtk::RevealerTransitionType::None',FILES)
+        self.assertIn('root.append(&view_strip)',FILES)
+        self.assertIn('view_scroll.set_visible(false)',FILES)
+        self.assertIn('popup.set_visible(false)',FILES)
+        self.assertIn('view_strip_for_keys.set_visible(false)',FILES)
     def test_modes_have_distinct_real_layout_and_preserve_file_model(self):
         self.assertIn('header.set_visible(mode==FilesViewMode::Details)',FILES)
         self.assertIn('if view_mode==FilesViewMode::Details {',FILES)
@@ -36,6 +38,6 @@ class ViewModes(unittest.TestCase):
     def test_actual_view_hotkeys_screens_and_new_tab_persistence(self):
         for token in ('MELANIA_FILES_VIEW_MENU_CLICK=PASS','choose_view 2 medium-icons','choose_view 3 large-icons',
                       'choose_view 4 list','choose_view 5 details','MELANIA_FILES_VIEW_INITIAL=large-icons',
-                      'MELANIA_FILES_VIEW_REAL=PASS','view did not change real pixels'):
+                      'MELANIA_FILES_VIEW_REAL=PASS','view did not change real pixels','closed view selector left a transparent gap'):
             self.assertIn(token,SMOKE)
 if __name__=="__main__":unittest.main()

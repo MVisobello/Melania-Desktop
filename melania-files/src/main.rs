@@ -2014,19 +2014,20 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     view_scroll.set_policy(gtk::PolicyType::Automatic,gtk::PolicyType::Never);
     view_scroll.set_propagate_natural_height(true);
     view_scroll.set_child(Some(&view_choices));
-    let view_revealer=gtk::Revealer::new();
-    view_revealer.set_transition_type(gtk::RevealerTransitionType::None);
-    view_revealer.set_child(Some(&view_scroll));
-    let reveal=view_revealer.clone();
+    // Hide the scrolled strip itself: a collapsed revealer can still reserve
+    // its child's natural height, leaving a transparent gap above the files.
+    view_scroll.set_visible(false);
+    let view_strip=view_scroll.clone();
+    let reveal=view_strip.clone();
     view_menu.connect_clicked(move |_|{
-        reveal.set_reveal_child(!reveal.reveals_child());
-        if reveal.reveals_child() && std::env::var_os("MELANIA_SMOKE_FILES_VIEW").is_some(){
+        reveal.set_visible(!reveal.is_visible());
+        if reveal.is_visible() && std::env::var_os("MELANIA_SMOKE_FILES_VIEW").is_some(){
             eprintln!("MELANIA_FILES_VIEW_MENU_VISIBLE");
         }
     });
     let view_btn=view_menu.clone();
-    view_revealer.connect_notify_local(Some("reveal-child"),move |strip,_|{
-        if strip.reveals_child(){view_btn.add_css_class("files-view-menu-open");}
+    view_strip.connect_notify_local(Some("visible"),move |strip,_|{
+        if strip.is_visible(){view_btn.add_css_class("files-view-menu-open");}
         else {view_btn.remove_css_class("files-view-menu-open");}
     });
 
@@ -2072,7 +2073,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     // Explorer order: titlebar tabs, address/navigation, then command bar.
     root.append(&toolbar);
     root.append(&actions_scroll);
-    root.append(&view_revealer);
+    root.append(&view_strip);
     // A pair of native GTK Paned containers guarantee that the sidebar,
     // adaptive file FlowBox, and inspector never paint on top of each other.
     // Dragging separators changes the available tile grid width naturally.
@@ -2304,10 +2305,10 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     for (mode,button) in &view_options{
         let mode=*mode;
         let view_state=browser.clone();
-        let popup=view_revealer.clone();
+        let popup=view_strip.clone();
         button.connect_toggled(move |check|{
             if !check.is_active(){return;}
-            popup.set_reveal_child(false);
+            popup.set_visible(false);
             if view_state.view_mode.get()==mode{return;}
             view_state.view_mode.set(mode);
             apply_files_view_layout(&view_state.tiles,&view_state.list_header,mode);
@@ -2777,10 +2778,10 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let visible_for_all=browser.visible_paths.clone();
     let tile_buttons_for_all=browser.tile_buttons.clone();
     let views_for_keys=view_options.clone();
-    let view_strip_for_keys=view_revealer.clone();
+    let view_strip_for_keys=view_strip.clone();
     key_nav.connect_key_pressed(move |_, key, _, mods| {
-        if key==gdk::Key::Escape && view_strip_for_keys.reveals_child(){
-            view_strip_for_keys.set_reveal_child(false);
+        if key==gdk::Key::Escape && view_strip_for_keys.is_visible(){
+            view_strip_for_keys.set_visible(false);
             return glib::Propagation::Stop;
         }
         if mods.contains(gdk::ModifierType::ALT_MASK) {

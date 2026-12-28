@@ -358,6 +358,15 @@ for first,second in [('small-icons','large-icons'),('list','details'),('medium-i
     difference=ImageChops.difference(a.crop((252,218,939,665)),b.crop((252,218,939,665)))
     assert sum(1 for p in difference.getdata() if max(p)>12)>=3000, ('view did not change real pixels',first,second)
 
+# Closing the selector must reclaim its height; no transparent strip of wallpaper
+# can remain between toolbar and normal opaque content after selecting a view.
+for name in ('small-icons','medium-icons','large-icons','list','details'):
+    im=Image.open(out/f'melania-files-view-{name}.png').convert('RGB')
+    pixels=list(im.crop((260,219,925,258)).getdata())
+    bright=sum(1 for r,g,b in pixels if min(r,g,b)>185)
+    assert bright >= len(pixels)*0.75, ('closed view selector left a transparent gap',name,bright)
+print('MELANIA_FILES_VIEW_STRIP_COLLAPSE=PASS')
+
 thumb=Image.open(out/'melania-taskbar-anteprima-finestra.png').convert('RGB')
 delta=ImageChops.difference(files.crop((5,465,365,740)),thumb.crop((5,465,365,740)))
 assert sum(1 for p in delta.getdata() if max(p)>12)>=3000, 'real taskbar preview was not visible'
