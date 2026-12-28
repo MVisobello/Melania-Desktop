@@ -435,7 +435,7 @@ impl StartApp {
             Self::Builtin(..)=>"melania settings preferenze configurazione".into(),
             Self::Installed(app)=>format!("{} {} {} {}",
                 app.display_name(),app.description().unwrap_or_default(),
-                app.id().unwrap_or_default(),app.executable().display()),
+                app.id().unwrap_or_default(),app.executable().unwrap_or_default().display()),
         }
     }
     fn icon(&self)->Image{
