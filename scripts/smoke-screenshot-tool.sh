@@ -13,7 +13,8 @@ cleanup(){
   rm -rf "$tmp"
 }
 trap cleanup EXIT
-trap 'scrot -o "$out/failure.png" 2>/dev/null || true' ERR
+trap 'rc=$?; echo "Screenshot integration failed at line $LINENO (rc=$rc): $BASH_COMMAND" >&2; scrot -o "$out/failure.png" 2>/dev/null || true' ERR
+set -x
 mkdir -m 700 "$tmp/runtime" "$tmp/config" "$tmp/data"
 export XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"
 export MELANIA_EXTERNAL_COMPOSITOR=labwc MELANIA_NESTED_SESSION=1 XDG_SESSION_TYPE=wayland
@@ -66,14 +67,15 @@ for _ in {1..120};do
   kill -0 "$pid";sleep .1
 done
 wlrctl toplevel list |grep -q 'Cattura schermo'
-# Assign actual host keyboard focus to the isolated nested compositor;
-# no input reaches a different host window.
-HOST_WINDOW="$(xdotool search --onlyvisible --pid "$pid" 2>/dev/null | head -n1 || true)"
-if [[ -z "$HOST_WINDOW" ]];then HOST_WINDOW="$(xdotool search --onlyvisible --name . | head -n1)";fi
-test -n "$HOST_WINDOW"
-xdotool windowfocus --sync "$HOST_WINDOW"
+# Xvfb is a fresh, private display for this test. Focus the actual nested
+# output through the visible capture UI, not the compositor PID (its X11
+# window need not advertise _NET_WM_PID or support windowfocus --sync).
+# Capture evidence before the first interaction, including initial focus.
 sleep .5
 scrot -o "$out/capture-ui-initial.png"
+xdotool mousemove 280 180 click 1
+sleep .2
+xdotool getwindowfocus getwindowname || true
 # Access the actual capture button through its visible keyboard mnemonic.
 xdotool key alt+c
 sleep 1.5
