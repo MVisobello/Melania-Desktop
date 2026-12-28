@@ -15,7 +15,7 @@ class CompactGrid(unittest.TestCase):
                       'min-width: 112px; min-height: 94px','box-shadow: none; padding: 0; margin: 0'):
             self.assertIn(token,CSS)
     def test_real_allocations_and_actual_interactions(self):
-        for token in ('MELANIA_GRID_GEOMETRY','button.compute_bounds(&root)','state.tiles.is_mapped()'):
+        for token in ('MELANIA_GRID_GEOMETRY','button.compute_bounds(&root)','state.scroll.is_mapped()'):
             self.assertIn(token,MAIN)
         for token in ('too few compact columns','columns spaced too far','rows spaced too far','MELANIA_COMPACT_GRID=PASS',
                       'grid_mouse large-icons 8 5','grid_mouse small-icons 8 8 click 1'):

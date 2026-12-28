@@ -8,6 +8,7 @@ mod folder_hover;
 mod folder_memory;
 mod temporary_drawer;
 mod zip_tab;
+mod recent_tab;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use melania_transfer as transfer;
@@ -91,6 +92,9 @@ struct Browser {
     visible_paths: Rc<RefCell<Vec<PathBuf>>>,
     tile_buttons: Rc<RefCell<Vec<(PathBuf, Button)>>>,
     tiles: FlowBox,
+    scroll: ScrolledWindow,
+    group_sections: GtkBox,
+    group_by_type: Rc<Cell<bool>>,
     view_mode: Rc<Cell<FilesViewMode>>,
     folder_hover: folder_hover::HoverPreview,
     folder_memory: Rc<folder_memory::Store>,
@@ -654,7 +658,7 @@ fn open_with_dialog(path: &Path) {
                 let app = app.clone();
                 move |_| {
                     match app.launch(&[selected_file.clone()],None::<&gio::AppLaunchContext>) {
-                        Ok(()) => selected_window.close(),
+                        Ok(()) => {if let Some(path)=selected_file.path(){recent_tab::record(&path);}selected_window.close();},
                         Err(error) => on_error.set_text(&format!("Impossibile aprire: {error}")),
                     }
                 }
@@ -1184,8 +1188,9 @@ fn activate_local_entry(browser:&Browser,path:&Path,folder:bool){
     else if zip_tab::is_zip(path){(browser.open_remote)(zip_tab::uri(path));}
     else{
         let uri=gio::File::for_path(path).uri();
-        if let Err(error)=gio::AppInfo::launch_default_for_uri(&uri,None::<&gio::AppLaunchContext>){
-            browser.status.set_text(&format!("Impossibile aprire il file: {error}"));
+        match gio::AppInfo::launch_default_for_uri(&uri,None::<&gio::AppLaunchContext>){
+            Ok(())=>recent_tab::record(path),
+            Err(error)=>browser.status.set_text(&format!("Impossibile aprire il file: {error}")),
         }
     }
 }
@@ -1319,6 +1324,7 @@ fn refresh(browser: &Browser) {
     // idle-batched row renderer. An expensive clear can otherwise be hidden
     // behind a fast scan in software-rendered Mint/VirtualBox previews.
     let clear_started=Instant::now();
+    while let Some(section)=browser.group_sections.first_child(){browser.group_sections.remove(&section);}
     let mut cleared_tiles=0usize;
     while let Some(child)=browser.tiles.first_child(){
         if let Ok(tile)=child.downcast::<gtk::FlowBoxChild>() {
@@ -1362,7 +1368,24 @@ fn apply_files_view_layout(tiles:&FlowBox,header:&GtkBox,mode:FilesViewMode) {
     tiles.set_column_spacing(column_gap);
     tiles.set_row_spacing(row_gap);
 }
-fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
+fn render_listing(browser: &Browser,dir:&Path,mut entries:Vec<model::Entry>) {
+    use model::grouping::{FileGroup,group_by_type};
+    let grouped=browser.group_by_type.get();
+    let mut group_flows=std::collections::BTreeMap::<FileGroup,FlowBox>::new();
+    if grouped{
+        group_by_type(&mut entries);
+        let mut totals=std::collections::BTreeMap::<FileGroup,usize>::new();
+        for entry in &entries{*totals.entry(FileGroup::entry(entry)).or_default()+=1;}
+        for (group,count) in totals{
+            let section=GtkBox::new(Orientation::Vertical,2);
+            let heading=Label::new(Some(&format!("{} · {count}",group.label())));
+            heading.set_xalign(0.);heading.add_css_class("files-group-heading");section.append(&heading);
+            let flow=FlowBox::new();flow.set_selection_mode(gtk::SelectionMode::None);flow.set_valign(Align::Start);
+            apply_files_view_layout(&flow,&browser.list_header,browser.view_mode.get());
+            section.append(&flow);browser.group_sections.append(&section);
+            group_flows.insert(group,flow);
+        }
+    }
     let rendering_started=Instant::now();
     let entry_count=entries.len();
     let caption=dir.file_name().filter(|n|!n.is_empty())
@@ -1401,6 +1424,7 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
         }
         for _ in 0..24 {
             let Some(entry)=remaining.pop_front() else {break;};
+        let group=FileGroup::entry(&entry);
         let type_name = file_type_label(&entry);
         let file_size = if entry.is_directory {"—".to_string()} else {human_size(entry.size)};
         let changed = modified_time_label(entry.modified);
@@ -1651,7 +1675,7 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
             pop.popup();
         });
         button.add_controller(secondary_click);
-        browser.tiles.insert(&button, -1);
+        if let Some(flow)=group_flows.get(&group){flow.insert(&button,-1);}else{browser.tiles.insert(&button,-1);}
         }
         if !remaining.is_empty() {
             return glib::ControlFlow::Continue;
@@ -1663,8 +1687,8 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
     if std::env::var_os("MELANIA_SMOKE_FILES_GRID").is_some(){
         let state=browser.clone();
         glib::timeout_add_local_once(Duration::from_millis(220),move ||{
-            if generation!=state.listing_generation.get()||!state.tiles.is_mapped(){return;}
-            let Some(root)=state.tiles.root().and_then(|r|r.downcast::<gtk::Window>().ok())else{return;};
+            if generation!=state.listing_generation.get()||!state.scroll.is_mapped(){return;}
+            let Some(root)=state.scroll.root().and_then(|r|r.downcast::<gtk::Window>().ok())else{return;};
             let mut geometry=Vec::new();
             for (_,button) in state.tile_buttons.borrow().iter().take(32){
                 let Some(rect)=button.compute_bounds(&root)else{continue;};
@@ -1696,6 +1720,9 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
         ));
     }
     browser.status.set_text(&format!("{count} elementi visibili · Melania Files"));
+    if std::env::var_os("MELANIA_SMOKE_FILES_GROUPS").is_some(){
+        eprintln!("MELANIA_FILES_GROUPS enabled={grouped} groups={} count={count}",group_flows.len());
+    }
     // Renderer diagnostics share a redirected stderr with compositor logs.
     // Format a whole line and issue one write to prevent torn metrics.
     if files_profile_enabled() {
@@ -1833,6 +1860,7 @@ fn sidebar_place_fallback(name:&str)->&'static [u8]{
         "drive-harddisk"=>include_bytes!("../../branding/Melania/64x64/devices/drive-harddisk.png"),
         "user-trash"=>include_bytes!("../../branding/Melania/64x64/places/user-trash.png"),
         "user-trash-full"=>include_bytes!("../../branding/Melania/64x64/places/user-trash-full.png"),
+        "document-open-recent"=>include_bytes!("../../branding/Melania/64x64/places/folder-recent.png"),
         "network-server"=>include_bytes!("../../branding/Melania/64x64/places/network-server.png"),
         _=>include_bytes!("../../branding/Melania/64x64/places/folder-favorites.png"),
     }
@@ -2256,10 +2284,29 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     new_choices.append(&create_blank);
     sort_choices.append(&sort);
     sort_choices.append(&reverse);
+    let grouping_toggle=CheckButton::with_label("Raggruppa per tipo");
+    grouping_toggle.set_active(melania_config::load().unwrap_or_default().files_group_by_type);
+    grouping_toggle.set_tooltip_text(Some("Raggruppa cartelle, documenti, immagini e altri tipi, mantenendo l’ordine scelto"));
+
     let view_label=Label::new(Some("Visualizzazione"));
     view_label.add_css_class("files-view-selector-label");
     view_choices.append(&view_label);
     for (_,button) in &view_options{view_choices.append(button);}
+    view_choices.append(&grouping_toggle);
+    if std::env::var_os("MELANIA_SMOKE_FILES_GROUPS").is_some(){
+        grouping_toggle.connect_map(move |check|{
+            let weak=check.downgrade();
+            glib::timeout_add_local_once(Duration::from_millis(180),move ||{
+                if let Some(check)=weak.upgrade(){
+                    if let Some(window)=check.root().and_then(|r|r.downcast::<gtk::Window>().ok()){
+                        if let Some(rect)=check.compute_bounds(&window){
+                            eprintln!("MELANIA_GROUP_TOGGLE {} {}",(rect.x()+rect.width()/2.) as i32,(rect.y()+rect.height()/2.) as i32);
+                        }
+                    }
+                }
+            });
+        });
+    }
     view_choices.append(&gtk::Separator::new(Orientation::Vertical));
     view_choices.append(&inspector_toggle);
     view_choices.append(&hidden_toggle);
@@ -2337,7 +2384,10 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     center_panel.append(&list_header);
     apply_files_view_layout(&tiles,&list_header,initial_view);
     scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
-    scroll.set_child(Some(&tiles));
+    let group_sections=GtkBox::new(Orientation::Vertical,6);
+    group_sections.set_valign(Align::Start);group_sections.set_hexpand(true);
+    group_sections.add_css_class("files-group-sections");
+    if grouping_toggle.is_active(){scroll.set_child(Some(&group_sections));}else{scroll.set_child(Some(&tiles));}
     let folder_overlay=gtk::Overlay::new();
     folder_overlay.set_hexpand(true);
     folder_overlay.set_vexpand(true);
@@ -2501,7 +2551,8 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         selection_anchor: Rc::new(RefCell::new(None)),
         visible_paths: Rc::new(RefCell::new(Vec::new())),
         tile_buttons: Rc::new(RefCell::new(Vec::new())),
-        tiles, view_mode: Rc::new(Cell::new(initial_view)), folder_hover, drawer, list_header: list_header.clone(),
+        tiles, scroll:scroll.clone(),group_sections,group_by_type:Rc::new(Cell::new(grouping_toggle.is_active())),
+        view_mode: Rc::new(Cell::new(initial_view)), folder_hover, drawer, list_header: list_header.clone(),
         folder_memory,view_controls:view_options.clone(),sort_control:sort.clone(),reverse_control:reverse.clone(),
         adjustment:scroll.vadjustment(),applying_folder_state:Rc::new(Cell::new(false)),
         restoring_scroll:Rc::new(Cell::new(true)),pending_scroll:Rc::new(Cell::new(initial_folder_state.scroll as f64)),
@@ -2550,6 +2601,18 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
             initial_folder_state.sort_index(),initial_folder_state.reverse,initial_folder_state.scroll));
     }
     browser.drawer.bind(&browser);
+    let grouping_state=browser.clone();
+    grouping_toggle.connect_toggled(move |check|{
+        let grouped=check.is_active();
+        if grouping_state.group_by_type.replace(grouped)==grouped{return;}
+        grouping_state.folder_hover.hide();
+        grouping_state.restoring_scroll.set(true);grouping_state.pending_scroll.set(0.);
+        if grouped{grouping_state.scroll.set_child(Some(&grouping_state.group_sections));}
+        else{grouping_state.scroll.set_child(Some(&grouping_state.tiles));}
+        let save=melania_config::load().and_then(|mut prefs|{prefs.files_group_by_type=grouped;melania_config::save(&prefs)});
+        if let Err(error)=save{grouping_state.status.set_text(&format!("Raggruppamento non salvato: {error}"));}
+        refresh(&grouping_state);
+    });
     let edit_state=browser.clone();browser.location_button.connect_clicked(move |_|begin_location_edit(&edit_state));
     let memory_state=browser.clone();
     browser.adjustment.connect_value_changed(move |_|remember_folder(&memory_state));
@@ -2687,6 +2750,15 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let trash_browser=browser.clone();
     open_trash.connect_clicked(move |_| open_trash_window(Some(&trash_browser)));
     sidebar.append(&open_trash);
+    let recent=Button::new();
+    let row=GtkBox::new(Orientation::Horizontal,9);
+    row.append(&sidebar_place_icon("document-open-recent"));
+    let caption=Label::new(Some("File recenti"));caption.set_xalign(0.);row.append(&caption);
+    recent.set_child(Some(&row));
+    recent.set_tooltip_text(Some("File aperti recentemente da Melania Files"));
+    let open_recent=browser.open_remote.clone();
+    recent.connect_clicked(move |_|open_recent(recent_tab::URI.to_owned()));
+    sidebar.append(&recent);
     sidebar.append(&browser.mounts_box);
     repaint_volumes(&browser);
     let volumes = gio::VolumeMonitor::get();
@@ -3227,7 +3299,7 @@ const MAX_RECENT_FILES_TABS: usize = 16;
 
 impl ClosedFilesTab {
     fn from_location(location: &str) -> Option<Self> {
-        if zip_tab::path_from_uri(location).is_some(){return Some(Self::Remote(location.to_owned()));}
+        if location==recent_tab::URI||zip_tab::path_from_uri(location).is_some(){return Some(Self::Remote(location.to_owned()));}
         if location.contains("://") {
             let file = gio::File::for_uri(location);
             if file.uri().as_str() == location {
@@ -3487,11 +3559,16 @@ fn append_remote_tab(
     headers: &Rc<RefCell<Vec<(GtkBox, GtkBox, Label)>>>,
     window: &ApplicationWindow,
     uri: &str,
+    open_location:Rc<dyn Fn(String)>,
     new_button: &Button,
     recently_closed: &Rc<RefCell<Vec<ClosedFilesTab>>>,
     next_tab_location: &Rc<RefCell<Option<ClosedFilesTab>>>,
 ) {
-    if let Some(path)=zip_tab::path_from_uri(uri){
+    if uri==recent_tab::URI {
+        let title=Label::new(Some("File recenti"));title.set_tooltip_text(Some(uri));
+        let child=recent_tab::create(open_location);
+        append_file_page(notebook,tab_strip,headers,window,title,child,"document-open-recent",new_button,recently_closed,next_tab_location);
+    }else if let Some(path)=zip_tab::path_from_uri(uri){
         let title=Label::new(Some(&path.file_name().unwrap_or_default().to_string_lossy()));
         title.set_tooltip_text(Some(uri));
         let child=zip_tab::create(path);
@@ -3987,13 +4064,18 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
     let headers_for_remote=tab_headers.clone();
     let recent_for_remote=recently_closed.clone();
     let next_for_remote=next_tab_location.clone();
+    let self_open:Rc<RefCell<Option<std::rc::Weak<dyn Fn(String)>>>>=Rc::new(RefCell::new(None));
+    let self_for_remote=self_open.clone();
     let open_remote:Rc<dyn Fn(String)>=Rc::new(move |uri:String| {
         if let (Some(tabs),Some(strip),Some(window),Some(add))=(
             weak_tabs.upgrade(),weak_strip.upgrade(),weak_window.upgrade(),weak_add.upgrade()) {
-            append_remote_tab(&tabs,&strip,&headers_for_remote,&window,&uri,&add,
-                              &recent_for_remote,&next_for_remote);
+            if let Some(open)=self_for_remote.borrow().as_ref().and_then(|weak|weak.upgrade()){
+                append_remote_tab(&tabs,&strip,&headers_for_remote,&window,&uri,open,&add,
+                                  &recent_for_remote,&next_for_remote);
+            }
         }
     });
+    *self_open.borrow_mut()=Some(Rc::downgrade(&open_remote));
     let open_network=open_remote.clone();
     network_button.connect_clicked(move |_|open_network("network:///".to_owned()));
     let shared_pending: Rc<RefCell<Option<PendingTransfer>>> = Rc::new(RefCell::new(None));
@@ -4366,7 +4448,7 @@ fn main() -> gtk::glib::ExitCode {
     let app = Application::builder().application_id("org.melaniadesktop.Files")
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE).build();
     app.connect_activate(build_ui);
-    app.connect_shutdown(|_|folder_memory::Store::flush());
+    app.connect_shutdown(|_|{folder_memory::Store::flush();recent_tab::flush();});
     app.connect_command_line(|app, command_line| {
         let args=command_line.arguments();
         if args.len()==1 {

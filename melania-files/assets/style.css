@@ -938,3 +938,9 @@ window.high-contrast .files-drawer.files-drawer-drop-ready { background:#e3efff;
 .files-archive-list row { border: none; border-radius: 4px; padding: 3px 6px; }
 .files-archive-list row:selected { background: rgba(68,139,220,.22); }
 .files-archive-list row:hover { background: rgba(68,139,220,.12); }
+
+/* Optional groups never add cards or borders around individual folders. */
+.files-group-heading { font-size: 13px; font-weight: 600; padding: 8px 8px 2px; color: #355a7e; }
+window.melania-theme-dark .files-group-heading { color: #c4d9f0; }
+window.high-contrast .files-group-heading { color: #fff; }
+.files-group-sections flowbox { padding-top: 0; }
