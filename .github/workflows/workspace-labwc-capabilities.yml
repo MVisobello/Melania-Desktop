@@ -1,0 +1,34 @@
+name: Melania labwc workspace capability evidence
+on:
+  pull_request:
+    paths:
+      - docs/WORKSPACE-GESTURE-PREPARATION.md
+      - scripts/smoke-workspace-labwc-capabilities.sh
+      - scripts/melania-labwc-control.py
+      - integration/labwc/rc.xml
+      - .github/workflows/workspace-labwc-capabilities.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  real-labwc-bridge:
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.distro }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install existing backend and native client proof dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y labwc wlrctl wayland-utils xvfb xwayland dbus-x11 python3-gi gir1.2-gtk-4.0
+      - name: Verify actual isolated default Labwc preset and real bridge
+        run: bash scripts/smoke-workspace-labwc-capabilities.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: melania-labwc-workspace-capability-${{ matrix.distro }}
+          path: reports/workspace-labwc-capabilities/
+          if-no-files-found: warn
