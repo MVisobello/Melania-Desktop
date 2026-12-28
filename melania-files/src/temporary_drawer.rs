@@ -103,6 +103,7 @@ impl Drawer {
         let weak=Rc::downgrade(&inner);
         inner.close.connect_clicked(move |_|if let Some(inner)=weak.upgrade(){
             inner.shared.open.set(false);inner.shared.sync();
+            if std::env::var_os("MELANIA_SMOKE_DRAWER").is_some(){eprintln!("MELANIA_DRAWER_CLOSED");}
         });
         let view=Self(inner);
         view.render();
@@ -112,7 +113,11 @@ impl Drawer {
     pub fn toggle(&self)->&Button{&self.0.toggle}
     fn render(&self){
         let s=&self.0;
+        let was_visible=s.panel.is_visible();
         s.panel.set_visible(s.shared.open.get());
+        if was_visible&&!s.shared.open.get()&&std::env::var_os("MELANIA_SMOKE_DRAWER").is_some(){
+            eprintln!("MELANIA_DRAWER_HIDDEN");
+        }
         if s.shared.open.get(){s.toggle.add_css_class("files-view-menu-open");}
         else{s.toggle.remove_css_class("files-view-menu-open");}
         let items=s.shared.items.borrow().clone();

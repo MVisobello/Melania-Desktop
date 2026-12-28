@@ -406,8 +406,18 @@ cmp "$HOME/Documenti/Note.txt" "$HOME/Archivio/Note.txt"
 cmp "$HOME/Documenti/Traccia.txt" "$HOME/Archivio/Traccia.txt"
 cmp "$HOME/Documenti/Preventivo.pdf" "$HOME/Archivio/Preventivo.pdf"
 test "$(grep '^MELANIA_DRAWER_VISIBLE count=' "$log" | tail -1)" = 'MELANIA_DRAWER_VISIBLE count=0'
-sleep .4
+sleep .5
+"$BIN/melania-winctl" activate "$files"
+xdotool windowfocus --sync "$HOST_WINDOW"
 drawer_click close
+for _ in $(seq 1 50); do
+  grep -Fqx 'MELANIA_DRAWER_CLOSED' "$log" && break
+  sleep .1
+done
+grep -Fqx 'MELANIA_DRAWER_CLOSED' "$log" || { scrot -z -o "$out/melania-drawer-close-failure.png"; cat "$log"; exit 1; }
+grep -Fqx 'MELANIA_DRAWER_HIDDEN' "$log"
+sleep .3
+scrot -z -o "$out/melania-files-cassetto-chiuso.png"
 xdotool key --clearmodifiers ctrl+w
 sleep .5
 # Restore original fixture shape and view for the independent following
@@ -441,9 +451,11 @@ scrot -z -o "$out/melania-files-toolbar-no-selection.png"
 toolbar_click terminal
 for _ in $(seq 1 100); do [[ -s "$MELANIA_SMOKE_TERMINAL_RECORD" ]] && break; sleep .1; done
 test "$(cat "$MELANIA_SMOKE_TERMINAL_RECORD")" = "$HOME"
-# Real Properties opens the actual properties window for selected Note.txt.
-grid_mouse details 8 8 click 1
-grep -Fqx 'MELANIA_TOOLBAR_SELECTION count=1 actions=true' "$log"
+# Real Properties opens the actual properties window for the visible
+# selected Archivio folder. Assert a NEW selection event, not an earlier one.
+before_selection="$(grep -Fc 'MELANIA_TOOLBAR_SELECTION count=1 actions=true' "$log")"
+grid_mouse details 8 1 click 1
+[[ "$(grep -Fc 'MELANIA_TOOLBAR_SELECTION count=1 actions=true' "$log")" -gt "$before_selection" ]]
 sleep .3
 scrot -z -o "$out/melania-files-toolbar-expanded.png"
 toolbar_click properties

@@ -574,9 +574,7 @@ fn show_properties(path: &Path) {
     let result = nautilus::properties(path);
     let data = match result {
         Ok(p) => {
-            let modified = p.modified.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| format!("{} secondi da Unix epoch", d.as_secs()))
-                .unwrap_or_else(|| "Non disponibile".into());
+            let modified = modified_time_label(p.modified);
             let link = p.symlink_target.map(|x| format!("\nCollegamento a: {}", x.display()))
                 .unwrap_or_default();
             #[cfg(unix)] let permissions = format!("\nPermessi (ottale): {:04o}", p.mode);
@@ -601,6 +599,7 @@ fn show_properties(path: &Path) {
     layout.append(&close);
     win.set_child(Some(&layout));
     win.present();
+    close.grab_focus();
 }
 
 /// Installed system handlers for this file's MIME type; never construct
