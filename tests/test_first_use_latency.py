@@ -20,6 +20,7 @@ class FirstUseLatency(unittest.TestCase):
         start=PANEL[PANEL.index("fn start_window("):PANEL.index("fn quick_window(")]
         self.assertIn("let first=first_for_enter.borrow().clone()",start)
         self.assertIn("let first=first_for_enter.borrow().clone();",start)
+        self.assertIn("let first=first.or_else(||file_for_enter.first());",start)
         self.assertIn("if let Some(button)=first {button.emit_clicked();}",start)
 
     def test_files_chrome_first_and_full_browser_remains_functional(self):

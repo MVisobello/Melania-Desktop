@@ -87,6 +87,7 @@ fn apply_preferences(
     notifications:&ApplicationWindow,calendar:&ApplicationWindow,
     prefs:&Preferences,opacity_provider:&gtk::CssProvider,revealed:bool
 ) {
+    crate::start_file_search::configure(prefs);
     // Settings writes are watched live. Update ALL layer-shell windows, not
     // just the bar, so Aero/Light/Dark switches do not require restarting.
     for surface in [panel,start,quick,notifications,calendar] {

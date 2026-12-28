@@ -1,6 +1,6 @@
 //! Ranked, deterministic local Start search, independent of GTK and processes.
 //! Only known catalog rows can be launched; search never runs arbitrary text.
-fn normalize(value: &str) -> String {
+pub(crate) fn normalize(value: &str) -> String {
     value.to_lowercase().chars().map(|c| match c {
         'à'|'á'|'â'|'ä'|'ã' => 'a',
         'è'|'é'|'ê'|'ë' => 'e',
@@ -18,9 +18,14 @@ pub fn rank(query: &str, title: &str, keywords: &str) -> Option<u8> {
     if query.is_empty(){return None;}
     let title=normalize(title);
     let keywords=normalize(keywords);
+    rank_normalized(&query,&title,&keywords)
+}
+
+pub(crate) fn rank_normalized(query:&str,title:&str,keywords:&str)->Option<u8>{
+    if query.is_empty(){return None;}
     if title==query {return Some(0);}
-    if title.starts_with(&query) {return Some(1);}
-    if title.contains(&query) {return Some(2);}
+    if title.starts_with(query) {return Some(1);}
+    if title.contains(query) {return Some(2);}
     if query.split_whitespace().all(|word|title.contains(word)) {return Some(3);}
     if query.split_whitespace().all(|word|title.contains(word)||keywords.contains(word)) {
         return Some(4);
