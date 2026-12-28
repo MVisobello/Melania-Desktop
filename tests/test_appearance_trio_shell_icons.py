@@ -48,7 +48,11 @@ class MelaniaAppearanceAndIconContracts(unittest.TestCase):
         builder = (ROOT / "tools/build_melania_fluent_themes.py").read_text()
         self.assertIn("shell_artwork(name,category", builder)
         for name in SIDEBAR:
-            self.assertIn(name, files) if name != "user-bookmarks-symbolic" else None
+            # Files now deliberately uses the approved full-color place art;
+            # the simple symbolic assets remain packaged for other controls.
+            place={"user-desktop-symbolic":"folder-desktop",
+                   "user-bookmarks-symbolic":"folder-favorites"}.get(name,name.removesuffix("-symbolic"))
+            self.assertIn(place,files)
             for variant in ("light", "dark"):
                 xml = artwork(name, "places", variant, 24)
                 ET.fromstring(xml)

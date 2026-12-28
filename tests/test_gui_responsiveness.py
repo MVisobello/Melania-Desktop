@@ -24,10 +24,10 @@ class ResponsivenessContracts(unittest.TestCase):
     def test_hover_previews_are_bounded_and_not_gtk_blocking(self):
         section=PANEL[PANEL.index("let preview_inflight=Rc::new(Cell::new(false));"):]
         self.assertIn("take(6)",section)
-        self.assertIn("std::sync::mpsc::channel::<(usize,PathBuf)>()",section)
+        self.assertIn("std::sync::mpsc::channel::<(usize,task_preview::PreviewPixels)>()",section)
         self.assertIn("thread::spawn(move ||",section)
         self.assertIn("receiver.try_recv()",section)
-        self.assertIn("picture.set_filename(Some(&image_path))",section)
+        self.assertIn("picture.set_paintable(Some(&texture))",section)
 
     def test_search_is_debounced_to_avoid_full_gtk_widget_rebuild(self):
         self.assertIn("search_revision: Rc<Cell<u64>>",FILES)

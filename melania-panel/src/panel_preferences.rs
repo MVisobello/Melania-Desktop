@@ -99,6 +99,12 @@ fn apply_preferences(
         if prefs.high_contrast {surface.add_css_class("melania-high-contrast");}
         else {surface.remove_css_class("melania-high-contrast");}
     }
+    if prefs.animations && !prefs.reduce_motion && !prefs.high_contrast {
+        bar.add_css_class("melania-motion-enabled");
+    } else {bar.remove_css_class("melania-motion-enabled");}
+    if let Some(settings)=gtk::Settings::default(){
+        settings.set_property("gtk-enable-animations",prefs.animations && !prefs.reduce_motion);
+    }
     let top=prefs.panel_position=="top";
     // Geometry and exclusive zone must follow the same setting to keep the
     // compositor's usable area consistent with the visible taskbar.

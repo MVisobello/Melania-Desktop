@@ -9,6 +9,7 @@ mod start_search;
 mod battery_indicator;
 mod battery_model;
 mod panel_preferences;
+mod task_preview;
 use gtk::{self, gdk, gio, glib, prelude::*};
 use gtk::{Application, ApplicationWindow, Box as GtkBox, Button, Entry, Image, Label, Orientation, Picture};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -1573,9 +1574,157 @@ fn populate_pins(area:&GtkBox,buttons:&PinnedSlots,
     }
 }
 
+/// A reusable, non-interactive layer surface rather than an xdg_popup:
+/// the nested compositor does not render ordinary layer-shell popovers.
+/// Only a freshly authorized private per-window preview can reveal it.
+struct TaskPreviewSurface {
+    window:ApplicationWindow,
+    title:Label,
+    picture:Picture,
+    active:Cell<Option<u64>>,
+    busy:Cell<bool>,
+}
+impl TaskPreviewSurface {
+    fn new(app:&Application)->Rc<Self>{
+        let window=make_surface(app,Layer::Overlay,&[Edge::Left,Edge::Bottom],
+            270,196,8,"melania-task-preview",0);
+        window.set_keyboard_mode(KeyboardMode::None);
+        window.set_can_target(false);
+        window.set_margin(Edge::Left,START_HIDE_OFFSET);
+        window.set_opacity(0.0);
+        let list=GtkBox::new(Orientation::Vertical,7);
+        list.add_css_class("melania-task-preview-content");
+        list.add_css_class("melania-task-preview-layer");
+        let title=Label::new(None);
+        title.add_css_class("melania-task-preview-title");
+        title.set_max_width_chars(36);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let picture=Picture::new();
+        picture.add_css_class("melania-live-preview");
+        picture.set_size_request(224,140);
+        picture.set_content_fit(gtk::ContentFit::Contain);
+        list.append(&title);list.append(&picture);
+        window.set_child(Some(&list));
+        Rc::new(Self{window,title,picture,active:Cell::new(None),busy:Cell::new(false)})
+    }
+    fn hide(&self,id:u64) {
+        if self.active.get()!=Some(id){return;}
+        self.active.set(None);
+        self.window.set_margin(Edge::Left,START_HIDE_OFFSET);
+        self.window.set_opacity(0.0);
+        self.picture.set_paintable(None::<&gdk::Paintable>);
+        self.title.set_text("");
+        if std::env::var_os("MELANIA_SMOKE_TASKBAR_PREVIEW").is_some(){
+            eprintln!("MELANIA_TASKBAR_PREVIEW_HIDDEN id={id}");
+        }
+    }
+    fn reveal(&self,button:&Button,id:u64,title:&str,pixels:task_preview::PreviewPixels,prefs:&melania_config::Preferences){
+        let Some(root)=button.root().and_then(|root|root.downcast::<ApplicationWindow>().ok())else{return;};
+        let center=button.compute_bounds(&root).map(|rect|rect.x()+rect.width()/2.0).unwrap_or(94.0);
+        let left=(center as i32-135).clamp(0,(root.width()-270).max(0));
+        let top=prefs.panel_position=="top";
+        self.window.set_anchor(Edge::Top,top);
+        self.window.set_anchor(Edge::Bottom,!top);
+        self.window.set_margin(Edge::Top,if top{8}else{0});
+        self.window.set_margin(Edge::Bottom,if top{0}else{8});
+        self.window.set_margin(Edge::Left,left);
+        for class in ["melania-theme-aero","melania-theme-light","melania-theme-dark","melania-high-contrast"]{
+            self.window.remove_css_class(class);
+        }
+        self.window.add_css_class(&format!("melania-theme-{}",prefs.appearance_theme()));
+        if prefs.high_contrast{self.window.add_css_class("melania-high-contrast");}
+        self.title.set_text(title);
+        let stride=pixels.width as usize*4;
+        let texture=gdk::MemoryTexture::new(pixels.width,pixels.height,gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_owned(pixels.rgba),stride);
+        self.picture.set_paintable(Some(&texture));
+        self.active.set(Some(id));
+        self.window.set_opacity(1.0);
+        if !self.window.is_visible(){self.window.present();}
+        if std::env::var_os("MELANIA_SMOKE_TASKBAR_PREVIEW").is_some(){
+            eprintln!("MELANIA_TASKBAR_PREVIEW_READY id={id}");
+        }
+    }
+}
+
+fn attach_single_task_preview(button:&Button,window:&WindowInfo,path:Option<PathBuf>,
+                              surface:Rc<TaskPreviewSurface>) {
+    // No unsafe desktop capture fallback. Normal title tooltips remain
+    // available on Labwc and whenever the compositor refuses PREVIEW.
+    if std::env::var("MELANIA_EXTERNAL_COMPOSITOR").as_deref()==Ok("labwc"){return;}
+    let ticket=Rc::new(Cell::new(0u64));
+    let hover=gtk::EventControllerMotion::new();
+    let revision=ticket.clone();
+    let weak_button=button.downgrade();
+    let id=window.id;
+    let title=window.title.clone();
+    let preview=surface.clone();
+    hover.connect_enter(move |_,_,_|{
+        let generation=revision.get().wrapping_add(1);revision.set(generation);
+        let revision=revision.clone();
+        let weak_button=weak_button.clone();
+        let path=path.clone();
+        let title=title.clone();
+        let preview=preview.clone();
+        glib::timeout_add_local_once(Duration::from_millis(450),move ||{
+            if revision.get()!=generation{return;}
+            let Some(button)=weak_button.upgrade()else{return;};
+            if !button.is_mapped(){return;}
+            let prefs=melania_config::load().unwrap_or_default();
+            if !prefs.preview_windows{return;}
+            let Some(socket)=path else{return;};
+            if preview.busy.replace(true){return;}
+            let (tx,rx)=std::sync::mpsc::sync_channel(1);
+            thread::spawn(move || {
+                let pixels=melania_control::request_preview(&socket,id).ok()
+                    .and_then(|path|task_preview::read_private_preview(&path).ok());
+                let _=tx.send(pixels);
+            });
+            glib::timeout_add_local(Duration::from_millis(40),move ||{
+                match rx.try_recv(){
+                    Ok(result)=>{
+                        preview.busy.set(false);
+                        if revision.get()==generation {
+                            if let (Some(pixels),Some(button))=(result,weak_button.upgrade()){
+                                if button.is_mapped() && button.state_flags().contains(gtk::StateFlags::PRELIGHT)
+                                    && melania_config::load().is_ok_and(|p|p.preview_windows) {
+                                    button.set_has_tooltip(false);
+                                    preview.reveal(&button,id,&title,pixels,&prefs);
+                                }
+                            }
+                        }
+                        glib::ControlFlow::Break
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty)=>glib::ControlFlow::Continue,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected)=>{preview.busy.set(false);glib::ControlFlow::Break}
+                }
+            });
+        });
+    });
+    let preview=surface.clone();
+    let revision=ticket.clone();
+    let weak_button=button.downgrade();
+    hover.connect_leave(move |_|{
+        revision.set(revision.get().wrapping_add(1));
+        preview.hide(id);
+        if let Some(button)=weak_button.upgrade(){button.set_has_tooltip(true);}
+    });
+    button.add_controller(hover);
+    let preview=surface.clone();
+    let revision=ticket.clone();
+    button.connect_clicked(move |_|{
+        revision.set(revision.get().wrapping_add(1));preview.hide(id);
+    });
+    // The owner disappearing invalidates both the image and pending worker;
+    // a closed window never leaves stale content visible.
+    button.connect_unrealize(move |_|{
+        ticket.set(ticket.get().wrapping_add(1));surface.hide(id);
+    });
+}
+
 /// The running-window strip is driven exclusively by compositor state.
 /// It never guesses windows from processes or .desktop launcher entries.
-fn running_window_strip(pinned_buttons:PinnedSlots) -> GtkBox {
+fn running_window_strip(app:&Application,pinned_buttons:PinnedSlots) -> GtkBox {
     let box_running = GtkBox::new(Orientation::Horizontal, 3);
     box_running.add_css_class("melania-running");
     let last: Rc<RefCell<Option<Vec<WindowInfo>>>> = Rc::new(RefCell::new(None));
@@ -1583,6 +1732,7 @@ fn running_window_strip(pinned_buttons:PinnedSlots) -> GtkBox {
     let settings = melania_config::load().unwrap_or_default();
     let group_enabled = settings.group_windows;
     let use_thumbnails = settings.preview_windows;
+    let single_preview=TaskPreviewSurface::new(app);
     let path = std::env::var_os(SOCKET_ENV).map(PathBuf::from);
     let poll_path=path.clone();
     let refresh = {
@@ -1694,13 +1844,37 @@ fn running_window_strip(pinned_buttons:PinnedSlots) -> GtkBox {
                     // icon + window title, never a fabricated screen capture.
                     let hover = gtk::EventControllerMotion::new();
                     let menu_for_hover = menu.clone();
+                    let hover_generation=Rc::new(Cell::new(0u64));
+                    let current=hover_generation.clone();
+                    hover.connect_enter(move |_,_,_| {
+                        let generation=current.get().wrapping_add(1);current.set(generation);
+                        let current=current.clone();
+                        let menu=menu_for_hover.downgrade();
+                        glib::timeout_add_local_once(Duration::from_millis(450),move ||{
+                            if current.get()==generation {
+                                if let Some(menu)=menu.upgrade(){if menu.is_mapped(){menu.popup();}}
+                            }
+                        });
+                    });
+                    hover.connect_leave(move |_|hover_generation.set(hover_generation.get().wrapping_add(1)));
                     let screenshot_endpoint = path.clone();
                     let preview_inflight=Rc::new(Cell::new(false));
-                    hover.connect_enter(move |_,_,_| {
-                        menu_for_hover.popup();
+                    let preview_epoch=Rc::new(Cell::new(0u64));
+                    let epoch=preview_epoch.clone();
+                    let clear_targets=preview_targets.clone();
+                    popover.connect_closed(move |_|{
+                        epoch.set(epoch.get().wrapping_add(1));
+                        for (_,icon,picture) in &clear_targets {
+                            picture.set_paintable(None::<&gdk::Paintable>);
+                            picture.set_visible(false);icon.set_visible(true);
+                        }
+                    });
+                    popover.connect_show(move |shown| {
                         // Never block GTK's event loop on synchronous compositor
                         // readback; a hover can request up to six previews.
-                        if !use_thumbnails || preview_inflight.replace(true) {return;}
+                        if !melania_config::load().map(|p|p.preview_windows).unwrap_or(use_thumbnails)
+                            || std::env::var("MELANIA_EXTERNAL_COMPOSITOR").as_deref()==Ok("labwc")
+                            || preview_inflight.replace(true) {return;}
                         let Some(socket)=screenshot_endpoint.as_ref() else {
                             preview_inflight.set(false);
                             return;
@@ -1712,22 +1886,32 @@ fn running_window_strip(pinned_buttons:PinnedSlots) -> GtkBox {
                             .map(|(id,_,_)|*id).collect();
                         let widgets:Vec<(Image,Picture)>=preview_targets.iter().take(6)
                             .map(|(_,icon,picture)|(icon.clone(),picture.clone())).collect();
-                        let (sender,receiver)=std::sync::mpsc::channel::<(usize,PathBuf)>();
+                        let (sender,receiver)=std::sync::mpsc::channel::<(usize,task_preview::PreviewPixels)>();
                         thread::spawn(move || {
                             for (index,id) in ids.into_iter().enumerate() {
                                 if let Ok(image_path)=melania_control::request_preview(&socket,id) {
-                                    if sender.send((index,image_path)).is_err(){break;}
+                                    if let Ok(pixels)=task_preview::read_private_preview(&image_path){
+                                        if sender.send((index,pixels)).is_err(){break;}
+                                    }
                                 }
                             }
                         });
                         let busy=preview_inflight.clone();
+                        let epoch=preview_epoch.clone();
+                        let generation=epoch.get();
+                        let shown=shown.downgrade();
                         glib::timeout_add_local(Duration::from_millis(40),move ||{
                             match receiver.try_recv() {
-                                Ok((index,image_path))=>{
-                                    if let Some((icon,picture))=widgets.get(index) {
-                                        picture.set_filename(Some(&image_path));
-                                        picture.set_visible(true);
-                                        icon.set_visible(false);
+                                Ok((index,pixels))=>{
+                                    if epoch.get()==generation && shown.upgrade().is_some_and(|p|p.is_visible()) {
+                                        if let Some((icon,picture))=widgets.get(index) {
+                                            let stride=pixels.width as usize*4;
+                                            let texture=gdk::MemoryTexture::new(pixels.width,pixels.height,gdk::MemoryFormat::R8g8b8a8,
+                                                &glib::Bytes::from_owned(pixels.rgba),stride);
+                                            picture.set_paintable(Some(&texture));
+                                            picture.set_visible(true);
+                                            icon.set_visible(false);
+                                        }
                                     }
                                     glib::ControlFlow::Continue
                                 },
@@ -1780,6 +1964,7 @@ fn running_window_strip(pinned_buttons:PinnedSlots) -> GtkBox {
                 window_icon.add_css_class("melania-taskbar-app-icon");
                 focus.set_child(Some(&window_icon));
                 focus.set_tooltip_text(Some(&format!("{} — {}",window.title,window.app_id)));
+                attach_single_task_preview(&focus,window,path.clone(),single_preview.clone());
                 if window.active {focus.add_css_class("melania-window-active");}
                 if window.minimized {focus.add_css_class("melania-window-minimized");}
                 let action = if window.active && !window.minimized {
@@ -2200,7 +2385,7 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
     bar.append(&pinned);
     // XFCE-like horizontal overflow rather than squeezing or hiding windows.
     // The original running-window buttons remain untouched inside the viewport.
-    let running = running_window_strip(pinned_buttons);
+    let running = running_window_strip(app,pinned_buttons);
     let running_scroll = gtk::ScrolledWindow::new();
     running_scroll.add_css_class("melania-running-scroll");
     running_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);

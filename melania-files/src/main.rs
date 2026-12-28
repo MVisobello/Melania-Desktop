@@ -852,11 +852,17 @@ fn repaint_volumes(browser: &Browser) {
         let row=GtkBox::new(Orientation::Horizontal,5);
         let label=mount.name().to_string();
         if let Some(path)=root.path().filter(|p|p.is_dir()){
-            let open=navigation_button_with_icon(&label,path,browser,Some("drive-harddisk-symbolic"));
+            let open=navigation_button_with_icon(&label,path,browser,Some("drive-harddisk"));
             open.set_hexpand(true);
             row.append(&open);
         } else {
-            let button=Button::with_label(&label);
+            let button=Button::new();
+            let content=GtkBox::new(Orientation::Horizontal,9);
+            content.append(&sidebar_place_icon("network-server"));
+            let caption=Label::new(Some(&label));
+            caption.set_xalign(0.0);
+            content.append(&caption);
+            button.set_child(Some(&content));
             button.set_hexpand(true);
             button.set_tooltip_text(Some(&root.uri()));
             let uri=root.uri().to_string();
@@ -1579,22 +1585,61 @@ fn file_command_button(title: &str, icon_name: &str, tooltip: &str, show_label: 
     button
 }
 
+// Sidebar places use the same original full-color semantic artwork as
+// the desktop and the file grid, not the generic symbolic toolbar masks.
+fn sidebar_place_name(label:&str)->&'static str {
+    match label {
+        "Home"=>"user-home",
+        "Scrivania"=>"folder-desktop",
+        "Documenti"=>"folder-documents",
+        "Immagini"=>"folder-pictures",
+        "Download"=>"folder-download",
+        "Musica"=>"folder-music",
+        "Video"=>"folder-videos",
+        "File system"=>"drive-harddisk",
+        _=>"folder-favorites",
+    }
+}
+
+fn sidebar_place_fallback(name:&str)->&'static [u8]{
+    match name {
+        "user-home"=>include_bytes!("../../branding/Melania/64x64/places/user-home.png"),
+        "folder-desktop"=>include_bytes!("../../branding/Melania/64x64/places/user-desktop.png"),
+        "folder-documents"=>include_bytes!("../../branding/Melania/64x64/places/folder-documents.png"),
+        "folder-pictures"=>include_bytes!("../../branding/Melania/64x64/places/folder-pictures.png"),
+        "folder-download"=>include_bytes!("../../branding/Melania/64x64/places/folder-download.png"),
+        "folder-music"=>include_bytes!("../../branding/Melania/64x64/places/folder-music.png"),
+        "folder-videos"=>include_bytes!("../../branding/Melania/64x64/places/folder-videos.png"),
+        "drive-harddisk"=>include_bytes!("../../branding/Melania/64x64/devices/drive-harddisk.png"),
+        "user-trash"=>include_bytes!("../../branding/Melania/64x64/places/user-trash.png"),
+        "user-trash-full"=>include_bytes!("../../branding/Melania/64x64/places/user-trash-full.png"),
+        "network-server"=>include_bytes!("../../branding/Melania/64x64/places/network-server.png"),
+        _=>include_bytes!("../../branding/Melania/64x64/places/folder-favorites.png"),
+    }
+}
+
+fn set_sidebar_place_art(icon:&Image,name:&str) {
+    let prefs=melania_config::load().unwrap_or_default();
+    let selected=melania_config::resolved_icon_theme(&prefs);
+    let known_theme=melania_config::ICON_THEMES.contains(&selected);
+    if known_theme && gdk::Display::default().is_some_and(|display|gtk::IconTheme::for_display(&display).has_icon(name)){
+        icon.set_icon_name(Some(name));
+    }else if let Ok(texture)=gdk::Texture::from_bytes(&glib::Bytes::from_static(sidebar_place_fallback(name))){
+        icon.set_paintable(Some(&texture));
+    }else{icon.set_icon_name(Some(name));}
+    icon.set_pixel_size(26);
+}
+fn sidebar_place_icon(name:&str)->Image {
+    let icon=Image::new();
+    icon.add_css_class("files-place-color-icon");
+    set_sidebar_place_art(&icon,name);
+    icon
+}
+
 fn navigation_button_with_icon(label: &str, target: PathBuf, browser: &Browser, forced_icon: Option<&str>) -> Button {
     let button = Button::new();
     let row = GtkBox::new(Orientation::Horizontal, 9);
-    // Use the compact, purpose-built symbolic icons in Melania Files' sidebar.
-    // Detailed PNGs remain in the main file grid at larger sizes.
-    let icon_name = if label == "Home" { "user-home-symbolic" }
-        else if label == "Scrivania" { "user-desktop-symbolic" }
-        else if label.contains("Documenti") { "folder-documents-symbolic" }
-        else if label.contains("Immagini") { "folder-pictures-symbolic" }
-        else if label.contains("Download") { "folder-download-symbolic" }
-        else if label.contains("Musica") { "folder-music-symbolic" }
-        else if label.contains("Video") { "folder-videos-symbolic" }
-        else if label.contains("File system") { "drive-harddisk-symbolic" }
-        else { "user-bookmarks-symbolic" };
-    let icon = Image::from_icon_name(forced_icon.unwrap_or(icon_name));
-    icon.set_pixel_size(21);
+    let icon=sidebar_place_icon(forced_icon.unwrap_or_else(||sidebar_place_name(label)));
     row.append(&icon);
     let caption = Label::new(Some(label));
     caption.set_xalign(0.0);
@@ -1623,7 +1668,7 @@ fn repaint_favorites(browser: &Browser) {
     for path in browser.bookmarks.borrow().paths().iter() {
         if !path.is_dir() { continue; }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        container.append(&navigation_button_with_icon(&name, path.clone(), browser, Some("user-bookmarks-symbolic")));
+        container.append(&navigation_button_with_icon(&name, path.clone(), browser, Some("folder-favorites")));
     }
 }
 
@@ -2251,9 +2296,19 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     }
     let open_trash = Button::new();
     let trash_row = GtkBox::new(Orientation::Horizontal,9);
-    let trash_icon = Image::from_icon_name("user-trash-symbolic");
-    trash_icon.set_pixel_size(22);
+    let trash_icon=sidebar_place_icon("user-trash");
     trash_row.append(&trash_icon);
+    let weak_trash=trash_icon.downgrade();
+    gio::File::for_uri("trash:///").query_info_async(
+        "trash::item-count",gio::FileQueryInfoFlags::NONE,glib::Priority::DEFAULT,
+        None::<&gio::Cancellable>,move |result|{
+            if let (Ok(info),Some(icon))=(result,weak_trash.upgrade()){
+                set_sidebar_place_art(&icon,if info.attribute_uint32("trash::item-count")>0{
+                    "user-trash-full"
+                }else{"user-trash"});
+            }
+        }
+    );
     trash_row.append(&Label::new(Some("Cestino")));
     open_trash.set_child(Some(&trash_row));
     open_trash.set_tooltip_text(Some("Visualizza e ripristina file direttamente dal Cestino GIO"));
@@ -3716,6 +3771,16 @@ fn setup_melania_icon_theme() {
             assert!(distinct.insert(std::fs::read(path).expect("toolbar glyph readable")),"duplicate toolbar glyph: {name}");
         }
         eprintln!("MELANIA_FILES_TOOLBAR_GLYPHS=14");
+        let mut places=std::collections::HashSet::new();
+        for name in ["user-home","folder-desktop","folder-documents","folder-pictures","folder-download",
+                     "folder-music","folder-videos","drive-harddisk","user-trash","user-trash-full"] {
+            let paintable=icons.lookup_icon(name,&[],26,1,gtk::TextDirection::None,gtk::IconLookupFlags::empty());
+            let path=paintable.file().and_then(|f|f.path()).expect("colored place icon resolves to theme asset");
+            let art=std::fs::read(path).expect("colored place SVG readable");
+            assert!(places.insert(art),"duplicate sidebar icon {name}");
+            assert!(sidebar_place_fallback(name).starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
+        eprintln!("MELANIA_FILES_SIDEBAR_COLOR_ICONS=10");
     }
 }
 
