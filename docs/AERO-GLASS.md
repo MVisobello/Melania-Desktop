@@ -3,9 +3,15 @@
 Aero, Light and Dark remain separate appearances. Aero uses real client-buffer
 alpha and reflective frame gradients; it does not lower whole-window opacity,
 so the file list and text stay readable. The saved intensity selects glass
-bands for Files (at window creation), Settings and the live panel. High
+bands for Files (including live intensity changes in already-open Aero windows), Settings and the live panel. High
 contrast disables glass. The existing `blur_strength` key is retained for
 configuration compatibility; on Labwc it controls translucency only.
+
+The shared frame uses a gradual reflection instead of a hard mid-height break;
+all four bands keep dark title text readable. Files and Settings share a lighter
+body tint, while the taskbar/popup reflection is dark enough for white glyphs.
+The approved Start appearance is unchanged. For a full theme or icon change,
+reopen Files. High contrast preserves an opaque fallback.
 
 ## Backdrop sampling (experimental nested Smithay renderer)
 

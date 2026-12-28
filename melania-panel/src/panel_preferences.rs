@@ -57,15 +57,17 @@ fn install_opacity(provider:&gtk::CssProvider,prefs:&Preferences){
         // Actual translucent client-owned Wayland pixels. The higher
         // reflectance at the top is the Win7 glass highlight, but no shader
         // samples the scene behind this layer until the native blur pass lands.
-        let top=(alpha+0.10).min(0.96);
+        // The highlight is in the RGB tint, not extra alpha above the user's
+        // opacity ceiling. Keep the white status glyphs on the darker center.
+        let top=alpha;
         provider.load_from_data(&format!(
             "window.melania-theme-aero:not(.melania-high-contrast) .melania-bar {{ \
              background: linear-gradient(to bottom, \
-             rgba(84,151,215,{top:.3}) 0%, rgba(18,64,112,{alpha:.3}) 48%, \
-             rgba(6,31,67,{alpha:.3}) 100%); \
+             rgba(78,144,200,{top:.3}) 0%, rgba(35,91,146,{alpha:.3}) 18%, \
+             rgba(19,61,106,{alpha:.3}) 44%, rgba(9,35,69,{alpha:.3}) 100%); \
              border-top: 1px solid rgba(245,252,255,0.79); \
              box-shadow: inset 0 1px rgba(255,255,255,0.75), \
-             inset 0 8px 18px rgba(221,244,255,0.19), \
+             inset 0 5px 12px rgba(221,244,255,0.13), \
              0 -6px 22px rgba(1,12,33,0.30); }} "
         ));
     } else if prefs.panel_opacity==94 {
