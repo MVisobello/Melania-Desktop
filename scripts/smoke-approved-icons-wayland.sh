@@ -539,7 +539,9 @@ for _ in $(seq 1 100); do grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=medium-ico
 grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=medium-icons count=96' "$log"
 sleep .6
 xdotool mousemove 610 450 click --repeat 6 5
-sleep 1
+# GTK wheel inertia can continue after the initial one-second wait. Use a
+# settled adjustment and let the 300 ms disk writer catch up before reading.
+sleep 3
 state_file="$XDG_STATE_HOME/melania/files-folder-views.v1"
 # Decode only the authorized sandbox fixture directory's persisted record.
 saved_scroll="$(python3 - "$state_file" "$memory_a" <<'PYMEMORY'
@@ -557,6 +559,9 @@ else: raise AssertionError("directory state missing")
 PYMEMORY
 )"
 [[ "$saved_scroll" =~ ^[1-9][0-9]*$ ]]
+last_scroll="$(sed -n 's/^MELANIA_FOLDER_SCROLL_REMEMBERED view=medium-icons value=//p' "$log" | tail -1)"
+[[ "$last_scroll" == "$saved_scroll" ]] || { echo "Folder scroll disk=$saved_scroll UI=$last_scroll"; cat "$log"; exit 1; }
+echo "MELANIA_FOLDER_MEMORY_EXPECTED_SCROLL=$saved_scroll" | tee -a "$log"
 scrot -z -o "$out/melania-files-folder-memory-a.png"
 go_location "$memory_b"
 for _ in $(seq 1 100); do grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=medium-icons count=12' "$log" && break; sleep .1; done

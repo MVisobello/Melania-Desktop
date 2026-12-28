@@ -1173,13 +1173,18 @@ fn update_toolbar_selection(browser:&Browser){
     }
 }
 
+fn report_folder_memory(record:String){
+    use std::io::Write;
+    let record=format!("{record}\n");
+    let _=std::io::stderr().lock().write_all(record.as_bytes());
+}
 fn remember_folder(browser:&Browser){
     if browser.restoring_scroll.get()||!browser.search.text().is_empty(){return;}
     let state=folder_memory::ViewState::from_scroll(
         browser.view_mode.get(),browser.sort_by.get(),browser.descending.get(),browser.adjustment.value());
     browser.folder_memory.remember(&browser.current.borrow(),state);
     if state.scroll>0&&std::env::var_os("MELANIA_SMOKE_FOLDER_MEMORY").is_some(){
-        eprintln!("MELANIA_FOLDER_SCROLL_REMEMBERED view={} value={}",state.mode.key(),state.scroll);
+        report_folder_memory(format!("MELANIA_FOLDER_SCROLL_REMEMBERED view={} value={}",state.mode.key(),state.scroll));
     }
 }
 fn remember_explicit_folder_change(browser:&Browser){
@@ -1188,8 +1193,8 @@ fn remember_explicit_folder_change(browser:&Browser){
     browser.pending_scroll.set(0.);
     browser.restoring_scroll.set(true);
     if std::env::var_os("MELANIA_SMOKE_FOLDER_MEMORY").is_some(){
-        eprintln!("MELANIA_FOLDER_SETTINGS_SAVED view={} sort={} reverse={}",browser.view_mode.get().key(),
-            saved.sort_index(),browser.descending.get());
+        report_folder_memory(format!("MELANIA_FOLDER_SETTINGS_SAVED view={} sort={} reverse={}",browser.view_mode.get().key(),
+            saved.sort_index(),browser.descending.get()));
     }
 }
 fn apply_folder_state(browser:&Browser,state:folder_memory::ViewState){
@@ -1207,7 +1212,7 @@ fn apply_folder_state(browser:&Browser,state:folder_memory::ViewState){
     browser.pending_scroll.set(state.scroll as f64);
     browser.restoring_scroll.set(true);
     if std::env::var_os("MELANIA_SMOKE_FOLDER_MEMORY").is_some(){
-        eprintln!("MELANIA_FOLDER_STATE_APPLIED view={} sort={} reverse={} scroll={}",state.mode.key(),state.sort_index(),state.reverse,state.scroll);
+        report_folder_memory(format!("MELANIA_FOLDER_STATE_APPLIED view={} sort={} reverse={} scroll={}",state.mode.key(),state.sort_index(),state.reverse,state.scroll));
     }
 }
 fn restore_folder_scroll(browser:&Browser,generation:u64){
@@ -1224,7 +1229,7 @@ fn restore_folder_scroll(browser:&Browser,generation:u64){
         state.adjustment.set_value(wanted.min(upper));
         state.restoring_scroll.set(false);
         if std::env::var_os("MELANIA_SMOKE_FOLDER_MEMORY").is_some(){
-            eprintln!("MELANIA_FOLDER_SCROLL_RESTORED view={} value={:.0}",state.view_mode.get().key(),state.adjustment.value());
+            report_folder_memory(format!("MELANIA_FOLDER_SCROLL_RESTORED view={} value={:.0}",state.view_mode.get().key(),state.adjustment.value()));
         }
         glib::ControlFlow::Break
     });
@@ -2513,8 +2518,8 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         eprintln!("MELANIA_FILES_VIEW_INITIAL={}",initial_view.key());
     }
     if std::env::var_os("MELANIA_SMOKE_FOLDER_MEMORY").is_some(){
-        eprintln!("MELANIA_FOLDER_STATE_INITIAL view={} sort={} reverse={} scroll={}",initial_view.key(),
-            initial_folder_state.sort_index(),initial_folder_state.reverse,initial_folder_state.scroll);
+        report_folder_memory(format!("MELANIA_FOLDER_STATE_INITIAL view={} sort={} reverse={} scroll={}",initial_view.key(),
+            initial_folder_state.sort_index(),initial_folder_state.reverse,initial_folder_state.scroll));
     }
     browser.drawer.bind(&browser);
     let memory_state=browser.clone();
