@@ -1,12 +1,14 @@
 //! Filesystem model for Melania Files: bounded directory listings, predictable
 //! filtering/sorting, and durable bookmarks. No GTK and no compositor required.
 //! Never follow symlinks during directory classification or metadata inspection.
+pub mod collections;
 pub mod nautilus_features;
 pub mod batch_rename;
 pub mod zip_archive;
 pub mod grouping;
 pub mod recent_files;
 pub mod media_preview;
+pub mod tab_session;
 use std::{collections::HashSet, fs, io, path::{Path, PathBuf}, time::SystemTime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
