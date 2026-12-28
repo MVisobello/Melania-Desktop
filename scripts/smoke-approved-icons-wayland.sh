@@ -17,7 +17,7 @@ cleanup() {
 }
 trap cleanup EXIT
 export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
-export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1 MELANIA_SMOKE_DRAWER=1 MELANIA_SMOKE_FILES_GRID=1 MELANIA_SMOKE_FILES_TOOLBAR=1 MELANIA_SMOKE_FOLDER_MEMORY=1 MELANIA_SMOKE_FILES_ZIP=1
+export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1 MELANIA_SMOKE_DRAWER=1 MELANIA_SMOKE_FILES_GRID=1 MELANIA_SMOKE_FILES_TOOLBAR=1 MELANIA_SMOKE_FOLDER_MEMORY=1 MELANIA_SMOKE_FILES_ZIP=1 MELANIA_SMOKE_FILES_GROUPS=1 MELANIA_SMOKE_FILES_RECENT=1
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -p "$HOME/Desktop" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
 printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
@@ -684,6 +684,66 @@ PYZIPCHECK
 echo 'MELANIA_ZIP_REAL=PASS' | tee -a "$log"
 "$BIN/melania-winctl" activate "$files"
 xdotool windowfocus --sync "$HOST_WINDOW"
+# Actual grouped view of the mixed fixture (one folder, one document,
+# two archives), with the original compact view retained when unchecked.
+toolbar_click refresh
+for _ in $(seq 1 100); do grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=details count=4' "$log" && break; sleep .1; done
+grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=details count=4' "$log"
+toolbar_click view
+for _ in $(seq 1 50); do grep -q '^MELANIA_GROUP_TOGGLE ' "$log" && break; sleep .1; done
+read -r gx gy < <(awk '$1=="MELANIA_GROUP_TOGGLE"{x=$2;y=$3} END{print x,y}' "$log")
+[[ "$gx" =~ ^[0-9]+$ && "$gy" =~ ^[0-9]+$ ]]
+xdotool mousemove "$((gx+59))" "$((gy+57))" click 1
+for _ in $(seq 1 100); do grep -Fqx 'MELANIA_FILES_GROUPS enabled=true groups=3 count=4' "$log" && break; sleep .1; done
+grep -Fqx 'MELANIA_FILES_GROUPS enabled=true groups=3 count=4' "$log"
+xdotool key Escape
+sleep .3
+scrot -z -o "$out/melania-files-gruppi-tipo.png"
+toolbar_click view
+sleep .4
+read -r gx gy < <(awk '$1=="MELANIA_GROUP_TOGGLE"{x=$2;y=$3} END{print x,y}' "$log")
+xdotool mousemove "$((gx+59))" "$((gy+57))" click 1
+sleep .5
+grep -Fqx 'MELANIA_FILES_GROUPS enabled=false groups=0 count=4' "$log"
+xdotool key Escape
+# A ZIP was actually opened. Recents should show that exact local file,
+# not the untouched Originale.txt or the extracted files.
+go_location 'melania-recent:///'
+for _ in $(seq 1 100); do grep -Fqx 'MELANIA_FILES_RECENT_RENDER count=1' "$log" && break; sleep .1; done
+grep -Fqx 'MELANIA_FILES_RECENT_RENDER count=1' "$log" || { scrot -z -o "$out/melania-recent-failure.png"; cat "$log"; exit 1; }
+python3 - "$XDG_STATE_HOME/melania/recent-files.v1" "$zip_fixture/Prova.zip" <<'PYRECENT'
+import os,sys
+from pathlib import Path
+lines=Path(sys.argv[1]).read_text().splitlines()
+assert lines[0]=="MELANIA_RECENT_FILES_V1"
+assert len(lines)==2
+assert os.fsdecode(bytes.fromhex(lines[1].split("\t")[1]))==sys.argv[2]
+PYRECENT
+sleep .4
+scrot -z -o "$out/melania-files-recenti.png"
+recent_click(){
+  local name="$1" x y
+  read -r x y < <(awk -v key="$name" '$1=="MELANIA_RECENT_CONTROL" && $2==key {x=$3;y=$4} END{print x,y}' "$log")
+  [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]]
+  xdotool mousemove "$((x+59))" "$((y+57))" click 1
+}
+recent_click row0
+sleep .2
+recent_click forget
+for _ in $(seq 1 100); do grep -Fqx 'MELANIA_FILES_RECENT_RENDER count=0' "$log" && break; sleep .1; done
+grep -Fqx 'MELANIA_FILES_RECENT_RENDER count=0' "$log"
+test -f "$zip_fixture/Prova.zip"
+test "$(wc -l < "$XDG_STATE_HOME/melania/recent-files.v1")" -eq 1
+recent_click toggle
+sleep .3
+xdotool key --clearmodifiers ctrl+w
+sleep .5
+go_location "$zip_fixture/Prova.zip"
+sleep 1
+test "$(wc -l < "$XDG_STATE_HOME/melania/recent-files.v1")" -eq 1
+xdotool key --clearmodifiers ctrl+w
+sleep .5
+echo 'MELANIA_FILES_GROUPS_RECENT_REAL=PASS' | tee -a "$log"
 go_location "$HOME"
 sleep .8
 

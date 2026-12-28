@@ -269,7 +269,7 @@ pub fn create(file:PathBuf)->GtkBox{
         if let Some(state)=weak.upgrade(){
             if state.closed.get(){return;}
             match result{
-                Ok(index)=>{*state.index.borrow_mut()=Some(Arc::new(index));state.render();}
+                Ok(index)=>{super::recent_tab::record(&state.file);*state.index.borrow_mut()=Some(Arc::new(index));state.render();}
                 Err(error)=>state.status.set_text(&format!("Archivio non apribile: {error}")),
             }
         }

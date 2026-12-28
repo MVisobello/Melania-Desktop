@@ -4,6 +4,8 @@
 pub mod nautilus_features;
 pub mod batch_rename;
 pub mod zip_archive;
+pub mod grouping;
+pub mod recent_files;
 use std::{collections::HashSet, fs, io, path::{Path, PathBuf}, time::SystemTime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

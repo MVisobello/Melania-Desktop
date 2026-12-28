@@ -943,3 +943,9 @@ window.melania-theme-aero .files-archive-list row:selected label { color: #173c6
 window.melania-theme-dark .files-archive-list row:selected label { color: #edf5ff; }
 window.high-contrast .files-archive-list row:selected label { color: #fff; }
 window.high-contrast .files-archive-list row:selected { background: #254c83; }
+
+/* Optional groups never add cards or borders around individual folders. */
+.files-group-heading { font-size: 13px; font-weight: 600; padding: 8px 8px 2px; color: #355a7e; }
+window.melania-theme-dark .files-group-heading { color: #c4d9f0; }
+window.high-contrast .files-group-heading { color: #fff; }
+.files-group-sections flowbox { padding-top: 0; }
