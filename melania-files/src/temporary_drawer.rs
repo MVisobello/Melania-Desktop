@@ -105,6 +105,13 @@ impl Drawer {
             inner.shared.open.set(false);inner.shared.sync();
             if std::env::var_os("MELANIA_SMOKE_DRAWER").is_some(){eprintln!("MELANIA_DRAWER_CLOSED");}
         });
+        if std::env::var_os("MELANIA_SMOKE_DRAWER").is_some(){
+            let press=gtk::GestureClick::new();
+            press.set_button(gdk::BUTTON_PRIMARY);
+            press.connect_pressed(move |_,_,_,_|eprintln!("MELANIA_DRAWER_CLOSE_PRESSED"));
+            press.connect_released(move |_,_,_,_|eprintln!("MELANIA_DRAWER_CLOSE_RELEASED"));
+            inner.close.add_controller(press);
+        }
         let view=Self(inner);
         view.render();
         view

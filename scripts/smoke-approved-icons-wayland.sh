@@ -357,7 +357,11 @@ drawer_click() {
   local name="$1" x y
   read -r x y < <(awk -v key="$name" '$1=="MELANIA_DRAWER_GEOMETRY" && $2==key {x=$3;y=$4} END {print x,y}' "$log")
   [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]]
-  xdotool mousemove "$((x+59))" "$((y+57))" click 1
+  xdotool mousemove "$((x+59))" "$((y+57))"
+  sleep .25
+  xdotool mousedown 1
+  sleep .10
+  xdotool mouseup 1
 }
 drawer_confirm() {
   local moving="$1" destination="$2" marker count
