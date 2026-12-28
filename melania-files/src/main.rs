@@ -100,6 +100,7 @@ struct Browser {
     applying_folder_state: Rc<Cell<bool>>,
     restoring_scroll: Rc<Cell<bool>>,
     pending_scroll: Rc<Cell<f64>>,
+    location_edit_scroll: Rc<Cell<Option<f64>>>,
     drawer: temporary_drawer::Drawer,
     list_header: GtkBox,
     preview_icon: Image,
@@ -1156,10 +1157,23 @@ fn location_caption(directory: &Path) -> String {
     format!("{parent_name}  ›  {}",leaf.to_string_lossy())
 }
 
-fn begin_location_edit(view: &gtk::Stack, entry: &Entry) {
-    view.set_visible_child_name("edit");
-    entry.grab_focus();
-    entry.select_region(0,-1);
+fn begin_location_edit(browser:&Browser) {
+    // Capture the visible position before GTK moves focus into the address
+    // entry. Focus restoration can otherwise scroll the selected row into
+    // view and replace the position the user actually left.
+    if browser.location_edit_scroll.get().is_none(){
+        browser.location_edit_scroll.set(Some(browser.adjustment.value()));
+    }
+    browser.location_switch.set_visible_child_name("edit");
+    browser.location.grab_focus();
+    browser.location.select_region(0,-1);
+}
+fn finish_location_edit(browser:&Browser){
+    if let Some(scroll)=browser.location_edit_scroll.take(){
+        let was_restoring=browser.restoring_scroll.replace(true);
+        browser.adjustment.set_value(scroll);
+        browser.restoring_scroll.set(was_restoring);
+    }
 }
 
 fn update_toolbar_selection(browser:&Browser){
@@ -1179,7 +1193,7 @@ fn report_folder_memory(record:String){
     let _=std::io::stderr().lock().write_all(record.as_bytes());
 }
 fn remember_folder(browser:&Browser){
-    if browser.restoring_scroll.get()||!browser.search.text().is_empty(){return;}
+    if browser.restoring_scroll.get()||browser.location_edit_scroll.get().is_some()||!browser.search.text().is_empty(){return;}
     let state=folder_memory::ViewState::from_scroll(
         browser.view_mode.get(),browser.sort_by.get(),browser.descending.get(),browser.adjustment.value());
     browser.folder_memory.remember(&browser.current.borrow(),state);
@@ -1701,8 +1715,13 @@ fn navigate(browser: &Browser, target: PathBuf, keep_history: bool) {
     // Never synchronously stat a slow FUSE/GVfs-backed path on GTK's main loop.
     // The cancellable GIO listing worker reports inaccessible/non-folder paths.
     let previous = browser.current.borrow().clone();
-    if target == previous { return; }
-    remember_folder(browser);
+    if target == previous { finish_location_edit(browser);return; }
+    if let Some(scroll)=browser.location_edit_scroll.take(){
+        if browser.search.text().is_empty(){
+            browser.folder_memory.remember(&previous,folder_memory::ViewState::from_scroll(
+                browser.view_mode.get(),browser.sort_by.get(),browser.descending.get(),scroll));
+        }
+    }else{remember_folder(browser);}
     browser.location_switch.set_visible_child_name("browse");
     if keep_history {
         let mut history = browser.back.borrow_mut();
@@ -2068,6 +2087,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let location_button=Button::new();
     location_button.add_css_class("files-location-display");
     location_button.set_tooltip_text(Some("Modifica il percorso (Ctrl+L)"));
+    location_button.set_focus_on_click(false);
     let location_row=GtkBox::new(Orientation::Horizontal,8);
     location_row.append(&files_toolbar_icon("folder-symbolic"));
     let location_caption=Label::new(None);
@@ -2080,9 +2100,6 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     location_switch.add_named(&location_button,Some("browse"));
     location_switch.add_named(&location,Some("edit"));
     location_switch.set_visible_child_name("browse");
-    let view=location_switch.clone();
-    let entry=location.clone();
-    location_button.connect_clicked(move |_|begin_location_edit(&view,&entry));
     toolbar.append(&location_switch);
 
     let search=Entry::builder().placeholder_text("Cerca nella cartella").build();
@@ -2479,6 +2496,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         folder_memory,view_controls:view_options.clone(),sort_control:sort.clone(),reverse_control:reverse.clone(),
         adjustment:scroll.vadjustment(),applying_folder_state:Rc::new(Cell::new(false)),
         restoring_scroll:Rc::new(Cell::new(true)),pending_scroll:Rc::new(Cell::new(initial_folder_state.scroll as f64)),
+        location_edit_scroll:Rc::new(Cell::new(None)),
         preview_icon, preview_heading, location, location_caption, location_button, location_switch,
         status, preview, preview_image, search,
         back: Rc::new(RefCell::new(Vec::new())),
@@ -2522,6 +2540,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
             initial_folder_state.sort_index(),initial_folder_state.reverse,initial_folder_state.scroll));
     }
     browser.drawer.bind(&browser);
+    let edit_state=browser.clone();browser.location_button.connect_clicked(move |_|begin_location_edit(&edit_state));
     let memory_state=browser.clone();
     browser.adjustment.connect_value_changed(move |_|remember_folder(&memory_state));
     let memory_state=browser.clone();
@@ -2676,6 +2695,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         let typed = entry.text().to_string();
         let typed = typed.trim();
         if typed.contains("://") {
+            finish_location_edit(&state);
             state.location_switch.set_visible_child_name("browse");
             entry.set_text(&state.current.borrow().display().to_string());
             (state.open_remote)(typed.to_string());
@@ -2698,6 +2718,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let state=browser.clone();
     discard.connect_key_pressed(move |_,key,_,_| {
         if key!=gdk::Key::Escape {return glib::Propagation::Proceed;}
+        finish_location_edit(&state);
         state.location.set_text(&state.current.borrow().display().to_string());
         state.location_switch.set_visible_child_name("browse");
         state.location_button.grab_focus();
@@ -3059,7 +3080,6 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let do_refresh = refresh_button.clone();
     let do_search = browser.search.clone();
     let do_location = browser.location.clone();
-    let location_edit = browser.location_switch.clone();
     let rename_controls=rename_menu.clone();
     let do_hidden = hidden_toggle.clone();
     let do_copy = copy_button.clone();
@@ -3097,7 +3117,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
             .any(|entry|entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN));
         if mods.contains(gdk::ModifierType::CONTROL_MASK) {
             if key == gdk::Key::f { do_search.grab_focus(); return glib::Propagation::Stop; }
-            if key == gdk::Key::l { begin_location_edit(&location_edit,&do_location); return glib::Propagation::Stop; }
+            if key == gdk::Key::l { begin_location_edit(&toolbar_for_keys); return glib::Propagation::Stop; }
             if key == gdk::Key::h { do_hidden.set_active(!do_hidden.is_active()); return glib::Propagation::Stop; }
             if !typing {
                 if mods.contains(gdk::ModifierType::SHIFT_MASK)&&matches!(key,gdk::Key::d|gdk::Key::D) {
