@@ -38,7 +38,7 @@ EOF
 cat > "$XDG_DATA_HOME/applications/melania-search-decoy.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=AAA Decoy
+Name=Zebra Decoy
 Comment=Zeta Melania Search Probe
 Exec=/bin/false
 Icon=utilities-terminal
@@ -121,6 +121,14 @@ grep -Fqx 'MELANIA_DESKTOP_TRASH first=true files=4' "$log" || { cat "$log"; exi
 test "$(find "$HOME/Desktop" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 4
 sleep 1
 scrot -z -o "$out/melania-luna-a-desktop.png"
+# Xvfb has no window manager to assign X11 keyboard focus. Use the same
+# explicit host-focus procedure as the full real desktop keyboard test.
+HOST_WINDOW="$(xdotool search --onlyvisible --pid "$pid" 2>/dev/null | head -n1 || true)"
+if [[ -z "$HOST_WINDOW" ]]; then
+  HOST_WINDOW="$(xdotool search --onlyvisible --name . 2>/dev/null | head -n1 || true)"
+fi
+[[ -n "$HOST_WINDOW" ]]
+xdotool windowfocus --sync "$HOST_WINDOW"
 # Actual Start button press in the taskbar on the 1280x800 isolated host.
 xdotool mousemove 32 773 click 1
 sleep 1
@@ -140,6 +148,7 @@ search() {
     grep -Eq "$expected" "$log" && return 0
     sleep .1
   done
+  scrot -z -o "$out/melania-start-search-failure.png"
   cat "$log"; return 1
 }
 search 'firef' '^MELANIA_START_RESULTS query=firef count=[1-9][0-9]* first=Firefox'
