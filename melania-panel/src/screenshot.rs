@@ -1,6 +1,8 @@
 //! Explicit, one-shot capture/editor. No capture IPC, polling or automatic
 //! save: the compositor/portal remains responsible for authorization.
 use gtk::{gdk, gdk_pixbuf::Pixbuf, gio, glib, prelude::*};
+#[path = "../../branding/window_controls.rs"]
+mod screenshot_window_controls;
 use std::{
     cell::RefCell, collections::HashMap, env, fs::{self,OpenOptions},
     io::{Cursor,Read,Write}, os::unix::fs::{FileTypeExt,MetadataExt,OpenOptionsExt},
@@ -267,6 +269,9 @@ fn show_image(picture:&gtk::Picture,state:&ImageState){
 fn save_new(path:&Path,bytes:&[u8])->Result<(),String>{
     // A user-chosen new filename only. Even after a chooser's overwrite
     // prompt, never silently truncate a file or follow a destination link.
+    if !path.extension().and_then(|v|v.to_str()).is_some_and(|ext|ext.eq_ignore_ascii_case("png")){
+        return Err("Scegli un nome con estensione .png.".into());
+    }
     let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
         .map_err(|_|"File già esistente o destinazione non scrivibile: scegli un nuovo nome.")?;
     if file.write_all(bytes).and_then(|_|file.sync_all()).is_err(){
@@ -292,11 +297,19 @@ fn build(app:&gtk::Application){
     }
     if let Some(settings)=gtk::Settings::default(){
         settings.set_property("gtk-icon-theme-name",melania_config::resolved_icon_theme(&prefs));
+        settings.set_property("gtk-application-prefer-dark-theme",prefs.appearance_theme()=="dark");
     }
 
     let window=gtk::ApplicationWindow::builder().application(app).title("Cattura schermo · Melania").default_width(850).default_height(610).build();
-    let header=gtk::HeaderBar::new();
-    header.set_title_widget(Some(&gtk::Label::new(Some("Cattura schermo"))));
+    let theme_class=format!("melania-theme-{}",prefs.appearance_theme());
+    let header=gtk::HeaderBar::new();header.add_css_class(&theme_class);
+    let title=gtk::Label::new(Some("Cattura schermo"));title.add_css_class("title");
+    header.set_title_widget(Some(&title));
+    screenshot_window_controls::install(&window,&header);
+    let css=gtk::CssProvider::new();css.load_from_data(include_str!("../../branding/window-chrome-win7.css"));
+    if let Some(display)=gdk::Display::default(){
+        gtk::style_context_add_provider_for_display(&display,&css,gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
     window.set_titlebar(Some(&header));
     let root=gtk::Box::new(gtk::Orientation::Vertical,12);set_margins(&root,14);
     let row=gtk::Box::new(gtk::Orientation::Horizontal,8);

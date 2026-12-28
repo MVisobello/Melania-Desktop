@@ -66,6 +66,12 @@ for _ in {1..120};do
   kill -0 "$pid";sleep .1
 done
 wlrctl toplevel list |grep -q 'Cattura schermo'
+# Assign actual host keyboard focus to the isolated nested compositor;
+# no input reaches a different host window.
+HOST_WINDOW="$(xdotool search --onlyvisible --pid "$pid" 2>/dev/null | head -n1 || true)"
+if [[ -z "$HOST_WINDOW" ]];then HOST_WINDOW="$(xdotool search --onlyvisible --name . | head -n1)";fi
+test -n "$HOST_WINDOW"
+xdotool windowfocus --sync "$HOST_WINDOW"
 sleep .5
 scrot -o "$out/capture-ui-initial.png"
 # Access the actual capture button through its visible keyboard mnemonic.
