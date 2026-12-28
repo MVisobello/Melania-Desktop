@@ -1627,7 +1627,7 @@ window.melania-theme-light .melania-bar button.melania-icon-only:focus-visible,
 window.melania-theme-light .melania-bar menubutton.melania-icon-only > button:focus-visible {
   outline-color: #1762a8;
 }
-popover.melania-task-preview > contents {
+window .melania-task-preview-layer {
   background: #193958;
   border: 1px solid #9ac8ef;
   border-radius: 9px;
@@ -1637,14 +1637,14 @@ popover.melania-task-preview > contents {
 .melania-task-preview-content { min-width: 224px; padding: 5px; }
 .melania-task-preview-title { font-size: 13px; font-weight: 600; color: #f5fbff; }
 .melania-task-preview-state { font-size: 11px; color: #c4daec; }
-.melania-task-preview .melania-live-preview {
+.melania-task-preview-layer .melania-live-preview {
   background: #102b46; border: 1px solid #8eb6d9; border-radius: 6px;
 }
-window.melania-theme-light popover.melania-task-preview > contents {
+window.melania-theme-light .melania-task-preview-layer {
   background: #f3f8fc; border-color: #a4b9d1; color: #243f5b;
 }
 window.melania-theme-light .melania-task-preview-title { color: #243f5b; }
 window.melania-theme-light .melania-task-preview-state { color: #4a637c; }
-window.melania-high-contrast popover.melania-task-preview > contents {
+window.melania-high-contrast .melania-task-preview-layer {
   background: #101010; border: 2px solid #fff; color: #fff;
 }

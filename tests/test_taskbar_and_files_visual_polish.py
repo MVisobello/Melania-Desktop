@@ -24,9 +24,12 @@ class VisualPolish(unittest.TestCase):
         fn=PANEL.split('fn attach_single_task_preview',1)[1].split('fn running_window_strip',1)[0]
         for token in ('Duration::from_millis(450)','revision.get()!=generation','button.is_mapped()',
                       'if !prefs.preview_windows{return;}','melania_control::request_preview(&socket,id)',
-                      'if popup.is_visible()', 'picture.set_paintable(None::<&gdk::Paintable>)',
-                      'button.connect_unrealize', 'popover.connect_closed', 'Ok("labwc")'):
+                      'button.state_flags().contains(gtk::StateFlags::PRELIGHT)',
+                      'button.connect_unrealize', 'preview.hide(id)', 'Ok("labwc")'):
             self.assertIn(token,fn)
+        self.assertIn('self.picture.set_paintable(None::<&gdk::Paintable>)',PANEL)
+        self.assertIn('"melania-task-preview",0',PANEL)
+        self.assertIn('window.set_margin(Edge::Left,START_HIDE_OFFSET)',PANEL)
         self.assertNotIn('scrot',fn)
         self.assertIn('MELANIA_TASKBAR_PREVIEW_REAL=PASS',SMOKE)
     def test_active_minimized_and_reduce_motion(self):
