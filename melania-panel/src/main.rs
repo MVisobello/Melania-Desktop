@@ -9,6 +9,7 @@ mod start_search;
 mod battery_indicator;
 mod battery_model;
 mod panel_preferences;
+mod task_preview;
 use gtk::{self, gdk, gio, glib, prelude::*};
 use gtk::{Application, ApplicationWindow, Box as GtkBox, Button, Entry, Image, Label, Orientation, Picture};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -1617,7 +1618,7 @@ impl TaskPreviewSurface {
             eprintln!("MELANIA_TASKBAR_PREVIEW_HIDDEN id={id}");
         }
     }
-    fn reveal(&self,button:&Button,id:u64,title:&str,image_path:&Path,prefs:&melania_config::Preferences){
+    fn reveal(&self,button:&Button,id:u64,title:&str,pixels:task_preview::PreviewPixels,prefs:&melania_config::Preferences){
         let Some(root)=button.root().and_then(|root|root.downcast::<ApplicationWindow>().ok())else{return;};
         let center=button.compute_bounds(&root).map(|rect|rect.x()+rect.width()/2.0).unwrap_or(94.0);
         let left=(center as i32-135).clamp(0,(root.width()-270).max(0));
@@ -1633,7 +1634,10 @@ impl TaskPreviewSurface {
         self.window.add_css_class(&format!("melania-theme-{}",prefs.appearance_theme()));
         if prefs.high_contrast{self.window.add_css_class("melania-high-contrast");}
         self.title.set_text(title);
-        self.picture.set_filename(Some(image_path));
+        let stride=pixels.width as usize*4;
+        let texture=gdk::MemoryTexture::new(pixels.width,pixels.height,gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_owned(pixels.rgba),stride);
+        self.picture.set_paintable(Some(&texture));
         self.active.set(Some(id));
         self.window.set_opacity(1.0);
         if !self.window.is_visible(){self.window.present();}
@@ -1672,18 +1676,20 @@ fn attach_single_task_preview(button:&Button,window:&WindowInfo,path:Option<Path
             if preview.busy.replace(true){return;}
             let (tx,rx)=std::sync::mpsc::sync_channel(1);
             thread::spawn(move || {
-                let _=tx.send(melania_control::request_preview(&socket,id).ok());
+                let pixels=melania_control::request_preview(&socket,id).ok()
+                    .and_then(|path|task_preview::read_private_preview(&path).ok());
+                let _=tx.send(pixels);
             });
             glib::timeout_add_local(Duration::from_millis(40),move ||{
                 match rx.try_recv(){
                     Ok(result)=>{
                         preview.busy.set(false);
                         if revision.get()==generation {
-                            if let (Some(path),Some(button))=(result,weak_button.upgrade()){
+                            if let (Some(pixels),Some(button))=(result,weak_button.upgrade()){
                                 if button.is_mapped() && button.state_flags().contains(gtk::StateFlags::PRELIGHT)
                                     && melania_config::load().is_ok_and(|p|p.preview_windows) {
                                     button.set_has_tooltip(false);
-                                    preview.reveal(&button,id,&title,&path,&prefs);
+                                    preview.reveal(&button,id,&title,pixels,&prefs);
                                 }
                             }
                         }
@@ -1880,11 +1886,13 @@ fn running_window_strip(app:&Application,pinned_buttons:PinnedSlots) -> GtkBox {
                             .map(|(id,_,_)|*id).collect();
                         let widgets:Vec<(Image,Picture)>=preview_targets.iter().take(6)
                             .map(|(_,icon,picture)|(icon.clone(),picture.clone())).collect();
-                        let (sender,receiver)=std::sync::mpsc::channel::<(usize,PathBuf)>();
+                        let (sender,receiver)=std::sync::mpsc::channel::<(usize,task_preview::PreviewPixels)>();
                         thread::spawn(move || {
                             for (index,id) in ids.into_iter().enumerate() {
                                 if let Ok(image_path)=melania_control::request_preview(&socket,id) {
-                                    if sender.send((index,image_path)).is_err(){break;}
+                                    if let Ok(pixels)=task_preview::read_private_preview(&image_path){
+                                        if sender.send((index,pixels)).is_err(){break;}
+                                    }
                                 }
                             }
                         });
@@ -1894,10 +1902,13 @@ fn running_window_strip(app:&Application,pinned_buttons:PinnedSlots) -> GtkBox {
                         let shown=shown.downgrade();
                         glib::timeout_add_local(Duration::from_millis(40),move ||{
                             match receiver.try_recv() {
-                                Ok((index,image_path))=>{
+                                Ok((index,pixels))=>{
                                     if epoch.get()==generation && shown.upgrade().is_some_and(|p|p.is_visible()) {
                                         if let Some((icon,picture))=widgets.get(index) {
-                                            picture.set_filename(Some(&image_path));
+                                            let stride=pixels.width as usize*4;
+                                            let texture=gdk::MemoryTexture::new(pixels.width,pixels.height,gdk::MemoryFormat::R8g8b8a8,
+                                                &glib::Bytes::from_owned(pixels.rgba),stride);
+                                            picture.set_paintable(Some(&texture));
                                             picture.set_visible(true);
                                             icon.set_visible(false);
                                         }

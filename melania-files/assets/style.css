@@ -843,3 +843,42 @@ window.melania-files-window.high-contrast button:focus-visible { outline-color: 
 .files-grid-large .files-tile { min-width: 154px; min-height: 138px; padding: 9px 10px; }
 .files-grid-small .files-name { font-size: 11px; }
 .files-grid-medium .files-name, .files-grid-large .files-name { font-size: 13px; }
+
+/* A visible inline view selector, not a compositor-dependent xdg_popup. */
+.files-view-selector {
+  background: #e6f1fa;
+  border-bottom: 1px solid #b8cfe4;
+  padding: 8px 10px;
+}
+.files-view-selector-label { color: #284f72; font-weight: 600; }
+.files-view-selector checkbutton { padding: 2px 3px; }
+.files-view-menu-open { background: #d7e9f9; }
+window.melania-theme-light .files-view-selector { background: #f0f3f6; border-color: #d6dee6; }
+window.melania-theme-dark .files-view-selector { background: #292f38; border-color: #46505e; color: #e3ecf5; }
+window.melania-theme-dark .files-view-selector-label { color: #e3ecf5; }
+window.melania-theme-dark .files-view-menu-open { background: #384b61; }
+window.high-contrast .files-view-selector { background: #fff; color: #132f48; border-bottom: 2px solid #132f48; }
+
+/* Classic file icons, never cards: no permanent outline, shadow or tile
+ * fill around individual items. Selection remains visible, and keyboard
+ * focus has a temporary accessibility outline. */
+.files-grid-small flowboxchild, .files-grid-medium flowboxchild, .files-grid-large flowboxchild {
+  background: transparent; border: 0; box-shadow: none;
+}
+.files-grid-small .files-tile, .files-grid-medium .files-tile, .files-grid-large .files-tile {
+  background: transparent; background-image: none; box-shadow: none;
+  border: 1px solid transparent; border-radius: 5px;
+}
+.files-grid-small .files-tile:hover, .files-grid-medium .files-tile:hover, .files-grid-large .files-tile:hover {
+  background: rgba(91,163,230,.12); border-color: transparent; box-shadow: none;
+}
+.files-grid-small .files-tile.files-tile-selected, .files-grid-medium .files-tile.files-tile-selected,
+.files-grid-large .files-tile.files-tile-selected {
+  background: rgba(68,150,230,.20); border-color: transparent; box-shadow: none;
+}
+window.melania-theme-dark .files-grid-small .files-tile,
+window.melania-theme-dark .files-grid-medium .files-tile,
+window.melania-theme-dark .files-grid-large .files-tile { box-shadow: none; border-color: transparent; }
+window.melania-theme-dark .files-grid-small .files-tile:hover,
+window.melania-theme-dark .files-grid-medium .files-tile:hover,
+window.melania-theme-dark .files-grid-large .files-tile:hover { background: rgba(102,170,235,.16); border-color: transparent; }

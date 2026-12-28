@@ -180,7 +180,17 @@ done
 grep -Fqx 'MELANIA_FILES_VIEW_MENU_VISIBLE' "$log" || { cat "$log"; exit 1; }
 sleep .5
 scrot -z -o "$out/melania-files-menu-visualizzazione.png"
-xdotool key Escape
+# Exercise an actual click on the visible inline radio, not just shortcuts.
+xdotool mousemove 240 235 click 1
+for _ in $(seq 1 100); do
+  grep -Eq '^MELANIA_FILES_VIEW_RENDERED mode=small-icons count=[1-9][0-9]*$' "$log" && break
+  sleep .15
+done
+grep -Eq '^MELANIA_FILES_VIEW_RENDERED mode=small-icons count=[1-9][0-9]*$' "$log" || { scrot -z -o "$out/melania-files-menu-click-failure.png"; cat "$log"; exit 1; }
+grep -Fqx 'files_view_mode=small-icons' "$XDG_CONFIG_HOME/melania/settings.conf"
+sleep .6
+scrot -z -o "$out/melania-files-view-small-icons.png"
+echo 'MELANIA_FILES_VIEW_MENU_CLICK=PASS' | tee -a "$log"
 choose_view() {
   local digit="$1" mode="$2" before now
   before="$(grep -Ec "^MELANIA_FILES_VIEW_RENDERED mode=$mode count=[1-9][0-9]*$" "$log" || true)"
@@ -196,7 +206,6 @@ choose_view() {
   sleep .6
   scrot -z -o "$out/melania-files-view-$mode.png"
 }
-choose_view 1 small-icons
 choose_view 2 medium-icons
 choose_view 3 large-icons
 # Opening another real tab must use the persisted last view; close it again.
@@ -339,6 +348,10 @@ files=Image.open(out/'melania-luna-a-archive-copper-files.png').convert('RGB')
 start=Image.open(out/'melania-luna-a-start.png').convert('RGB')
 desktop=Image.open(out/'melania-luna-a-desktop.png').convert('RGB')
 assert files.size==desktop.size==start.size==(1280,800)
+view_menu=Image.open(out/'melania-files-menu-visualizzazione.png').convert('RGB')
+delta=ImageChops.difference(files.crop((60,215,1210,265)),view_menu.crop((60,215,1210,265)))
+assert sum(1 for p in delta.getdata() if max(p)>12)>=3000,'inline view selector did not visibly render'
+
 for first,second in [('small-icons','large-icons'),('list','details'),('medium-icons','large-icons')]:
     a=Image.open(out/f'melania-files-view-{first}.png').convert('RGB')
     b=Image.open(out/f'melania-files-view-{second}.png').convert('RGB')
@@ -348,6 +361,10 @@ for first,second in [('small-icons','large-icons'),('list','details'),('medium-i
 thumb=Image.open(out/'melania-taskbar-anteprima-finestra.png').convert('RGB')
 delta=ImageChops.difference(files.crop((5,465,365,740)),thumb.crop((5,465,365,740)))
 assert sum(1 for p in delta.getdata() if max(p)>12)>=3000, 'real taskbar preview was not visible'
+preview_pixels=list(thumb.crop((15,583,250,725)).getdata())
+bright=sum(1 for r,g,b in preview_pixels if min(r,g,b)>185)
+assert bright>=1500 and len(set(preview_pixels))>=30, ('actual thumbnail content was blank',bright,len(set(preview_pixels)))
+
 # Colored sidebar icons must be visible (not simply available in the theme).
 sidebar=files.crop((70,225,120,670))
 colorful=[p for p in sidebar.getdata() if max(p)-min(p)>65 and max(p)>120 and min(p)<165]

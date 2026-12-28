@@ -2000,20 +2000,34 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     sort_popover.set_child(Some(&sort_choices));
     sort_menu.set_popover(Some(&sort_popover));
 
-    let view_menu = gtk::MenuButton::new();
+    // In-window selector: works on Labwc and the native/nested compositor
+    // even when an xdg_popup cannot be drawn. The original toolbar icon
+    // remains in the same position; the strip closes after a selection.
+    let view_menu = Button::new();
     view_menu.add_css_class("files-command");
     view_menu.set_tooltip_text(Some("Visualizzazione e dettagli"));
     view_menu.add_css_class("files-command-icon");
     view_menu.set_child(Some(&files_toolbar_icon("view-list-symbolic")));
-    let view_choices = GtkBox::new(Orientation::Vertical, 7);
-    view_choices.add_css_class("files-command-menu");
-    let view_popover = gtk::Popover::new();
-    view_popover.set_child(Some(&view_choices));
-    view_menu.set_popover(Some(&view_popover));
-    view_popover.connect_show(|_|{
-        if std::env::var_os("MELANIA_SMOKE_FILES_VIEW").is_some(){
+    let view_choices=GtkBox::new(Orientation::Horizontal,12);
+    view_choices.add_css_class("files-view-selector");
+    let view_scroll=ScrolledWindow::new();
+    view_scroll.set_policy(gtk::PolicyType::Automatic,gtk::PolicyType::Never);
+    view_scroll.set_propagate_natural_height(true);
+    view_scroll.set_child(Some(&view_choices));
+    let view_revealer=gtk::Revealer::new();
+    view_revealer.set_transition_type(gtk::RevealerTransitionType::None);
+    view_revealer.set_child(Some(&view_scroll));
+    let reveal=view_revealer.clone();
+    view_menu.connect_clicked(move |_|{
+        reveal.set_reveal_child(!reveal.reveals_child());
+        if reveal.reveals_child() && std::env::var_os("MELANIA_SMOKE_FILES_VIEW").is_some(){
             eprintln!("MELANIA_FILES_VIEW_MENU_VISIBLE");
         }
+    });
+    let view_btn=view_menu.clone();
+    view_revealer.connect_notify_local(Some("reveal-child"),move |strip,_|{
+        if strip.reveals_child(){view_btn.add_css_class("files-view-menu-open");}
+        else {view_btn.remove_css_class("files-view-menu-open");}
     });
 
     let more_menu = gtk::MenuButton::new();
@@ -2047,14 +2061,18 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     new_choices.append(&create_blank);
     sort_choices.append(&sort);
     sort_choices.append(&reverse);
+    let view_label=Label::new(Some("Visualizzazione"));
+    view_label.add_css_class("files-view-selector-label");
+    view_choices.append(&view_label);
     for (_,button) in &view_options{view_choices.append(button);}
-    view_choices.append(&gtk::Separator::new(Orientation::Horizontal));
+    view_choices.append(&gtk::Separator::new(Orientation::Vertical));
     view_choices.append(&inspector_toggle);
     view_choices.append(&hidden_toggle);
     view_choices.append(&images_toggle);
     // Explorer order: titlebar tabs, address/navigation, then command bar.
     root.append(&toolbar);
     root.append(&actions_scroll);
+    root.append(&view_revealer);
     // A pair of native GTK Paned containers guarantee that the sidebar,
     // adaptive file FlowBox, and inspector never paint on top of each other.
     // Dragging separators changes the available tile grid width naturally.
@@ -2286,9 +2304,11 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     for (mode,button) in &view_options{
         let mode=*mode;
         let view_state=browser.clone();
-        let popup=view_popover.clone();
+        let popup=view_revealer.clone();
         button.connect_toggled(move |check|{
-            if !check.is_active() || view_state.view_mode.get()==mode{return;}
+            if !check.is_active(){return;}
+            popup.set_reveal_child(false);
+            if view_state.view_mode.get()==mode{return;}
             view_state.view_mode.set(mode);
             apply_files_view_layout(&view_state.tiles,&view_state.list_header,mode);
             // Latest per-user choice is remembered for reopened/new tabs;
@@ -2298,7 +2318,6 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
                 melania_config::save(&prefs)
             });
             if let Err(error)=save{view_state.status.set_text(&format!("Vista non salvata: {error}"));}
-            popup.popdown();
             refresh(&view_state);
         });
     }
@@ -2758,7 +2777,12 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let visible_for_all=browser.visible_paths.clone();
     let tile_buttons_for_all=browser.tile_buttons.clone();
     let views_for_keys=view_options.clone();
+    let view_strip_for_keys=view_revealer.clone();
     key_nav.connect_key_pressed(move |_, key, _, mods| {
+        if key==gdk::Key::Escape && view_strip_for_keys.reveals_child(){
+            view_strip_for_keys.set_reveal_child(false);
+            return glib::Propagation::Stop;
+        }
         if mods.contains(gdk::ModifierType::ALT_MASK) {
             if key == gdk::Key::Left { go_back.emit_clicked(); return glib::Propagation::Stop; }
             if key == gdk::Key::Right { go_forward.emit_clicked(); return glib::Propagation::Stop; }

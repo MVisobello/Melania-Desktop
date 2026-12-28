@@ -15,6 +15,8 @@ class ViewModes(unittest.TestCase):
         self.assertIn('FilesViewMode::from_key(v)',CONF)
         self.assertIn('self.files_view_mode.key()',CONF)
         self.assertIn('prefs.files_view_mode=mode;',FILES)
+        self.assertIn('root.append(&view_revealer)',FILES)
+        self.assertIn('gtk::RevealerTransitionType::None',FILES)
     def test_modes_have_distinct_real_layout_and_preserve_file_model(self):
         self.assertIn('header.set_visible(mode==FilesViewMode::Details)',FILES)
         self.assertIn('if view_mode==FilesViewMode::Details {',FILES)
@@ -24,8 +26,15 @@ class ViewModes(unittest.TestCase):
         self.assertIn('refresh(&view_state)',FILES)
         self.assertIn('frame.width_request(),frame.height_request()',FILES)
         self.assertIn('.files-list-compact .files-list-row',CSS)
+    def test_icon_views_have_no_permanent_card_outline(self):
+        polish=CSS.split("/* Classic file icons, never cards:",1)[1]
+        for mode in ("small","medium","large"):
+            self.assertIn(f".files-grid-{mode} .files-tile",polish)
+        self.assertIn("background-image: none; box-shadow: none",polish)
+        self.assertIn("border: 1px solid transparent",polish)
+        self.assertIn("files-tile-selected",polish)
     def test_actual_view_hotkeys_screens_and_new_tab_persistence(self):
-        for token in ('choose_view 1 small-icons','choose_view 2 medium-icons','choose_view 3 large-icons',
+        for token in ('MELANIA_FILES_VIEW_MENU_CLICK=PASS','choose_view 2 medium-icons','choose_view 3 large-icons',
                       'choose_view 4 list','choose_view 5 details','MELANIA_FILES_VIEW_INITIAL=large-icons',
                       'MELANIA_FILES_VIEW_REAL=PASS','view did not change real pixels'):
             self.assertIn(token,SMOKE)
