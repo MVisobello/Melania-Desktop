@@ -5,6 +5,23 @@ use std::{fs, io, path::{Path, PathBuf}};
 #[cfg(feature = "gtk-font")]
 pub mod gtk_font;
 
+/// Last explicitly selected Files view. Older configurations remain in Details.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum FilesViewMode { Details, List, SmallIcons, MediumIcons, LargeIcons }
+impl FilesViewMode {
+    pub fn from_key(key:&str)->Option<Self>{
+        Some(match key{
+            "details"=>Self::Details,"list"=>Self::List,
+            "small-icons"=>Self::SmallIcons,"medium-icons"=>Self::MediumIcons,
+            "large-icons"=>Self::LargeIcons,_=>return None,
+        })
+    }
+    pub fn key(self)->&'static str{
+        match self{Self::Details=>"details",Self::List=>"list",Self::SmallIcons=>"small-icons",
+                   Self::MediumIcons=>"medium-icons",Self::LargeIcons=>"large-icons"}
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preferences {
     pub dark_mode: bool,
@@ -39,6 +56,7 @@ pub struct Preferences {
     pub desktop_show_icons: bool,
     /// User can hide only the virtual Trash shortcut without changing any files.
     pub desktop_show_trash: bool,
+    pub files_view_mode: FilesViewMode,
 }
 impl Default for Preferences {
     fn default() -> Self { Self {
@@ -50,7 +68,7 @@ impl Default for Preferences {
         panel_height: 52, panel_position: "bottom".into(),
         panel_auto_hide: false, panel_centered_apps: false, show_battery_percentage: false, panel_opacity: 94,
         desktop_wallpaper: String::new(), desktop_wallpaper_fit: "cover".into(),
-        desktop_show_icons: true, desktop_show_trash: true,
+        desktop_show_icons: true, desktop_show_trash: true, files_view_mode: FilesViewMode::Details,
     } }
 }
 /// Per-user recent Start launches shared between Panel and Settings.
@@ -184,19 +202,20 @@ impl Preferences {
                     prefs.desktop_wallpaper_fit=v.to_owned(),
                 "desktop_show_icons" => if let Some(b)=as_bool(){prefs.desktop_show_icons=b;},
                 "desktop_show_trash" => if let Some(b)=as_bool(){prefs.desktop_show_trash=b;},
+                "files_view_mode" => if let Some(mode)=FilesViewMode::from_key(v){prefs.files_view_mode=mode;},
                 _ => {}, // future versions can read older/newer files
             }
         }
         prefs
     }
     pub fn to_text(&self) -> String { format!(
-        "# Melania Desktop preferences v1\ndark_mode={}\naero_glass={}\nanimations={}\nsnap_windows={}\npreview_windows={}\ndo_not_disturb={}\nblur_strength={}\nworkspace_count={}\ngroup_windows={}\nreduce_motion={}\nhigh_contrast={}\nicon_theme={}\npanel_height={}\npanel_position={}\npanel_auto_hide={}\npanel_centered_apps={}\nshow_battery_percentage={}\npanel_opacity={}\ndesktop_wallpaper={}\ndesktop_wallpaper_fit={}\ndesktop_show_icons={}\ndesktop_show_trash={}\n",
+        "# Melania Desktop preferences v1\ndark_mode={}\naero_glass={}\nanimations={}\nsnap_windows={}\npreview_windows={}\ndo_not_disturb={}\nblur_strength={}\nworkspace_count={}\ngroup_windows={}\nreduce_motion={}\nhigh_contrast={}\nicon_theme={}\npanel_height={}\npanel_position={}\npanel_auto_hide={}\npanel_centered_apps={}\nshow_battery_percentage={}\npanel_opacity={}\ndesktop_wallpaper={}\ndesktop_wallpaper_fit={}\ndesktop_show_icons={}\ndesktop_show_trash={}\nfiles_view_mode={}\n",
         self.dark_mode, self.aero_glass, self.animations, self.snap_windows,
         self.preview_windows, self.do_not_disturb, self.blur_strength, self.workspace_count,
         self.group_windows, self.reduce_motion, self.high_contrast, self.icon_theme,
         self.panel_height, self.panel_position, self.panel_auto_hide, self.panel_centered_apps,
         self.show_battery_percentage, self.panel_opacity,
-        self.desktop_wallpaper, self.desktop_wallpaper_fit, self.desktop_show_icons, self.desktop_show_trash)
+        self.desktop_wallpaper, self.desktop_wallpaper_fit, self.desktop_show_icons, self.desktop_show_trash, self.files_view_mode.key())
     }
     pub fn read_from(path: &Path) -> io::Result<Self> {
         match fs::read_to_string(path) {
@@ -338,6 +357,16 @@ mod tests {
         let invalid=Preferences::from_text(
             "desktop_wallpaper=relative/path.png\ndesktop_wallpaper_fit=not-a-fit\ndesktop_show_icons=maybe");
         assert_eq!(invalid,defaults);
+    }
+    #[test] fn files_view_modes_are_validated_and_persisted() {
+        assert_eq!(Preferences::default().files_view_mode,FilesViewMode::Details);
+        for mode in [FilesViewMode::Details,FilesViewMode::List,FilesViewMode::SmallIcons,
+                     FilesViewMode::MediumIcons,FilesViewMode::LargeIcons]{
+            let pref=Preferences::from_text(&format!("files_view_mode={}",mode.key()));
+            assert_eq!(pref.files_view_mode,mode);
+            assert_eq!(Preferences::from_text(&pref.to_text()),pref);
+        }
+        assert_eq!(Preferences::from_text("files_view_mode=bad").files_view_mode,FilesViewMode::Details);
     }
     #[test] fn desktop_trash_is_visible_by_default_and_independently_persisted() {
         let fresh=Preferences::default();

@@ -8,6 +8,7 @@ use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use melania_transfer as transfer;
 use melania_files_core as model;
+use melania_config::FilesViewMode;
 use model::nautilus_features as nautilus;
 use gtk::{Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, Entry, FlowBox, Image, Label, Orientation, Picture, ScrolledWindow};
 use std::{cell::{Cell, RefCell}, collections::BTreeSet, fs, path::{Path, PathBuf}, process::Command, rc::Rc, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant}};
@@ -86,7 +87,7 @@ struct Browser {
     visible_paths: Rc<RefCell<Vec<PathBuf>>>,
     tile_buttons: Rc<RefCell<Vec<(PathBuf, Button)>>>,
     tiles: FlowBox,
-    list_mode: Rc<Cell<bool>>,
+    view_mode: Rc<Cell<FilesViewMode>>,
     list_header: GtkBox,
     preview_icon: Image,
     preview_heading: Label,
@@ -1075,7 +1076,7 @@ fn start_local_thumbnail_worker(browser:&Browser) {
                                 gdk::MemoryFormat::R8g8b8a8,&bytes,
                                 thumbnail.width as usize*4);
                             let picture=Picture::new();
-                            picture.set_size_request(112,84);
+                            picture.set_size_request(frame.width_request(),frame.height_request());
                             picture.set_content_fit(gtk::ContentFit::Contain);
                             picture.set_paintable(Some(&texture));
                             while let Some(child)=frame.first_child(){frame.remove(&child);}
@@ -1185,6 +1186,23 @@ fn refresh(browser: &Browser) {
 }
 
 /// GTK rows/actions are built only from the latest worker result for this tab.
+fn apply_files_view_layout(tiles:&FlowBox,header:&GtkBox,mode:FilesViewMode) {
+    for class in ["files-list-view","files-list-compact","files-grid-small","files-grid-medium","files-grid-large"]{
+        tiles.remove_css_class(class);
+    }
+    header.set_visible(mode==FilesViewMode::Details);
+    let columns=match mode{
+        FilesViewMode::Details=>{tiles.add_css_class("files-list-view");1}
+        FilesViewMode::List=>{tiles.add_css_class("files-list-view");tiles.add_css_class("files-list-compact");1}
+        FilesViewMode::SmallIcons=>{tiles.add_css_class("files-grid-small");12}
+        FilesViewMode::MediumIcons=>{tiles.add_css_class("files-grid-medium");7}
+        FilesViewMode::LargeIcons=>{tiles.add_css_class("files-grid-large");5}
+    };
+    tiles.set_max_children_per_line(columns);
+    tiles.set_min_children_per_line(1);
+    tiles.set_column_spacing(if columns==1{0}else{8});
+    tiles.set_row_spacing(if columns==1{2}else{8});
+}
 fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
     let rendering_started=Instant::now();
     let entry_count=entries.len();
@@ -1206,7 +1224,8 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
     }
     browser.tile_buttons.borrow_mut().clear();
     let mut count = 0;
-    let list_mode = browser.list_mode.get();
+    let view_mode=browser.view_mode.get();
+    let list_mode=matches!(view_mode,FilesViewMode::Details|FilesViewMode::List);
     let mut thumbnail_targets:Vec<(PathBuf,GtkBox)>=Vec::new();
     let max_thumbnails=thumbnail_budget();
     // Each GTK idle slice constructs only a bounded group of entries. This
@@ -1244,7 +1263,7 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
             name_cell.set_hexpand(true);
             name_cell.set_halign(Align::Fill);
             let icon = Image::from_icon_name(entry_icon(&path, folder));
-            icon.set_pixel_size(23);
+            icon.set_pixel_size(if view_mode==FilesViewMode::List{20}else{23});
             name_cell.append(&icon);
             let text = Label::new(Some(&name));
             text.set_xalign(0.0);
@@ -1253,6 +1272,7 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
             text.add_css_class("files-list-name");
             name_cell.append(&text);
             row.append(&name_cell);
+            if view_mode==FilesViewMode::Details {
             let size_cell = list_heading_label(&file_size, 84, false);
             size_cell.add_css_class("files-list-meta");
             row.append(&size_cell);
@@ -1263,16 +1283,22 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
             let changed_cell = list_heading_label(&changed, 132, false);
             changed_cell.add_css_class("files-list-meta");
             row.append(&changed_cell);
+            }
             button.set_child(Some(&row));
         } else {
             let stack = GtkBox::new(Orientation::Vertical, 6);
             stack.set_halign(Align::Center);
             let symbol = Image::from_icon_name(entry_icon(&path, folder));
-            symbol.set_pixel_size(42);
+            let (icon_size,thumb_width,thumb_height,caption_len)=match view_mode{
+                FilesViewMode::SmallIcons=>(28,64,48,13usize),
+                FilesViewMode::LargeIcons=>(72,144,108,24usize),
+                _=>(48,104,78,18usize),
+            };
+            symbol.set_pixel_size(icon_size);
             symbol.add_css_class("files-icon");
-            if thumbnail_candidate && thumbnail_targets.len()<max_thumbnails {
+            if view_mode!=FilesViewMode::SmallIcons && thumbnail_candidate && thumbnail_targets.len()<max_thumbnails {
                 let placeholder=GtkBox::new(Orientation::Vertical,0);
-                placeholder.set_size_request(112,84);
+                placeholder.set_size_request(thumb_width,thumb_height);
                 placeholder.set_halign(Align::Center);
                 placeholder.set_valign(Align::Center);
                 placeholder.append(&symbol);
@@ -1281,8 +1307,8 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
             }else{
                 stack.append(&symbol);
             }
-            let short = if name.chars().count() > 20 {
-                format!("{}…", name.chars().take(19).collect::<String>())
+            let short = if name.chars().count() > caption_len {
+                format!("{}…", name.chars().take(caption_len-1).collect::<String>())
             } else { name.clone() };
             let label = Label::new(Some(&short));
             label.add_css_class("files-name");
@@ -1467,6 +1493,9 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
         if !remaining.is_empty() {
             return glib::ControlFlow::Continue;
         }
+    if std::env::var_os("MELANIA_SMOKE_FILES_VIEW").is_some(){
+        eprintln!("MELANIA_FILES_VIEW_RENDERED mode={} count={count}",view_mode.key());
+    }
     let queued_thumbnails=thumbnail_targets.len();
     if !list_mode && !thumbnail_targets.is_empty() {
         let cancelled=Arc::new(AtomicBool::new(false));
@@ -1898,11 +1927,22 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     toolbar.append(&search);
     // Native counterparts of the executable UX Lab's view/inspector controls.
     // They are ordinary GTK widgets; no custom compositor support required.
-    let list_view_toggle = gtk::ToggleButton::with_label("Elenco");
-    list_view_toggle.set_active(true);
-    list_view_toggle.set_tooltip_text(Some("Elenco dettagliato (attivo) o griglia con icone"));
+    let initial_view=melania_config::load().unwrap_or_default().files_view_mode;
+    let view_options=[
+        (FilesViewMode::SmallIcons,"Icone piccole","Ctrl+1"),
+        (FilesViewMode::MediumIcons,"Icone medie","Ctrl+2"),
+        (FilesViewMode::LargeIcons,"Icone grandi","Ctrl+3"),
+        (FilesViewMode::List,"Elenco","Ctrl+4"),
+        (FilesViewMode::Details,"Dettagli","Ctrl+5"),
+    ].into_iter().map(|(mode,label,shortcut)|{
+        let button=CheckButton::with_label(label);
+        button.set_tooltip_text(Some(shortcut));
+        (mode,button)
+    }).collect::<Vec<_>>();
+    for (_,button) in view_options.iter().skip(1){button.set_group(Some(&view_options[0].1));}
+    if let Some((_,button))=view_options.iter().find(|(mode,_)|*mode==initial_view){button.set_active(true);}
 
-    let inspector_toggle = gtk::ToggleButton::with_label("Dettagli");
+    let inspector_toggle = gtk::ToggleButton::with_label("Pannello dettagli");
     inspector_toggle.set_active(true);
     inspector_toggle.set_tooltip_text(Some("Mostra o nasconde il pannello dettagli"));
 
@@ -1970,6 +2010,11 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let view_popover = gtk::Popover::new();
     view_popover.set_child(Some(&view_choices));
     view_menu.set_popover(Some(&view_popover));
+    view_popover.connect_show(|_|{
+        if std::env::var_os("MELANIA_SMOKE_FILES_VIEW").is_some(){
+            eprintln!("MELANIA_FILES_VIEW_MENU_VISIBLE");
+        }
+    });
 
     let more_menu = gtk::MenuButton::new();
     more_menu.add_css_class("files-command");
@@ -2002,7 +2047,8 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     new_choices.append(&create_blank);
     sort_choices.append(&sort);
     sort_choices.append(&reverse);
-    view_choices.append(&list_view_toggle);
+    for (_,button) in &view_options{view_choices.append(button);}
+    view_choices.append(&gtk::Separator::new(Orientation::Horizontal));
     view_choices.append(&inspector_toggle);
     view_choices.append(&hidden_toggle);
     view_choices.append(&images_toggle);
@@ -2064,6 +2110,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     center_panel.set_hexpand(true);
     center_panel.set_vexpand(true);
     center_panel.append(&list_header);
+    apply_files_view_layout(&tiles,&list_header,initial_view);
     scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
     scroll.set_child(Some(&tiles));
     center_panel.append(&scroll);
@@ -2200,7 +2247,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         selection_anchor: Rc::new(RefCell::new(None)),
         visible_paths: Rc::new(RefCell::new(Vec::new())),
         tile_buttons: Rc::new(RefCell::new(Vec::new())),
-        tiles, list_mode: Rc::new(Cell::new(true)), list_header: list_header.clone(),
+        tiles, view_mode: Rc::new(Cell::new(initial_view)), list_header: list_header.clone(),
         preview_icon, preview_heading, location, location_caption, location_button, location_switch,
         status, preview, preview_image, search,
         back: Rc::new(RefCell::new(Vec::new())),
@@ -2233,20 +2280,28 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         trash_action: trash_button.clone(), rename_field: rename_name.clone(),
         transfer_progress, transfer_cancel, active_job,
     };
-    let view_state = browser.clone();
-    let view_rows = browser.tiles.clone();
-    list_view_toggle.connect_toggled(move |toggle| {
-        let mode = toggle.is_active();
-        view_state.list_mode.set(mode);
-        view_state.list_header.set_visible(mode);
-        view_rows.set_max_children_per_line(if mode {1} else {6});
-        if mode {
-            view_rows.add_css_class("files-list-view");
-        } else {
-            view_rows.remove_css_class("files-list-view");
-        }
-        refresh(&view_state);
-    });
+    if std::env::var_os("MELANIA_SMOKE_FILES_VIEW").is_some(){
+        eprintln!("MELANIA_FILES_VIEW_INITIAL={}",initial_view.key());
+    }
+    for (mode,button) in &view_options{
+        let mode=*mode;
+        let view_state=browser.clone();
+        let popup=view_popover.clone();
+        button.connect_toggled(move |check|{
+            if !check.is_active() || view_state.view_mode.get()==mode{return;}
+            view_state.view_mode.set(mode);
+            apply_files_view_layout(&view_state.tiles,&view_state.list_header,mode);
+            // Latest per-user choice is remembered for reopened/new tabs;
+            // other open tabs retain the view the user chose for them.
+            let save=melania_config::load().and_then(|mut prefs|{
+                prefs.files_view_mode=mode;
+                melania_config::save(&prefs)
+            });
+            if let Err(error)=save{view_state.status.set_text(&format!("Vista non salvata: {error}"));}
+            popup.popdown();
+            refresh(&view_state);
+        });
+    }
     // User templates: copies are always create_new, so an existing document
     // cannot be replaced. Only regular files, never symlink templates.
     let template_menu = gtk::MenuButton::new();
@@ -2702,6 +2757,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let selected_for_all=browser.selected_paths.clone();
     let visible_for_all=browser.visible_paths.clone();
     let tile_buttons_for_all=browser.tile_buttons.clone();
+    let views_for_keys=view_options.clone();
     key_nav.connect_key_pressed(move |_, key, _, mods| {
         if mods.contains(gdk::ModifierType::ALT_MASK) {
             if key == gdk::Key::Left { go_back.emit_clicked(); return glib::Propagation::Stop; }
@@ -2722,6 +2778,10 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
             if key == gdk::Key::l { begin_location_edit(&location_edit,&do_location); return glib::Propagation::Stop; }
             if key == gdk::Key::h { do_hidden.set_active(!do_hidden.is_active()); return glib::Propagation::Stop; }
             if !typing {
+                if let Some(index)=key.to_unicode().and_then(|c|c.to_digit(10)).filter(|&n|(1..=5).contains(&n)){
+                    views_for_keys[(index-1) as usize].1.set_active(true);
+                    return glib::Propagation::Stop;
+                }
                 if key == gdk::Key::a {
                     let mut selected=selected_for_all.borrow_mut();
                     selected.clear();

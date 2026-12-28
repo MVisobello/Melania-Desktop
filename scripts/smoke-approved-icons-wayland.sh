@@ -17,7 +17,7 @@ cleanup() {
 }
 trap cleanup EXIT
 export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
-export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1
+export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -p "$HOME/Desktop" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
 printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
@@ -165,6 +165,53 @@ backdrop_pid=''
 "$BIN/melania-winctl" activate "$files"
 sleep 1
 scrot -z -o "$out/melania-luna-a-archive-copper-files.png"
+# Exercise the real menu and keyboard shortcuts in Files, not fake view markers.
+HOST_WINDOW="$(xdotool search --onlyvisible --pid "$pid" 2>/dev/null | head -n1 || true)"
+if [[ -z "$HOST_WINDOW" ]]; then
+  HOST_WINDOW="$(xdotool search --onlyvisible --name . 2>/dev/null | head -n1 || true)"
+fi
+[[ -n "$HOST_WINDOW" ]]
+xdotool windowfocus --sync "$HOST_WINDOW"
+xdotool mousemove 1090 185 click 1
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_FILES_VIEW_MENU_VISIBLE' "$log" && break
+  sleep .1
+done
+grep -Fqx 'MELANIA_FILES_VIEW_MENU_VISIBLE' "$log" || { cat "$log"; exit 1; }
+sleep .5
+scrot -z -o "$out/melania-files-menu-visualizzazione.png"
+xdotool key Escape
+choose_view() {
+  local digit="$1" mode="$2" before now
+  before="$(grep -Ec "^MELANIA_FILES_VIEW_RENDERED mode=$mode count=[1-9][0-9]*$" "$log" || true)"
+  xdotool mousemove 330 300 click 1
+  xdotool key --clearmodifiers "ctrl+$digit"
+  for _ in $(seq 1 100); do
+    now="$(grep -Ec "^MELANIA_FILES_VIEW_RENDERED mode=$mode count=[1-9][0-9]*$" "$log" || true)"
+    [[ "$now" -gt "$before" ]] && break
+    sleep .15
+  done
+  [[ "$now" -gt "$before" ]] || { cat "$log"; exit 1; }
+  grep -Fqx "files_view_mode=$mode" "$XDG_CONFIG_HOME/melania/settings.conf"
+  sleep .6
+  scrot -z -o "$out/melania-files-view-$mode.png"
+}
+choose_view 1 small-icons
+choose_view 2 medium-icons
+choose_view 3 large-icons
+# Opening another real tab must use the persisted last view; close it again.
+xdotool mousemove 330 300 click 1
+xdotool key --clearmodifiers ctrl+t
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_FILES_VIEW_INITIAL=large-icons' "$log" && break
+  sleep .15
+done
+grep -Fqx 'MELANIA_FILES_VIEW_INITIAL=large-icons' "$log" || { cat "$log"; exit 1; }
+xdotool key --clearmodifiers ctrl+w
+sleep .8
+choose_view 4 list
+choose_view 5 details
+echo 'MELANIA_FILES_VIEW_REAL=PASS' | tee -a "$log"
 # Exercise the real hover of the running Files icon. A private window-only
 # capture must arrive asynchronously, disappear on leave, and honor opt-out.
 xdotool mousemove 640 400
@@ -292,6 +339,12 @@ files=Image.open(out/'melania-luna-a-archive-copper-files.png').convert('RGB')
 start=Image.open(out/'melania-luna-a-start.png').convert('RGB')
 desktop=Image.open(out/'melania-luna-a-desktop.png').convert('RGB')
 assert files.size==desktop.size==start.size==(1280,800)
+for first,second in [('small-icons','large-icons'),('list','details'),('medium-icons','large-icons')]:
+    a=Image.open(out/f'melania-files-view-{first}.png').convert('RGB')
+    b=Image.open(out/f'melania-files-view-{second}.png').convert('RGB')
+    difference=ImageChops.difference(a.crop((252,218,939,665)),b.crop((252,218,939,665)))
+    assert sum(1 for p in difference.getdata() if max(p)>12)>=3000, ('view did not change real pixels',first,second)
+
 thumb=Image.open(out/'melania-taskbar-anteprima-finestra.png').convert('RGB')
 delta=ImageChops.difference(files.crop((5,465,365,740)),thumb.crop((5,465,365,740)))
 assert sum(1 for p in delta.getdata() if max(p)>12)>=3000, 'real taskbar preview was not visible'
