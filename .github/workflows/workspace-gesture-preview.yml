@@ -1,0 +1,60 @@
+name: Melania synthetic workspace transition preview
+on:
+  pull_request:
+    paths:
+      - .github/workflows/workspace-gesture-preview.yml
+      - scripts/smoke-workspace-gesture-preview.sh
+      - melania-workspaces/**
+      - melania-compositor/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/workspace-gesture-preview.yml
+      - scripts/smoke-workspace-gesture-preview.sh
+      - melania-workspaces/**
+      - melania-compositor/**
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  synthetic-preview:
+    name: Real Wayland pixels with explicit synthetic swipe samples
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install nested desktop test dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-4-dev libwayland-dev libxkbcommon-dev \
+            libegl1-mesa-dev libgles2-mesa-dev libx11-dev libudev-dev libinput-dev \
+            mesa-utils libgl1-mesa-dri xvfb xauth scrot python3-pil python3-gi \
+            gir1.2-gtk-4.0 dbus-user-session dbus-x11
+      - name: Test gesture policy and build fixture-only renderer
+        run: |
+          cargo test -p melania-workspaces
+          cargo build -p melania-compositor --features workspace-gesture-fixture
+          cargo build -p melania-control
+          test -x target/debug/melania-winctl
+      - name: Verify actual rendered positions and unchanged workspace during swipe
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          set -o pipefail
+          mkdir -p reports/workspace-gesture-preview
+          xvfb-run -a -s '-screen 0 1280x800x24' dbus-run-session -- \
+            bash scripts/smoke-workspace-gesture-preview.sh \
+            2>&1 | tee reports/workspace-gesture-preview/acceptance.log
+          grep -Fqx 'MELANIA_WORKSPACE_SYNTHETIC_RENDERER_PIXELS=PASS' reports/workspace-gesture-preview/acceptance.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: melania-workspace-synthetic-pixels
+          path: reports/workspace-gesture-preview/
+          if-no-files-found: warn
