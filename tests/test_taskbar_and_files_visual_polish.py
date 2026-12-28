@@ -23,13 +23,15 @@ class VisualPolish(unittest.TestCase):
     def test_hover_preview_is_delayed_private_cancellable_and_opt_out(self):
         fn=PANEL.split('fn attach_single_task_preview',1)[1].split('fn running_window_strip',1)[0]
         for token in ('Duration::from_millis(450)','revision.get()!=generation','button.is_mapped()',
-                      'if !prefs.preview_windows{return;}','melania_control::request_preview(&socket,id)',
+                      'if !prefs.preview_windows{return;}','melania_control::request_preview(&socket,id)','task_preview::read_private_preview(&path)',
                       'button.state_flags().contains(gtk::StateFlags::PRELIGHT)',
                       'button.connect_unrealize', 'preview.hide(id)', 'Ok("labwc")'):
             self.assertIn(token,fn)
         self.assertIn('self.picture.set_paintable(None::<&gdk::Paintable>)',PANEL)
         self.assertIn('"melania-task-preview",0',PANEL)
         self.assertIn('window.set_margin(Edge::Left,START_HIDE_OFFSET)',PANEL)
+        self.assertIn('gdk::MemoryTexture::new(pixels.width,pixels.height',PANEL)
+        self.assertIn('actual thumbnail content was blank',SMOKE)
         self.assertNotIn('scrot',fn)
         self.assertIn('MELANIA_TASKBAR_PREVIEW_REAL=PASS',SMOKE)
     def test_active_minimized_and_reduce_motion(self):

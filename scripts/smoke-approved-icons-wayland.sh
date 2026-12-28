@@ -295,6 +295,10 @@ assert files.size==desktop.size==start.size==(1280,800)
 thumb=Image.open(out/'melania-taskbar-anteprima-finestra.png').convert('RGB')
 delta=ImageChops.difference(files.crop((5,465,365,740)),thumb.crop((5,465,365,740)))
 assert sum(1 for p in delta.getdata() if max(p)>12)>=3000, 'real taskbar preview was not visible'
+preview_pixels=list(thumb.crop((15,583,250,725)).getdata())
+bright=sum(1 for r,g,b in preview_pixels if min(r,g,b)>185)
+assert bright>=1500 and len(set(preview_pixels))>=30, ('actual thumbnail content was blank',bright,len(set(preview_pixels)))
+
 # Colored sidebar icons must be visible (not simply available in the theme).
 sidebar=files.crop((70,225,120,670))
 colorful=[p for p in sidebar.getdata() if max(p)-min(p)>65 and max(p)>120 and min(p)<165]
