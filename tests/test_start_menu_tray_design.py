@@ -28,7 +28,7 @@ class StartTrayDesignContracts(unittest.TestCase):
         self.assertNotIn('root.append(&heading);', panel)
         self.assertIn('mod session_actions;', panel)
         self.assertIn('confirm_session_action(', panel)
-        for phrase in ('melania-favorite-tile', 'icon.set_pixel_size(if tile {42}else{27});',
+        for phrase in ('melania-favorite-tile', 'icon.set_pixel_size(if tile {48}else{32});',
                        '"org.melaniadesktop.Settings"',
                        '"org.melaniadesktop.Files"',
                        'MELANIA_SMOKE_OPEN_START'):
@@ -41,11 +41,11 @@ class StartTrayDesignContracts(unittest.TestCase):
             self.assertIn(label,css)
         self.assertIn('min-height: 47px;',css)
         self.assertIn('scroll.set_max_content_height(290);',panel)
-        self.assertIn('scroll.set_vexpand(false);',panel)
+        self.assertIn('scroll.set_vexpand(true);',panel)
         self.assertIn('scroll.set_max_content_height(290);',panel)
         self.assertIn('body.set_vexpand(true);',panel)
-        self.assertIn('root.append(&body);',panel)
-        self.assertIn('scroll.set_propagate_natural_height(true);',panel)
+        self.assertIn('root.append(&layout);',panel)
+        self.assertIn('scroll.set_propagate_natural_height(false);',panel)
         self.assertIn('window.melania-theme-light .melania-start-panel',css)
         self.assertIn('window.melania-theme-dark .melania-start-panel',css)
         self.assertIn('window.melania-theme-aero .melania-start-panel',css)

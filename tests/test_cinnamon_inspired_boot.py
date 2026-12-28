@@ -23,7 +23,8 @@ class PhasedSessionAndStartTests(unittest.TestCase):
 
     def test_existing_search_filter_and_actions_remain_live(self):
         self.assertIn('query.connect_changed(move |q|',PANEL)
-        self.assertIn('searchable.borrow().iter()',PANEL)
+        self.assertIn('let rows=searchable.borrow();',PANEL)
+        self.assertIn('for (button,keywords,kind,id) in rows.iter()',PANEL)
         self.assertIn('let first=searchable_for_enter.borrow().iter()',PANEL)
         self.assertIn('if let Some(button)=first {button.emit_clicked();}',PANEL)
         self.assertIn('start_history::record_launch(id);',PANEL)

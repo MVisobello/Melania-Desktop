@@ -48,17 +48,55 @@ pub fn move_by(ids:&mut [String],id:&str,delta:isize)->bool{
     true
 }
 
-pub const CATEGORIES:&[&str]=&["Tutte le categorie","Internet","Ufficio","Grafica",
-    "Multimedia","Giochi","Accessori","Sviluppo","Sistema","Altro","Recenti"];
-pub const RECENT_CATEGORY:usize=10;
+// Menu groups from Linux Mint Cinnamon's cinnamon-applications.menu.
+// Category indexes also identify the bits in an application's group mask.
+pub const CATEGORIES:&[(&str,&str)]=&[
+    ("Tutte le app","view-grid-symbolic"),
+    ("Accessori","applications-accessories"),
+    ("Accesso universale","preferences-desktop-accessibility"),
+    ("Programmazione","applications-development"),
+    ("Istruzione","applications-education"),
+    ("Giochi","applications-games"),
+    ("Grafica","applications-graphics"),
+    ("Internet","applications-internet"),
+    ("Audio e video","applications-multimedia"),
+    ("Ufficio","applications-office"),
+    ("Scienza","applications-science"),
+    ("Strumenti di sistema","applications-system"),
+    ("Altro","applications-other"),
+    ("Wine","wine"),
+    ("Preferenze","preferences-system"),
+    ("Amministrazione","system-software-update"),
+    ("Recenti","document-open-recent-symbolic"),
+];
+pub const RECENT_CATEGORY:usize=16;
+pub const SYSTEM_TOOLS:usize=1<<11;
+pub const PREFERENCES:usize=1<<14;
 
-pub fn category(value:&str)->usize{
-    let values=value.split(';').collect::<Vec<_>>();
-    [(&["Network"][..],1),(&["Office"],2),(&["Graphics"],3),
-     (&["AudioVideo","Audio","Video"],4),(&["Game"],5),(&["Utility"],6),
-     (&["Development"],7),(&["Settings","System"],8)].into_iter()
-        .find_map(|(keys,index)|keys.iter().any(|key|values.contains(key)).then_some(index))
-        .unwrap_or(9)
+pub fn category(value:&str,id:Option<&str>)->usize{
+    let keys=value.split(';');
+    let has=|key:&str|keys.clone().any(|token|token==key);
+    let accessibility=has("Accessibility");
+    let settings=has("Settings");
+    let system=has("System");
+    let science=has("Science");
+    let groups=[
+        (1,has("Utility") && !accessibility && !system),
+        (2,accessibility && !settings),
+        (3,has("Development") || id==Some("emacs.desktop")),
+        (4,has("Education") && !science),
+        (5,has("Game")),
+        (6,has("Graphics")),
+        (7,has("Network")),
+        (8,has("AudioVideo") || has("Audio") || has("Video")),
+        (9,has("Office")),
+        (10,science),
+        (13,has("Wine")),
+        (14,settings && !system),
+        (15,system),
+    ];
+    let mask=groups.into_iter().fold(0,|mask,(index,active)| if active {mask|(1<<index)}else{mask});
+    if mask==0 && !has("Core") && !settings && !has("Screensaver") {1<<12} else {mask}
 }
 
 #[cfg(test)]
@@ -73,9 +111,17 @@ mod tests{
         assert!(!move_by(&mut ids,"missing",-1));
     }
     #[test] fn category_tokens_are_exact(){
-        assert_eq!(category("GTK;AudioVideo;Player;"),4);
-        assert_eq!(category("System;Settings;"),8);
-        assert_eq!(category("NoNetwork;"),9);
-        assert_eq!(category(""),9);
+        assert_eq!(category("GTK;AudioVideo;Player;",None),1<<8);
+        assert_eq!(category("System;Settings;",None),1<<15);
+        assert_eq!(category("NoNetwork;",None),1<<12);
+        assert_eq!(category("",None),1<<12);
+        assert_eq!(category("Core;Screensaver;",None),0);
+    }
+    #[test] fn cinnamon_exclusions_and_multiple_groups(){
+        assert_eq!(category("Utility;Accessibility;",None),1<<2);
+        assert_eq!(category("Education;Science;Graphics;",None),(1<<10)|(1<<6));
+        assert_eq!(category("Utility;",Some("emacs.desktop")),(1<<1)|(1<<3));
+        assert_eq!(category("Settings;Accessibility;",None),PREFERENCES);
+        assert_eq!(CATEGORIES[RECENT_CATEGORY].0,"Recenti");
     }
 }

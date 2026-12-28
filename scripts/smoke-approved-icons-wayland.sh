@@ -47,9 +47,13 @@ done
 "$BIN/melania-winctl" activate "$files"
 sleep 2
 scrot -z -o "$out/melania-luna-a-archive-copper-files.png"
+"$BIN/melania-winctl" minimize "$files"
+sleep 1
+scrot -z -o "$out/melania-luna-a-desktop.png"
 # Actual Start button press in the taskbar on the 1280x800 isolated host.
 xdotool mousemove 32 773 click 1
 sleep 1
+grep -Fqx 'MELANIA_APPROVED_START_LAYOUT=two-columns' "$log" || { cat "$log"; exit 1; }
 scrot -z -o "$out/melania-luna-a-start.png"
 python3 - "$out" <<'PY'
 from PIL import Image,ImageChops
@@ -58,10 +62,15 @@ import sys
 out=Path(sys.argv[1])
 files=Image.open(out/'melania-luna-a-archive-copper-files.png').convert('RGB')
 start=Image.open(out/'melania-luna-a-start.png').convert('RGB')
-assert files.size==start.size==(1280,800)
-difference=ImageChops.difference(files.crop((0,100,540,748)),start.crop((0,100,540,748)))
+desktop=Image.open(out/'melania-luna-a-desktop.png').convert('RGB')
+assert files.size==desktop.size==start.size==(1280,800)
+assert sum(1 for p in ImageChops.difference(files,desktop).getdata() if max(p)>12)>=100000, 'Files did not minimize'
+difference=ImageChops.difference(desktop.crop((0,100,540,748)),start.crop((0,100,540,748)))
 changed=sum(1 for r,g,b in difference.getdata() if max(r,g,b)>12)
 assert changed>=5000, ('Start click did not reveal the actual menu',changed)
+for x0,x1 in ((20,220),(235,470)):
+    delta=ImageChops.difference(desktop.crop((x0,380,x1,690)),start.crop((x0,380,x1,690)))
+    assert sum(1 for p in delta.getdata() if max(p)>12)>=3000, ('Missing real Start column',x0,x1)
 # Warm copper and green pixels from the approved folder icons must be visible.
 # Full window includes desktop icons and the actual Files listing, not mocked art.
 pixels=list(files.getdata())
