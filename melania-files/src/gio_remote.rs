@@ -755,8 +755,11 @@ where F:FnOnce(Arc<AtomicBool>)->Result<JobCompletion,String> + Send + 'static {
             if let Some(counter)=state.copy_progress.borrow().as_ref(){
                 let (bytes,items)=counter.snapshot();
                 state.transfer_bar.pulse();
-                state.status.set_text(&format!(
-                    "Copia GVfs: {items} elementi terminati · {bytes} byte trasferiti"));
+                if counter.is_flushing(){
+                    state.status.set_text("Sincronizzazione sul dispositivo in corso… non scollegare.");
+                }else{
+                    state.status.set_text(&format!("Copia GVfs: {items} elementi chiusi · {bytes} byte trasferiti"));
+                }
             }
             glib::ControlFlow::Continue
         },

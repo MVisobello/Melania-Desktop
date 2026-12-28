@@ -513,7 +513,7 @@ fn start_gio_copy_into_local(browser:&Browser, sources:Vec<String>, dest:PathBuf
     if browser.active_job.borrow().is_some(){
         browser.status.set_text("C'è già un trasferimento attivo.");return;
     }
-    let destination=gio::File::for_path(dest).uri().to_string();
+    let destination=gio::File::for_path(&dest).uri().to_string();
     let cancel=Arc::new(AtomicBool::new(false));
     *browser.active_job.borrow_mut()=Some(cancel.clone());
     browser.transfer_progress.set_visible(true);
@@ -545,6 +545,9 @@ fn start_gio_copy_into_local(browser:&Browser, sources:Vec<String>, dest:PathBuf
         },
         Err(std::sync::mpsc::TryRecvError::Empty)=>{
             state.transfer_progress.pulse();
+            if mount_write_state(Some(&dest))==transfer::durability::State::Flushing{
+                state.status.set_text("Sincronizzazione sul dispositivo in corso… non scollegare.");
+            }
             glib::ControlFlow::Continue
         },
         Err(std::sync::mpsc::TryRecvError::Disconnected)=>{
@@ -907,6 +910,19 @@ fn watch_directory(browser: &Browser) {
     }
 }
 
+fn mount_write_state(path:Option<&Path>)->transfer::durability::State{
+    path.map(transfer::durability::state).unwrap_or(transfer::durability::State::Idle)
+}
+fn drive_write_state(roots:&[PathBuf])->transfer::durability::State{
+    use transfer::durability::State;
+    let states=roots.iter().map(|path|mount_write_state(Some(path))).collect::<Vec<_>>();
+    [State::Flushing,State::Writing,State::Releasing].into_iter()
+        .find(|state|states.contains(state)).unwrap_or(State::Idle)
+}
+fn mount_busy(mount:&gio::Mount)->bool{
+    drive_write_state(&gio_mount::drive_roots(mount))!=transfer::durability::State::Idle
+}
+
 fn repaint_volumes(browser: &Browser) {
     while let Some(child) = browser.mounts_box.first_child() { browser.mounts_box.remove(&child); }
     let heading = Label::new(Some("DISPOSITIVI E VOLUMI"));
@@ -917,6 +933,8 @@ fn repaint_volumes(browser: &Browser) {
     // offer unsafe forced unmount of the root filesystem.
     for mount in gio::VolumeMonitor::get().mounts() {
         let root=mount.root();
+        let drive_roots=gio_mount::drive_roots(&mount);
+        let mut release_buttons:Vec<glib::WeakRef<Button>>=Vec::new();
         let row=GtkBox::new(Orientation::Horizontal,5);
         let label=mount.name().to_string();
         if let Some(path)=root.path().filter(|p|p.is_dir()){
@@ -949,14 +967,16 @@ fn repaint_volumes(browser: &Browser) {
                 let selected=target.clone();
                 let state=active.clone();
                 let title=format!("Smontare {mount_label}?");
+                if mount_busy(&selected){active.status.set_text("Scrittura in corso: attendi prima di smontare il dispositivo.");return;}
                 gio_mount::confirm_mount_action(parent.as_ref(),&title,
                     "Chiudi i file aperti e completa eventuali copie prima di smontare. L'operazione non sarà forzata.",
                     "Smonta",move ||{
+                        if mount_busy(&selected){state.status.set_text("Scrittura in corso: smontaggio non avviato.");return;}
                         let parent=state.mounts_box.root().and_then(|r|r.downcast::<gtk::Window>().ok());
                         let state_done=state.clone();
                         match gio_mount::unmount(&selected,parent.as_ref(),move |result|{
                             state_done.status.set_text(match &result{
-                                Ok(())=>"Volume smontato correttamente.",
+                                Ok(())=>"Volume smontato. Se il dispositivo contiene altri volumi, espellili prima di scollegarlo.",
                                 Err(e)=>e.as_str()
                             });
                             repaint_volumes(&state_done);
@@ -966,7 +986,7 @@ fn repaint_volumes(browser: &Browser) {
                         }
                     });
             });
-            row.append(&button);
+            release_buttons.push(button.downgrade());row.append(&button);
         }
         if root.uri()!="file:///" && mount.can_eject() {
             let button=Button::from_icon_name("media-removable-symbolic");
@@ -979,14 +999,16 @@ fn repaint_volumes(browser: &Browser) {
                 let selected=target.clone();
                 let state=active.clone();
                 let title=format!("Espellere {mount_label}?");
+                if mount_busy(&selected){active.status.set_text("Scrittura in corso: attendi prima di espellere il dispositivo.");return;}
                 gio_mount::confirm_mount_action(parent.as_ref(),&title,
                     "Verifica di aver salvato i file e terminato i trasferimenti. Nessuna espulsione forzata.",
                     "Espelli",move ||{
+                        if mount_busy(&selected){state.status.set_text("Scrittura in corso: espulsione non avviata.");return;}
                         let parent=state.mounts_box.root().and_then(|r|r.downcast::<gtk::Window>().ok());
                         let done=state.clone();
                         match gio_mount::eject(&selected,parent.as_ref(),move |result|{
                             done.status.set_text(match &result{
-                                Ok(())=>"Dispositivo espulso correttamente.",
+                                Ok(())=>"Espulsione confermata dal sistema: ora puoi scollegare il dispositivo.",
                                 Err(e)=>e.as_str()
                             });
                             repaint_volumes(&done);
@@ -996,7 +1018,28 @@ fn repaint_volumes(browser: &Browser) {
                         }
                     });
             });
-            row.append(&button);
+            release_buttons.push(button.downgrade());row.append(&button);
+        }
+        if !drive_roots.is_empty(){
+            // A removable device may be written by another Files tab. A
+            // lightweight timer updates only this row and releases on destroy.
+            let spinner=gtk::Spinner::new();spinner.set_visible(false);spinner.set_size_request(16,16);
+            row.append(&spinner);
+            let busy=drive_write_state(&drive_roots)!=transfer::durability::State::Idle;
+            for weak in &release_buttons{if let Some(button)=weak.upgrade(){button.set_sensitive(!busy);}}
+            let weak=spinner.downgrade();
+            glib::timeout_add_local(Duration::from_millis(220),move ||{
+                let Some(spinner)=weak.upgrade()else{return glib::ControlFlow::Break;};
+                let status=drive_write_state(&drive_roots);
+                let busy=status!=transfer::durability::State::Idle;
+                for weak in &release_buttons{if let Some(button)=weak.upgrade(){button.set_sensitive(!busy);}}
+                spinner.set_visible(busy);
+                if busy{spinner.start();spinner.set_tooltip_text(Some(if status==transfer::durability::State::Flushing{
+                    "Sincronizzazione sul dispositivo: non scollegare"
+                }else if status==transfer::durability::State::Releasing{"Rilascio del dispositivo in corso"}else{"Scrittura in corso: non scollegare il dispositivo"}));}
+                else{spinner.stop();}
+                glib::ControlFlow::Continue
+            });
         }
         browser.mounts_box.append(&row);
     }
@@ -2796,7 +2839,12 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let on_mount = browser.clone();
     volumes.connect_mount_added(move |_, _| repaint_volumes(&on_mount));
     let on_unmount = browser.clone();
-    volumes.connect_mount_removed(move |_, _| repaint_volumes(&on_unmount));
+    volumes.connect_mount_removed(move |_, mount| {
+        if matches!(mount_write_state(mount.root().path().as_deref()),transfer::durability::State::Writing|transfer::durability::State::Flushing){
+            on_unmount.status.set_text("Dispositivo scollegato durante una scrittura. La sincronizzazione non è confermata; ricollegalo e verifica i file.");
+        }
+        repaint_volumes(&on_unmount)
+    });
     let on_vol_added=browser.clone();
     volumes.connect_volume_added(move |_,_|repaint_volumes(&on_vol_added));
     let on_vol_removed=browser.clone();

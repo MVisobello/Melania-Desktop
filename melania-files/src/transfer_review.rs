@@ -16,14 +16,15 @@ fn mark(record:&str){
 }
 fn finish(browser:&super::Browser,done:&Completion,result:Result){
     browser.active_job.borrow_mut().take();
-    browser.transfer_progress.set_visible(false);browser.transfer_cancel.set_visible(false);
+    browser.transfer_progress.set_visible(false);browser.transfer_progress.set_text(None);browser.transfer_cancel.set_visible(false);
     browser.transfer_cancel.set_label("Annulla copia");
     let callback=done.borrow_mut().take();
     if let Some(callback)=callback{callback(result);}
 }
 pub fn summary(result:&Outcome,moving:bool)->String{
-    let suffix=if result.cancelled{" · Annullato".to_owned()}
-        else if let Some(error)=&result.error{format!(" · Interrotto: {error}")}else{String::new()};
+    let suffix=if let Some(error)=&result.error{format!(" · Interrotto: {error}")}
+        else if result.cancelled{" · Annullato".to_owned()}
+        else if result.removable_synced{" · Scrittura sincronizzata; espelli prima di scollegare".to_owned()}else{String::new()};
     format!("{}: {} completati, {} saltati, {} restanti{}.",
         if moving{"Spostamento"}else{"Copia"},result.completed.len(),result.skipped.len(),result.remaining.len(),suffix)
 }
@@ -192,14 +193,25 @@ fn execute(browser:&super::Browser,plan:Plan,cancel:Arc<AtomicBool>,done:Complet
     let moving=plan.moving;
     browser.status.set_text("Trasferimento in corso…");
     let (tx,rx)=std::sync::mpsc::sync_channel(1);let (progress_tx,progress_rx)=std::sync::mpsc::sync_channel(4);
+    let flushing=Arc::new(AtomicBool::new(false));let worker_flushing=flushing.clone();
     std::thread::spawn(move ||{
-        let result=plan.execute(&cancel,|progress|{let _=progress_tx.try_send(progress);});
+        let result=plan.execute_with_sync_status(&cancel,|progress|{let _=progress_tx.try_send(progress);},
+            ||{worker_flushing.store(true,Ordering::Release);});
         let _=tx.send(result);
     });
     let state=browser.clone();
     glib::timeout_add_local(Duration::from_millis(65),move ||{
         let mut progressed=false;
-        while let Ok(progress)=progress_rx.try_recv(){state.transfer_progress.set_fraction(progress.fraction());progressed=true;}
+        while let Ok(progress)=progress_rx.try_recv(){
+            // Copied bytes may still be held in the kernel cache. Do not
+            // present a durable 100% while the job remains in progress.
+            state.transfer_progress.set_fraction(progress.fraction().min(0.99));progressed=true;
+        }
+        if flushing.load(Ordering::Acquire){
+            state.status.set_text("Sincronizzazione sul dispositivo in corso… non scollegare.");
+            state.transfer_progress.pulse();state.transfer_progress.set_text(Some("Sincronizzazione…"));
+            progressed=true;
+        }
         match rx.try_recv(){
             Ok(outcome)=>{
                 if had_conflict{mark(&format!("MELANIA_CONFLICT_RESULT completed={} skipped={} remaining={} success={}",

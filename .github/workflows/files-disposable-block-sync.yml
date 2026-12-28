@@ -1,0 +1,61 @@
+name: Melania Files disposable block-device sync
+on:
+  pull_request:
+    paths:
+      - melania-transfer/**
+      - melania-files/src/gio_mount.rs
+      - melania-files/src/gio_backend.rs
+      - melania-files/src/transfer_review.rs
+      - .github/workflows/files-disposable-block-sync.yml
+  push:
+    branches: [main]
+    paths:
+      - melania-transfer/**
+      - melania-files/src/gio_mount.rs
+      - melania-files/src/gio_backend.rs
+      - melania-files/src/transfer_review.rs
+      - .github/workflows/files-disposable-block-sync.yml
+permissions:
+  contents: read
+jobs:
+  sync-disposable:
+    name: Verify writes on an isolated loopback filesystem
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test write registry, release interlock and real filesystem sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p melania-transfer durability::tests -- --nocapture
+          fixture="$(mktemp -d /tmp/melania-block-sync.XXXXXX)"
+          image="$fixture/disk.img"; mountpoint="$fixture/mount"
+          mkdir "$mountpoint"
+          loop=''
+          cleanup() {
+            if mountpoint -q "$mountpoint"; then sudo umount "$mountpoint"; fi
+            if [[ -n "$loop" ]]; then sudo losetup -d "$loop"; fi
+            rm -rf -- "$fixture"
+          }
+          trap cleanup EXIT
+          truncate -s 64M "$image"
+          loop="$(sudo losetup --find --show "$image")"
+          [[ "$loop" =~ ^/dev/loop[0-9]+$ ]]
+          test "$(sudo losetup --noheadings --output BACK-FILE "$loop" | xargs)" = "$image"
+          sudo mkfs.ext4 -q -F "$loop"
+          sudo mount -o nodev,nosuid,noexec "$loop" "$mountpoint"
+          sudo chown "$(id -u):$(id -g)" "$mountpoint"
+          MELANIA_DISPOSABLE_SYNC_MOUNT="$mountpoint" cargo test -p melania-transfer durability::tests::real_disposable_block_mount_sync -- --nocapture | tee "$fixture/test.log"
+          grep -Fqx 'MELANIA_DISPOSABLE_BLOCK_SYNC=PASS' "$fixture/test.log"
+          # Re-open the exact same disposable image read-only to confirm
+          # byte-for-byte data persisted after a normal, nonforced unmount.
+          sudo umount "$mountpoint"
+          sudo mount -o ro,nodev,nosuid,noexec "$loop" "$mountpoint"
+          python3 - "$mountpoint/verified.bin" <<'PY'
+          import sys
+          from pathlib import Path
+          assert Path(sys.argv[1]).read_bytes()==b'K'*1048576
+          print("MELANIA_DISPOSABLE_REMOUNT_BYTES=PASS")
+          PY
