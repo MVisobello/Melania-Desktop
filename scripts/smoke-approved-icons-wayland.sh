@@ -619,11 +619,9 @@ for _ in $(seq 1 100); do grep -Fqx 'MELANIA_ZIP_TAB_RENDER depth=1 count=1' "$l
 grep -Fqx 'MELANIA_ZIP_TAB_RENDER depth=1 count=1' "$log"
 sleep .4
 scrot -z -o "$out/melania-files-zip-cartella.png"
-zip_click up click 1
-sleep .4
-zip_click all click 1
 zip_confirm(){
-  local mode="$1" title="$2" marker="$3" dialog_id=""
+  local mode="$1" title="$2" marker="$3" destination="${4:-}" dialog_id="" before
+  before="$(grep -Fc "$marker" "$log" || true)"
   for _ in $(seq 1 100); do grep -Fqx "MELANIA_ZIP_DIALOG_READY compression=$mode" "$log" && break; sleep .1; done
   grep -Fqx "MELANIA_ZIP_DIALOG_READY compression=$mode" "$log"
   for _ in $(seq 1 50); do
@@ -636,12 +634,27 @@ zip_confirm(){
   xdotool windowfocus --sync "$HOST_WINDOW"
   sleep .4
   scrot -z -o "$out/melania-files-zip-dialog-$mode.png"
-  # The entry was focused by the real modal; Enter confirms its default
-  # NEW destination, which is independently verified on disk below.
+  # The entry was focused by the real modal; choose the explicit new
+  # destination or accept the default, independently checked on disk.
+  if [[ -n "$destination" ]]; then
+    xdotool key --clearmodifiers ctrl+a
+    xdotool type --clearmodifiers "$destination"
+  fi
   xdotool key --clearmodifiers Return
-  for _ in $(seq 1 100); do grep -Fqx "$marker" "$log" && break; sleep .1; done
-  grep -Fqx "$marker" "$log" || { scrot -z -o "$out/melania-files-zip-operation-failure-$mode.png"; cat "$log"; exit 1; }
+  for _ in $(seq 1 100); do [[ "$(grep -Fc "$marker" "$log" || true)" -gt "$before" ]] && break; sleep .1; done
+  [[ "$(grep -Fc "$marker" "$log" || true)" -gt "$before" ]] || { scrot -z -o "$out/melania-files-zip-operation-failure-$mode.png"; cat "$log"; exit 1; }
 }
+# The child row is selected by the real double-click; extract only that
+# file to a separate disposable directory, not into the original archive.
+zip_click selected click 1
+zip_confirm false 'Estrai da ZIP' 'MELANIA_ZIP_EXTRACT_REAL=PASS' "$HOME/Documenti/ZIP-Selezione"
+test "$(cat "$HOME/Documenti/ZIP-Selezione/Cartella/Nota.txt")" = 'contenuto ZIP verificato'
+test ! -e "$HOME/Documenti/ZIP-Selezione/Leggimi.txt"
+"$BIN/melania-winctl" activate "$files"
+xdotool windowfocus --sync "$HOST_WINDOW"
+zip_click up click 1
+sleep .4
+zip_click all click 1
 zip_confirm false 'Estrai da ZIP' 'MELANIA_ZIP_EXTRACT_REAL=PASS'
 test "$(cat "$zip_fixture/Prova-estratto/Cartella/Nota.txt")" = 'contenuto ZIP verificato'
 test "$(cat "$zip_fixture/Prova-estratto/Leggimi.txt")" = 'altro file'
