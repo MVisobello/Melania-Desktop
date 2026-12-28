@@ -1,5 +1,6 @@
 //! Melania GTK4 Settings: GNOME information architecture with real local preferences.
 mod gnome_pages;
+mod notification_apps;
 mod lazy_pages;
 mod settings_async;
 mod connectivity_controls;
@@ -428,6 +429,7 @@ fn build_ui(
     notifications.append(&saved_option("Non disturbare",
         "Silenzia gli avvisi di Melania finché non disattivi l'opzione.",
         prefs.borrow().do_not_disturb, prefs.clone(), |p,v| p.do_not_disturb=v, None));
+    notification_apps::append(&notifications);
     stack.add_titled(&notifications, Some("notifications"), "Notifiche");
     // Optional real-GTK audit: verify that every sidebar destination exists,
     // and that there are no registered pages hidden from the navigation.

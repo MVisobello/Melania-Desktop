@@ -11,6 +11,9 @@
     <keybind key="W-e">
       <action name="Execute"><command>melania-files</command></action>
     </keybind>
+    <keybind key="Print">
+      <action name="Execute"><command>melania-panel --screenshot</command></action>
+    </keybind>
     <keybind key="W-i">
       <action name="Execute"><command>melania-settings</command></action>
     </keybind>

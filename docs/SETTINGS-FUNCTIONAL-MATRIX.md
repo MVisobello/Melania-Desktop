@@ -61,12 +61,13 @@ aggiorna l'immagine e la visibilità delle icone **senza riavvio**.
 Il ripristino riporta allo sfondo originale e mostra nuovamente le
 icone, senza eliminare alcun file e senza cambiare lo sfondo del desktop
 ospitante. L'override `MELANIA_WALLPAPER` resta prioritario per i
-collaudi isolati. Le preferenze di monitor multipli, disposizione
+collaudi isolati. Gli sfondi per monitor nella sessione labwc e la modalità panoramica sono
+documentati in [Sfondi su più schermi](OUTPUT-WALLPAPERS.md). Disposizione
 manuale delle icone e rotazione ciclica restano da sviluppare.
 
 ## Funzioni ancora da sviluppare
 
-- Desktop: sfondo per monitor/spazio, disposizione manuale delle icone, rotazione sfondi.
+- Desktop: sfondo per spazio, disposizione manuale delle icone, rotazione sfondi.
 - Finestre: focus, decorazioni, scorciatoie personalizzate e opzioni compositor.
 - Pannello: editor dell'ordine dei singoli elementi, plugin, supporto più pannelli e ulteriore collaudo auto-hide.
 - Input: libinput mouse/touchpad, layout e ripetizione tastiera, mappature tasti.

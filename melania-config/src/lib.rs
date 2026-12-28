@@ -4,6 +4,7 @@ use std::{fs, io, path::{Path, PathBuf}};
 
 #[cfg(feature = "gtk-font")]
 pub mod gtk_font;
+pub mod output_wallpapers;
 
 /// Last explicitly selected Files view. Older configurations remain in Details.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]

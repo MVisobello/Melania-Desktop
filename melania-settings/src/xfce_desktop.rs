@@ -19,6 +19,89 @@ fn valid_wallpaper(path:&str)->bool {
     file.extension().and_then(|ext|ext.to_str()).is_some_and(|ext|
         matches!(ext.to_ascii_lowercase().as_str(),"png"|"jpg"|"jpeg"|"webp"|"bmp"))
 }
+/// Independent optional output layout preferences. Reopening this page lists
+/// the connected outputs; disconnected profiles remain saved but inactive.
+fn output_wallpaper_controls(body:&GtkBox) {
+    use gtk::gdk;
+    use melania_config::output_wallpapers::{self as config,Mode};
+    body.append(&label("Sfondi su più schermi","settings-section-heading"));
+    body.append(&label("L'immagine comune e il suo adattamento valgono anche per il panorama. La Scrivania interattiva resta una sola; ogni altro schermo ha il proprio sfondo.","settings-row-description"));
+    let prefs=config::load().unwrap_or_default();
+    let mode=DropDown::from_strings(&["Stesso sfondo su tutti gli schermi","Sfondo diverso per schermo","Un solo panorama su tutti gli schermi"]);
+    mode.set_selected(match prefs.mode{Mode::Common=>0,Mode::PerOutput=>1,Mode::Span=>2});
+    body.append(&mode);
+    let list=GtkBox::new(Orientation::Vertical,8);
+    body.append(&list);
+    let mut entries:Vec<(String,Entry)>=Vec::new();
+    if let Some(display)=gdk::Display::default(){
+        let monitors=display.monitors();
+        let mut candidates=Vec::new();
+        for index in 0..monitors.n_items().min(config::MAX_OUTPUTS as u32){
+            if let Some(monitor)=monitors.item(index).and_then(|obj|obj.downcast::<gdk::Monitor>().ok()){
+                if monitor.is_valid(){candidates.push((config::monitor_key(&monitor),monitor));}
+            }
+        }
+        for (key,monitor) in &candidates{
+            let Some(key)=key.as_ref().filter(|key|candidates.iter().filter(|(k,_)|k.as_ref()==Some(*key)).count()==1)else{continue;};
+            let text=format!("{} · {}",monitor.connector().as_deref().unwrap_or("Schermo"),monitor.model().as_deref().unwrap_or("Modello non disponibile"));
+            list.append(&label(&text,"settings-row-title"));
+            let row=GtkBox::new(Orientation::Horizontal,8);
+            let entry=Entry::new();entry.set_hexpand(true);
+            entry.set_placeholder_text(Some("Vuoto = sfondo comune"));
+            if let Some(path)=prefs.images.get(key){entry.set_text(path);}
+            let browse=Button::with_label("Sfoglia…");browse.add_css_class("settings-save");
+            row.append(&entry);row.append(&browse);list.append(&row);
+            let chosen=entry.clone();
+            browse.connect_clicked(move |_|{
+                let chooser=gtk::FileChooserNative::new(Some("Sfondo di questo schermo"),None::<&gtk::Window>,gtk::FileChooserAction::Open,Some("Seleziona"),Some("Annulla"));
+                let entry=chosen.clone();
+                chooser.connect_response(move |dialog,response|{
+                    if response==gtk::ResponseType::Accept{
+                        if let Some(path)=dialog.file().and_then(|f|f.path()){entry.set_text(&path.to_string_lossy());}
+                    }
+                });
+                chooser.show();
+            });
+            entries.push((key.clone(),entry));
+        }
+    }
+    if entries.is_empty(){list.append(&label("Nessuno schermo con identità non ambigua disponibile. Verrà usato lo sfondo comune.","settings-row-description"));}
+    list.set_sensitive(prefs.mode==Mode::PerOutput);
+    mode.connect_selected_notify(move |mode|list.set_sensitive(mode.selected()==1));
+    let apply=Button::with_label("Applica layout per schermi");apply.add_css_class("settings-save");body.append(&apply);
+    let feedback=label("Disponibile nella sessione standard Melania con supporto layer-shell multi-output. Le preferenze si applicano agli schermi connessi; riapri la pagina per aggiornare l'elenco.","settings-row-description");
+    body.append(&feedback);
+    apply.connect_clicked(move |_|{
+        let mut latest=match config::load(){Ok(v)=>v,Err(e)=>{feedback.set_text(&format!("Impossibile leggere i profili: {e}"));return;}};
+        latest.mode=match mode.selected(){1=>Mode::PerOutput,2=>Mode::Span,_=>Mode::Common};
+        if latest.mode==Mode::PerOutput {
+            for (key,input) in &entries{
+                let path=input.text().trim().to_owned();
+                if path.is_empty(){latest.images.remove(key);continue;}
+                if !valid_wallpaper(&path)||!config::valid_image_path(&path)||!gtk::gdk_pixbuf::Pixbuf::file_info(&path).is_some_and(|(_,w,h)|w>0&&h>0&&w<=8192&&h<=8192&&i64::from(w)*i64::from(h)<=32_000_000){
+                    feedback.set_text("Immagine non valida: scegli una foto locale fino a 40 MB e 32 megapixel.");return;
+                }
+                latest.images.insert(key.clone(),path);
+            }
+            if latest.images.len()>config::MAX_OUTPUTS {
+                feedback.set_text("Limite di otto profili raggiunto; ripristina i profili prima di aggiungerne altri.");return;
+            }
+        }
+        match config::save(&latest){Ok(())=>feedback.set_text("Layout salvato. Gli sfondi si aggiornano automaticamente nella sessione compatibile."),Err(e)=>feedback.set_text(&format!("Impossibile salvare il layout: {e}"))}
+    });
+    let reset=Button::with_label("Rimuovi tutti i profili degli schermi");reset.add_css_class("settings-save");
+    body.append(&reset);
+    reset.connect_clicked(move |button|{
+        // Removing the profiles never touches image files or the common
+        // wallpaper; the page should be reopened before another edit.
+        if config::save(&config::OutputWallpapers::default()).is_ok(){
+            button.set_label("Profili rimossi · riapri la pagina");
+            button.set_sensitive(false);
+            apply.set_sensitive(false);
+        }
+    });
+}
+
 pub fn page()->GtkBox {
     let prefs=melania_config::load().unwrap_or_default();
     let body=GtkBox::new(Orientation::Vertical,12);
@@ -154,6 +237,7 @@ pub fn page()->GtkBox {
             Err(error)=>status.set_text(&format!("Impossibile ripristinare: {error}")),
         }
     });
+    output_wallpaper_controls(&body);
     body
 }
 
