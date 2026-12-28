@@ -9,6 +9,7 @@ mod folder_memory;
 mod temporary_drawer;
 mod zip_tab;
 mod recent_tab;
+mod transfer_review;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use melania_transfer as transfer;
@@ -293,6 +294,34 @@ fn attach_drag(widget: &impl IsA<gtk::Widget>, path: PathBuf, browser: Browser) 
 /// Run a validated local COPY off GTK's main thread. A cancelled copy rolls
 /// back only the destination entries created by this job, never the sources.
 /// No GTK object crosses the thread boundary.
+fn start_reviewed_copy(browser:&Browser,sources:Vec<PathBuf>,target:PathBuf){
+    let state=browser.clone();let originals=sources.clone();let destination=target.clone();
+    transfer_review::start(browser,sources,target,false,None,move |result|match result{
+        transfer_review::Result::Plain=>start_background_copy(&state,originals,destination),
+        transfer_review::Result::Reviewed(outcome)=>{
+            refresh(&state);state.status.set_text(&transfer_review::summary(&outcome,false));
+        },
+        transfer_review::Result::Aborted=>{},
+    });
+}
+fn start_reviewed_move(browser:&Browser,sources:Vec<PathBuf>,target:PathBuf){
+    let state=browser.clone();let originals=sources.clone();let destination=target.clone();
+    transfer_review::start(browser,sources,target,true,None,move |result|match result{
+        transfer_review::Result::Plain=>start_local_mutation(&state,LocalMutationKind::Move,originals,Some(destination)),
+        transfer_review::Result::Reviewed(outcome)=>{
+            let mut pending=state.pending.borrow_mut();
+            if pending.as_ref().is_some_and(|p|p.is_move&&p.paths==originals){
+                // Deliberately keep skipped and failed origins available for
+                // another paste; completed paths no longer exist there.
+                let remaining=originals.iter().filter(|path|!outcome.completed.iter().any(|(source,_)|source==*path))
+                    .cloned().collect::<Vec<_>>();
+                *pending=if remaining.is_empty(){None}else{Some(PendingTransfer{paths:remaining,is_move:true})};
+            }
+            drop(pending);refresh(&state);state.status.set_text(&transfer_review::summary(&outcome,true));
+        },
+        transfer_review::Result::Aborted=>{},
+    });
+}
 fn start_background_copy(browser: &Browser, sources: Vec<PathBuf>, target: PathBuf) {
     if browser.active_job.borrow().is_some() {
         browser.status.set_text("Attendi o annulla il trasferimento già in corso.");
@@ -553,14 +582,10 @@ fn attach_drop(widget: &impl IsA<gtk::Widget>, destination: Option<PathBuf>, bro
             sources.push(path);
         }
         let target = destination.clone().unwrap_or_else(|| browser.current.borrow().clone());
-        // The drop is accepted for COPY only after preflight validation.
-        // Work proceeds asynchronously; returning true NEVER advertises MOVE.
-        if browser.active_job.borrow().is_some() { return false; }
-        if let Err(err) = transfer::plan_copy(&sources, &target) {
-            browser.status.set_text(&format!("Trascinamento non accettato: {err}"));
-            return false;
-        }
-        start_background_copy(&browser, sources, target);
+        // COPY negotiation never deletes a source. The bounded worker reviews
+        // destination conflicts before any mutation; a cancelled review is safe.
+        if browser.active_job.borrow().is_some()||sources.is_empty()||sources.len()>256 { return false; }
+        start_reviewed_copy(&browser, sources, target);
         true
     });
     widget.add_controller(drop);
@@ -3118,7 +3143,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         let pending=state.pending.borrow().clone();
         if let Some(pending)=pending.filter(|p|p.is_move) {
             // Preserve no-replace CUT semantics, but never block GTK on disk I/O.
-            start_local_mutation(&state,LocalMutationKind::Move,pending.paths,Some(target));
+            start_reviewed_move(&state,pending.paths,target);
             return;
         }
         let Some(display)=gdk::Display::default() else {
@@ -3140,7 +3165,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
                 }
                 if files.iter().all(|f|f.path().is_some()){
                     let sources=files.iter().filter_map(|f|f.path()).collect();
-                    start_background_copy(&state_done,sources,target);
+                    start_reviewed_copy(&state_done,sources,target);
                 } else {
                     let sources=files.iter().map(|f|f.uri().to_string()).collect();
                     start_gio_copy_into_local(&state_done,sources,target);
@@ -3241,6 +3266,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     // background reads; stale completions must not repaint a closed tab.
     let closing=browser.clone();
     root.connect_unrealize(move |_| {
+        if let Some(cancel)=closing.active_job.borrow().as_ref(){cancel.store(true,Ordering::Release);}
         // A removed tab must invalidate both pending listing results and
         // already-scheduled idle slices that create GTK rows. Cancellation
         // flags alone do not stop a render already handed to the UI thread.

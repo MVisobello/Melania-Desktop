@@ -17,7 +17,7 @@ cleanup() {
 }
 trap cleanup EXIT
 export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
-export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1 MELANIA_SMOKE_DRAWER=1 MELANIA_SMOKE_FILES_GRID=1 MELANIA_SMOKE_FILES_TOOLBAR=1 MELANIA_SMOKE_FOLDER_MEMORY=1 MELANIA_SMOKE_FILES_ZIP=1 MELANIA_SMOKE_FILES_GROUPS=1 MELANIA_SMOKE_FILES_RECENT=1
+export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1 MELANIA_SMOKE_DRAWER=1 MELANIA_SMOKE_FILES_GRID=1 MELANIA_SMOKE_FILES_TOOLBAR=1 MELANIA_SMOKE_FOLDER_MEMORY=1 MELANIA_SMOKE_FILES_ZIP=1 MELANIA_SMOKE_FILES_GROUPS=1 MELANIA_SMOKE_FILES_RECENT=1 MELANIA_SMOKE_FILES_CONFLICTS=1
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -p "$HOME/Desktop" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
 printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
@@ -744,6 +744,100 @@ test "$(wc -l < "$XDG_STATE_HOME/melania/recent-files.v1")" -eq 1
 xdotool key --clearmodifiers ctrl+w
 sleep .5
 echo 'MELANIA_FILES_GROUPS_RECENT_REAL=PASS' | tee -a "$log"
+# Real conflict choices before COPY and CUT/PASTE. All paths are isolated
+# fixtures, and the assertions compare the original/existing/new bytes.
+conflict_src="$HOME/Documenti/Conflitti-Origine"
+conflict_dst="$HOME/Documenti/Conflitti-Destinazione"
+mkdir -p "$conflict_src" "$conflict_dst"
+printf 'nuovo A' > "$conflict_src/A.txt"
+printf 'nuovo B' > "$conflict_src/B.txt"
+printf 'nuovo C' > "$conflict_src/C.txt"
+printf 'vecchio A' > "$conflict_dst/A.txt"
+printf 'vecchio B' > "$conflict_dst/B.txt"
+go_location "$conflict_src"
+sleep .7
+xdotool key --clearmodifiers ctrl+5
+sleep .5
+grid_mouse details 3 1 click 1
+sleep .15
+xdotool keydown Shift
+grid_mouse details 3 3 click 1
+xdotool keyup Shift
+for _ in $(seq 1 50); do
+  [[ "$(grep '^MELANIA_TOOLBAR_SELECTION count=' "$log" | tail -1)" == 'MELANIA_TOOLBAR_SELECTION count=3 actions=true' ]] && break
+  sleep .1
+done
+[[ "$(grep '^MELANIA_TOOLBAR_SELECTION count=' "$log" | tail -1)" == 'MELANIA_TOOLBAR_SELECTION count=3 actions=true' ]] ||
+  { scrot -z -o "$out/melania-conflitti-selezione-failure.png"; cat "$log"; exit 1; }
+toolbar_click copy
+go_location "$conflict_dst"
+sleep .6
+toolbar_click paste
+conflict_wait(){
+  local count="$1" id=""
+  for _ in $(seq 1 100); do
+    id="$("$BIN/melania-winctl" list | awk -F '\t' 'index($4,"Conflitti di trasferimento") {print $1;exit}')"
+    [[ "$id" =~ ^[0-9]+$ ]] && break
+    sleep .1
+  done
+  [[ "$id" =~ ^[0-9]+$ ]] || { scrot -z -o "$out/melania-conflitti-apertura-failure.png"; cat "$log"; exit 1; }
+  grep -Fqx "MELANIA_CONFLICT_REVIEW_READY count=$count" "$log"
+  "$BIN/melania-winctl" activate "$id"
+  xdotool windowfocus --sync "$HOST_WINDOW"
+  sleep .5
+}
+conflict_click(){
+  local name="$1" x y
+  read -r x y < <(awk -v key="$name" '$1=="MELANIA_CONFLICT_CONTROL" && $2==key {x=$3;y=$4} END{print x,y}' "$log")
+  [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]]
+  # The nested compositor places this transient modal at the same offset
+  # as the verified ZIP modal. Actual GTK bounds are emitted on allocation.
+  xdotool mousemove "$((x+92))" "$((y+90))" click 1
+}
+conflict_wait 2
+test ! -e "$conflict_dst/C.txt" # no mutation before confirmation
+test "$(cat "$conflict_dst/A.txt")" = 'vecchio A'
+test "$(cat "$conflict_dst/B.txt")" = 'vecchio B'
+scrot -z -o "$out/melania-files-conflitti.png"
+conflict_click keep-0
+sleep .25
+conflict_click confirm
+for _ in $(seq 1 100); do grep -Fqx 'MELANIA_CONFLICT_RESULT completed=2 skipped=1 remaining=0 success=true' "$log" && break; sleep .1; done
+grep -Fqx 'MELANIA_CONFLICT_RESULT completed=2 skipped=1 remaining=0 success=true' "$log" || { scrot -z -o "$out/melania-conflitti-copia-failure.png"; cat "$log"; exit 1; }
+test "$(cat "$conflict_dst/A.txt")" = 'vecchio A'
+test "$(cat "$conflict_dst/A (copia).txt")" = 'nuovo A'
+test "$(cat "$conflict_dst/B.txt")" = 'vecchio B'
+test "$(cat "$conflict_dst/C.txt")" = 'nuovo C'
+test "$(cat "$conflict_src/A.txt")" = 'nuovo A'
+test "$(cat "$conflict_src/B.txt")" = 'nuovo B'
+test "$(cat "$conflict_src/C.txt")" = 'nuovo C'
+"$BIN/melania-winctl" activate "$files"
+xdotool windowfocus --sync "$HOST_WINDOW"
+go_location "$conflict_src"
+sleep .7
+grid_mouse details 3 2 click 1
+toolbar_click cut
+go_location "$conflict_dst"
+sleep .6
+toolbar_click paste
+conflict_wait 1
+test -e "$conflict_src/B.txt"
+conflict_click rename-0
+sleep .4
+conflict_click entry-0
+xdotool key --clearmodifiers ctrl+a
+xdotool type --clearmodifiers 'B-rinominato.txt'
+sleep .25
+scrot -z -o "$out/melania-files-conflitti-rinomina.png"
+conflict_click confirm
+for _ in $(seq 1 100); do grep -Fqx 'MELANIA_CONFLICT_RESULT completed=1 skipped=0 remaining=0 success=true' "$log" && break; sleep .1; done
+grep -Fqx 'MELANIA_CONFLICT_RESULT completed=1 skipped=0 remaining=0 success=true' "$log" || { scrot -z -o "$out/melania-conflitti-sposta-failure.png"; cat "$log"; exit 1; }
+test ! -e "$conflict_src/B.txt"
+test "$(cat "$conflict_dst/B-rinominato.txt")" = 'nuovo B'
+test "$(cat "$conflict_dst/B.txt")" = 'vecchio B'
+echo 'MELANIA_FILES_CONFLICTS_REAL=PASS' | tee -a "$log"
+"$BIN/melania-winctl" activate "$files"
+xdotool windowfocus --sync "$HOST_WINDOW"
 go_location "$HOME"
 sleep .8
 

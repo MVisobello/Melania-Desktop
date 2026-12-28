@@ -282,6 +282,31 @@ impl Drawer {
     fn start_transfer(&self,browser:&super::Browser,items:Vec<Item>,target:PathBuf,moving:bool){
         let shared=self.0.shared.clone();
         if browser.active_job.borrow().is_some()||shared.busy.replace(true){return;}
+        shared.sync();
+        let paths=items.iter().map(|item|item.path.clone()).collect();
+        let expected=items.iter().map(|item|item.identity.clone()).collect();
+        let state=browser.clone();let view=self.clone();let dest=target.clone();
+        super::transfer_review::start(browser,paths,target,moving,Some(expected),move |result|{
+            shared.busy.set(false);
+            match result{
+                super::transfer_review::Result::Plain=>view.start_plain_transfer(&state,items,dest,moving),
+                super::transfer_review::Result::Reviewed(outcome)=>{
+                    if moving{
+                        shared.items.borrow_mut().retain(|item|!outcome.completed.iter().any(|(source,_)|source==&item.path));
+                    }
+                    shared.sync();super::refresh(&state);
+                    state.status.set_text(&super::transfer_review::summary(&outcome,moving));
+                    if std::env::var_os("MELANIA_SMOKE_DRAWER").is_some(){
+                        eprintln!("MELANIA_DRAWER_TRANSFER move={moving} success={}",outcome.error.is_none()&&!outcome.cancelled);
+                    }
+                },
+                super::transfer_review::Result::Aborted=>shared.sync(),
+            }
+        });
+    }
+    fn start_plain_transfer(&self,browser:&super::Browser,items:Vec<Item>,target:PathBuf,moving:bool){
+        let shared=self.0.shared.clone();
+        if browser.active_job.borrow().is_some()||shared.busy.replace(true){return;}
         // No mutation on GTK, and don't update the normal clipboard.
         let cancel=Arc::new(AtomicBool::new(false));
         *browser.active_job.borrow_mut()=Some(cancel.clone());
