@@ -3,6 +3,7 @@
 //! Never follow symlinks during directory classification or metadata inspection.
 pub mod nautilus_features;
 pub mod batch_rename;
+pub mod zip_archive;
 use std::{collections::HashSet, fs, io, path::{Path, PathBuf}, time::SystemTime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

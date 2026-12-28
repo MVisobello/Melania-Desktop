@@ -5,3 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# ZIP stored/deflated only; no external executables or optional native decoders.
+zip = { version = "=9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
