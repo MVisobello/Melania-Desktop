@@ -12,6 +12,7 @@ mod battery_indicator;
 mod battery_model;
 mod panel_preferences;
 mod task_preview;
+mod screenshot;
 use gtk::{self, gdk, gio, glib, prelude::*};
 use gtk::{Application, ApplicationWindow, Box as GtkBox, Button, Entry, Image, Label, Orientation, Picture};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -852,6 +853,20 @@ fn start_window(app:&Application)->ApplicationWindow {
         })
     };
     for app in START_BUILTINS {catalog_app_row(app);}
+    {
+        let caption="Cattura schermo";
+        let button=icon_row(caption,"camera-photo","melania-action");
+        let owner=w.downgrade();
+        button.connect_clicked(move |_|{
+            // Same packaged binary in a separate normal Gtk application.
+            match std::env::current_exe().and_then(|exe|Command::new(exe).arg("--screenshot").spawn()){
+                Ok(_)=>{if let Some(owner)=owner.upgrade(){hide_start_surface(&owner);}},
+                Err(e)=>eprintln!("Melania Screenshot launch: {e}"),
+            }
+        });
+        rows.append(&button);
+        searchable.borrow_mut().push((button,caption.to_owned(),"screenshot schermata ritaglio cattura".to_owned(),None,None));
+    }
     // The catalog remains independent of the optional local file index.
     // All Apps is still app-only; indexed names appear only during search.
     for (name,page,keywords) in [
@@ -2910,6 +2925,7 @@ fn setup_melania_icon_theme() {
 }
 
 fn main()->glib::ExitCode {
+    if std::env::args().nth(1).as_deref()==Some("--screenshot"){return screenshot::run();}
     let app=Application::builder().application_id(APP_ID).build();
     app.connect_activate(build);app.run()
 }
