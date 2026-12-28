@@ -17,7 +17,7 @@ cleanup() {
 }
 trap cleanup EXIT
 export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
-export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1
+export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -p "$HOME/Desktop" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
 printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
@@ -59,6 +59,7 @@ for _ in $(seq 1 240); do
      grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-desktop' "$log" &&
      grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-archive' "$log" &&
      grep -Fqx 'MELANIA_FILES_TOOLBAR_GLYPHS=14' "$log" &&
+     grep -Fqx 'MELANIA_FILES_SIDEBAR_COLOR_ICONS=10' "$log" &&
      grep -Fqx 'MELANIA_DESKTOP_TRASH first=true files=0' "$log" &&
      grep -q '^MELANIA_FILES_LISTING_READY count=[1-9]' "$log"; then found=1; break; fi
   sleep .15
@@ -164,6 +165,32 @@ backdrop_pid=''
 "$BIN/melania-winctl" activate "$files"
 sleep 1
 scrot -z -o "$out/melania-luna-a-archive-copper-files.png"
+# Exercise the real hover of the running Files icon. A private window-only
+# capture must arrive asynchronously, disappear on leave, and honor opt-out.
+xdotool mousemove 640 400
+sleep .2
+xdotool mousemove 94 770
+for _ in $(seq 1 100); do
+  grep -Fqx "MELANIA_TASKBAR_PREVIEW_READY id=$files" "$log" && break
+  sleep .15
+done
+grep -Fqx "MELANIA_TASKBAR_PREVIEW_READY id=$files" "$log" || { cat "$log"; exit 1; }
+sleep .8
+scrot -z -o "$out/melania-taskbar-anteprima-finestra.png"
+xdotool mousemove 640 400
+for _ in $(seq 1 100); do
+  grep -Fqx "MELANIA_TASKBAR_PREVIEW_HIDDEN id=$files" "$log" && break
+  sleep .1
+done
+grep -Fqx "MELANIA_TASKBAR_PREVIEW_HIDDEN id=$files" "$log" || { cat "$log"; exit 1; }
+printf '\npreview_windows=false\n' >> "$XDG_CONFIG_HOME/melania/settings.conf"
+n_preview="$(grep -Fc "MELANIA_TASKBAR_PREVIEW_READY id=$files" "$log")"
+xdotool mousemove 94 770
+sleep 1.3
+test "$(grep -Fc "MELANIA_TASKBAR_PREVIEW_READY id=$files" "$log")" -eq "$n_preview"
+xdotool mousemove 640 400
+sed -i 's/^preview_windows=false$/preview_windows=true/' "$XDG_CONFIG_HOME/melania/settings.conf"
+echo 'MELANIA_TASKBAR_PREVIEW_REAL=PASS' | tee -a "$log"
 "$BIN/melania-winctl" minimize "$files"
 sleep 1
 # A fresh empty profile gets exactly one virtual system shortcut.
@@ -265,6 +292,14 @@ files=Image.open(out/'melania-luna-a-archive-copper-files.png').convert('RGB')
 start=Image.open(out/'melania-luna-a-start.png').convert('RGB')
 desktop=Image.open(out/'melania-luna-a-desktop.png').convert('RGB')
 assert files.size==desktop.size==start.size==(1280,800)
+thumb=Image.open(out/'melania-taskbar-anteprima-finestra.png').convert('RGB')
+delta=ImageChops.difference(files.crop((5,465,365,740)),thumb.crop((5,465,365,740)))
+assert sum(1 for p in delta.getdata() if max(p)>12)>=3000, 'real taskbar preview was not visible'
+# Colored sidebar icons must be visible (not simply available in the theme).
+sidebar=files.crop((70,225,120,670))
+colorful=[p for p in sidebar.getdata() if max(p)-min(p)>65 and max(p)>120 and min(p)<165]
+assert len(colorful)>=120, ('sidebar place artwork appears monochrome',len(colorful))
+
 # Fixed window geometry comes from the actual 1280x800 nested window.
 low=Image.open(out/'melania-aero-quasi-opaco.png').convert('RGB')
 high=Image.open(out/'melania-aero-trasparente.png').convert('RGB')

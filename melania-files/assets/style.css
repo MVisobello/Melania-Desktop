@@ -828,3 +828,8 @@ window.melania-files-window.high-contrast .files-toolbar.files-win11-navigation 
 }
 window.melania-files-window.high-contrast .files-toolbar-glyph { opacity: 1; }
 window.melania-files-window.high-contrast button:focus-visible { outline-color: #fff; }
+
+/* Approved full-color Melania places retain their optical size in the sidebar. */
+.files-sidebar .files-place-color-icon {
+  min-width: 26px; min-height: 26px; opacity: 1;
+}
