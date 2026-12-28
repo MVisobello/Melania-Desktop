@@ -192,6 +192,9 @@ impl Drawer {
             let Ok(list)=value.get::<gdk::FileList>() else{return false;};
             let paths:Vec<_>=list.files().iter().filter_map(|file|file.path()).collect();
             if paths.is_empty()||view.0.shared.busy.get(){return false;}
+            if std::env::var_os("MELANIA_SMOKE_DRAWER").is_some(){
+                eprintln!("MELANIA_DRAWER_DROP_ACCEPTED count={}",paths.len());
+            }
             view.add_paths(paths,status.clone());true
         });
         self.0.panel.add_controller(drop);

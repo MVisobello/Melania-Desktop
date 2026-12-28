@@ -919,3 +919,12 @@ window.melania-theme-dark .files-drawer-sub,
 window.melania-theme-dark .files-drawer-close,
 window.melania-theme-dark .files-drawer-remove {color:#e3ecf5;}
 window.high-contrast .files-drawer {background:#fff;color:#132f48;border-top:2px solid #132f48;}
+
+/* Compact visual command groups preserve the File Explorer-like bar. */
+.files-actions .files-command-divider {
+  background: rgba(68,111,148,.22);
+  min-width: 1px;
+  margin: 9px 5px;
+}
+window.melania-theme-dark .files-actions .files-command-divider { background:rgba(185,211,235,.25); }
+window.high-contrast .files-actions .files-command-divider {background:#fff;}

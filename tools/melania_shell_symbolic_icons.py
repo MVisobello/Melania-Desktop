@@ -80,6 +80,8 @@ WIDGETS = {
     "go-up-symbolic": '<path d="m5 14 7-7 7 7"/>',
     "go-home-symbolic": '<path d="m3 11 9-7 9 7v9H3v-9Z"/><path d="M9 20v-6h6v6"/>',
     "view-refresh-symbolic": '<path d="M20 10a8 8 0 1 0 1 6M20 4v6h-6"/>',
+    "document-properties-symbolic": '<path d="M5 3h10l4 4v14H5Z M15 3v5h4"/><circle cx="12" cy="12" r="0.7"/><path d="M12 15v3"/>',
+    "utilities-terminal-symbolic": '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/>',
 }
 
 
@@ -101,6 +103,9 @@ FILES_COMMANDS = {
     "sort": '<path d="M5 19V5m-3 3 3-3 3 3M11 7h10M11 12h7M11 17h4"/>',
     "view": '<path d="M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1"/>',
     "more": '<circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/>',
+    "refresh": '<path d="M20 6v6h-6M20 12a8 8 0 1 0-2 5.3"/>',
+    "properties": '<path d="M5 3h10l4 4v14H5Z M15 3v5h4"/><circle cx="12" cy="12" r="0.7"/><path d="M12 15v3"/>',
+    "terminal": '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/>',
 }
 FILES_TOOLBAR_NAMES = tuple(f"melania-files-{command}-{tone}" for command in FILES_COMMANDS
                             for tone in ("light", "dark", "contrast"))

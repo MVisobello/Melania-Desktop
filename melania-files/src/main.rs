@@ -133,6 +133,8 @@ struct Browser {
     mounts_box: GtkBox,
     open_remote: Rc<dyn Fn(String)>,
     copy_action: Button,
+    selection_commands: Vec<gtk::Widget>,
+    properties_action: Button,
     cut_action: Button,
     trash_action: Button,
     rename_field: Entry,
@@ -545,6 +547,26 @@ fn attach_drop(widget: &impl IsA<gtk::Widget>, destination: Option<PathBuf>, bro
         true
     });
     widget.add_controller(drop);
+}
+
+/// Open the installed terminal at a local path without a shell command,
+/// elevated privileges or interpreting a filename as executable code.
+fn open_local_terminal(path:&Path)->Result<(),String>{
+    let program=["x-terminal-emulator","xfce4-terminal","gnome-terminal","konsole","kitty","foot","xterm"]
+        .into_iter().find_map(|name|glib::find_program_in_path(name).map(|p|(name,p)))
+        .ok_or_else(||"Nessun emulatore di terminale installato.".to_owned())?;
+    let (name,executable)=program;
+    let mut command=Command::new(executable);
+    command.current_dir(path);
+    match name{
+        "xfce4-terminal"|"gnome-terminal"|"foot"=>{command.arg("--working-directory").arg(path);},
+        "konsole"=>{command.arg("--workdir").arg(path);},
+        "kitty"=>{command.arg("--directory").arg(path);},
+        _=>{},
+    }
+    let mut child=command.spawn().map_err(|error|format!("Impossibile aprire il terminale: {error}"))?;
+    std::thread::spawn(move ||{let _=child.wait();});
+    Ok(())
 }
 
 /// File properties from symlink_metadata: never follows a symbolic link.
@@ -1014,6 +1036,7 @@ fn start_listing_worker(browser: &Browser) {
                             tab.preview_image.set_visible(false);
                             tab.visible_paths.borrow_mut().clear();
                             tab.selected_paths.borrow_mut().clear();
+                            update_toolbar_selection(&tab);
                         }
                     }
                 }
@@ -1127,6 +1150,17 @@ fn begin_location_edit(view: &gtk::Stack, entry: &Entry) {
     entry.select_region(0,-1);
 }
 
+fn update_toolbar_selection(browser:&Browser){
+    let count=browser.selected_paths.borrow().len();
+    for control in &browser.selection_commands{control.set_sensitive(count>0);}
+    // No selection opens the current directory's properties. A multi-file
+    // summary can be added later; never silently show only one of many files.
+    browser.properties_action.set_sensitive(count<=1);
+    if std::env::var_os("MELANIA_SMOKE_FILES_TOOLBAR").is_some(){
+        eprintln!("MELANIA_TOOLBAR_SELECTION count={count} actions={}",count>0);
+    }
+}
+
 fn refresh(browser: &Browser) {
     browser.folder_hover.hide();
     if let Some(old)=browser.thumbnail_cancel.borrow_mut().take(){
@@ -1174,6 +1208,7 @@ fn refresh(browser: &Browser) {
     browser.selected_paths.borrow_mut().clear();
     *browser.selected.borrow_mut()=None;
     *browser.selection_anchor.borrow_mut()=None;
+    update_toolbar_selection(browser);
     // Measure synchronous FlowBox teardown separately from the GIO scan and
     // idle-batched row renderer. An expensive clear can otherwise be hidden
     // behind a fast scan in software-rendered Mint/VirtualBox previews.
@@ -1241,6 +1276,7 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
         browser.preview_image.set_filename(None::<&Path>);
     }
     browser.tile_buttons.borrow_mut().clear();
+    update_toolbar_selection(browser);
     let mut count = 0;
     let view_mode=browser.view_mode.get();
     let list_mode=matches!(view_mode,FilesViewMode::Details|FilesViewMode::List);
@@ -1389,6 +1425,7 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
                 Some(selected_path.clone())
             } else { selection.iter().next().cloned() };
             drop(selection);
+            update_toolbar_selection(&state);
             if count > 1 {
                 state.preview_heading.set_text(&format!("{count} elementi selezionati"));
                 state.preview_icon.set_icon_name(Some("folder-multiple-symbolic"));
@@ -1472,6 +1509,7 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
                     selected.insert(target.clone());
                 }
                 *state.selected.borrow_mut() = Some(target.clone());
+                update_toolbar_selection(&state);
                 pop.popdown();
                 match command {
                     "open" => {
@@ -1510,6 +1548,7 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
                 selected.insert(selection.clone());
             }
             *state.selected.borrow_mut() = Some(selection.clone());
+            update_toolbar_selection(&state);
             for (path, widget) in state.tile_buttons.borrow().iter() {
                 if state.selected_paths.borrow().contains(path) { widget.add_css_class("files-tile-selected"); }
                 else { widget.remove_css_class("files-tile-selected"); }
@@ -1620,6 +1659,7 @@ fn files_toolbar_icon_name(standard: &str) -> String {
         "edit-copy-symbolic"=>"copy", "edit-paste-symbolic"=>"paste", "edit-cut-symbolic"=>"cut",
         "document-edit-symbolic"=>"rename", "user-trash-symbolic"=>"trash",
         "view-sort-ascending-symbolic"=>"sort", "view-list-symbolic"=>"view", "view-more-symbolic"=>"more",
+        "view-refresh-symbolic"=>"refresh", "document-properties-symbolic"=>"properties", "utilities-terminal-symbolic"=>"terminal",
         _=>return standard.to_owned(),
     };
     let prefs=melania_config::load().unwrap_or_default();
@@ -1931,7 +1971,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let forward = navigation_icon_button("go-next-symbolic", "Avanti (Alt+→)");
     let up = navigation_icon_button("go-up-symbolic", "Cartella superiore (Alt+↑)");
     let home_button=Button::with_label("Vai alla cartella personale");
-    let refresh_button=Button::with_label("Aggiorna (F5)");
+    let refresh_button=file_command_button("Aggiorna","view-refresh-symbolic","Aggiorna (F5)",false);
     toolbar.append(&back);
     toolbar.append(&forward);
     toolbar.append(&up);
@@ -2258,13 +2298,22 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     rename_popover.connect_map(move |_|{rename_focus.grab_focus();});
 
     let copy_button=file_command_button("Copia","edit-copy-symbolic","Copia la selezione (Ctrl+C)",false);
-    let cut_button=file_command_button("Taglia","edit-cut-symbolic","Taglia la selezione (Ctrl+X)",true);
+    let cut_button=file_command_button("Taglia","edit-cut-symbolic","Taglia la selezione (Ctrl+X)",false);
     let paste_button=file_command_button("Incolla","edit-paste-symbolic","Incolla nella cartella (Ctrl+V)",false);
-    let trash_button=file_command_button("Sposta nel Cestino","user-trash-symbolic","Eliminazione recuperabile (Canc)",true);
+    let trash_button=file_command_button("Sposta nel Cestino","user-trash-symbolic","Sposta nel Cestino: eliminazione recuperabile (Canc)",false);
     trash_button.add_css_class("files-trash");
+    let toolbar_properties=file_command_button("Proprietà","document-properties-symbolic","Proprietà del file o della cartella (Alt+Invio)",false);
+    let terminal_button=file_command_button("Apri nel terminale","utilities-terminal-symbolic","Apri un terminale nella cartella corrente",false);
+    let separator=gtk::Separator::new(Orientation::Vertical);separator.add_css_class("files-command-divider");actions.append(&separator);
+    actions.append(&cut_button);
     actions.append(&copy_button);
     actions.append(&paste_button);
     actions.append(&rename_menu);
+    actions.append(&trash_button);
+    actions.append(&toolbar_properties);
+    let separator=gtk::Separator::new(Orientation::Vertical);separator.add_css_class("files-command-divider");actions.append(&separator);
+    actions.append(&refresh_button);
+    actions.append(&terminal_button);
     let spacer=GtkBox::new(Orientation::Horizontal,0);
     spacer.set_hexpand(true);
     actions.append(&spacer);
@@ -2273,10 +2322,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let drawer=temporary_drawer::Drawer::new(shared_drawer);
     actions.append(drawer.toggle());
     actions.append(&more_menu);
-    other_choices.append(&cut_button);
-    other_choices.append(&trash_button);
-    other_choices.append(&gtk::Separator::new(Orientation::Horizontal));
-    other_choices.append(&refresh_button);
+
     other_choices.append(&home_button);
     other_choices.append(&recursive_search_button);
     other_choices.append(&gtk::Separator::new(Orientation::Horizontal));
@@ -2364,6 +2410,9 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         mounts_box: GtkBox::new(Orientation::Vertical, 6),
         open_remote: open_remote.clone(),
         copy_action: copy_button.clone(), cut_action: cut_button.clone(),
+        selection_commands:vec![cut_button.clone().upcast(),copy_button.clone().upcast(),
+            trash_button.clone().upcast(),rename_menu.clone().upcast()],
+        properties_action:toolbar_properties.clone(),
         trash_action: trash_button.clone(), rename_field: rename_name.clone(),
         transfer_progress, transfer_cancel, active_job,
     };
@@ -2371,6 +2420,26 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         eprintln!("MELANIA_FILES_VIEW_INITIAL={}",initial_view.key());
     }
     browser.drawer.bind(&browser);
+    update_toolbar_selection(&browser);
+    if std::env::var_os("MELANIA_SMOKE_FILES_TOOLBAR").is_some(){
+        let controls=vec![("cut",cut_button.clone().upcast::<gtk::Widget>()),
+            ("copy",copy_button.clone().upcast()),("paste",paste_button.clone().upcast()),
+            ("trash",trash_button.clone().upcast()),("properties",toolbar_properties.clone().upcast()),
+            ("refresh",refresh_button.clone().upcast()),("terminal",terminal_button.clone().upcast()),
+            ("view",view_menu.clone().upcast())];
+        root.connect_map(move |root|{
+            let weak=root.downgrade();let controls=controls.clone();
+            glib::timeout_add_local_once(Duration::from_millis(240),move ||{
+                if let Some(window)=weak.upgrade().and_then(|root|root.root()).and_then(|root|root.downcast::<gtk::Window>().ok()){
+                    for (name,widget) in controls{
+                        if widget.is_mapped(){if let Some(rect)=widget.compute_bounds(&window){
+                            eprintln!("MELANIA_TOOLBAR_GEOMETRY {} {} {}",name,(rect.x()+rect.width()/2.) as i32,(rect.y()+rect.height()/2.) as i32);
+                        }}
+                    }
+                }
+            });
+        });
+    }
     for (mode,button) in &view_options{
         let mode=*mode;
         let view_state=browser.clone();
@@ -2713,6 +2782,30 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         if let Some(path) = state.selected.borrow().as_ref() { show_properties(path); }
         else { state.status.set_text("Seleziona un elemento per visualizzarne le proprietà."); }
     });
+    let state=browser.clone();
+    toolbar_properties.connect_clicked(move |_|{
+        let selected=state.selected_paths.borrow();
+        let path=match selected.len(){
+            0=>state.current.borrow().clone(),
+            1=>selected.iter().next().unwrap().clone(),
+            _=>return,
+        };
+        drop(selected);
+        show_properties(&path);
+    });
+    let state=browser.clone();
+    terminal_button.connect_clicked(move |_|{
+        let path=state.current.borrow().clone();
+        let (tx,rx)=std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move ||{let _=tx.send(open_local_terminal(&path));});
+        let status=state.status.clone();
+        glib::timeout_add_local(Duration::from_millis(40),move ||match rx.try_recv(){
+            Ok(Ok(()))=>{status.set_text("Terminale aperto nella cartella corrente.");glib::ControlFlow::Break}
+            Ok(Err(error))=>{status.set_text(&error);glib::ControlFlow::Break}
+            Err(std::sync::mpsc::TryRecvError::Disconnected)=>{status.set_text("Apertura del terminale interrotta.");glib::ControlFlow::Break}
+            Err(std::sync::mpsc::TryRecvError::Empty)=>glib::ControlFlow::Continue,
+        });
+    });
     let batch_state = browser.clone();
     rename_multiple.connect_clicked(move |_| open_batch_rename_dialog(&batch_state));
     let state=browser.clone();
@@ -2840,7 +2933,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let do_copy = copy_button.clone();
     let do_cut = cut_button.clone();
     let do_paste = paste_button.clone();
-    let do_properties = properties_button.clone();
+    let do_properties = toolbar_properties.clone();
     let do_rename = rename_name.clone();
     let do_trash = trash_button.clone();
     let selected_for_all=browser.selected_paths.clone();
@@ -2848,6 +2941,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let tile_buttons_for_all=browser.tile_buttons.clone();
     let views_for_keys=view_options.clone();
     let view_strip_for_keys=view_strip.clone();
+    let toolbar_for_keys=browser.clone();
     let keyboard_drawer=browser.drawer.clone();
     let drawer_status=browser.status.clone();
     key_nav.connect_key_pressed(move |_, key, _, mods| {
@@ -2890,6 +2984,8 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
                     for (path, button) in tile_buttons_for_all.borrow().iter() {
                         if selected.contains(path) { button.add_css_class("files-tile-selected"); }
                     }
+                    drop(selected);
+                    update_toolbar_selection(&toolbar_for_keys);
                     return glib::Propagation::Stop;
                 }
                 if key == gdk::Key::c { do_copy.emit_clicked(); return glib::Propagation::Stop; }
@@ -3927,14 +4023,15 @@ fn setup_melania_icon_theme() {
         for standard in ["go-previous-symbolic", "go-next-symbolic", "go-up-symbolic", "folder-symbolic",
                          "system-search-symbolic", "list-add-symbolic", "edit-copy-symbolic", "edit-paste-symbolic",
                          "edit-cut-symbolic", "document-edit-symbolic", "user-trash-symbolic",
-                         "view-sort-ascending-symbolic", "view-list-symbolic", "view-more-symbolic"] {
+                         "view-sort-ascending-symbolic", "view-list-symbolic", "view-more-symbolic",
+                         "view-refresh-symbolic","document-properties-symbolic","utilities-terminal-symbolic"] {
             let name=files_toolbar_icon_name(standard);
             assert!(name.starts_with("melania-files-"),"original toolbar glyph missing: {standard}");
             let icon=icons.lookup_icon(&name, &[], 22, 1, gtk::TextDirection::None, gtk::IconLookupFlags::empty());
             let path=icon.file().and_then(|file|file.path()).expect("toolbar glyph must resolve to a file");
             assert!(distinct.insert(std::fs::read(path).expect("toolbar glyph readable")),"duplicate toolbar glyph: {name}");
         }
-        eprintln!("MELANIA_FILES_TOOLBAR_GLYPHS=14");
+        eprintln!("MELANIA_FILES_TOOLBAR_GLYPHS=17");
         let mut places=std::collections::HashSet::new();
         for name in ["user-home","folder-desktop","folder-documents","folder-pictures","folder-download",
                      "folder-music","folder-videos","drive-harddisk","user-trash","user-trash-full"] {

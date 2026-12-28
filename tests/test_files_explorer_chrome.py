@@ -32,14 +32,14 @@ class ExplorerChrome(unittest.TestCase):
                        "actions.append(&rename_menu)", "actions.append(&sort_menu)",
                        "actions.append(&view_menu)", "actions.append(&more_menu)",
                        "new_menu.set_popover(Some(&new_popover))",
-                       "other_choices.append(&cut_button)", "other_choices.append(&trash_button)",
-                       "other_choices.append(&refresh_button)", "other_choices.append(&home_button)",
+                       "actions.append(&cut_button)", "actions.append(&trash_button)",
+                       "actions.append(&refresh_button)", "other_choices.append(&home_button)",
                        "if key == gdk::Key::F2 { rename_controls.popup();"):
             self.assertIn(marker,FILES)
         for marker in ("copy_button.connect_clicked","cut_button.connect_clicked",
                        "paste_button.connect_clicked","trash_button.connect_clicked"):
             self.assertIn(marker,FILES)
-        self.assertNotIn("actions.append(&trash_button)",FILES)
+        self.assertNotIn("other_choices.append(&trash_button)",FILES)
         self.assertNotIn("toolbar.append(&refresh_button)",FILES)
         self.assertIn("files-command-icon",CSS)
 
