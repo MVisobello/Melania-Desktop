@@ -275,11 +275,21 @@ test -f "$HOME/Note.txt"
 # Open a second real tab; the first collected reference must survive it.
 xdotool key --clearmodifiers ctrl+t
 sleep .8
-# Sidebar Musica; collect both fixtures in this other directory.
-xdotool mousemove 145 505 click 1
-sleep .8
+# Navigate using the real editable location in the new tab. Do not rely
+# on click coordinates for a Places label when the second tab gains focus.
+xdotool windowfocus --sync "$HOST_WINDOW"
 xdotool mousemove 320 255 click 1
-xdotool key --clearmodifiers ctrl+a
+xdotool key --clearmodifiers ctrl+l
+xdotool type --clearmodifiers "$HOME/Musica"
+xdotool key --clearmodifiers Return
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=small-icons count=2' "$log" && break
+  sleep .12
+done
+grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=small-icons count=2' "$log" || { scrot -z -o "$out/melania-drawer-navigation-failure.png"; cat "$log"; exit 1; }
+sleep .5
+xdotool mousemove 320 255 click 1
+xdotool keydown shift mousemove 430 255 click 1 keyup shift
 xdotool key --clearmodifiers ctrl+shift+d
 for _ in $(seq 1 100); do
   grep -Fqx 'MELANIA_DRAWER_VISIBLE count=3' "$log" && break
@@ -332,7 +342,7 @@ sleep .5
 # Restore original fixture shape and view for the independent following
 # taskbar/start/desktop smoke. Only disposable files are involved.
 cp "$HOME/Archivio/Note.txt" "$HOME/Note.txt"
-xdotool mousemove 145 248 click 1
+xdotool windowfocus --sync "$HOST_WINDOW"
 sleep .8
 choose_view 5 details
 echo 'MELANIA_DRAWER_REAL=PASS' | tee -a "$log"

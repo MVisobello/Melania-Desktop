@@ -45,6 +45,21 @@ struct Inner {
     shared:Rc<Shared>, panel:GtkBox, title:Label, row:GtkBox, toggle:Button,
     copy:Button, move_to:Button, close:Button,
 }
+fn drawer_glyph()->gtk::DrawingArea {
+    let icon=gtk::DrawingArea::new();
+    icon.set_content_width(22);icon.set_content_height(22);
+    icon.set_hexpand(false);icon.set_vexpand(false);icon.set_halign(Align::Center);icon.set_valign(Align::Center);
+    icon.set_draw_func(|widget,cr,w,h|{
+        let ink=widget.style_context().color();
+        cr.set_source_rgba(ink.red() as f64,ink.green() as f64,ink.blue() as f64,ink.alpha() as f64);
+        cr.scale(w as f64/24.,h as f64/24.);
+        cr.set_line_width(1.9);cr.set_line_cap(gtk::cairo::LineCap::Round);cr.set_line_join(gtk::cairo::LineJoin::Round);
+        cr.move_to(4.,6.);cr.line_to(20.,6.);cr.line_to(22.,10.);cr.line_to(22.,19.);
+        cr.line_to(2.,19.);cr.line_to(2.,10.);cr.close_path();let _=cr.stroke();
+        cr.move_to(2.,10.);cr.line_to(22.,10.);cr.move_to(9.,14.);cr.line_to(15.,14.);let _=cr.stroke();
+    });
+    icon
+}
 #[derive(Clone)]
 pub struct Drawer(Rc<Inner>);
 impl Drawer {
@@ -52,7 +67,7 @@ impl Drawer {
         let panel=GtkBox::new(Orientation::Vertical,7);
         panel.add_css_class("files-drawer");panel.set_visible(false);
         let header=GtkBox::new(Orientation::Horizontal,8);
-        let glyph=Image::from_icon_name("folder-archive");glyph.set_pixel_size(24);
+        let glyph=drawer_glyph();glyph.set_valign(Align::Center);
         header.append(&glyph);
         let text=GtkBox::new(Orientation::Vertical,1);
         text.set_hexpand(true);
@@ -76,17 +91,7 @@ impl Drawer {
         toggle.add_css_class("files-command");toggle.add_css_class("files-command-icon");
         // Draw the same simple outline drawer as the approved mockup. The GTK
         // foreground follows light, dark and high-contrast toolbar themes.
-        let icon=gtk::DrawingArea::new();
-        icon.set_content_width(22);icon.set_content_height(22);
-        icon.set_draw_func(|widget,cr,w,h|{
-            let ink=widget.style_context().color();
-            cr.set_source_rgba(ink.red() as f64,ink.green() as f64,ink.blue() as f64,ink.alpha() as f64);
-            cr.scale(w as f64/24.,h as f64/24.);
-            cr.set_line_width(1.9);cr.set_line_cap(gtk::cairo::LineCap::Round);cr.set_line_join(gtk::cairo::LineJoin::Round);
-            cr.move_to(4.,6.);cr.line_to(20.,6.);cr.line_to(22.,10.);cr.line_to(22.,19.);
-            cr.line_to(2.,19.);cr.line_to(2.,10.);cr.close_path();let _=cr.stroke();
-            cr.move_to(2.,10.);cr.line_to(22.,10.);cr.move_to(9.,14.);cr.line_to(15.,14.);let _=cr.stroke();
-        });
+        let icon=drawer_glyph();
         toggle.set_child(Some(&icon));
         toggle.set_tooltip_text(Some("Cassetto temporaneo · raccogli file (Ctrl+Maiusc+D)"));
         let inner=Rc::new(Inner{shared:shared.clone(),panel,title,row,toggle,copy,move_to,close});

@@ -9,7 +9,7 @@ class Files036(unittest.TestCase):
     def test_title_belongs_to_each_tab(self):
         for text in ('tab_title: Label', 'browser.tab_title.set_text(&caption)',
                      'fn file_tab(start_dir: PathBuf, shared_pending:',
-                     'let child = file_tab(path, pending, text.clone(), open_remote)'):
+                     'let child = file_tab(path, pending, shared_drawer, text.clone(), open_remote)'):
             self.assertIn(text, SOURCE)
 
     def test_local_and_gvfs_use_same_tab_rail(self):
