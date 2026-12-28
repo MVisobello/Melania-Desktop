@@ -2252,8 +2252,9 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
                     let head=GtkBox::new(Orientation::Horizontal,6);
                     let icon=Image::from_icon_name("application-x-executable-symbolic");icon.set_pixel_size(16);head.append(&icon);
                     let verified=notice.verified_executable.as_deref();
-                    let source=verified.and_then(|path|std::path::Path::new(path).file_name()).and_then(|name|name.to_str()).unwrap_or(&notice.app);
-                    let app_name=label(source,"melania-notice-app");
+                    let source=verified.and_then(|path|std::path::Path::new(path).file_name()).and_then(|name|name.to_str())
+                        .map(str::to_owned).unwrap_or_else(||format!("Non verificata · {}",notice.app));
+                    let app_name=label(&source,"melania-notice-app");
                     let provenance=if let Some(path)=verified{format!("Eseguibile verificato: {path}\nNome dichiarato: {}",notice.app)}
                         else{format!("Nome dichiarato dall'origine non verificata: {}",notice.app)};
                     app_name.set_tooltip_text(Some(&provenance));

@@ -26,7 +26,7 @@ pub fn append(page:&GtkBox){
         };
         let rules=match read_rules(&path){
             Ok(rules)=>rules,
-            Err(error)=>{list.append(&super::text(&format!("Preferenze non disponibili: {error}. Nessun avviso è bloccato da regole non valide.","settings-row-description")));return;},
+            Err(error)=>{list.append(&super::text(&format!("Preferenze non disponibili: {error}. Nessun avviso è bloccato da regole non valide."),"settings-row-description"));return;},
         };
         let snapshot=snapshot_path().and_then(|path|read_snapshot(&path));
         let active=snapshot.is_ok();

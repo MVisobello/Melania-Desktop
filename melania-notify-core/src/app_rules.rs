@@ -38,8 +38,10 @@ pub fn eligible_executable(executable: &str) -> bool {
     !protected.contains(&name.as_str()) &&
         !["python","perl","ruby","php","systemd","polkit","policykit","pam_","gnome-keyring",
           "gcr-","kwallet","gdm","lightdm","sddm","login","sshd","upower","udisks",
-          "networkmanager","nm-applet","blueman","gnome-shell","kwin","melania-"]
+          "networkmanager","nm-applet","blueman","gnome-shell","kwin","melania-",
+          "xdg-desktop-portal","pinentry","ssh-askpass","gpg-agent"]
             .iter().any(|prefix|name.starts_with(prefix)) &&
+        !["polkit","policykit","askpass"].iter().any(|part|name.contains(part)) &&
         !executable.starts_with("/usr/lib/systemd/") &&
         !executable.starts_with("/usr/libexec/polkit") &&
         !executable.starts_with("/usr/lib/polkit")
@@ -52,7 +54,9 @@ pub fn ordinary_notification(urgency: Option<u8>, category: Option<&str>) -> boo
     if let Some(category)=category {
         let category=category.to_ascii_lowercase();
         let kind=category.split('.').next().unwrap_or("");
-        if ["system","security","auth","authentication","policy","device","power","network"].contains(&kind) {
+        if ["system","device","power","network"].contains(&kind) ||
+           category.split(|c|c=='.'||c=='-'||c=='_').any(|part|
+                ["security","auth","authentication","policy"].contains(&part)) {
             return false;
         }
     }
