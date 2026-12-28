@@ -28,7 +28,7 @@ class Files038(unittest.TestCase):
         original=(R/'melania-transfer/src/lib.rs').read_text()
         self.assertIn('RENAME_NOREPLACE',original)
         self.assertIn('transfer::move_local(path,',GUI)
-        self.assertIn('LocalMutationKind::Move,pending.paths,Some(target)',GUI)
+        self.assertIn('start_reviewed_move(&state,pending.paths,target)',GUI)
         self.assertIn('Some(PendingTransfer{paths:report.remaining.clone(),is_move:true})',GUI)
         self.assertIn('fn local_cut_never_overwrites_destination()',GUI)
 

@@ -759,7 +759,16 @@ sleep .7
 xdotool key --clearmodifiers ctrl+5
 sleep .5
 grid_mouse details 3 1 click 1
-xdotool key --clearmodifiers ctrl+a
+sleep .15
+xdotool keydown Shift
+grid_mouse details 3 3 click 1
+xdotool keyup Shift
+for _ in $(seq 1 50); do
+  [[ "$(grep '^MELANIA_TOOLBAR_SELECTION count=' "$log" | tail -1)" == 'MELANIA_TOOLBAR_SELECTION count=3 actions=true' ]] && break
+  sleep .1
+done
+[[ "$(grep '^MELANIA_TOOLBAR_SELECTION count=' "$log" | tail -1)" == 'MELANIA_TOOLBAR_SELECTION count=3 actions=true' ]] ||
+  { scrot -z -o "$out/melania-conflitti-selezione-failure.png"; cat "$log"; exit 1; }
 toolbar_click copy
 go_location "$conflict_dst"
 sleep .6
