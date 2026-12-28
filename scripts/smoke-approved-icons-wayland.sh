@@ -17,12 +17,14 @@ cleanup() {
 }
 trap cleanup EXIT
 export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
-export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1
+export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1 MELANIA_SMOKE_DRAWER=1
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -p "$HOME/Desktop" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
 printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
 printf 'icon_theme=Melania-Fluent-Light\naero_glass=true\n' > "$XDG_CONFIG_HOME/melania/settings.conf"
 printf 'Materiale dimostrativo\n' > "$HOME/Note.txt"
+printf 'Traccia dimostrativa\n' > "$HOME/Musica/Traccia.txt"
+printf '%%PDF-1.4 fixture\n' > "$HOME/Musica/Preventivo.pdf"
 # Real image fixtures in the hovered folder; no external photos or fake preview.
 python3 - "$HOME/Immagini" <<'PYHOVER'
 from PIL import Image,ImageDraw
@@ -186,7 +188,7 @@ if [[ -z "$HOST_WINDOW" ]]; then
 fi
 [[ -n "$HOST_WINDOW" ]]
 xdotool windowfocus --sync "$HOST_WINDOW"
-xdotool mousemove 1090 185 click 1
+xdotool mousemove 1065 185 click 1
 for _ in $(seq 1 100); do
   grep -Fqx 'MELANIA_FILES_VIEW_MENU_VISIBLE' "$log" && break
   sleep .1
@@ -259,6 +261,82 @@ sleep .8
 choose_view 4 list
 choose_view 5 details
 echo 'MELANIA_FILES_VIEW_REAL=PASS' | tee -a "$log"
+# Exercise actual keyboard collection across TWO folders, then copy and move
+# through the real drawer buttons and confirmed destination dialogs.
+choose_view 1 small-icons
+xdotool mousemove 430 343 click 1
+xdotool key --clearmodifiers ctrl+shift+d
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_DRAWER_VISIBLE count=1' "$log" && break
+  sleep .12
+done
+grep -Fqx 'MELANIA_DRAWER_VISIBLE count=1' "$log" || { scrot -z -o "$out/melania-drawer-collect-failure.png"; cat "$log"; exit 1; }
+test -f "$HOME/Note.txt"
+# Open a second real tab; the first collected reference must survive it.
+xdotool key --clearmodifiers ctrl+t
+sleep .8
+# Sidebar Musica; collect both fixtures in this other directory.
+xdotool mousemove 145 505 click 1
+sleep .8
+xdotool mousemove 320 255 click 1
+xdotool key --clearmodifiers ctrl+a
+xdotool key --clearmodifiers ctrl+shift+d
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_DRAWER_VISIBLE count=3' "$log" && break
+  sleep .12
+done
+grep -Fqx 'MELANIA_DRAWER_VISIBLE count=3' "$log" || { scrot -z -o "$out/melania-drawer-collect-second-failure.png"; cat "$log"; exit 1; }
+test -f "$HOME/Musica/Traccia.txt"
+sleep .5
+scrot -z -o "$out/melania-files-cassetto-temporaneo.png"
+drawer_click() {
+  local name="$1" x y
+  read -r x y < <(awk -v key="$name" '$1=="MELANIA_DRAWER_GEOMETRY" && $2==key {x=$3;y=$4} END {print x,y}' "$log")
+  [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]]
+  xdotool mousemove "$((x+59))" "$((y+57))" click 1
+}
+drawer_confirm() {
+  local moving="$1" destination="$2" marker count
+  marker="MELANIA_DRAWER_DESTINATION_DIALOG move=$moving"
+  for _ in $(seq 1 100); do grep -Fqx "$marker" "$log" && break; sleep .1; done
+  grep -Fqx "$marker" "$log" || { scrot -z -o "$out/melania-drawer-dialog-failure.png"; cat "$log"; exit 1; }
+  sleep .5
+  xdotool key --clearmodifiers ctrl+a
+  xdotool type --clearmodifiers "$destination"
+  xdotool key --clearmodifiers Return
+  for _ in $(seq 1 100); do
+    grep -Fqx "MELANIA_DRAWER_TRANSFER move=$moving success=true" "$log" && break
+    sleep .12
+  done
+  grep -Fqx "MELANIA_DRAWER_TRANSFER move=$moving success=true" "$log" || { scrot -z -o "$out/melania-drawer-transfer-failure.png"; cat "$log"; exit 1; }
+}
+drawer_click copy
+drawer_confirm false "$HOME/Documenti"
+cmp "$HOME/Note.txt" "$HOME/Documenti/Note.txt"
+cmp "$HOME/Musica/Traccia.txt" "$HOME/Documenti/Traccia.txt"
+cmp "$HOME/Musica/Preventivo.pdf" "$HOME/Documenti/Preventivo.pdf"
+# Copy keeps the collected references and originals. Move then removes only
+# successfully relocated references; the earlier copies remain intact.
+sleep .5
+drawer_click move
+drawer_confirm true "$HOME/Archivio"
+test ! -e "$HOME/Note.txt" && test ! -e "$HOME/Musica/Traccia.txt" && test ! -e "$HOME/Musica/Preventivo.pdf"
+cmp "$HOME/Documenti/Note.txt" "$HOME/Archivio/Note.txt"
+cmp "$HOME/Documenti/Traccia.txt" "$HOME/Archivio/Traccia.txt"
+cmp "$HOME/Documenti/Preventivo.pdf" "$HOME/Archivio/Preventivo.pdf"
+test "$(grep '^MELANIA_DRAWER_VISIBLE count=' "$log" | tail -1)" = 'MELANIA_DRAWER_VISIBLE count=0'
+sleep .4
+drawer_click close
+xdotool key --clearmodifiers ctrl+w
+sleep .5
+# Restore original fixture shape and view for the independent following
+# taskbar/start/desktop smoke. Only disposable files are involved.
+cp "$HOME/Archivio/Note.txt" "$HOME/Note.txt"
+xdotool mousemove 145 248 click 1
+sleep .8
+choose_view 5 details
+echo 'MELANIA_DRAWER_REAL=PASS' | tee -a "$log"
+
 # Exercise the real hover of the running Files icon. A private window-only
 # capture must arrive asynchronously, disappear on leave, and honor opt-out.
 xdotool mousemove 640 400
@@ -414,6 +492,11 @@ def orange(im):
     return sum(1 for r,g,b in im.crop(area).getdata() if r>200 and 110<g<195 and b<90)
 assert orange(folder_open)>=orange(folder_closed)+400,'real hover thumbnails not visible'
 print('MELANIA_FOLDER_HOVER_PIXELS=PASS')
+drawer=Image.open(out/'melania-files-cassetto-temporaneo.png').convert('RGB')
+baseline=Image.open(out/'melania-files-view-details.png').convert('RGB')
+delta=ImageChops.difference(drawer.crop((250,505,1215,671)),baseline.crop((250,505,1215,671)))
+assert sum(1 for p in delta.getdata() if max(p)>12)>=3000,'drawer did not visibly render'
+print('MELANIA_DRAWER_PIXELS=PASS')
 thumb=Image.open(out/'melania-taskbar-anteprima-finestra.png').convert('RGB')
 delta=ImageChops.difference(files.crop((5,465,365,740)),thumb.crop((5,465,365,740)))
 assert sum(1 for p in delta.getdata() if max(p)>12)>=3000, 'real taskbar preview was not visible'

@@ -5,6 +5,7 @@ mod gio_backend;
 mod gio_remote;
 mod gio_mount;
 mod folder_hover;
+mod temporary_drawer;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use melania_transfer as transfer;
@@ -90,6 +91,7 @@ struct Browser {
     tiles: FlowBox,
     view_mode: Rc<Cell<FilesViewMode>>,
     folder_hover: folder_hover::HoverPreview,
+    drawer: temporary_drawer::Drawer,
     list_header: GtkBox,
     preview_icon: Image,
     preview_heading: Label,
@@ -1435,6 +1437,7 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
         menu.add_css_class("files-context-menu");
         for (caption, command) in [
             ("Apri", "open"), ("Apri con…", "openwith"), ("Copia", "copy"), ("Taglia", "cut"),
+            ("Aggiungi al cassetto temporaneo", "drawer"),
             ("Rinomina…", "rename"), ("Sposta nel Cestino", "trash"),
             ("Proprietà", "properties")
         ] {
@@ -1464,6 +1467,7 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
                     "openwith" => open_with_dialog(&target),
                     "copy" => state.copy_action.emit_clicked(),
                     "cut" => state.cut_action.emit_clicked(),
+                    "drawer" => state.drawer.add_paths(state.selected_paths.borrow().iter().cloned().collect(),state.status.clone()),
                     "rename" => { state.rename_field.set_text(&target.file_name().unwrap_or_default().to_string_lossy()); state.rename_field.grab_focus(); },
                     "trash" => state.trash_action.emit_clicked(),
                     "properties" => show_properties(&target),
@@ -1883,7 +1887,7 @@ fn open_batch_rename_dialog(browser: &Browser) {
 }
 
 fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfer>>>,
-            tab_title: Label, open_remote: Rc<dyn Fn(String)>) -> GtkBox {
+            shared_drawer: Rc<temporary_drawer::Shared>, tab_title: Label, open_remote: Rc<dyn Fn(String)>) -> GtkBox {
     let root = GtkBox::new(Orientation::Vertical, 0);
     let toolbar = GtkBox::new(Orientation::Horizontal, 6);
     toolbar.add_css_class("files-toolbar");toolbar.add_css_class("files-win11-navigation");
@@ -2231,6 +2235,8 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     actions.append(&spacer);
     actions.append(&sort_menu);
     actions.append(&view_menu);
+    let drawer=temporary_drawer::Drawer::new(shared_drawer);
+    actions.append(drawer.toggle());
     actions.append(&more_menu);
     other_choices.append(&cut_button);
     other_choices.append(&trash_button);
@@ -2257,7 +2263,13 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     sidebar_scroll.set_min_content_width(178);
     sidebar_scroll.set_child(Some(&sidebar));
     content.set_start_child(Some(&sidebar_scroll));
-    content.set_end_child(Some(&middle_and_inspector));
+    // Dock below the entire file/inspector area, leaving the Places sidebar
+    // untouched. The closed drawer takes no space and keeps its references.
+    let content_and_drawer=GtkBox::new(Orientation::Vertical,0);
+    middle_and_inspector.set_vexpand(true);
+    content_and_drawer.append(&middle_and_inspector);
+    content_and_drawer.append(drawer.panel());
+    content.set_end_child(Some(&content_and_drawer));
     content.set_position(190);
     root.append(&content);
     let status = Label::new(None);
@@ -2287,7 +2299,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         selection_anchor: Rc::new(RefCell::new(None)),
         visible_paths: Rc::new(RefCell::new(Vec::new())),
         tile_buttons: Rc::new(RefCell::new(Vec::new())),
-        tiles, view_mode: Rc::new(Cell::new(initial_view)), folder_hover, list_header: list_header.clone(),
+        tiles, view_mode: Rc::new(Cell::new(initial_view)), folder_hover, drawer, list_header: list_header.clone(),
         preview_icon, preview_heading, location, location_caption, location_button, location_switch,
         status, preview, preview_image, search,
         back: Rc::new(RefCell::new(Vec::new())),
@@ -2323,6 +2335,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     if std::env::var_os("MELANIA_SMOKE_FILES_VIEW").is_some(){
         eprintln!("MELANIA_FILES_VIEW_INITIAL={}",initial_view.key());
     }
+    browser.drawer.bind(&browser);
     for (mode,button) in &view_options{
         let mode=*mode;
         let view_state=browser.clone();
@@ -2800,6 +2813,8 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let tile_buttons_for_all=browser.tile_buttons.clone();
     let views_for_keys=view_options.clone();
     let view_strip_for_keys=view_strip.clone();
+    let keyboard_drawer=browser.drawer.clone();
+    let drawer_status=browser.status.clone();
     key_nav.connect_key_pressed(move |_, key, _, mods| {
         if key==gdk::Key::Escape && view_strip_for_keys.is_visible(){
             view_strip_for_keys.set_visible(false);
@@ -2824,6 +2839,11 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
             if key == gdk::Key::l { begin_location_edit(&location_edit,&do_location); return glib::Propagation::Stop; }
             if key == gdk::Key::h { do_hidden.set_active(!do_hidden.is_active()); return glib::Propagation::Stop; }
             if !typing {
+                if mods.contains(gdk::ModifierType::SHIFT_MASK)&&matches!(key,gdk::Key::d|gdk::Key::D) {
+                    let paths=selected_for_all.borrow().iter().cloned().collect::<Vec<_>>();
+                    if !paths.is_empty(){keyboard_drawer.add_paths(paths,drawer_status.clone());}
+                    return glib::Propagation::Stop;
+                }
                 if let Some(index)=key.to_unicode().and_then(|c|c.to_digit(10)).filter(|&n|(1..=5).contains(&n)){
                     views_for_keys[(index-1) as usize].1.set_active(true);
                     return glib::Propagation::Stop;
@@ -3151,6 +3171,7 @@ fn append_browser_tab(
     window: &ApplicationWindow,
     path: PathBuf,
     pending: Rc<RefCell<Option<PendingTransfer>>>,
+    shared_drawer: Rc<temporary_drawer::Shared>,
     title: &str,
     open_remote: Rc<dyn Fn(String)>,
     new_button: &Button,
@@ -3159,7 +3180,7 @@ fn append_browser_tab(
 ) {
     let text = Label::new(Some(title));
     text.set_tooltip_text(Some(&path.display().to_string()));
-    let child = file_tab(path, pending, text.clone(), open_remote);
+    let child = file_tab(path, pending, shared_drawer, text.clone(), open_remote);
     append_file_page(notebook,tab_strip,headers,window,text,child,"folder-symbolic",new_button,recently_closed,next_tab_location);
 }
 fn append_remote_tab(
@@ -3673,6 +3694,8 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
     let shared_pending: Rc<RefCell<Option<PendingTransfer>>> = Rc::new(RefCell::new(None));
     let notebook = tabs.clone();
     let pending_for_add = shared_pending.clone();
+    let shared_drawer=Rc::new(temporary_drawer::Shared::default());
+    let drawer_for_add=shared_drawer.clone();
     let header_for_add = tab_headers.clone();
     let rail_for_add = tab_strip.clone();
     let window_for_add = window.clone();
@@ -3696,7 +3719,7 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
             let title=path.file_name().map(|name|name.to_string_lossy().into_owned())
                 .filter(|name|!name.is_empty()).unwrap_or_else(||"Home".to_owned());
             append_browser_tab(&notebook, &rail_for_add, &header_for_add, &window_for_add,
-                path, pending_for_add.clone(), &title, remote_for_add.clone(),
+                path, pending_for_add.clone(), drawer_for_add.clone(), &title, remote_for_add.clone(),
                 &new_button_for_tab,&recent_for_add,&next_for_add);
         }
     });
@@ -3818,7 +3841,7 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
             first_remote(uri);
         }else{
             append_browser_tab(&first_tabs,&first_strip,&first_headers,&first_window,
-                starting,first_pending,&title,first_remote.clone(),&first_add,
+                starting,first_pending,shared_drawer,&title,first_remote.clone(),&first_add,
                 &recent_first,&next_first);
         }
         first_tabs.remove_page(Some(0));

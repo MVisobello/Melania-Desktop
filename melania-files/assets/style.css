@@ -900,3 +900,22 @@ window.melania-theme-dark .files-folder-hover {background:#292f38;color:#e3ecf5;
 window.melania-theme-dark .files-folder-hover-title,
 window.melania-theme-dark .files-folder-hover-sub {color:#e3ecf5;}
 window.high-contrast .files-folder-hover {background:#fff;color:#132f48;border:2px solid #132f48;box-shadow:none;}
+
+/* Optional temporary drawer, styled like the existing Aero command surfaces. */
+.files-drawer {
+  background:#edf5fc;
+  border-top: 1px solid #bdd4e9;
+  padding: 10px 12px 8px;
+  color:#173b5e;
+}
+.files-drawer-title { font-weight:700; font-size:15px; color:#153c64; }
+.files-drawer-sub { color:#3e6285; font-size:12px; }
+.files-drawer-caption { font-size:12px; }
+.files-drawer-close,.files-drawer-remove { min-width:20px; min-height:18px; padding:0px 4px; background:transparent; border:0; color:#31577b; }
+.files-drawer-close:hover,.files-drawer-remove:hover { background:#d8eaf9; }
+window.melania-theme-dark .files-drawer {background:#292f38;color:#e3ecf5;border-color:#637b96;}
+window.melania-theme-dark .files-drawer-title,
+window.melania-theme-dark .files-drawer-sub,
+window.melania-theme-dark .files-drawer-close,
+window.melania-theme-dark .files-drawer-remove {color:#e3ecf5;}
+window.high-contrast .files-drawer {background:#fff;color:#132f48;border-top:2px solid #132f48;}
