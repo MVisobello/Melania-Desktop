@@ -130,3 +130,5 @@ impl Workspaces {
 }
 
 pub mod popup;
+
+pub mod gesture;

@@ -7,6 +7,7 @@ license.workspace = true
 [features]
 default = ["xwayland"]
 xwayland = ["smithay/xwayland", "dep:calloop"]
+workspace-gesture-fixture = [] # isolated renderer acceptance only; never in default builds
 
 [dependencies]
 calloop = { version = "0.14", optional = true }

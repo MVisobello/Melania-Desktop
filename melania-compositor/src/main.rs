@@ -8,6 +8,8 @@
 //! The compositing and protocol APIs follow Smithay 0.7.0. Run nested only.
 mod window_preview;
 mod aero_blur;
+#[cfg(feature="workspace-gesture-fixture")]
+mod workspace_gesture_fixture;
 #[cfg(feature="xwayland")]
 mod xwayland_bridge;
 
@@ -1039,6 +1041,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     fs::set_permissions(&control_path, fs::Permissions::from_mode(0o600))?;
     control_listener.set_nonblocking(true)?;
     let _control_cleanup = SocketCleanup(control_path.clone());
+    #[cfg(feature="workspace-gesture-fixture")]
+    let mut gesture_fixture=workspace_gesture_fixture::Fixture::open(&runtime)?;
     // Capture buffers live in a 0700 directory in the private user runtime.
     let preview_dir = runtime.join(format!("melania-{}-preview",std::process::id()));
     let previews_enabled=fs::create_dir(&preview_dir).and_then(|_| {
@@ -1103,12 +1107,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         let frame_started=Instant::now();
         let status = host.dispatch_new_events(|event| match event {
             WinitEvent::Resized { size, .. } => {
+                #[cfg(feature="workspace-gesture-fixture")]
+                if let Some(fixture)=gesture_fixture.as_mut(){fixture.cancel();}
                 state.visual_dirty=true;
                 output.change_current_state(Some(Mode { size, refresh: 60_000 }), None, None, None);
                 layer_map_for_output(&output).arrange();
                 state.refresh_usable_area();
             }
             WinitEvent::Input(input) => {
+                // Real Winit input may not be routed against translated pixels.
+                // The isolated synthetic preview always cancels before normal
+                // application hit-testing, delivery, grabs or shortcuts.
+                #[cfg(feature="workspace-gesture-fixture")]
+                if let Some(fixture)=gesture_fixture.as_mut(){fixture.cancel();}
                 state.visual_dirty=true;
                 match input {
                 InputEvent::Keyboard { event, .. } => {
@@ -1302,10 +1313,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                     let _=client.set_read_timeout(Some(Duration::from_millis(40)));
                     let _=client.set_write_timeout(Some(Duration::from_millis(120)));
                     match read_command(&mut client) {
-                        Ok(Some(ControlCommand::Preview(id)))=>
-                            pending_previews.push((client,id)),
+                        Ok(Some(ControlCommand::Preview(id)))=>{
+                            #[cfg(feature="workspace-gesture-fixture")]
+                            if let Some(fixture)=gesture_fixture.as_mut(){state.visual_dirty|=fixture.cancel();}
+                            pending_previews.push((client,id));
+                        },
                         Ok(Some(command))=>{
                             if !matches!(command,ControlCommand::List|ControlCommand::Status) {
+                                #[cfg(feature="workspace-gesture-fixture")]
+                                if let Some(fixture)=gesture_fixture.as_mut(){fixture.cancel();}
                                 state.visual_dirty=true;
                             }
                             let response=state.control(command);
@@ -1323,10 +1339,29 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Err(error)=>{eprintln!("Melania control accept: {error}");break;},
             }
         }
+        #[cfg(feature="workspace-gesture-fixture")]
+        if let Some(fixture)=gesture_fixture.as_mut(){
+            let can_begin=state.interaction.is_none() && state.last_press.is_none() &&
+                !state.start_has_focus && !state.seat.get_pointer().expect("pointer").is_grabbed() &&
+                pending_previews.is_empty() && !state.exit_requested;
+            if !can_begin{state.visual_dirty|=fixture.cancel();}
+            let (changed,destination)=fixture.poll(state.workspaces.current(),state.workspaces.count(),can_begin);
+            state.visual_dirty|=changed;
+            if let Some(target)=destination.filter(|_|can_begin){
+                // No workspace assignment or focus changes during motion;
+                // release uses the already tested real switch policy.
+                let _=state.switch_workspace(target);
+            }
+        }
+        #[cfg(feature="workspace-gesture-fixture")]
+        let gesture_preview=gesture_fixture.as_ref().and_then(|fixture|fixture.preview(state.workspaces.current()));
+        #[cfg(not(feature="workspace-gesture-fixture"))]
+        let gesture_preview:Option<melania_workspaces::gesture::Preview>=None;
         let render_needed = should_render_scene(state.visual_dirty,
             !pending_previews.is_empty(),last_present.elapsed());
         let size = backend.window_size();
         let damage = Rectangle::from_size(size);
+        let gesture_offsets=gesture_preview.and_then(|preview|preview.offsets(size.w));
         let mut scaled_window_rendered=false;
         if render_needed {
             state.visual_dirty=false;
@@ -1335,7 +1370,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let (renderer, mut framebuffer) = backend.bind()?;
             let mut elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
             let mut aero_regions=Vec::new();
-            let aero_enabled=!aero_failed && aero_blur::enabled(&preferences,size);
+            let aero_enabled=gesture_offsets.is_none() && !aero_failed && aero_blur::enabled(&preferences,size);
             // Smithay draw_render_elements consumes FRONT-TO-BACK elements:
             // top/overlay first, then toplevels, then bottom/background.
             // The previous reversed stack allowed the full-screen wallpaper
@@ -1359,12 +1394,26 @@ fn main() -> Result<(), Box<dyn Error>> {
             let top_render_elements = elements.len();
             // Only own visible layer geometry is included; retained concealed
             // surfaces are clipped out by the output intersection.
+            let source_dx=gesture_offsets.map(|offsets|offsets.0).unwrap_or(0);
             elements.extend(state.space.elements().rev().filter_map(|window| {
                 let origin=state.space.element_location(window)?;
                 Some((window_root_surface(window)?,origin))
             }).flat_map(|(surface,origin)| {
-                render_elements_from_surface_tree(renderer,&surface,physical_origin(origin.x,origin.y,output_scale),output_scale,1.0,Kind::Unspecified)
+                let (x,y)=physical_origin(origin.x,origin.y,output_scale);
+                render_elements_from_surface_tree(renderer,&surface,(x.saturating_add(source_dx),y),output_scale,1.0,Kind::Unspecified)
             }));
+            let gesture_source_end=elements.len();
+            if let (Some(preview),Some((_,target_dx)))=(gesture_preview,gesture_offsets){
+                // Adjacent workspace's existing surface trees, not snapshots
+                // or artificial windows. Keep them unmapped and unfocused.
+                for window in state.managed.iter().rev().filter(|window|
+                    !window.minimized && window.surface.is_alive() &&
+                    state.workspaces.workspace_of(window.id)==Some(preview.to)){
+                    let (x,y)=physical_origin(window.saved_position.0,window.saved_position.1,output_scale);
+                    elements.extend(render_elements_from_surface_tree(renderer,&window.surface,
+                        (x.saturating_add(target_dx),y),output_scale,1.0,Kind::Unspecified));
+                }
+            }
             let xdg_render_elements = elements.len() - top_render_elements;
             scaled_window_rendered=output_scale>1.0 && xdg_render_elements>0;
             {
@@ -1411,7 +1460,24 @@ fn main() -> Result<(), Box<dyn Error>> {
             }else if !aero_blur::enabled(&preferences,size){aero_backdrop=None;}
             let mut frame = renderer.render(&mut framebuffer, size, Transform::Flipped180)?;
             frame.clear(Color32F::new(0.035, 0.08, 0.18, 1.0), &[damage])?;
-            if blur_ready{
+            if let Some((source_dx,target_dx))=gesture_offsets {
+                // Each translated viewport is clipped independently. Windows
+                // extending beyond their own workspace cannot bleed into the
+                // adjacent one. The desktop background and panel stay fixed;
+                // normal drawing/blur are untouched outside this fixture.
+                let xdg_end=top_render_elements+xdg_render_elements;
+                draw_render_elements(&mut frame,output_scale,&elements[xdg_end..],&[damage])?;
+                for (offset,start,end) in [(source_dx,top_render_elements,gesture_source_end),
+                                           (target_dx,gesture_source_end,xdg_end)] {
+                    let left=offset.max(0).min(size.w);
+                    let right=offset.saturating_add(size.w).max(0).min(size.w);
+                    if right>left {
+                        let clip=Rectangle::from_loc_and_size((left,0),(right-left,size.h));
+                        draw_render_elements(&mut frame,output_scale,&elements[start..end],&[clip])?;
+                    }
+                }
+                draw_render_elements(&mut frame,output_scale,&elements[..top_render_elements],&[damage])?;
+            }else if blur_ready{
                 draw_render_elements(&mut frame,output_scale,&elements[top_render_elements..],&[damage])?;
                 match aero_backdrop.as_ref().unwrap().paint(&mut frame,&aero_regions,preferences.blur_strength){
                     Ok(())=>{
