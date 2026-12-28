@@ -3,3 +3,7 @@ name = "melania-transfer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+sha2 = "=0.10.9"
+libc = "0.2"

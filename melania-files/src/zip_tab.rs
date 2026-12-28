@@ -93,6 +93,7 @@ fn operation(parent:Option<&gtk::Window>,title:&str,description:&str,default:Pat
             done_running.set(false);
             match result{
                 Ok(())=>{
+                    super::history_ui::invalidate();
                     done_status.set_text(if zip_output{"Archivio ZIP creato."}else{"Estrazione completata."});
                     marker(if zip_output{"MELANIA_ZIP_COMPRESS_REAL=PASS"}else{"MELANIA_ZIP_EXTRACT_REAL=PASS"});
                     done_dialog.close();

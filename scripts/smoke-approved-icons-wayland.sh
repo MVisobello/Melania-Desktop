@@ -17,7 +17,7 @@ cleanup() {
 }
 trap cleanup EXIT
 export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
-export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1 MELANIA_SMOKE_DRAWER=1 MELANIA_SMOKE_FILES_GRID=1 MELANIA_SMOKE_FILES_TOOLBAR=1 MELANIA_SMOKE_FOLDER_MEMORY=1 MELANIA_SMOKE_FILES_ZIP=1 MELANIA_SMOKE_FILES_GROUPS=1 MELANIA_SMOKE_FILES_RECENT=1 MELANIA_SMOKE_FILES_CONFLICTS=1
+export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1 MELANIA_SMOKE_DRAWER=1 MELANIA_SMOKE_FILES_GRID=1 MELANIA_SMOKE_FILES_TOOLBAR=1 MELANIA_SMOKE_FOLDER_MEMORY=1 MELANIA_SMOKE_FILES_ZIP=1 MELANIA_SMOKE_FILES_GROUPS=1 MELANIA_SMOKE_FILES_RECENT=1 MELANIA_SMOKE_FILES_CONFLICTS=1 MELANIA_SMOKE_FILES_HISTORY=1
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -p "$HOME/Desktop" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
 printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
@@ -84,7 +84,7 @@ for _ in $(seq 1 240); do
      grep -Fqx 'MELANIA_APPROVED_START_FAVORITES=gold-star' "$log" &&
      grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-desktop' "$log" &&
      grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-archive' "$log" &&
-     grep -Fqx 'MELANIA_FILES_TOOLBAR_GLYPHS=19' "$log" &&
+     grep -Fqx 'MELANIA_FILES_TOOLBAR_GLYPHS=21' "$log" &&
      grep -Fqx 'MELANIA_FILES_SIDEBAR_COLOR_ICONS=10' "$log" &&
      grep -Fqx 'MELANIA_DESKTOP_TRASH first=true files=0' "$log" &&
      grep -q '^MELANIA_FILES_LISTING_READY count=[1-9]' "$log"; then found=1; break; fi
@@ -838,6 +838,76 @@ test "$(cat "$conflict_dst/B.txt")" = 'vecchio B'
 echo 'MELANIA_FILES_CONFLICTS_REAL=PASS' | tee -a "$log"
 "$BIN/melania-winctl" activate "$files"
 xdotool windowfocus --sync "$HOST_WINDOW"
+# Actual Undo/Redo of the reviewed move: the previously occupied B.txt
+# remains untouched. Undo moves the exact verified destination back.
+history_ready(){
+  local wanted="$1"
+  for _ in $(seq 1 100); do
+    [[ "$(grep '^MELANIA_HISTORY_CONTROLS ' "$log" | tail -1)" == "$wanted" ]] && break
+    sleep .1
+  done
+  [[ "$(grep '^MELANIA_HISTORY_CONTROLS ' "$log" | tail -1)" == "$wanted" ]] ||
+    { scrot -z -o "$out/melania-cronologia-ready-failure.png"; cat "$log"; exit 1; }
+}
+history_wait(){
+  local direction="$1" completed="$2" remaining="$3" before="$4"
+  local marker="MELANIA_HISTORY_APPLIED direction=$direction completed=$completed remaining=$remaining"
+  for _ in $(seq 1 100); do [[ "$(grep -Fc "$marker" "$log" || true)" -gt "$before" ]] && break; sleep .1; done
+  [[ "$(grep -Fc "$marker" "$log" || true)" -gt "$before" ]] ||
+    { scrot -z -o "$out/melania-cronologia-operazione-failure.png"; cat "$log"; exit 1; }
+}
+history_ready 'MELANIA_HISTORY_CONTROLS undo=true redo=false busy=false'
+before="$(grep -Fc 'MELANIA_HISTORY_APPLIED direction=Undo completed=1 remaining=0' "$log" || true)"
+toolbar_click undo
+history_wait Undo 1 0 "$before"
+test "$(cat "$conflict_src/B.txt")" = 'nuovo B'
+test ! -e "$conflict_dst/B-rinominato.txt"
+test "$(cat "$conflict_dst/B.txt")" = 'vecchio B'
+history_ready 'MELANIA_HISTORY_CONTROLS undo=true redo=true busy=false'
+sleep .35
+scrot -z -o "$out/melania-files-annulla-ripeti.png"
+before="$(grep -Fc 'MELANIA_HISTORY_APPLIED direction=Redo completed=1 remaining=0' "$log" || true)"
+toolbar_click redo
+history_wait Redo 1 0 "$before"
+test ! -e "$conflict_src/B.txt"
+test "$(cat "$conflict_dst/B-rinominato.txt")" = 'nuovo B'
+# Normal copy (not a collision) uses the same verified receipt path.
+printf 'copia verificata' > "$conflict_src/X.txt"
+go_location "$conflict_src"
+sleep .7
+# A.txt, C.txt, X.txt in ascending name order.
+grid_mouse details 3 3 click 1
+toolbar_click copy
+go_location "$conflict_dst"
+sleep .6
+before_record="$(grep -Fc 'MELANIA_HISTORY_RECORDED kind=Copy count=1' "$log" || true)"
+toolbar_click paste
+for _ in $(seq 1 100); do [[ "$(grep -Fc 'MELANIA_HISTORY_RECORDED kind=Copy count=1' "$log" || true)" -gt "$before_record" ]] && break; sleep .1; done
+[[ "$(grep -Fc 'MELANIA_HISTORY_RECORDED kind=Copy count=1' "$log" || true)" -gt "$before_record" ]]
+test "$(cat "$conflict_dst/X.txt")" = 'copia verificata'
+history_ready 'MELANIA_HISTORY_CONTROLS undo=true redo=false busy=false'
+before="$(grep -Fc 'MELANIA_HISTORY_APPLIED direction=Undo completed=1 remaining=0' "$log" || true)"
+toolbar_click undo
+history_wait Undo 1 0 "$before"
+test ! -e "$conflict_dst/X.txt"
+test "$(cat "$conflict_src/X.txt")" = 'copia verificata'
+test "$(cat "$XDG_DATA_HOME/Trash/files/X.txt")" = 'copia verificata'
+history_ready 'MELANIA_HISTORY_CONTROLS undo=true redo=true busy=false'
+before="$(grep -Fc 'MELANIA_HISTORY_APPLIED direction=Redo completed=1 remaining=0' "$log" || true)"
+toolbar_click redo
+history_wait Redo 1 0 "$before"
+test "$(cat "$conflict_dst/X.txt")" = 'copia verificata'
+# Edit the copy after redo: its verified identity/content differs. Undo
+# must refuse the entire operation and leave the edited file intact.
+printf 'modificato dopo il trasferimento' > "$conflict_dst/X.txt"
+sleep .4
+before="$(grep -Fc 'MELANIA_HISTORY_APPLIED direction=Undo completed=0 remaining=1' "$log" || true)"
+toolbar_click undo
+history_wait Undo 0 1 "$before"
+test "$(cat "$conflict_dst/X.txt")" = 'modificato dopo il trasferimento'
+test "$(cat "$conflict_src/X.txt")" = 'copia verificata'
+scrot -z -o "$out/melania-files-annulla-protezione.png"
+echo 'MELANIA_FILES_HISTORY_REAL=PASS' | tee -a "$log"
 go_location "$HOME"
 sleep .8
 

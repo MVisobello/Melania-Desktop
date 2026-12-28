@@ -5,7 +5,8 @@ use melania_transfer::{self as transfer,conflicts::{self,Choice,Outcome,Plan,Rev
 use std::{cell::{Cell,RefCell},path::PathBuf,rc::Rc,
     sync::{Arc,atomic::{AtomicBool,Ordering}},time::Duration};
 
-pub enum Result{Plain,Reviewed(Outcome),Aborted}
+pub enum Result{Reviewed(Outcome),Aborted}
+enum Prepared{Direct(Plan),Conflict(Review)}
 type Completion=Rc<RefCell<Option<Box<dyn FnOnce(Result)>>>>;
 fn mark(record:&str){
     if std::env::var_os("MELANIA_SMOKE_FILES_CONFLICTS").is_some(){
@@ -42,7 +43,8 @@ pub fn start(browser:&super::Browser,sources:Vec<PathBuf>,target:PathBuf,moving:
         let result=conflicts::review(&sources,&target,moving).and_then(|review|{
             if expected.as_ref().is_some_and(|expected|!review.matches_expected(expected)){
                 Err(std::io::Error::other("Un elemento raccolto è stato modificato. Raccoglilo di nuovo."))
-            }else{Ok(review)}
+            }else if review.has_conflicts(){Ok(Prepared::Conflict(review))}
+            else{review.resolve(&vec![Choice::Normal;review.rows.len()]).map(Prepared::Direct)}
         });
         let _=tx.send(result);
     });
@@ -53,9 +55,11 @@ pub fn start(browser:&super::Browser,sources:Vec<PathBuf>,target:PathBuf,moving:
             return glib::ControlFlow::Break;
         }
         match rx.try_recv(){
-            Ok(Ok(review))=>{
-                if review.has_conflicts(){show_dialog(&state,review,cancel.clone(),completion.clone());}
-                else{finish(&state,&completion,Result::Plain);}
+            Ok(Ok(prepared))=>{
+                match prepared{
+                    Prepared::Conflict(review)=>show_dialog(&state,review,cancel.clone(),completion.clone()),
+                    Prepared::Direct(plan)=>execute(&state,plan,cancel.clone(),completion.clone(),false),
+                }
                 glib::ControlFlow::Break
             },
             Ok(Err(error))=>{finish(&state,&completion,Result::Aborted);state.status.set_text(&format!("Trasferimento non avviato: {error}"));glib::ControlFlow::Break},
@@ -172,7 +176,7 @@ fn show_dialog(browser:&super::Browser,review:Review,cancel:Arc<AtomicBool>,done
                 Ok(Ok(plan))=>{
                     if let Some(dialog)=weak.upgrade(){committed.set(true);dialog.close();}
                     mark("MELANIA_CONFLICT_REVIEW_CONFIRMED");
-                    execute(&state,plan,stop.clone(),done.clone());glib::ControlFlow::Break
+                    execute(&state,plan,stop.clone(),done.clone(),true);glib::ControlFlow::Break
                 },
                 Ok(Err(error))=>{feedback.set_text(&format!("Nessuna modifica effettuata: {error}"));confirm_button.set_sensitive(true);list.set_sensitive(true);glib::ControlFlow::Break},
                 Err(std::sync::mpsc::TryRecvError::Disconnected)=>{feedback.set_text("Verifica interrotta. Riprova.");confirm_button.set_sensitive(true);list.set_sensitive(true);glib::ControlFlow::Break},
@@ -184,7 +188,8 @@ fn show_dialog(browser:&super::Browser,review:Review,cancel:Arc<AtomicBool>,done
     browser.status.set_text("Scelta necessaria per i nomi già occupati.");
     mark(&format!("MELANIA_CONFLICT_REVIEW_READY count={count}"));
 }
-fn execute(browser:&super::Browser,plan:Plan,cancel:Arc<AtomicBool>,done:Completion){
+fn execute(browser:&super::Browser,plan:Plan,cancel:Arc<AtomicBool>,done:Completion,had_conflict:bool){
+    let moving=plan.moving;
     browser.status.set_text("Trasferimento in corso…");
     let (tx,rx)=std::sync::mpsc::sync_channel(1);let (progress_tx,progress_rx)=std::sync::mpsc::sync_channel(4);
     std::thread::spawn(move ||{
@@ -197,8 +202,13 @@ fn execute(browser:&super::Browser,plan:Plan,cancel:Arc<AtomicBool>,done:Complet
         while let Ok(progress)=progress_rx.try_recv(){state.transfer_progress.set_fraction(progress.fraction());progressed=true;}
         match rx.try_recv(){
             Ok(outcome)=>{
-                mark(&format!("MELANIA_CONFLICT_RESULT completed={} skipped={} remaining={} success={}",
-                    outcome.completed.len(),outcome.skipped.len(),outcome.remaining.len(),outcome.error.is_none()&&!outcome.cancelled));
+                if had_conflict{mark(&format!("MELANIA_CONFLICT_RESULT completed={} skipped={} remaining={} success={}",
+                    outcome.completed.len(),outcome.skipped.len(),outcome.remaining.len(),outcome.error.is_none()&&!outcome.cancelled));}
+                if !outcome.completed.is_empty(){
+                    let state=state.clone();
+                    super::history_ui::record(&state,if moving{transfer::history::Kind::Move}else{transfer::history::Kind::Copy},
+                        outcome.receipts.clone(),outcome.completed.len());
+                }
                 finish(&state,&done,Result::Reviewed(outcome));glib::ControlFlow::Break
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected)=>{

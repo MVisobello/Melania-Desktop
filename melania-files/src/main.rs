@@ -10,6 +10,7 @@ mod temporary_drawer;
 mod zip_tab;
 mod recent_tab;
 mod transfer_review;
+mod history_ui;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use melania_transfer as transfer;
@@ -295,9 +296,8 @@ fn attach_drag(widget: &impl IsA<gtk::Widget>, path: PathBuf, browser: Browser) 
 /// back only the destination entries created by this job, never the sources.
 /// No GTK object crosses the thread boundary.
 fn start_reviewed_copy(browser:&Browser,sources:Vec<PathBuf>,target:PathBuf){
-    let state=browser.clone();let originals=sources.clone();let destination=target.clone();
+    let state=browser.clone();
     transfer_review::start(browser,sources,target,false,None,move |result|match result{
-        transfer_review::Result::Plain=>start_background_copy(&state,originals,destination),
         transfer_review::Result::Reviewed(outcome)=>{
             refresh(&state);state.status.set_text(&transfer_review::summary(&outcome,false));
         },
@@ -305,9 +305,8 @@ fn start_reviewed_copy(browser:&Browser,sources:Vec<PathBuf>,target:PathBuf){
     });
 }
 fn start_reviewed_move(browser:&Browser,sources:Vec<PathBuf>,target:PathBuf){
-    let state=browser.clone();let originals=sources.clone();let destination=target.clone();
+    let state=browser.clone();let originals=sources.clone();
     transfer_review::start(browser,sources,target,true,None,move |result|match result{
-        transfer_review::Result::Plain=>start_local_mutation(&state,LocalMutationKind::Move,originals,Some(destination)),
         transfer_review::Result::Reviewed(outcome)=>{
             let mut pending=state.pending.borrow_mut();
             if pending.as_ref().is_some_and(|p|p.is_move&&p.paths==originals){
@@ -473,6 +472,7 @@ fn start_local_mutation(browser:&Browser, kind:LocalMutationKind,
                     };
                 }
             }
+            if kind==LocalMutationKind::Trash&&report.completed>0{history_ui::invalidate();}
             refresh(&state);
             let message=match kind {
                 LocalMutationKind::Move=>{
@@ -1818,6 +1818,7 @@ fn files_toolbar_icon_name(standard: &str) -> String {
         "view-sort-ascending-symbolic"=>"sort", "view-list-symbolic"=>"view", "view-more-symbolic"=>"more",
         "view-refresh-symbolic"=>"refresh", "document-properties-symbolic"=>"properties", "utilities-terminal-symbolic"=>"terminal",
         "archive-create-symbolic"=>"compress", "archive-extract-symbolic"=>"extract",
+        "edit-undo-symbolic"=>"undo", "edit-redo-symbolic"=>"redo",
         _=>return standard.to_owned(),
     };
     let prefs=melania_config::load().unwrap_or_default();
@@ -2510,6 +2511,10 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let extract_button=file_command_button("Estrai da ZIP","archive-extract-symbolic","Estrai l'archivio ZIP selezionato",false);
     let separator=gtk::Separator::new(Orientation::Vertical);separator.add_css_class("files-command-divider");actions.append(&separator);
     actions.append(&compress_button);actions.append(&extract_button);
+    let undo_button=file_command_button("Annulla","edit-undo-symbolic","Annulla ultimo trasferimento verificato (Ctrl+Z)",false);
+    let redo_button=file_command_button("Ripeti","edit-redo-symbolic","Ripeti ultimo trasferimento annullato (Ctrl+Y)",false);
+    let separator=gtk::Separator::new(Orientation::Vertical);separator.add_css_class("files-command-divider");actions.append(&separator);
+    actions.append(&undo_button);actions.append(&redo_button);
     let spacer=GtkBox::new(Orientation::Horizontal,0);
     spacer.set_hexpand(true);
     actions.append(&spacer);
@@ -2666,13 +2671,14 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
 
     let state=browser.clone();compress_button.connect_clicked(move |_|zip_tab::compress_selection(&state));
     let state=browser.clone();extract_button.connect_clicked(move |_|zip_tab::extract_selection(&state));
+    history_ui::register(&browser,&undo_button,&redo_button);
     update_toolbar_selection(&browser);
     if std::env::var_os("MELANIA_SMOKE_FILES_TOOLBAR").is_some(){
         let controls=vec![("cut",cut_button.clone().upcast::<gtk::Widget>()),
             ("copy",copy_button.clone().upcast()),("paste",paste_button.clone().upcast()),
             ("trash",trash_button.clone().upcast()),("properties",toolbar_properties.clone().upcast()),
             ("refresh",refresh_button.clone().upcast()),("terminal",terminal_button.clone().upcast()),
-            ("view",view_menu.clone().upcast()),("compress",compress_button.clone().upcast()),("extract",extract_button.clone().upcast())];
+            ("view",view_menu.clone().upcast()),("compress",compress_button.clone().upcast()),("extract",extract_button.clone().upcast()),("undo",undo_button.clone().upcast()),("redo",redo_button.clone().upcast())];
         root.connect_map(move |root|{
             let weak=root.downgrade();let controls=controls.clone();
             glib::timeout_add_local_once(Duration::from_millis(240),move ||{
@@ -3081,10 +3087,18 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         let Some(old)=state.selected.borrow().clone() else {
             state.status.set_text("Seleziona un file prima di rinominarlo."); return;
         };
+        let initial=transfer::source_identity(&old).ok();
         let source_uri=gio::File::for_path(&old).uri();
         match gio_backend::rename_item(&source_uri,&rename_name_for_click.text()) {
             Ok(updated_uri)=> {
-                *state.selected.borrow_mut()=gio::File::for_uri(&updated_uri).path();
+                let updated=gio::File::for_uri(&updated_uri).path();
+                if let Some(target)=updated.as_ref().filter(|target|*target!=&old){
+                    let receipt=initial.and_then(|source_version|transfer::source_identity(target).ok()
+                        .filter(|target_version|target_version==&source_version)
+                        .map(|target_version|transfer::conflicts::VerifiedPair{source:old.clone(),target:target.clone(),source_version,target_version}));
+                    history_ui::record(&state,transfer::history::Kind::Move,receipt.into_iter().collect(),1);
+                }
+                *state.selected.borrow_mut()=updated;
                 refresh(&state);
                 state.status.set_text("Rinomina GIO completata senza sovrascritture.");
             },
@@ -3199,6 +3213,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let do_properties = toolbar_properties.clone();
     let do_rename = rename_name.clone();
     let do_trash = trash_button.clone();
+    let do_undo=undo_button.clone();let do_redo=redo_button.clone();
     let selected_for_all=browser.selected_paths.clone();
     let visible_for_all=browser.visible_paths.clone();
     let tile_buttons_for_all=browser.tile_buttons.clone();
@@ -3251,6 +3266,9 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
                     update_toolbar_selection(&toolbar_for_keys);
                     return glib::Propagation::Stop;
                 }
+                if matches!(key,gdk::Key::z|gdk::Key::Z)&&mods.contains(gdk::ModifierType::SHIFT_MASK){if do_redo.is_sensitive(){do_redo.emit_clicked();}return glib::Propagation::Stop;}
+                if key==gdk::Key::z{if do_undo.is_sensitive(){do_undo.emit_clicked();}return glib::Propagation::Stop;}
+                if key==gdk::Key::y{if do_redo.is_sensitive(){do_redo.emit_clicked();}return glib::Propagation::Stop;}
                 if key == gdk::Key::c { do_copy.emit_clicked(); return glib::Propagation::Stop; }
                 if key == gdk::Key::x { do_cut.emit_clicked(); return glib::Propagation::Stop; }
                 if key == gdk::Key::v { do_paste.emit_clicked(); return glib::Propagation::Stop; }
@@ -4308,14 +4326,14 @@ fn setup_melania_icon_theme() {
                          "system-search-symbolic", "list-add-symbolic", "edit-copy-symbolic", "edit-paste-symbolic",
                          "edit-cut-symbolic", "document-edit-symbolic", "user-trash-symbolic",
                          "view-sort-ascending-symbolic", "view-list-symbolic", "view-more-symbolic",
-                         "view-refresh-symbolic","document-properties-symbolic","utilities-terminal-symbolic","archive-create-symbolic","archive-extract-symbolic"] {
+                         "view-refresh-symbolic","document-properties-symbolic","utilities-terminal-symbolic","archive-create-symbolic","archive-extract-symbolic","edit-undo-symbolic","edit-redo-symbolic"] {
             let name=files_toolbar_icon_name(standard);
             assert!(name.starts_with("melania-files-"),"original toolbar glyph missing: {standard}");
             let icon=icons.lookup_icon(&name, &[], 22, 1, gtk::TextDirection::None, gtk::IconLookupFlags::empty());
             let path=icon.file().and_then(|file|file.path()).expect("toolbar glyph must resolve to a file");
             assert!(distinct.insert(std::fs::read(path).expect("toolbar glyph readable")),"duplicate toolbar glyph: {name}");
         }
-        eprintln!("MELANIA_FILES_TOOLBAR_GLYPHS=19");
+        eprintln!("MELANIA_FILES_TOOLBAR_GLYPHS=21");
         let mut places=std::collections::HashSet::new();
         for name in ["user-home","folder-desktop","folder-documents","folder-pictures","folder-download",
                      "folder-music","folder-videos","drive-harddisk","user-trash","user-trash-full"] {
