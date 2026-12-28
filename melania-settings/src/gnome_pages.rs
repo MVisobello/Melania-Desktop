@@ -723,7 +723,7 @@ pub fn build_page(stack:&Stack, key:&str)->Option<GtkBox> {
                             if let Some(rect)=check.compute_bounds(&window){
                                 use std::io::Write;
                                 let _=std::io::stderr().lock().write_all(format!("MELANIA_SETTINGS_INDEX_CONTROL enable {} {}\n",
-                                    (rect.x()+rect.width()/2.) as i32,(rect.y()+rect.height()/2.) as i32).as_bytes());
+                                    (rect.x()+12.) as i32,(rect.y()+rect.height()/2.) as i32).as_bytes());
                             }
                         }
                     }

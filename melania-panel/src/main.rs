@@ -822,7 +822,8 @@ fn start_window(app:&Application)->ApplicationWindow {
     let ready_for_enter=catalog_ready.clone();let file_for_enter=file_results.clone();
     query.connect_activate(move |entry|{
         if entry.text().trim().is_empty() || !ready_for_enter.get(){return;}
-        let first=first_for_enter.borrow().clone().or_else(||file_for_enter.first());
+        let first=first_for_enter.borrow().clone();
+        let first=first.or_else(||file_for_enter.first());
         if let Some(button)=first {button.emit_clicked();}
     });
     let reopened=body.clone();let reset_category=category.clone();

@@ -1077,9 +1077,9 @@ sleep .5
 read -r ix iy < <(awk '$1=="MELANIA_SETTINGS_INDEX_CONTROL"&&$2=="enable"{x=$3;y=$4}END{print x,y}' "$log")
 [[ "$ix" =~ ^[0-9]+$ && "$iy" =~ ^-?[0-9]+$ ]]
 scrot -z -o "$out/melania-settings-indice-file.png"
-# Usual nested placement: second toplevel with the verified transient
-# cascade offset. Read the actual screenshot on failure.
-xdotool mousemove "$((ix+92))" "$((iy+90))" click 1
+# Settings is the only normal toplevel here; its verified frame origin
+# is the usual 59,57. The marker targets the actual checkbox indicator.
+xdotool mousemove "$((ix+59))" "$((iy+57))" click 1
 for _ in $(seq 1 100); do grep -Fqx 'start_file_search=true' "$XDG_CONFIG_HOME/melania/settings.conf" && break;sleep .1;done
 grep -Fqx 'start_file_search=true' "$XDG_CONFIG_HOME/melania/settings.conf" ||
   { scrot -z -o "$out/melania-index-enable-failure.png";cat "$log";exit 1; }
