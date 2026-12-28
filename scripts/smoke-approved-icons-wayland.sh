@@ -332,10 +332,27 @@ drawer_confirm() {
   marker="MELANIA_DRAWER_DESTINATION_DIALOG move=$moving"
   for _ in $(seq 1 100); do grep -Fqx "$marker" "$log" && break; sleep .1; done
   grep -Fqx "$marker" "$log" || { scrot -z -o "$out/melania-drawer-dialog-failure.png"; cat "$log"; exit 1; }
-  sleep .5
+  # Nested compositor maps a modal but may not give host X11/Wayland
+  # keyboard focus automatically. Select the actual toplevel, click its
+  # visible destination field, then confirm using its actual button.
+  local dialog_id dialog_title
+  if [[ "$moving" == true ]]; then dialog_title='Sposta elementi del cassetto'; else dialog_title='Copia elementi del cassetto'; fi
+  dialog_id=''
+  for _ in $(seq 1 50); do
+    dialog_id="$("$BIN/melania-winctl" list | awk -F '\t' -v title="$dialog_title" 'index($0,title) {print $1;exit}')"
+    [[ "$dialog_id" =~ ^[0-9]+$ ]] && break
+    sleep .1
+  done
+  [[ "$dialog_id" =~ ^[0-9]+$ ]]
+  "$BIN/melania-winctl" activate "$dialog_id"
+  xdotool windowfocus --sync "$HOST_WINDOW"
+  sleep .4
+  xdotool mousemove 300 192 click 1
   xdotool key --clearmodifiers ctrl+a
   xdotool type --clearmodifiers "$destination"
-  xdotool key --clearmodifiers Return
+  sleep .2
+  scrot -z -o "$out/melania-drawer-destination-$moving.png"
+  xdotool mousemove 552 267 click 1
   for _ in $(seq 1 100); do
     grep -Fqx "MELANIA_DRAWER_TRANSFER move=$moving success=true" "$log" && break
     sleep .12
