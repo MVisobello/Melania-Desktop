@@ -22,8 +22,8 @@ class ViewModes(unittest.TestCase):
     def test_modes_have_distinct_real_layout_and_preserve_file_model(self):
         self.assertIn('header.set_visible(mode==FilesViewMode::Details)',FILES)
         self.assertIn('if view_mode==FilesViewMode::Details {',FILES)
-        self.assertIn('FilesViewMode::SmallIcons=>(28,64,48,13usize)',FILES)
-        self.assertIn('FilesViewMode::LargeIcons=>(72,144,108,24usize)',FILES)
+        self.assertIn('FilesViewMode::SmallIcons=>(28,48,28,10i32)',FILES)
+        self.assertIn('FilesViewMode::LargeIcons=>(72,96,72,16i32)',FILES)
         self.assertIn('attach_drag(&button, path.clone(), browser.clone())',FILES)
         self.assertIn('refresh(&view_state)',FILES)
         self.assertIn('frame.width_request(),frame.height_request()',FILES)

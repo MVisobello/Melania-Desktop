@@ -838,9 +838,9 @@ window.melania-files-window.high-contrast button:focus-visible { outline-color: 
  * and three icon grids wrap naturally at the current window width. */
 .files-list-compact .files-list-row { min-height: 28px; padding: 1px 7px; }
 .files-list-compact .files-list-row-content { min-height: 25px; }
-.files-grid-small .files-tile { min-width: 76px; min-height: 62px; padding: 5px 5px; }
-.files-grid-medium .files-tile { min-width: 110px; min-height: 104px; padding: 7px 8px; }
-.files-grid-large .files-tile { min-width: 154px; min-height: 138px; padding: 9px 10px; }
+.files-grid-small .files-tile { min-width: 64px; min-height: 48px; padding: 3px 3px; }
+.files-grid-medium .files-tile { min-width: 88px; min-height: 70px; padding: 4px 4px; }
+.files-grid-large .files-tile { min-width: 112px; min-height: 94px; padding: 4px 5px; }
 .files-grid-small .files-name { font-size: 11px; }
 .files-grid-medium .files-name, .files-grid-large .files-name { font-size: 13px; }
 
@@ -863,7 +863,7 @@ window.high-contrast .files-view-selector { background: #fff; color: #132f48; bo
  * fill around individual items. Selection remains visible, and keyboard
  * focus has a temporary accessibility outline. */
 .files-grid-small flowboxchild, .files-grid-medium flowboxchild, .files-grid-large flowboxchild {
-  background: transparent; border: 0; box-shadow: none;
+  background: transparent; border: 0; box-shadow: none; padding: 0; margin: 0;
 }
 .files-grid-small .files-tile, .files-grid-medium .files-tile, .files-grid-large .files-tile {
   background: transparent; background-image: none; box-shadow: none;
