@@ -36,8 +36,8 @@ class XfceSettingsParity(unittest.TestCase):
         self.assertIsNotNone(match)
         navigation = re.findall(r'^\s*\("[^"]+",\s*"([^"]+)",\s*"[^"]+"\),',
                                 match.group(1), re.M)
-        self.assertEqual(len(navigation), 25)
-        self.assertEqual(len(set(navigation)), 25)
+        self.assertEqual(len(navigation), 26)
+        self.assertEqual(len(set(navigation)), 26)
         self.assertIn("for &(name, target, icon_name) in SETTINGS_NAVIGATION.iter()", SOURCE)
         self.assertIn("SETTINGS_NAVIGATION.iter().any(", SOURCE)
 
