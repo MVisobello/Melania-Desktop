@@ -15,12 +15,35 @@ cleanup() {
 }
 trap cleanup EXIT
 export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
-export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1
+export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -p "$HOME/Desktop" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
 printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
 printf 'icon_theme=Melania-Fluent-Light\naero_glass=true\n' > "$XDG_CONFIG_HOME/melania/settings.conf"
 printf 'Materiale dimostrativo\n' > "$HOME/Note.txt"
+# An actual installed desktop entry that records its launch, plus a competing
+# description-only match. Neither fixture starts a network app or touches host files.
+mkdir -p "$XDG_DATA_HOME/applications"
+printf '#!/bin/sh\nprintf "launched\\n" > "%s"\n' "$tmp/search-launched" > "$tmp/search-launch"
+chmod 700 "$tmp/search-launch"
+cat > "$XDG_DATA_HOME/applications/melania-search-probe.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Zeta Melania Search Probe
+Comment=Disposable local search verification
+Exec=$tmp/search-launch
+Icon=utilities-terminal
+Categories=Utility;
+EOF
+cat > "$XDG_DATA_HOME/applications/melania-search-decoy.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=AAA Decoy
+Comment=Zeta Melania Search Probe
+Exec=/bin/false
+Icon=utilities-terminal
+Categories=Utility;
+EOF
 log="$out/approved-icons.log"
 "$BIN/melania-compositor" --command "$BIN/melania-desktop-surface" --command "$BIN/melania-panel" --command "$BIN/melania-files" >"$log" 2>&1 &
 pid=$!
@@ -103,6 +126,39 @@ xdotool mousemove 32 773 click 1
 sleep 1
 grep -Fqx 'MELANIA_APPROVED_START_LAYOUT=two-columns' "$log" || { cat "$log"; exit 1; }
 scrot -z -o "$out/melania-luna-a-start.png"
+# Exercise the real focused search entry after opening Start via the panel.
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_START_SEARCH_CATALOG_READY' "$log" && break
+  sleep .1
+done
+grep -Fqx 'MELANIA_START_SEARCH_CATALOG_READY' "$log" || { cat "$log"; exit 1; }
+search() {
+  local text="$1" expected="$2"
+  xdotool key --clearmodifiers ctrl+a
+  xdotool type --clearmodifiers --delay 35 "$text"
+  for _ in $(seq 1 100); do
+    grep -Eq "$expected" "$log" && return 0
+    sleep .1
+  done
+  cat "$log"; return 1
+}
+search 'firef' '^MELANIA_START_RESULTS query=firef count=[1-9][0-9]* first=Firefox'
+scrot -z -o "$out/melania-start-search-firefox.png"
+search 'risoluzione' '^MELANIA_START_RESULTS query=risoluzione count=[1-9][0-9]* first=Impostazioni · Schermo$'
+search 'documenti' '^MELANIA_START_RESULTS query=documenti count=[1-9][0-9]* first=Cartella · Documenti$'
+search 'nonexistentzzqq987' '^MELANIA_START_RESULTS query=nonexistentzzqq987 count=0 first=-$'
+xdotool key Return
+test ! -e "$tmp/search-launched"
+search 'probe zeta' '^MELANIA_START_RESULTS query=probe zeta count=2 first=Zeta Melania Search Probe$'
+search 'ZETA MELANIA SEARCH PROBE' '^MELANIA_START_RESULTS query=zeta melania search probe count=2 first=Zeta Melania Search Probe$'
+scrot -z -o "$out/melania-start-search-ranked.png"
+xdotool key Return
+for _ in $(seq 1 100); do
+  [[ -f "$tmp/search-launched" ]] && break
+  sleep .1
+done
+grep -Fqx launched "$tmp/search-launched"
+echo 'MELANIA_START_SEARCH_REAL=PASS' | tee -a "$log"
 python3 - "$out" <<'PY'
 from PIL import Image,ImageChops
 from pathlib import Path
