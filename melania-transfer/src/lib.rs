@@ -321,3 +321,4 @@ mod tests {
 
 pub mod background;
 pub mod conflicts;
+pub mod history;

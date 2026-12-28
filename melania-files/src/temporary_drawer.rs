@@ -285,11 +285,10 @@ impl Drawer {
         shared.sync();
         let paths=items.iter().map(|item|item.path.clone()).collect();
         let expected=items.iter().map(|item|item.identity.clone()).collect();
-        let state=browser.clone();let view=self.clone();let dest=target.clone();
+        let state=browser.clone();
         super::transfer_review::start(browser,paths,target,moving,Some(expected),move |result|{
             shared.busy.set(false);
             match result{
-                super::transfer_review::Result::Plain=>view.start_plain_transfer(&state,items,dest,moving),
                 super::transfer_review::Result::Reviewed(outcome)=>{
                     if moving{
                         shared.items.borrow_mut().retain(|item|!outcome.completed.iter().any(|(source,_)|source==&item.path));

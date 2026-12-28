@@ -182,7 +182,7 @@ fn new_stage(directory:&Path)->io::Result<(PathBuf,DirectoryStamp)>{
 fn remove_stage(path:&Path,stamp:&DirectoryStamp){
     if directory_stamp(path).is_ok_and(|current|current==*stamp){let _=fs::remove_dir_all(path);}
 }
-fn copy_item(item:&Planned,plan:&Plan,stop:&AtomicBool,on_progress:&mut impl FnMut(background::Progress))->io::Result<()>{
+fn copy_item(item:&Planned,plan:&Plan,stop:&AtomicBool,on_progress:&mut impl FnMut(background::Progress))->io::Result<Option<SourceIdentity>>{
     let (stage,stamp)=new_stage(&plan.directory)?;
     let result=(||{
         let job=background::start_copy(vec![item.real_source.clone()],stage.clone())?;
@@ -204,14 +204,22 @@ fn copy_item(item:&Planned,plan:&Plan,stop:&AtomicBool,on_progress:&mut impl FnM
         valid_source(item)?;
         check_directory(&plan.directory,&plan.directory_stamp)?;
         check_directory(&stage,&stamp)?;
-        rename_noreplace(&created[0],&item.target)
+        let stamped=source_identity(&created[0])?;
+        rename_noreplace(&created[0],&item.target)?;
+        Ok(source_identity(&item.target).ok().filter(|current|current==&stamped))
     })();
     remove_stage(&stage,&stamp);
     result
 }
+#[derive(Clone,Debug)]
+pub struct VerifiedPair{
+    pub source:PathBuf,pub target:PathBuf,
+    pub source_version:SourceIdentity,pub target_version:SourceIdentity,
+}
 #[derive(Debug)]
 pub struct Outcome{
     pub completed:Vec<(PathBuf,PathBuf)>,
+    pub receipts:Vec<VerifiedPair>,
     pub remaining:Vec<PathBuf>,
     pub skipped:Vec<PathBuf>,
     pub error:Option<String>,
@@ -222,7 +230,7 @@ impl Plan{
     /// each result atomically. If a race/cancellation occurs after successful
     /// publication, completed outputs stay intact and are reported separately.
     pub fn execute(&self,stop:&AtomicBool,mut on_progress:impl FnMut(background::Progress))->Outcome{
-        let mut result=Outcome{completed:Vec::new(),remaining:Vec::new(),skipped:self.skipped.clone(),error:None,cancelled:false};
+        let mut result=Outcome{completed:Vec::new(),receipts:Vec::new(),remaining:Vec::new(),skipped:self.skipped.clone(),error:None,cancelled:false};
         let checked=(||{
             check_directory(&self.directory,&self.directory_stamp)?;
             for item in &self.entries{valid_source(item)?;if exists(&item.target)?{return Err(conflict("Destinazione occupata dopo la revisione"));}}
@@ -237,11 +245,19 @@ impl Plan{
             }
             let operation=(||{
                 valid_source(item)?;check_directory(&self.directory,&self.directory_stamp)?;
-                if self.moving{rename_noreplace(&item.real_source,&item.target)}
-                else{copy_item(item,self,stop,&mut on_progress)}
+                if self.moving{
+                    rename_noreplace(&item.real_source,&item.target)?;
+                    Ok(source_identity(&item.target).ok().filter(|current|current==&item.stamp))
+                }else{copy_item(item,self,stop,&mut on_progress)}
             })();
             match operation{
-                Ok(())=>result.completed.push((item.source.clone(),item.target.clone())),
+                Ok(stamp)=>{
+                    result.completed.push((item.source.clone(),item.target.clone()));
+                    if let Some(target_version)=stamp{
+                        result.receipts.push(VerifiedPair{source:item.source.clone(),target:item.target.clone(),
+                            source_version:item.stamp.clone(),target_version});
+                    }
+                },
                 Err(e)=>{
                     result.cancelled=e.kind()==io::ErrorKind::Interrupted;
                     if !result.cancelled{result.error=Some(e.to_string());}
