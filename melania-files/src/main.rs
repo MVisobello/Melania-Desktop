@@ -4118,7 +4118,10 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
     let window_for_switch = window.clone();
     let scroll_for_switch = tab_scroll.clone();
     let strip_for_switch = tab_strip.clone();
-    tabs.connect_switch_page(move |notebook, _, _| {
+    // The switch-page signal is emitted before GTK commits current_page().
+    // Observe the actual page property instead, so the visible tab, title
+    // and saved session always describe the page now shown by the notebook.
+    tabs.connect_notify_local(Some("page"), move |notebook, _| {
         sync_tab_highlights(notebook, &headers_for_switch, &window_for_switch);
         reveal_active_files_tab(notebook,&strip_for_switch,&headers_for_switch,&scroll_for_switch);
     });
