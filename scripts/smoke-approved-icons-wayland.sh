@@ -194,7 +194,8 @@ echo 'MELANIA_FILES_VIEW_MENU_CLICK=PASS' | tee -a "$log"
 choose_view() {
   local digit="$1" mode="$2" before now
   before="$(grep -Ec "^MELANIA_FILES_VIEW_RENDERED mode=$mode count=[1-9][0-9]*$" "$log" || true)"
-  xdotool mousemove 330 300 click 1
+  xdotool windowfocus --sync "$HOST_WINDOW"
+  xdotool mousemove 320 260 click 1
   xdotool key --clearmodifiers "ctrl+$digit"
   for _ in $(seq 1 100); do
     now="$(grep -Ec "^MELANIA_FILES_VIEW_RENDERED mode=$mode count=[1-9][0-9]*$" "$log" || true)"
@@ -209,7 +210,8 @@ choose_view() {
 choose_view 2 medium-icons
 choose_view 3 large-icons
 # Opening another real tab must use the persisted last view; close it again.
-xdotool mousemove 330 300 click 1
+xdotool windowfocus --sync "$HOST_WINDOW"
+  xdotool mousemove 320 260 click 1
 xdotool key --clearmodifiers ctrl+t
 for _ in $(seq 1 100); do
   grep -Fqx 'MELANIA_FILES_VIEW_INITIAL=large-icons' "$log" && break
