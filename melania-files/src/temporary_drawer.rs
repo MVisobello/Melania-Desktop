@@ -101,20 +101,30 @@ impl Drawer {
             inner.shared.open.set(!inner.shared.open.get());inner.shared.sync();
         });
         let weak=Rc::downgrade(&inner);
-        inner.close.connect_clicked(move |_|if let Some(inner)=weak.upgrade(){
-            inner.shared.open.set(false);inner.shared.sync();
-            if std::env::var_os("MELANIA_SMOKE_DRAWER").is_some(){eprintln!("MELANIA_DRAWER_CLOSED");}
+        inner.close.connect_clicked(move |_|if let Some(inner)=weak.upgrade(){Self::close_inner(&inner);});
+        // Closing the dock is reversible and does not touch files. Handle a
+        // real pointer press directly; a transient dismissal can cause the
+        // nested backend to lose the corresponding button-release event.
+        // GtkButton's normal clicked signal still supports keyboard activation.
+        let press=gtk::GestureClick::new();
+        press.set_button(gdk::BUTTON_PRIMARY);
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak=Rc::downgrade(&inner);
+        press.connect_pressed(move |gesture,_,_,_|{
+            if let Some(inner)=weak.upgrade(){
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                Self::close_inner(&inner);
+            }
         });
-        if std::env::var_os("MELANIA_SMOKE_DRAWER").is_some(){
-            let press=gtk::GestureClick::new();
-            press.set_button(gdk::BUTTON_PRIMARY);
-            press.connect_pressed(move |_,_,_,_|eprintln!("MELANIA_DRAWER_CLOSE_PRESSED"));
-            press.connect_released(move |_,_,_,_|eprintln!("MELANIA_DRAWER_CLOSE_RELEASED"));
-            inner.close.add_controller(press);
-        }
+        inner.close.add_controller(press);
         let view=Self(inner);
         view.render();
         view
+    }
+    fn close_inner(inner:&Rc<Inner>){
+        if !inner.shared.open.replace(false){return;}
+        inner.shared.sync();
+        if std::env::var_os("MELANIA_SMOKE_DRAWER").is_some(){eprintln!("MELANIA_DRAWER_CLOSED");}
     }
     pub fn panel(&self)->&GtkBox{&self.0.panel}
     pub fn toggle(&self)->&Button{&self.0.toggle}
