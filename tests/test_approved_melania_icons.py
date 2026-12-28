@@ -32,6 +32,17 @@ class ApprovedMelaniaIcons(unittest.TestCase):
                                 self.assertFalse((out/f'{theme}-folders-{color}'/rel).exists(),rel)
                 self.assertNotEqual((out/theme/'places/scalable/folder-desktop.svg').read_text(),(out/theme/'places/scalable/folder-archive.svg').read_text())
                 self.assertNotEqual((out/theme/'apps/scalable/melania.svg').read_text(),(out/theme/'apps/scalable/melania-classic.svg').read_text())
+    def test_logo_has_only_outer_rim_moon_and_dot(self):
+        svg=ET.parse(ROOT/'branding/icons/approved/melania-start.svg').getroot()
+        ns='{http://www.w3.org/2000/svg}'
+        circles=svg.findall(ns+'circle');paths=svg.findall(ns+'path')
+        self.assertEqual(len(circles),2)
+        self.assertEqual(circles[0].attrib['r'],'44')
+        self.assertEqual(circles[0].attrib['stroke'],'#77c6fa')
+        self.assertEqual(circles[1].attrib['r'],'6.4')
+        self.assertEqual(len(paths),1)
+        self.assertEqual(paths[0].attrib['fill'],'url(#silver)')
+        self.assertNotIn('stroke',paths[0].attrib)
     def test_both_desktop_and_files_choose_semantic_icons(self):
         for path in ('melania-files/src/main.rs','melania-desktop-surface/src/main.rs'):
             source=(ROOT/path).read_text()
