@@ -21,7 +21,8 @@ Il desktop interattivo conserva un solo insieme di icone e il suo normale
 comportamento. Le superfici aggiuntive sono solo sfondi, senza duplicare le
 icone, modificare il pannello o alterare blocco schermo e sessione ospitante.
 Gli schermi vengono rilevati nuovamente quando cambiano geometria o
-connessione, senza riavviare il desktop. Rimuovere i profili non elimina
+connessione, senza riavviare il desktop. L'osservatore Wayland legge gli
+eventi degli schermi abilitati senza inviare richieste di riconfigurazione. Rimuovere i profili non elimina
 immagini o file personali.
 
 La funzione è disponibile nella sessione indipendente labwc. La modalità

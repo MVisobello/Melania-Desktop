@@ -100,21 +100,46 @@ pub fn install(app:&Application,primary:&ApplicationWindow,primary_picture:&Pict
     let weak_app=app.downgrade();
     let weak_primary=primary.downgrade();
     let weak_picture=primary_picture.downgrade();
+    let active=super::output_activity::start();
     let mut extra:Vec<Secondary>=Vec::new();
+    let mut fallback=None;
     let mut last=None;
     gtk::glib::timeout_add_local(Duration::from_millis(650),move||{
         let (Some(app),Some(primary),Some(picture))=(weak_app.upgrade(),weak_primary.upgrade(),weak_picture.upgrade())else{return gtk::glib::ControlFlow::Break;};
-        let list=outputs(&display);
+        let mut list=outputs(&display);
+        // Some compositors still report a disabled but connected output
+        // through wl_output. Intersect GTK's geometry with the confirmed
+        // enabled head names from the read-only protocol observer.
+        if let Ok(active)=active.lock(){
+            if let Some(names)=active.as_ref(){
+                list.retain(|output|output.monitor.connector().as_deref().is_none_or(|name|names.contains(name)));
+            }
+        }
+        let prefs=melania_config::load().unwrap_or_default();
+        let options=config::load().unwrap_or_default();
+        let common_signature=(prefs.desktop_wallpaper.clone(),prefs.desktop_wallpaper_fit.clone());
+        let current=primary.surface().and_then(|s|display.monitor_at_surface(&s));
+        let primary_output=current.as_ref().and_then(|current|list.iter().find(|o|&o.monitor==current));
+        if primary_output.is_none(){
+            // During a topology transition retain the original interactive
+            // layer with its common wallpaper and no stale panorama slice.
+            if fallback.as_ref()!=Some(&common_signature){
+                ordinary(&picture,&super::wallpaper_path(&prefs),&prefs);
+                fallback=Some(common_signature);
+            }
+            extra.retain(|background|list.iter().any(|o|o.monitor==background.monitor));
+            last=None;
+            return gtk::glib::ControlFlow::Continue;
+        }
+        fallback=None;
+        let primary_output=primary_output.expect("matched active output");
+        let current=primary_output.monitor.clone();
         // Use the compositor-assigned surface monitor, not index 0; this is
         // especially important after the primary connector is removed.
-        let Some(current)=primary.surface().and_then(|s|display.monitor_at_surface(&s))else{return gtk::glib::ControlFlow::Continue;};
-        let Some(primary_output)=list.iter().find(|o|o.monitor==current)else{return gtk::glib::ControlFlow::Continue;};
         extra.retain(|background|background.monitor!=current&&list.iter().any(|o|o.monitor==background.monitor));
         for output in list.iter().filter(|o|o.monitor!=current){
             if !extra.iter().any(|existing|existing.monitor==output.monitor){extra.push(secondary(&app,&output.monitor));}
         }
-        let prefs=melania_config::load().unwrap_or_default();
-        let options=config::load().unwrap_or_default();
         let signature=(list.clone(),current,prefs.desktop_wallpaper.clone(),prefs.desktop_wallpaper_fit.clone(),options.clone());
         if last.as_ref()==Some(&signature){return gtk::glib::ControlFlow::Continue;}
         last=Some(signature);
