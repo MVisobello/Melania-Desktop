@@ -1042,15 +1042,23 @@ fn start_local_thumbnail_worker(browser:&Browser) {
     let Some(request)=browser.thumbnail_pending.borrow_mut().take() else {return;};
     browser.thumbnail_running.set(true);
     let (tx,rx)=std::sync::mpsc::sync_channel(1);
-    let paths:Vec<PathBuf>=request.targets.iter().map(|(path,_)|path.clone()).collect();
+    let paths:Vec<(PathBuf,u32,u32)>=request.targets.iter().map(|(path,frame)|(path.clone(),frame.width_request().max(1) as u32,frame.height_request().max(1) as u32)).collect();
     let stop=request.cancelled.clone();
     std::thread::spawn(move ||{
         let started=Instant::now();
         let mut processed=0usize;
-        for (index,path) in paths.into_iter().enumerate() {
+        for (index,(path,width,height)) in paths.into_iter().enumerate() {
             if stop.load(Ordering::Acquire){break;}
             let uri=gio::File::for_path(&path).uri().to_string();
-            let result=gio_backend::image_thumbnail(&uri,&stop);
+            let result=gio_backend::image_thumbnail(&uri,&stop).and_then(|mut thumb|{
+                if thumb.width>width||thumb.height>height{
+                    let raw=image::RgbaImage::from_raw(thumb.width,thumb.height,std::mem::take(&mut thumb.rgba))
+                        .ok_or_else(||"Miniatura non valida".to_owned())?;
+                    let fit=image::imageops::thumbnail(&raw,width,height);
+                    thumb.width=fit.width();thumb.height=fit.height();thumb.rgba=fit.into_raw();
+                }
+                Ok(thumb)
+            });
             processed+=1;
             if tx.send((index,result)).is_err(){break;}
         }
@@ -1196,17 +1204,22 @@ fn apply_files_view_layout(tiles:&FlowBox,header:&GtkBox,mode:FilesViewMode) {
         tiles.remove_css_class(class);
     }
     header.set_visible(mode==FilesViewMode::Details);
-    let columns=match mode{
-        FilesViewMode::Details=>{tiles.add_css_class("files-list-view");1}
-        FilesViewMode::List=>{tiles.add_css_class("files-list-view");tiles.add_css_class("files-list-compact");1}
-        FilesViewMode::SmallIcons=>{tiles.add_css_class("files-grid-small");12}
-        FilesViewMode::MediumIcons=>{tiles.add_css_class("files-grid-medium");7}
-        FilesViewMode::LargeIcons=>{tiles.add_css_class("files-grid-large");5}
+    let (columns,column_gap,row_gap)=match mode{
+        FilesViewMode::Details=>{tiles.add_css_class("files-list-view");(1,0,2)}
+        FilesViewMode::List=>{tiles.add_css_class("files-list-view");tiles.add_css_class("files-list-compact");(1,0,2)}
+        FilesViewMode::SmallIcons=>{tiles.add_css_class("files-grid-small");(18,4,4)}
+        FilesViewMode::MediumIcons=>{tiles.add_css_class("files-grid-medium");(14,5,5)}
+        FilesViewMode::LargeIcons=>{tiles.add_css_class("files-grid-large");(10,6,6)}
     };
+    // Explorer-like regular compact cells, left anchored even when only a
+    // few items are present. Lists still fill their full available width.
+    tiles.set_homogeneous(columns!=1);
+    tiles.set_halign(if columns==1{Align::Fill}else{Align::Start});
+    tiles.set_hexpand(columns==1);
     tiles.set_max_children_per_line(columns);
     tiles.set_min_children_per_line(1);
-    tiles.set_column_spacing(if columns==1{0}else{8});
-    tiles.set_row_spacing(if columns==1{2}else{8});
+    tiles.set_column_spacing(column_gap);
+    tiles.set_row_spacing(row_gap);
 }
 fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
     let rendering_started=Instant::now();
@@ -1291,13 +1304,14 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
             }
             button.set_child(Some(&row));
         } else {
-            let stack = GtkBox::new(Orientation::Vertical, 6);
+            let stack = GtkBox::new(Orientation::Vertical, 3);
             stack.set_halign(Align::Center);
+            stack.set_valign(Align::Center);
             let symbol = Image::from_icon_name(entry_icon(&path, folder));
             let (icon_size,thumb_width,thumb_height,caption_len)=match view_mode{
-                FilesViewMode::SmallIcons=>(28,64,48,13usize),
-                FilesViewMode::LargeIcons=>(72,144,108,24usize),
-                _=>(48,104,78,18usize),
+                FilesViewMode::SmallIcons=>(28,48,28,10i32),
+                FilesViewMode::LargeIcons=>(72,96,72,16i32),
+                _=>(48,64,48,13i32),
             };
             symbol.set_pixel_size(icon_size);
             symbol.add_css_class("files-icon");
@@ -1312,10 +1326,15 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
             }else{
                 stack.append(&symbol);
             }
-            let short = if name.chars().count() > caption_len {
-                format!("{}…", name.chars().take(caption_len-1).collect::<String>())
-            } else { name.clone() };
-            let label = Label::new(Some(&short));
+            // Let GTK fit the real name in one or two lines instead of
+            // widening an entire row for one long filename.
+            let label = Label::new(Some(&name));
+            label.set_max_width_chars(caption_len);
+            label.set_wrap(view_mode!=FilesViewMode::SmallIcons);
+            label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            label.set_lines(if view_mode==FilesViewMode::SmallIcons{1}else{2});
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            label.set_justify(gtk::Justification::Center);
             label.add_css_class("files-name");
             stack.append(&label);
             button.set_child(Some(&stack));
@@ -1505,6 +1524,22 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
         }
     if std::env::var_os("MELANIA_SMOKE_FILES_VIEW").is_some(){
         eprintln!("MELANIA_FILES_VIEW_RENDERED mode={} count={count}",view_mode.key());
+    }
+    if std::env::var_os("MELANIA_SMOKE_FILES_GRID").is_some(){
+        let state=browser.clone();
+        glib::timeout_add_local_once(Duration::from_millis(220),move ||{
+            if generation!=state.listing_generation.get()||!state.tiles.is_mapped(){return;}
+            let Some(root)=state.tiles.root().and_then(|r|r.downcast::<gtk::Window>().ok())else{return;};
+            let mut geometry=Vec::new();
+            for (_,button) in state.tile_buttons.borrow().iter().take(32){
+                let Some(rect)=button.compute_bounds(&root)else{continue;};
+                geometry.push(format!("{}:{}:{}:{}",(rect.x()+rect.width()/2.) as i32,
+                    (rect.y()+rect.height()/2.) as i32,rect.width() as i32,rect.height() as i32));
+            }
+            use std::io::Write as _;
+            let msg=format!("MELANIA_GRID_GEOMETRY mode={} count={} boxes={}\n",view_mode.key(),count,geometry.join(","));
+            let _=std::io::stderr().lock().write_all(msg.as_bytes());
+        });
     }
     let queued_thumbnails=thumbnail_targets.len();
     if !list_mode && !thumbnail_targets.is_empty() {

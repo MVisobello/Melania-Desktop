@@ -17,7 +17,7 @@ cleanup() {
 }
 trap cleanup EXIT
 export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
-export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1 MELANIA_SMOKE_DRAWER=1
+export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1 MELANIA_SMOKE_DRAWER=1 MELANIA_SMOKE_FILES_GRID=1
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -p "$HOME/Desktop" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
 printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
@@ -207,11 +207,29 @@ grep -Fqx 'files_view_mode=small-icons' "$XDG_CONFIG_HOME/melania/settings.conf"
 sleep .6
 scrot -z -o "$out/melania-files-view-small-icons.png"
 echo 'MELANIA_FILES_VIEW_MENU_CLICK=PASS' | tee -a "$log"
+# Translate the genuine GTK allocation of each tile into the isolated
+# window's host coordinates. Compact grids wrap differently as width varies.
+current_mode=small-icons
+current_count=8
+grid_mouse(){
+  local mode="$1" count="$2" index="$3" box x y
+  shift 3
+  for _ in $(seq 1 50); do
+    box="$(awk -v m="mode=$mode" -v c="count=$count" -v i="$index" '
+      $1=="MELANIA_GRID_GEOMETRY" && $2==m && $3==c {split(substr($4,7),a,",");v=a[i]} END{print v}' "$log")"
+    [[ "$box" =~ ^[0-9]+:[0-9]+:[0-9]+:[0-9]+$ ]] && break
+    sleep .1
+  done
+  [[ "$box" =~ ^[0-9]+:[0-9]+:[0-9]+:[0-9]+$ ]] || { cat "$log"; return 1; }
+  IFS=: read -r x y _ _ <<< "$box"
+  xdotool mousemove "$((x+59))" "$((y+57))" "$@"
+}
+
 choose_view() {
   local digit="$1" mode="$2" before now
   before="$(grep -Ec "^MELANIA_FILES_VIEW_RENDERED mode=$mode count=[1-9][0-9]*$" "$log" || true)"
   xdotool windowfocus --sync "$HOST_WINDOW"
-  xdotool mousemove 320 260 click 1
+  grid_mouse "$current_mode" "$current_count" 1 click 1
   xdotool key --clearmodifiers "ctrl+$digit"
   for _ in $(seq 1 100); do
     now="$(grep -Ec "^MELANIA_FILES_VIEW_RENDERED mode=$mode count=[1-9][0-9]*$" "$log" || true)"
@@ -222,14 +240,15 @@ choose_view() {
   grep -Fqx "files_view_mode=$mode" "$XDG_CONFIG_HOME/melania/settings.conf"
   sleep .6
   scrot -z -o "$out/melania-files-view-$mode.png"
+  current_mode="$mode"
 }
 choose_view 2 medium-icons
 choose_view 3 large-icons
-# Hover the actual Immagini folder in the 3-column large icon grid. The
+# Hover the actual Immagini folder in the compact large icon grid. The
 # fixture scan and 3 real thumbnails must finish before the captured pixels.
 xdotool mousemove 640 195
 sleep .15
-xdotool mousemove 596 460
+grid_mouse large-icons 8 5
 for _ in $(seq 1 100); do
   grep -Fqx 'MELANIA_FOLDER_HOVER_READY count=12 shown=3 thumbnails=3' "$log" && break
   sleep .15
@@ -249,7 +268,7 @@ echo 'MELANIA_FOLDER_HOVER_REAL=PASS' | tee -a "$log"
 
 # Opening another real tab must use the persisted last view; close it again.
 xdotool windowfocus --sync "$HOST_WINDOW"
-  xdotool mousemove 320 260 click 1
+  grid_mouse "$current_mode" "$current_count" 1 click 1
 xdotool key --clearmodifiers ctrl+t
 for _ in $(seq 1 100); do
   grep -Fqx 'MELANIA_FILES_VIEW_INITIAL=large-icons' "$log" && break
@@ -264,7 +283,7 @@ echo 'MELANIA_FILES_VIEW_REAL=PASS' | tee -a "$log"
 # Exercise actual keyboard collection across TWO folders, then copy and move
 # through the real drawer buttons and confirmed destination dialogs.
 choose_view 1 small-icons
-xdotool mousemove 430 343 click 1
+grid_mouse small-icons 8 8 click 1
 xdotool key --clearmodifiers ctrl+shift+d
 for _ in $(seq 1 100); do
   grep -Fqx 'MELANIA_DRAWER_VISIBLE count=1' "$log" && break
@@ -278,7 +297,7 @@ sleep .8
 # Navigate using the real editable location in the new tab. Do not rely
 # on click coordinates for a Places label when the second tab gains focus.
 xdotool windowfocus --sync "$HOST_WINDOW"
-xdotool mousemove 320 255 click 1
+grid_mouse small-icons 8 1 click 1
 xdotool key --clearmodifiers ctrl+l
 xdotool type --clearmodifiers "$HOME/Musica"
 xdotool key --clearmodifiers Return
@@ -288,8 +307,11 @@ for _ in $(seq 1 100); do
 done
 grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=small-icons count=2' "$log" || { scrot -z -o "$out/melania-drawer-navigation-failure.png"; cat "$log"; exit 1; }
 sleep .5
-xdotool mousemove 320 255 click 1
-xdotool keydown shift mousemove 430 255 click 1 keyup shift
+current_count=2
+grid_mouse small-icons 2 1 click 1
+xdotool keydown shift
+grid_mouse small-icons 2 2 click 1
+xdotool keyup shift
 xdotool key --clearmodifiers ctrl+shift+d
 for _ in $(seq 1 100); do
   grep -Fqx 'MELANIA_DRAWER_VISIBLE count=3' "$log" && break
@@ -359,6 +381,7 @@ sleep .5
 # Restore original fixture shape and view for the independent following
 # taskbar/start/desktop smoke. Only disposable files are involved.
 cp "$HOME/Archivio/Note.txt" "$HOME/Note.txt"
+current_count=8
 xdotool windowfocus --sync "$HOST_WINDOW"
 sleep .8
 choose_view 5 details
@@ -510,6 +533,24 @@ for name in ('small-icons','medium-icons','large-icons','list','details'):
     assert bright >= len(pixels)*0.75, ('closed view selector left a transparent gap',name,bright)
 print('MELANIA_FILES_VIEW_STRIP_COLLAPSE=PASS')
 
+# Check actual allocated icon centers and row/column pitch against compact
+# Explorer-like limits, not only CSS selectors or generated pixels.
+import re
+geometry=(out/'approved-icons.log').read_text(errors='replace')
+for mode,columns,dxmax,dymax in (
+    ('small-icons',7,94,68),('medium-icons',5,118,92),('large-icons',4,145,120)):
+    matches=re.findall(rf"^MELANIA_GRID_GEOMETRY mode={mode} count=8 boxes=([0-9:,]+)$",geometry,re.M)
+    assert matches,('missing actual grid allocations',mode)
+    boxes=[tuple(map(int,box.split(':'))) for box in matches[0].split(',')]
+    assert len(boxes)==8,(mode,boxes)
+    top=min(b[1] for b in boxes)
+    row=sorted(b[0] for b in boxes if abs(b[1]-top)<=6)
+    assert len(row)>=columns,('too few compact columns',mode,len(row),boxes)
+    assert max([b-a for a,b in zip(row,row[1:])] or [0])<=dxmax,('columns spaced too far',mode,row)
+    ys=sorted(set(b[1] for b in boxes))
+    next_rows=[y for y in ys if y-top>6]
+    if next_rows: assert next_rows[0]-top<=dymax,('rows spaced too far',mode,ys)
+    print(f'MELANIA_COMPACT_GRID=PASS mode={mode} columns={len(row)}')
 folder_open=Image.open(out/'melania-files-anteprima-cartella.png').convert('RGB')
 folder_closed=Image.open(out/'melania-files-anteprima-cartella-chiusa.png').convert('RGB')
 area=(250,215,942,672)

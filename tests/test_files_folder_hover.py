@@ -18,6 +18,6 @@ class FolderHover(unittest.TestCase):
         self.assertIn("folder && !entry.is_symlink && !list_mode",MAIN)
         self.assertIn('CheckButton::with_label("Anteprima cartelle")',MAIN)
     def test_real_ui_hover_and_pixels(self):
-        for token in ("MELANIA_FOLDER_HOVER_READY count=12 shown=3 thumbnails=3","xdotool mousemove 596 460","MELANIA_FOLDER_HOVER_HIDDEN","MELANIA_FOLDER_HOVER_PIXELS=PASS"):
+        for token in ("MELANIA_FOLDER_HOVER_READY count=12 shown=3 thumbnails=3","grid_mouse large-icons 8 5","MELANIA_FOLDER_HOVER_HIDDEN","MELANIA_FOLDER_HOVER_PIXELS=PASS"):
             self.assertIn(token,SMOKE)
 if __name__=="__main__":unittest.main()
