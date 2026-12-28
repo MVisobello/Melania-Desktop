@@ -19,6 +19,8 @@ coordinate GPS.
 - File audio WAV, FLAC, MP3 e Ogg; video WebM, Matroska, MP4/M4V/MOV, Ogg
   Video e AVI, in base ai codec effettivamente installati. Il contenuto deve
   avere una firma coerente con il formato; playlist e URI non sono supportati.
+  Nei contenitori ISO video sono richiesti campioni locali e riferimenti
+  autonomi; riferimenti esterni e intestazioni compresse vengono rifiutati.
 - Volume locale verificabile, file regolari, nessun collegamento simbolico
   lungo il percorso. I provider remoti, filesystem sconosciuti e mount non
   verificabili non sono sottoposti al decoder.

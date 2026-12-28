@@ -52,6 +52,7 @@ impl Inspector{
         seek.set_tooltip_text(Some("Posizione di riproduzione"));area.append(&seek);
         let volume=Scale::with_range(Orientation::Horizontal,0.0,1.0,0.05);
         volume.set_value(0.5);volume.set_draw_value(true);volume.set_digits(2);
+        volume.set_format_value_func(|_,value|format!("Volume {:.0}%",value*100.));
         volume.set_tooltip_text(Some("Volume anteprima"));volume.set_visible(false);
         volume.set_sensitive(false);area.append(&volume);
         let status=Label::new(None);status.set_wrap(true);status.set_xalign(0.0);status.add_css_class("files-info");area.append(&status);
@@ -233,7 +234,7 @@ impl Inner{
                     if !p.reported_prepared{
                         p.reported_prepared=true;
                         let audio=p.media.has_audio();let video=p.media.has_video();
-                        inner.picture.set_visible(video);inner.volume.set_sensitive(audio);
+                        inner.picture.set_visible(video);inner.volume.set_sensitive(audio);inner.volume.set_visible(audio);
                         inner.play.set_sensitive(audio||video);
                         inner.status.set_text(match (audio,video){
                             (true,true)=>"Video con audio",(true,false)=>"Audio",(false,true)=>"Video",_=>"Nessuna traccia supportata"});

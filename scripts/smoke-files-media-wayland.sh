@@ -20,12 +20,16 @@ export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/run" XDG_CONFIG_HOME="$tmp/config"
 export PATH="$BIN:$PATH" MELANIA_ROOT="$ROOT" GDK_BACKEND=wayland
 export MELANIA_SMOKE_FILES_MEDIA=1 MELANIA_SMOKE_FILES_GRID=1 MELANIA_SMOKE_FILES_TABS=1
 mkdir -m 700 -p "$HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+mkdir -p "$HOME/Desktop"
+printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
 printf 'icon_theme=Melania-Fluent-Light\naero_glass=true\nfiles_view_mode=details\n' > "$XDG_CONFIG_HOME/melania/settings.conf"
 
 # A real private audio sink (no speaker required) and a silent PCM fixture.
 # No system audio settings or external media are used.
 for cmd in gst-launch-1.0 gst-inspect-1.0 pulseaudio pactl; do command -v "$cmd"; done
 export PULSE_SERVER="unix:$tmp/pulse.sock"
+export GST_PLUGIN_FEATURE_RANK=pulsesink:512
+gst-inspect-1.0 pulsesink >/dev/null
 pulseaudio --daemonize=no --exit-idle-time=-1 --log-target=stderr --use-pid-file=no -n \
     --load="module-native-protocol-unix socket=$tmp/pulse.sock auth-anonymous=1" \
     --load="module-null-sink sink_name=melania_media_test" > "$out/audio-test.log" 2>&1 &
@@ -72,7 +76,7 @@ wait_for(){
   for _ in $(seq 1 160);do grep -Eq "$pattern" "$log" && return 0;kill -0 "$pid";sleep .1;done
   echo "Missing marker: $pattern" >&2;return 1
 }
-wait_for '^MELANIA_GRID_GEOMETRY mode=details count=4 boxes='
+wait_for '^MELANIA_GRID_GEOMETRY mode=details count=5 boxes='
 export MELANIA_CONTROL_SOCKET="$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'melania-*control.sock' -print -quit)"
 test -S "$MELANIA_CONTROL_SOCKET"
 files="$("$BIN/melania-winctl" list | awk -F '\t' '/Melania Files/ {print $1;exit}')"
@@ -84,7 +88,7 @@ xdotool windowfocus --sync "$host"
 sleep .5
 click_tile(){
   local box x y
-  box="$(awk -v i="$1" '$1=="MELANIA_GRID_GEOMETRY"&&$2=="mode=details"&&$3=="count=4"{split(substr($4,7),a,",");v=a[i]}END{print v}' "$log")"
+  box="$(awk -v i="$1" '$1=="MELANIA_GRID_GEOMETRY"&&$2=="mode=details"&&$3=="count=5"{split(substr($4,7),a,",");v=a[i]}END{print v}' "$log")"
   [[ "$box" =~ ^[0-9]+:[0-9]+:[0-9]+:[0-9]+$ ]]
   IFS=: read -r x y _ _ <<< "$box"
   xdotool mousemove "$((x+59))" "$((y+57))" click 1
@@ -95,7 +99,7 @@ click_control(){
   [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]]
   xdotool mousemove "$((x+59))" "$((y+57))" click 1
 }
-click_tile 1
+click_tile 2
 wait_for '^MELANIA_MEDIA_PLAY_CONTROL '
 sleep .35
 ! grep -q '^MELANIA_MEDIA_PREPARED ' "$log"
@@ -103,6 +107,10 @@ sleep .35
 click_control MELANIA_MEDIA_PLAY_CONTROL
 wait_for '^MELANIA_MEDIA_PREPARED audio=true video=false seekable=true duration=[1-9][0-9]+$'
 wait_for '^MELANIA_MEDIA_ADVANCING position=[1-9][0-9]+ video=false$'
+# The test plays into the private virtual sink; prove that a real sink input
+# is attached, not just a media timestamp from a decoder without audio.
+pactl list short sink-inputs | tee "$out/audio-sink-inputs.txt"
+test -s "$out/audio-sink-inputs.txt"
 wait_for '^MELANIA_MEDIA_SEEK_CONTROL '
 sleep .5
 scrot -z -o "$out/melania-files-audio.png"
@@ -123,14 +131,14 @@ for _ in $(seq 1 100);do
   sleep .1
 done
 awk '/^MELANIA_MEDIA_ADVANCING /{split($2,p,"=");if(p[2]>7000000)ok=1}END{exit !ok}' "$log"
-click_tile 2
+click_tile 3
 wait_for '^MELANIA_MEDIA_STOPPED$'
 wait_for '^MELANIA_PHOTO_METADATA .*160 × 96.*Marca: ABC.*Fotocamera: CAM.*Scattata: 2026:12:28 11:22:33$'
 sleep .35
 scrot -z -o "$out/melania-files-photo-metadata.png"
 # Wait for the new selection's actual control allocation.
 previous="$(grep -c '^MELANIA_MEDIA_PLAY_CONTROL ' "$log")"
-click_tile 4
+click_tile 5
 for _ in $(seq 1 50);do [[ "$(grep -c '^MELANIA_MEDIA_PLAY_CONTROL ' "$log")" -gt "$previous" ]] && break;sleep .1;done
 [[ "$(grep -c '^MELANIA_MEDIA_PLAY_CONTROL ' "$log")" -gt "$previous" ]]
 click_control MELANIA_MEDIA_PLAY_CONTROL
@@ -164,4 +172,4 @@ before="$(grep -c '^MELANIA_MEDIA_ADVANCING ' "$log")"
 sleep .7
 [[ "$(grep -c '^MELANIA_MEDIA_ADVANCING ' "$log")" == "$before" ]]
 "$BIN/melania-winctl" close "$files"
-echo "MELANIA_FILES_MEDIA_REAL=PASS" | tee -a "$log"
+echo "MELANIA_FILES_MEDIA_REAL=PASS" | tee "$out/media-result.txt"

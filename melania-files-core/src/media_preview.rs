@@ -1,7 +1,7 @@
 //! Input for the local inspector only. Never pass a URI or an editable path
 //! to the media decoder: it receives only a bounded, sealed memory file.
 use std::{fs,io::{self,Read,Write},path::{Component,Path,PathBuf},sync::atomic::{AtomicBool,Ordering},time::{Duration,Instant}};
-use std::os::unix::{ffi::{OsStrExt,OsStringExt},fs::{OpenOptionsExt,MetadataExt},io::{AsRawFd,FromRawFd}};
+use std::os::unix::{ffi::{OsStrExt,OsStringExt},fs::{OpenOptionsExt,MetadataExt,FileExt},io::{AsRawFd,FromRawFd}};
 
 pub const MAX_MEDIA_BYTES:u64=64*1024*1024;
 const MAX_PHOTO_BYTES:usize=1024*1024;
@@ -98,6 +98,82 @@ fn supported_signature(data:&[u8],path:&Path)->bool{
         _=>false,
     }
 }
+// ISO media can contain reference movies rather than local samples. Reject
+// those boxes and any non-self-contained data references before GTK sees them.
+fn atom(file:&fs::File,offset:u64,end:u64)->io::Result<([u8;4],u64,u64)>{
+    if end.saturating_sub(offset)<8{return Err(io::Error::other("Struttura video non valida"));}
+    let mut header=[0;8];file.read_exact_at(&mut header,offset)?;
+    let mut length=u64::from(u32::from_be_bytes(header[..4].try_into().unwrap()));
+    let name=header[4..8].try_into().unwrap();
+    let mut header_size=8;
+    if length==1{
+        if end.saturating_sub(offset)<16{return Err(io::Error::other("Struttura video non valida"));}
+        let mut extended=[0;8];file.read_exact_at(&mut extended,offset+8)?;
+        length=u64::from_be_bytes(extended);header_size=16;
+    }else if length==0{length=end-offset;}
+    if length<header_size||length>end-offset{return Err(io::Error::other("Struttura video non valida"));}
+    Ok((name,offset+header_size,offset+length))
+}
+fn check_references(file:&fs::File,start:u64,end:u64,budget:&mut usize)->io::Result<()>{
+    if end.saturating_sub(start)<8{return Err(io::Error::other("Riferimenti video non validi"));}
+    let mut header=[0;8];file.read_exact_at(&mut header,start)?;
+    let count=u32::from_be_bytes(header[4..8].try_into().unwrap());
+    if count>256{return Err(io::Error::other("Troppi riferimenti video"));}
+    let mut position=start+8;
+    for _ in 0..count{
+        *budget=budget.checked_sub(1).ok_or_else(||io::Error::other("Limite struttura video"))?;
+        let (tag,body,next)=atom(file,position,end)?;
+        let mut flags=[0;4];if next-body!=4{return Err(io::Error::other("Riferimenti media esterni non supportati"));}
+        file.read_exact_at(&mut flags,body)?;
+        if tag!=*b"url "||flags!=[0,0,0,1]{return Err(io::Error::other("Riferimenti media esterni non supportati"));}
+        position=next;
+    }
+    if position!=end{return Err(io::Error::other("Riferimenti video non validi"));}
+    Ok(())
+}
+fn check_iso_atoms(file:&fs::File,start:u64,end:u64,depth:u8,budget:&mut usize,has_samples:&mut bool,has_movie:&mut bool)->io::Result<()>{
+    if depth>8{return Err(io::Error::other("Limite struttura video"));}
+    let mut position=start;
+    while position<end{
+        *budget=budget.checked_sub(1).ok_or_else(||io::Error::other("Limite struttura video"))?;
+        let (tag,body,next)=atom(file,position,end)?;
+        match &tag{
+            b"rmra"|b"rmda"|b"rdrf"|b"cmov"=>return Err(io::Error::other("Video con riferimenti esterni o intestazione compressa non supportato")),
+            b"moov"|b"trak"|b"mdia"|b"minf"|b"dinf"=>{
+                if tag==*b"moov"&&depth==0{*has_movie=true;}
+                check_iso_atoms(file,body,next,depth+1,budget,has_samples,has_movie)?;
+            }
+            b"dref"=>check_references(file,body,next,budget)?,
+            b"mdat" if depth==0&&next>body=>*has_samples=true,
+            _=>(),
+        }
+        position=next;
+    }
+    Ok(())
+}
+fn check_media_structure(file:&fs::File,path:&Path,length:u64)->io::Result<()>{
+    let ext=path.extension().and_then(|x|x.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if matches!(ext.as_str(),"mp4"|"m4v"|"mov"){
+        let mut samples=false;let mut movie=false;let mut budget=16_384;
+        check_iso_atoms(file,0,length,0,&mut budget,&mut samples,&mut movie)?;
+        if !samples||!movie{return Err(io::Error::other("Il video non contiene campioni locali verificabili"));}
+    }
+    if ext=="mp3"{
+        let mut start=0u64;let mut head=[0;10];
+        file.read_exact_at(&mut head,0)?;
+        if &head[..3]==b"ID3"{
+            if head[6..10].iter().any(|b|b&0x80!=0){return Err(io::Error::other("Intestazione audio non valida"));}
+            let size=head[6..10].iter().fold(0u64,|acc,&byte|(acc<<7)|u64::from(byte));
+            start=10+size+if head[5]&0x10!=0{10}else{0};
+        }
+        let mut frame=[0;4];file.read_exact_at(&mut frame,start)?;
+        if frame[0]!=0xff||frame[1]&0xe0!=0xe0||frame[1]&0x18==0x08||frame[1]&0x06==0||
+            frame[2]&0xf0==0||frame[2]&0xf0==0xf0||frame[2]&0x0c==0x0c{
+            return Err(io::Error::other("Nessun fotogramma audio MP3 locale verificabile"));
+        }
+    }
+    Ok(())
+}
 /// GTK's widely deployed GStreamer backend does not implement input streams.
 /// A sealed anonymous Linux file gives the backend a seekable filename
 /// without copying user media into a persistent or replaceable path.
@@ -130,6 +206,7 @@ pub fn sealed_snapshot(path:&Path,cancel:&AtomicBool)->io::Result<fs::File>{
         initial.ctime()!=after.ctime()||initial.ctime_nsec()!=after.ctime_nsec()||copied!=after.len(){
         return Err(io::Error::other("Il file è cambiato durante la lettura"));
     }
+    check_media_structure(&file,path,copied)?;
     let seals=libc::F_SEAL_WRITE|libc::F_SEAL_SHRINK|libc::F_SEAL_GROW|libc::F_SEAL_SEAL;
     if unsafe{libc::fcntl(file.as_raw_fd(),libc::F_ADD_SEALS,seals)}<0{return Err(io::Error::last_os_error());}
     if stopped(cancel,start){return Err(cancelled());}
@@ -227,6 +304,28 @@ mod tests{
         assert!(!supported_signature(b"RIFFabcdAVI ",Path::new("x.wav")));
         assert!(supported_signature(b"RIFFabcdWAVE",Path::new("x.wav")));
         assert!(supported_signature(&[0x1a,0x45,0xdf,0xa3],Path::new("x.webm")));
+    }
+    #[test]fn iso_media_requires_local_samples_and_self_contained_references(){
+        fn boxed(name:&[u8;4],payload:&[u8])->Vec<u8>{
+            let mut out=((payload.len()+8) as u32).to_be_bytes().to_vec();out.extend(name);out.extend(payload);out
+        }
+        fn movie(flags:[u8;4])->Vec<u8>{
+            let mut references=vec![0,0,0,0,0,0,0,1];
+            references.extend(boxed(b"url ",&flags));
+            let dref=boxed(b"dref",&references);let dinf=boxed(b"dinf",&dref);
+            let minf=boxed(b"minf",&dinf);let mdia=boxed(b"mdia",&minf);
+            let trak=boxed(b"trak",&mdia);let moov=boxed(b"moov",&trak);
+            let mut file=boxed(b"ftyp",b"isom");file.extend(moov);file.extend(boxed(b"mdat",b"fixture"));file
+        }
+        let root=std::env::temp_dir().join(format!("melania-media-iso-{}",std::process::id()));
+        fs::create_dir(&root).unwrap();let path=root.join("local.mp4");
+        fs::write(&path,movie([0,0,0,1])).unwrap();
+        assert!(sealed_snapshot(&path,&AtomicBool::new(false)).is_ok());
+        fs::write(&path,movie([0,0,0,0])).unwrap();
+        assert!(sealed_snapshot(&path,&AtomicBool::new(false)).is_err());
+        fs::write(&path,boxed(b"ftyp",b"isom")).unwrap();
+        assert!(sealed_snapshot(&path,&AtomicBool::new(false)).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]fn bounded_photo_metadata_and_malformed_exif(){
         let mut png=b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();png.extend([0,0,0,128,0,0,0,64]);

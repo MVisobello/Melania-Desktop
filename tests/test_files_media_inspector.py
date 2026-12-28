@@ -13,7 +13,7 @@ class MediaInspectorTests(unittest.TestCase):
     def test_local_bounded_snapshot_and_no_decoder_original_path(self):
         for token in ("MAX_MEDIA_BYTES:u64=64*1024*1024","MAX_PHOTO_BYTES:usize=1024*1024",
                       "O_NOFOLLOW","O_NONBLOCK","STATX_MNT_ID","F_SEAL_WRITE",
-                      "F_SEAL_GROW","F_SEAL_SHRINK","supported_signature"):
+                      "F_SEAL_GROW","F_SEAL_SHRINK","supported_signature","check_references","check_media_structure"):
             self.assertIn(token,CORE)
         self.assertIn('gtk::MediaFile::for_filename(format!("/proc/self/fd/{}"',UI)
         self.assertNotIn("MediaFile::for_input_stream",UI)
@@ -36,7 +36,7 @@ class MediaInspectorTests(unittest.TestCase):
                        "MELANIA_MEDIA_SEEK_REQUEST","MELANIA_MEDIA_VOLUME",
                        "MELANIA_PHOTO_METADATA","MELANIA_MEDIA_STOPPED",
                        "MELANIA_MEDIA_FRAME","MELANIA_FILES_MEDIA_REAL=PASS",
-                       "gst-launch-1.0","module-null-sink","click_control","min(r,g,b)>30"):
+                       "gst-launch-1.0","module-null-sink","pactl list short sink-inputs","click_control","min(r,g,b)>30","media-result.txt"):
             self.assertIn(marker,SMOKE)
         self.assertIn("bash scripts/smoke-files-media-wayland.sh",CI)
         self.assertIn("libgtk-4-media-gstreamer",CI)

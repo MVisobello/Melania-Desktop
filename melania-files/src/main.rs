@@ -1631,7 +1631,9 @@ fn render_listing(browser: &Browser,dir:&Path,mut entries:Vec<model::Entry>) {
                 else { format!("\n\nANTEPRIMA TESTO\n{excerpt}") };
             state.preview_heading.set_text(&name);
             state.preview_icon.set_icon_name(Some(entry_icon(&selected_path, folder)));
-            state.preview_icon.set_visible(!is_picture(&selected_path));
+            let media_clip=matches!(melania_files_core::media_preview::kind(&selected_path),
+                Some(melania_files_core::media_preview::Kind::Audio|melania_files_core::media_preview::Kind::Video));
+            state.preview_icon.set_visible(!is_picture(&selected_path)&&!(media_clip&&!folder));
             state.preview.set_text(&format!("Tipo: {}\nDimensione: {}\nPosizione: {}{}",
                 if folder {"Cartella"} else {"File"}, size, selected_path.parent().unwrap_or(&selected_path).display(), excerpt));
             if is_picture(&selected_path) && selected_path.is_file() {
