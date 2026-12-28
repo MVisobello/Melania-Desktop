@@ -16,6 +16,7 @@ class FolderMemory(unittest.TestCase):
         for token in ('remember_folder(browser);','apply_folder_state(browser,remembered)',
                       'applying_folder_state.get()','restore_folder_scroll(&browser,generation)',
                       'state.listing_generation.get()!=generation','state.adjustment.set_value(wanted.min(upper))',
+                      'location_edit_scroll.set(Some(browser.adjustment.value()))','location_button.set_focus_on_click(false)',
                       'memory_toggle.connect_toggled','forget_state.folder_memory.forget','Store::flush'):
             self.assertIn(token,MAIN)
     def test_real_navigation_persistence_and_restart(self):

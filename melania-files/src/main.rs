@@ -7,6 +7,7 @@ mod gio_mount;
 mod folder_hover;
 mod folder_memory;
 mod temporary_drawer;
+mod zip_tab;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use melania_transfer as transfer;
@@ -100,6 +101,7 @@ struct Browser {
     applying_folder_state: Rc<Cell<bool>>,
     restoring_scroll: Rc<Cell<bool>>,
     pending_scroll: Rc<Cell<f64>>,
+    location_edit_scroll: Rc<Cell<Option<f64>>>,
     drawer: temporary_drawer::Drawer,
     list_header: GtkBox,
     preview_icon: Image,
@@ -144,6 +146,7 @@ struct Browser {
     copy_action: Button,
     selection_commands: Vec<gtk::Widget>,
     properties_action: Button,
+    extract_action: Button,
     cut_action: Button,
     trash_action: Button,
     rename_field: Entry,
@@ -1156,10 +1159,34 @@ fn location_caption(directory: &Path) -> String {
     format!("{parent_name}  ›  {}",leaf.to_string_lossy())
 }
 
-fn begin_location_edit(view: &gtk::Stack, entry: &Entry) {
-    view.set_visible_child_name("edit");
-    entry.grab_focus();
-    entry.select_region(0,-1);
+fn begin_location_edit(browser:&Browser) {
+    // Capture the visible position before GTK moves focus into the address
+    // entry. Focus restoration can otherwise scroll the selected row into
+    // view and replace the position the user actually left.
+    if browser.location_edit_scroll.get().is_none(){
+        browser.location_edit_scroll.set(Some(browser.adjustment.value()));
+    }
+    browser.location_switch.set_visible_child_name("edit");
+    browser.location.grab_focus();
+    browser.location.select_region(0,-1);
+}
+fn finish_location_edit(browser:&Browser){
+    if let Some(scroll)=browser.location_edit_scroll.take(){
+        let was_restoring=browser.restoring_scroll.replace(true);
+        browser.adjustment.set_value(scroll);
+        browser.restoring_scroll.set(was_restoring);
+    }
+}
+
+fn activate_local_entry(browser:&Browser,path:&Path,folder:bool){
+    if folder{navigate(browser,path.to_path_buf(),true);}
+    else if zip_tab::is_zip(path){(browser.open_remote)(zip_tab::uri(path));}
+    else{
+        let uri=gio::File::for_path(path).uri();
+        if let Err(error)=gio::AppInfo::launch_default_for_uri(&uri,None::<&gio::AppLaunchContext>){
+            browser.status.set_text(&format!("Impossibile aprire il file: {error}"));
+        }
+    }
 }
 
 fn update_toolbar_selection(browser:&Browser){
@@ -1168,6 +1195,7 @@ fn update_toolbar_selection(browser:&Browser){
     // No selection opens the current directory's properties. A multi-file
     // summary can be added later; never silently show only one of many files.
     browser.properties_action.set_sensitive(count<=1);
+    browser.extract_action.set_sensitive(count==1&&browser.selected_paths.borrow().iter().next().is_some_and(|path|zip_tab::is_zip(path)&&path.is_file()));
     if std::env::var_os("MELANIA_SMOKE_FILES_TOOLBAR").is_some(){
         eprintln!("MELANIA_TOOLBAR_SELECTION count={count} actions={}",count>0);
     }
@@ -1179,7 +1207,7 @@ fn report_folder_memory(record:String){
     let _=std::io::stderr().lock().write_all(record.as_bytes());
 }
 fn remember_folder(browser:&Browser){
-    if browser.restoring_scroll.get()||!browser.search.text().is_empty(){return;}
+    if browser.restoring_scroll.get()||browser.location_edit_scroll.get().is_some()||!browser.search.text().is_empty(){return;}
     let state=folder_memory::ViewState::from_scroll(
         browser.view_mode.get(),browser.sort_by.get(),browser.descending.get(),browser.adjustment.value());
     browser.folder_memory.remember(&browser.current.borrow(),state);
@@ -1550,15 +1578,7 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
         let active_browser = browser.clone();
         activation.connect_released(move |_, count, _, _| {
             if count != 2 { return; }
-            if folder {
-                navigate(&active_browser, active_path.clone(), true);
-            } else {
-                let uri = gio::File::for_path(&active_path).uri();
-                if let Err(error) = gio::AppInfo::launch_default_for_uri(
-                    &uri, None::<&gio::AppLaunchContext>) {
-                    active_browser.status.set_text(&format!("Impossibile aprire il file: {error}"));
-                }
-            }
+            activate_local_entry(&active_browser,&active_path,folder);
         });
         button.add_controller(activation);
         // Nautilus-like secondary-click menu attached to the real tile.
@@ -1589,15 +1609,7 @@ fn render_listing(browser: &Browser,dir:&Path,entries:Vec<model::Entry>) {
                 update_toolbar_selection(&state);
                 pop.popdown();
                 match command {
-                    "open" => {
-                        if target.is_dir() { navigate(&state, target.clone(), true); }
-                        else {
-                            let uri = gio::File::for_path(&target).uri();
-                            if let Err(e) = gio::AppInfo::launch_default_for_uri(&uri,None::<&gio::AppLaunchContext>) {
-                                state.status.set_text(&format!("Apertura non riuscita: {e}"));
-                            }
-                        }
-                    },
+                    "open" => activate_local_entry(&state,&target,target.is_dir()),
                     "openwith" => open_with_dialog(&target),
                     "copy" => state.copy_action.emit_clicked(),
                     "cut" => state.cut_action.emit_clicked(),
@@ -1701,8 +1713,13 @@ fn navigate(browser: &Browser, target: PathBuf, keep_history: bool) {
     // Never synchronously stat a slow FUSE/GVfs-backed path on GTK's main loop.
     // The cancellable GIO listing worker reports inaccessible/non-folder paths.
     let previous = browser.current.borrow().clone();
-    if target == previous { return; }
-    remember_folder(browser);
+    if target == previous { finish_location_edit(browser);return; }
+    if let Some(scroll)=browser.location_edit_scroll.take(){
+        if browser.search.text().is_empty(){
+            browser.folder_memory.remember(&previous,folder_memory::ViewState::from_scroll(
+                browser.view_mode.get(),browser.sort_by.get(),browser.descending.get(),scroll));
+        }
+    }else{remember_folder(browser);}
     browser.location_switch.set_visible_child_name("browse");
     if keep_history {
         let mut history = browser.back.borrow_mut();
@@ -1742,6 +1759,7 @@ fn files_toolbar_icon_name(standard: &str) -> String {
         "document-edit-symbolic"=>"rename", "user-trash-symbolic"=>"trash",
         "view-sort-ascending-symbolic"=>"sort", "view-list-symbolic"=>"view", "view-more-symbolic"=>"more",
         "view-refresh-symbolic"=>"refresh", "document-properties-symbolic"=>"properties", "utilities-terminal-symbolic"=>"terminal",
+        "archive-create-symbolic"=>"compress", "archive-extract-symbolic"=>"extract",
         _=>return standard.to_owned(),
     };
     let prefs=melania_config::load().unwrap_or_default();
@@ -2068,6 +2086,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let location_button=Button::new();
     location_button.add_css_class("files-location-display");
     location_button.set_tooltip_text(Some("Modifica il percorso (Ctrl+L)"));
+    location_button.set_focus_on_click(false);
     let location_row=GtkBox::new(Orientation::Horizontal,8);
     location_row.append(&files_toolbar_icon("folder-symbolic"));
     let location_caption=Label::new(None);
@@ -2080,9 +2099,6 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     location_switch.add_named(&location_button,Some("browse"));
     location_switch.add_named(&location,Some("edit"));
     location_switch.set_visible_child_name("browse");
-    let view=location_switch.clone();
-    let entry=location.clone();
-    location_button.connect_clicked(move |_|begin_location_edit(&view,&entry));
     toolbar.append(&location_switch);
 
     let search=Entry::builder().placeholder_text("Cerca nella cartella").build();
@@ -2409,6 +2425,10 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let separator=gtk::Separator::new(Orientation::Vertical);separator.add_css_class("files-command-divider");actions.append(&separator);
     actions.append(&refresh_button);
     actions.append(&terminal_button);
+    let compress_button=file_command_button("Comprimi in ZIP","archive-create-symbolic","Comprimi la selezione in ZIP",false);
+    let extract_button=file_command_button("Estrai da ZIP","archive-extract-symbolic","Estrai l'archivio ZIP selezionato",false);
+    let separator=gtk::Separator::new(Orientation::Vertical);separator.add_css_class("files-command-divider");actions.append(&separator);
+    actions.append(&compress_button);actions.append(&extract_button);
     let spacer=GtkBox::new(Orientation::Horizontal,0);
     spacer.set_hexpand(true);
     actions.append(&spacer);
@@ -2479,6 +2499,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         folder_memory,view_controls:view_options.clone(),sort_control:sort.clone(),reverse_control:reverse.clone(),
         adjustment:scroll.vadjustment(),applying_folder_state:Rc::new(Cell::new(false)),
         restoring_scroll:Rc::new(Cell::new(true)),pending_scroll:Rc::new(Cell::new(initial_folder_state.scroll as f64)),
+        location_edit_scroll:Rc::new(Cell::new(None)),
         preview_icon, preview_heading, location, location_caption, location_button, location_switch,
         status, preview, preview_image, search,
         back: Rc::new(RefCell::new(Vec::new())),
@@ -2509,7 +2530,8 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         open_remote: open_remote.clone(),
         copy_action: copy_button.clone(), cut_action: cut_button.clone(),
         selection_commands:vec![cut_button.clone().upcast(),copy_button.clone().upcast(),
-            trash_button.clone().upcast(),rename_menu.clone().upcast()],
+            trash_button.clone().upcast(),rename_menu.clone().upcast(),compress_button.clone().upcast()],
+        extract_action:extract_button.clone(),
         properties_action:toolbar_properties.clone(),
         trash_action: trash_button.clone(), rename_field: rename_name.clone(),
         transfer_progress, transfer_cancel, active_job,
@@ -2522,6 +2544,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
             initial_folder_state.sort_index(),initial_folder_state.reverse,initial_folder_state.scroll));
     }
     browser.drawer.bind(&browser);
+    let edit_state=browser.clone();browser.location_button.connect_clicked(move |_|begin_location_edit(&edit_state));
     let memory_state=browser.clone();
     browser.adjustment.connect_value_changed(move |_|remember_folder(&memory_state));
     let memory_state=browser.clone();
@@ -2547,13 +2570,15 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         forget_state.status.set_text("Visualizzazione della cartella ripristinata.");
     });
 
+    let state=browser.clone();compress_button.connect_clicked(move |_|zip_tab::compress_selection(&state));
+    let state=browser.clone();extract_button.connect_clicked(move |_|zip_tab::extract_selection(&state));
     update_toolbar_selection(&browser);
     if std::env::var_os("MELANIA_SMOKE_FILES_TOOLBAR").is_some(){
         let controls=vec![("cut",cut_button.clone().upcast::<gtk::Widget>()),
             ("copy",copy_button.clone().upcast()),("paste",paste_button.clone().upcast()),
             ("trash",trash_button.clone().upcast()),("properties",toolbar_properties.clone().upcast()),
             ("refresh",refresh_button.clone().upcast()),("terminal",terminal_button.clone().upcast()),
-            ("view",view_menu.clone().upcast())];
+            ("view",view_menu.clone().upcast()),("compress",compress_button.clone().upcast()),("extract",extract_button.clone().upcast())];
         root.connect_map(move |root|{
             let weak=root.downgrade();let controls=controls.clone();
             glib::timeout_add_local_once(Duration::from_millis(240),move ||{
@@ -2676,6 +2701,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         let typed = entry.text().to_string();
         let typed = typed.trim();
         if typed.contains("://") {
+            finish_location_edit(&state);
             state.location_switch.set_visible_child_name("browse");
             entry.set_text(&state.current.borrow().display().to_string());
             (state.open_remote)(typed.to_string());
@@ -2692,12 +2718,18 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
             state.location_switch.set_visible_child_name("browse");
             navigate(&state, target, true);
             state.location_button.grab_focus();
+        } else if target.is_file()&&zip_tab::is_zip(&target){
+            finish_location_edit(&state);
+            state.location_switch.set_visible_child_name("browse");
+            entry.set_text(&state.current.borrow().display().to_string());
+            (state.open_remote)(zip_tab::uri(&target));
         } else { state.status.set_text("Percorso non valido o non locale: nessuna navigazione effettuata."); }
     });
     let discard=gtk::EventControllerKey::new();
     let state=browser.clone();
     discard.connect_key_pressed(move |_,key,_,_| {
         if key!=gdk::Key::Escape {return glib::Propagation::Proceed;}
+        finish_location_edit(&state);
         state.location.set_text(&state.current.borrow().display().to_string());
         state.location_switch.set_visible_child_name("browse");
         state.location_button.grab_focus();
@@ -2962,13 +2994,10 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
             if path.is_file() { open_with_dialog(path); }
         }
     });
-    let selected = browser.selected.clone();
+    let state=browser.clone();
     open.connect_clicked(move |_| {
-        if let Some(path) = selected.borrow().as_ref() {
-            if let Err(err) = Command::new("xdg-open").arg(path).spawn() {
-                eprintln!("Melania Files: impossibile aprire {}: {err}", path.display());
-            }
-        }
+        let path=state.selected.borrow().clone();
+        if let Some(path)=path{activate_local_entry(&state,&path,path.is_dir());}
     });
     // Use the display clipboard for interoperable COPY. Internal CUT is deliberately
     // separate: we never advertise a MOVE to an external application until the
@@ -3059,7 +3088,6 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let do_refresh = refresh_button.clone();
     let do_search = browser.search.clone();
     let do_location = browser.location.clone();
-    let location_edit = browser.location_switch.clone();
     let rename_controls=rename_menu.clone();
     let do_hidden = hidden_toggle.clone();
     let do_copy = copy_button.clone();
@@ -3097,7 +3125,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
             .any(|entry|entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN));
         if mods.contains(gdk::ModifierType::CONTROL_MASK) {
             if key == gdk::Key::f { do_search.grab_focus(); return glib::Propagation::Stop; }
-            if key == gdk::Key::l { begin_location_edit(&location_edit,&do_location); return glib::Propagation::Stop; }
+            if key == gdk::Key::l { begin_location_edit(&toolbar_for_keys); return glib::Propagation::Stop; }
             if key == gdk::Key::h { do_hidden.set_active(!do_hidden.is_active()); return glib::Propagation::Stop; }
             if !typing {
                 if mods.contains(gdk::ModifierType::SHIFT_MASK)&&matches!(key,gdk::Key::d|gdk::Key::D) {
@@ -3193,6 +3221,7 @@ const MAX_RECENT_FILES_TABS: usize = 16;
 
 impl ClosedFilesTab {
     fn from_location(location: &str) -> Option<Self> {
+        if zip_tab::path_from_uri(location).is_some(){return Some(Self::Remote(location.to_owned()));}
         if location.contains("://") {
             let file = gio::File::for_uri(location);
             if file.uri().as_str() == location {
@@ -3456,10 +3485,17 @@ fn append_remote_tab(
     recently_closed: &Rc<RefCell<Vec<ClosedFilesTab>>>,
     next_tab_location: &Rc<RefCell<Option<ClosedFilesTab>>>,
 ) {
-    let title=Label::new(Some("Rete"));
-    title.set_tooltip_text(Some(uri));
-    let child=gio_remote::create(uri,title.clone());
-    append_file_page(notebook,tab_strip,headers,window,title,child,"folder-symbolic",new_button,recently_closed,next_tab_location);
+    if let Some(path)=zip_tab::path_from_uri(uri){
+        let title=Label::new(Some(&path.file_name().unwrap_or_default().to_string_lossy()));
+        title.set_tooltip_text(Some(uri));
+        let child=zip_tab::create(path);
+        append_file_page(notebook,tab_strip,headers,window,title,child,"package-x-generic",new_button,recently_closed,next_tab_location);
+    }else{
+        let title=Label::new(Some("Rete"));
+        title.set_tooltip_text(Some(uri));
+        let child=gio_remote::create(uri,title.clone());
+        append_file_page(notebook,tab_strip,headers,window,title,child,"folder-symbolic",new_button,recently_closed,next_tab_location);
+    }
 }
 /// Shared Nautilus-style tab bar for local and GVfs pages. The GTK Notebook
 /// still owns actual pages, while the compact headerbar renders their handles.
@@ -4095,7 +4131,9 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
         // widget tree. Initial async listing and thumbnails remain separate.
         let requested=explicitly_requested;
         let requested_uri=requested.as_deref()
-            .filter(|value|value.contains("://")).map(ToOwned::to_owned);
+            .filter(|value|value.contains("://")).map(ToOwned::to_owned)
+            .or_else(||requested.as_deref().map(PathBuf::from).filter(|path|path.is_file()&&zip_tab::is_zip(path))
+                .map(|path|zip_tab::uri(&path)));
         let starting=requested.as_deref().filter(|value|!value.contains("://"))
             .map(PathBuf::from).filter(|p|p.is_dir()).unwrap_or_else(home);
         let title=starting.file_name().map(|s|s.to_string_lossy().into_owned())
@@ -4156,14 +4194,14 @@ fn setup_melania_icon_theme() {
                          "system-search-symbolic", "list-add-symbolic", "edit-copy-symbolic", "edit-paste-symbolic",
                          "edit-cut-symbolic", "document-edit-symbolic", "user-trash-symbolic",
                          "view-sort-ascending-symbolic", "view-list-symbolic", "view-more-symbolic",
-                         "view-refresh-symbolic","document-properties-symbolic","utilities-terminal-symbolic"] {
+                         "view-refresh-symbolic","document-properties-symbolic","utilities-terminal-symbolic","archive-create-symbolic","archive-extract-symbolic"] {
             let name=files_toolbar_icon_name(standard);
             assert!(name.starts_with("melania-files-"),"original toolbar glyph missing: {standard}");
             let icon=icons.lookup_icon(&name, &[], 22, 1, gtk::TextDirection::None, gtk::IconLookupFlags::empty());
             let path=icon.file().and_then(|file|file.path()).expect("toolbar glyph must resolve to a file");
             assert!(distinct.insert(std::fs::read(path).expect("toolbar glyph readable")),"duplicate toolbar glyph: {name}");
         }
-        eprintln!("MELANIA_FILES_TOOLBAR_GLYPHS=17");
+        eprintln!("MELANIA_FILES_TOOLBAR_GLYPHS=19");
         let mut places=std::collections::HashSet::new();
         for name in ["user-home","folder-desktop","folder-documents","folder-pictures","folder-download",
                      "folder-music","folder-videos","drive-harddisk","user-trash","user-trash-full"] {

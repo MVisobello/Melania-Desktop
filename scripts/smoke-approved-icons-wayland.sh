@@ -17,7 +17,7 @@ cleanup() {
 }
 trap cleanup EXIT
 export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
-export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1 MELANIA_SMOKE_DRAWER=1 MELANIA_SMOKE_FILES_GRID=1 MELANIA_SMOKE_FILES_TOOLBAR=1 MELANIA_SMOKE_FOLDER_MEMORY=1
+export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1 MELANIA_SMOKE_AERO_INTENSITY=1 MELANIA_SMOKE_TASKBAR_PREVIEW=1 MELANIA_SMOKE_FILES_VIEW=1 MELANIA_SMOKE_FOLDER_HOVER=1 MELANIA_SMOKE_DRAWER=1 MELANIA_SMOKE_FILES_GRID=1 MELANIA_SMOKE_FILES_TOOLBAR=1 MELANIA_SMOKE_FOLDER_MEMORY=1 MELANIA_SMOKE_FILES_ZIP=1
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -p "$HOME/Desktop" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
 printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
@@ -84,7 +84,7 @@ for _ in $(seq 1 240); do
      grep -Fqx 'MELANIA_APPROVED_START_FAVORITES=gold-star' "$log" &&
      grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-desktop' "$log" &&
      grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-archive' "$log" &&
-     grep -Fqx 'MELANIA_FILES_TOOLBAR_GLYPHS=17' "$log" &&
+     grep -Fqx 'MELANIA_FILES_TOOLBAR_GLYPHS=19' "$log" &&
      grep -Fqx 'MELANIA_FILES_SIDEBAR_COLOR_ICONS=10' "$log" &&
      grep -Fqx 'MELANIA_DESKTOP_TRASH first=true files=0' "$log" &&
      grep -q '^MELANIA_FILES_LISTING_READY count=[1-9]' "$log"; then found=1; break; fi
@@ -584,6 +584,93 @@ grep -Fqx "MELANIA_FOLDER_SCROLL_RESTORED view=medium-icons value=$saved_scroll"
 sleep .4
 scrot -z -o "$out/melania-files-folder-memory-restored.png"
 echo 'MELANIA_FOLDER_MEMORY_REAL=PASS' | tee -a "$log"
+# A real ZIP fixture, browsed by double-click and extracted/compressed through
+# actual visible controls, never an executed member or an existing overwrite.
+zip_fixture="$HOME/Documenti/ZIP-Prova"
+mkdir -p "$zip_fixture"
+printf 'file originale per compressione\n' > "$zip_fixture/Originale.txt"
+python3 - "$zip_fixture/Prova.zip" <<'PYZIP'
+import sys,zipfile
+with zipfile.ZipFile(sys.argv[1],"w",compression=zipfile.ZIP_DEFLATED) as z:
+    z.writestr("Cartella/Nota.txt","contenuto ZIP verificato\n")
+    z.writestr("Leggimi.txt","altro file\n")
+PYZIP
+go_location "$zip_fixture"
+sleep .6
+# New folder inherits global medium mode; switch to Details deliberately.
+xdotool key --clearmodifiers ctrl+5
+for _ in $(seq 1 100); do grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=details count=2' "$log" && break; sleep .1; done
+grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=details count=2' "$log"
+sleep .5
+grid_mouse details 2 2 click --repeat 2 1
+for _ in $(seq 1 100); do grep -Fqx 'MELANIA_ZIP_TAB_RENDER depth=0 count=2' "$log" && break; sleep .1; done
+grep -Fqx 'MELANIA_ZIP_TAB_RENDER depth=0 count=2' "$log" || { scrot -z -o "$out/melania-zip-open-failure.png"; cat "$log"; exit 1; }
+sleep .5
+scrot -z -o "$out/melania-files-zip-root.png"
+zip_click(){
+  local name="$1" x y
+  read -r x y < <(awk -v key="$name" '$1=="MELANIA_ZIP_CONTROL" && $2==key {x=$3;y=$4} END {print x,y}' "$log")
+  [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]]
+  shift
+  xdotool mousemove "$((x+59))" "$((y+57))" "$@"
+}
+zip_click row0 click --repeat 2 1
+for _ in $(seq 1 100); do grep -Fqx 'MELANIA_ZIP_TAB_RENDER depth=1 count=1' "$log" && break; sleep .1; done
+grep -Fqx 'MELANIA_ZIP_TAB_RENDER depth=1 count=1' "$log"
+sleep .4
+scrot -z -o "$out/melania-files-zip-cartella.png"
+zip_click up click 1
+sleep .4
+zip_click all click 1
+zip_confirm(){
+  local mode="$1" title="$2" marker="$3" dialog_id=""
+  for _ in $(seq 1 100); do grep -Fqx "MELANIA_ZIP_DIALOG_READY compression=$mode" "$log" && break; sleep .1; done
+  grep -Fqx "MELANIA_ZIP_DIALOG_READY compression=$mode" "$log"
+  for _ in $(seq 1 50); do
+    dialog_id="$("$BIN/melania-winctl" list | awk -F '\t' -v title="$title" 'index($4,title) {print $1;exit}')"
+    [[ "$dialog_id" =~ ^[0-9]+$ ]] && break
+    sleep .1
+  done
+  [[ "$dialog_id" =~ ^[0-9]+$ ]]
+  "$BIN/melania-winctl" activate "$dialog_id"
+  xdotool windowfocus --sync "$HOST_WINDOW"
+  sleep .4
+  scrot -z -o "$out/melania-files-zip-dialog-$mode.png"
+  # The entry was focused by the real modal; Enter confirms its default
+  # NEW destination, which is independently verified on disk below.
+  xdotool key --clearmodifiers Return
+  for _ in $(seq 1 100); do grep -Fqx "$marker" "$log" && break; sleep .1; done
+  grep -Fqx "$marker" "$log" || { scrot -z -o "$out/melania-files-zip-operation-failure-$mode.png"; cat "$log"; exit 1; }
+}
+zip_confirm false 'Estrai da ZIP' 'MELANIA_ZIP_EXTRACT_REAL=PASS'
+test "$(cat "$zip_fixture/Prova-estratto/Cartella/Nota.txt")" = 'contenuto ZIP verificato'
+test "$(cat "$zip_fixture/Prova-estratto/Leggimi.txt")" = 'altro file'
+test -f "$zip_fixture/Prova.zip"
+"$BIN/melania-winctl" activate "$files"
+xdotool windowfocus --sync "$HOST_WINDOW"
+xdotool key --clearmodifiers ctrl+w
+sleep .7
+# Folder watcher may have seen the new extraction while its tab was hidden.
+toolbar_click refresh
+for _ in $(seq 1 100); do grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=details count=3' "$log" && break; sleep .1; done
+grep -Fqx 'MELANIA_FILES_VIEW_RENDERED mode=details count=3' "$log"
+sleep .4
+# Folder-first ordering: extracted directory, Originale.txt, Prova.zip.
+grid_mouse details 3 2 click 1
+toolbar_click compress
+zip_confirm true 'Comprimi in ZIP' 'MELANIA_ZIP_COMPRESS_REAL=PASS'
+python3 - "$zip_fixture" <<'PYZIPCHECK'
+from pathlib import Path
+import sys,zipfile
+root=Path(sys.argv[1])
+with zipfile.ZipFile(root/"Originale.txt.zip") as z:
+    assert z.namelist()==["Originale.txt"]
+    assert z.read("Originale.txt")== (root/"Originale.txt").read_bytes()
+    assert z.testzip() is None
+PYZIPCHECK
+echo 'MELANIA_ZIP_REAL=PASS' | tee -a "$log"
+"$BIN/melania-winctl" activate "$files"
+xdotool windowfocus --sync "$HOST_WINDOW"
 go_location "$HOME"
 sleep .8
 
