@@ -7,6 +7,8 @@ use gtk4_layer_shell::{Edge, Layer, LayerShell};
 use std::{cell::{Cell,RefCell}, path::{Path, PathBuf}, process::Command, rc::Rc, time::Duration};
 use melania_desktop_core::{Selection, list_desktop, create_unique_folder};
 
+mod output_wallpapers;
+
 const APP_ID: &str = "org.melaniadesktop.Desktop";
 const WALLPAPER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/wallpaper.png");
 
@@ -394,11 +396,11 @@ fn build(app: &Application) {
     gtk::glib::timeout_add_local(Duration::from_millis(700),move ||{
         if let Ok(next)=melania_config::load() {
             let mut prior=live_prefs.borrow_mut();
-            if prior.desktop_wallpaper!=next.desktop_wallpaper {
+            if !output_wallpapers::supported() && prior.desktop_wallpaper!=next.desktop_wallpaper {
                 let selected=gio::File::for_path(wallpaper_path(&next));
                 live_picture.set_file(Some(&selected));
             }
-            if prior.desktop_wallpaper_fit!=next.desktop_wallpaper_fit {
+            if !output_wallpapers::supported() && prior.desktop_wallpaper_fit!=next.desktop_wallpaper_fit {
                 live_picture.set_content_fit(wallpaper_fit(&next.desktop_wallpaper_fit));
             }
             if prior.desktop_show_icons!=next.desktop_show_icons {
@@ -762,6 +764,7 @@ fn build(app: &Application) {
     }
     window.set_child(Some(&overlay));
     window.present();
+    output_wallpapers::install(app,&window,&wallpaper);
 }
 
 
