@@ -18,14 +18,14 @@ class PhasedSessionAndStartTests(unittest.TestCase):
         self.assertIn('for _ in 0..12{',start)
         self.assertIn('Duration::from_millis(16)',start)
         self.assertIn('rows.append(&button);',start)
-        self.assertIn('searchable.borrow_mut().push((button,name,Some(app.category()),id))',start)
+        self.assertIn('searchable.borrow_mut().push((button,name,keywords,Some(app.category()),id))',start)
         self.assertLess(start.index('scroll.set_child(Some(&apps_box))'),start.index('gio::AppInfo::all()'))
 
     def test_existing_search_filter_and_actions_remain_live(self):
         self.assertIn('query.connect_changed(move |q|',PANEL)
         self.assertIn('let rows=searchable.borrow();',PANEL)
-        self.assertIn('for (button,keywords,kind,id) in rows.iter()',PANEL)
-        self.assertIn('let first=searchable_for_enter.borrow().iter()',PANEL)
+        self.assertIn('for (index,(button,name,keywords,kind,id)) in rows.iter().enumerate()',PANEL)
+        self.assertIn('let first=first_for_enter.borrow().clone()',PANEL)
         self.assertIn('if let Some(button)=first {button.emit_clicked();}',PANEL)
         self.assertIn('start_history::record_launch(id);',PANEL)
         self.assertIn('start_app_context(&button,id,',PANEL)

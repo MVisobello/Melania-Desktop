@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export MELANIA_ROOT="$ROOT"
 BIN="$ROOT/target/debug"
+export PATH="$BIN:$PATH"
 mkdir -p "$ROOT/reports/approved-icons"
 out="$ROOT/reports/approved-icons"
 tmp="$(mktemp -d)"
@@ -14,12 +15,35 @@ cleanup() {
 }
 trap cleanup EXIT
 export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
-export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1
+export GDK_BACKEND=wayland MELANIA_SMOKE_APPROVED_ICONS=1 MELANIA_SMOKE_FILES_LISTING=1 MELANIA_SMOKE_START_SEARCH=1
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
-mkdir -p "$HOME/Desktop/Archivio" "$HOME/Desktop/Desktop" "$HOME/Desktop/Immagini" "$HOME/Desktop/Progetti" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
+mkdir -p "$HOME/Desktop" "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
 printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' > "$XDG_CONFIG_HOME/user-dirs.dirs"
 printf 'icon_theme=Melania-Fluent-Light\naero_glass=true\n' > "$XDG_CONFIG_HOME/melania/settings.conf"
 printf 'Materiale dimostrativo\n' > "$HOME/Note.txt"
+# An actual installed desktop entry that records its launch, plus a competing
+# description-only match. Neither fixture starts a network app or touches host files.
+mkdir -p "$XDG_DATA_HOME/applications"
+printf '#!/bin/sh\nprintf "launched\\n" > "%s"\n' "$tmp/search-launched" > "$tmp/search-launch"
+chmod 700 "$tmp/search-launch"
+cat > "$XDG_DATA_HOME/applications/melania-search-probe.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Zeta Melania Search Probe
+Comment=Disposable local search verification
+Exec=$tmp/search-launch
+Icon=utilities-terminal
+Categories=Utility;
+EOF
+cat > "$XDG_DATA_HOME/applications/melania-search-decoy.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Zebra Decoy
+Comment=Zeta Melania Search Probe
+Exec=/bin/false
+Icon=utilities-terminal
+Categories=Utility;
+EOF
 log="$out/approved-icons.log"
 "$BIN/melania-compositor" --command "$BIN/melania-desktop-surface" --command "$BIN/melania-panel" --command "$BIN/melania-files" >"$log" 2>&1 &
 pid=$!
@@ -28,8 +52,12 @@ for _ in $(seq 1 240); do
   kill -0 "$pid" || { cat "$log"; exit 1; }
   if grep -Fqx 'MELANIA_PANEL_ICON_THEME_SELECTED=Melania-Fluent-Light' "$log" &&
      grep -Fqx 'MELANIA_APPROVED_START_LOOKUP=LunaA' "$log" &&
+     grep -Fqx 'MELANIA_APPROVED_START_CATEGORIES=distinct' "$log" &&
+     grep -Fqx 'MELANIA_APPROVED_START_FAVORITES=gold-star' "$log" &&
      grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-desktop' "$log" &&
      grep -Fqx 'MELANIA_APPROVED_FOLDER_LOOKUP=folder-archive' "$log" &&
+     grep -Fqx 'MELANIA_FILES_TOOLBAR_GLYPHS=14' "$log" &&
+     grep -Fqx 'MELANIA_DESKTOP_TRASH first=true files=0' "$log" &&
      grep -q '^MELANIA_FILES_LISTING_READY count=[1-9]' "$log"; then found=1; break; fi
   sleep .15
 done
@@ -52,12 +80,94 @@ sleep 2
 scrot -z -o "$out/melania-luna-a-archive-copper-files.png"
 "$BIN/melania-winctl" minimize "$files"
 sleep 1
+# A fresh empty profile gets exactly one virtual system shortcut.
+scrot -z -o "$out/melania-first-boot-desktop.png"
+test -z "$(find "$HOME/Desktop" -mindepth 1 -maxdepth 1 -print -quit)"
+xdotool mousemove 70 70 click --repeat 2 --delay 100 1
+trash=''
+for _ in $(seq 1 100); do
+  trash="$("$BIN/melania-winctl" list | awk -F '\t' '/Cestino — Melania Files/ {print $1;exit}')"
+  [[ "$trash" =~ ^[0-9]+$ ]] && break
+  sleep .15
+done
+[[ "$trash" =~ ^[0-9]+$ ]] || { cat "$log"; "$BIN/melania-winctl" list; exit 1; }
+grep -Fqx 'MELANIA_DESKTOP_TRASH_OPEN_REQUEST' "$log" || { cat "$log"; exit 1; }
+grep -Fqx 'MELANIA_FILES_TRASH_WINDOW_PRESENTED' "$log" || { cat "$log"; exit 1; }
+scrot -z -o "$out/melania-desktop-trash-window.png"
+"$BIN/melania-winctl" close "$trash"
+# Hide only the virtual shortcut through the same persistent setting used
+# by the real desktop menu and Settings page. No content is modified.
+printf '\ndesktop_show_trash=false\n' >> "$XDG_CONFIG_HOME/melania/settings.conf"
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_DESKTOP_TRASH_VISIBLE=false' "$log" && break
+  sleep .15
+done
+grep -Fqx 'MELANIA_DESKTOP_TRASH_VISIBLE=false' "$log" || { cat "$log"; exit 1; }
+sleep 1
+scrot -z -o "$out/melania-first-boot-trash-hidden.png"
+sed -i 's/^desktop_show_trash=false$/desktop_show_trash=true/' "$XDG_CONFIG_HOME/melania/settings.conf"
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_DESKTOP_TRASH_VISIBLE=true' "$log" && break
+  sleep .15
+done
+grep -Fqx 'MELANIA_DESKTOP_TRASH_VISIBLE=true' "$log" || { cat "$log"; exit 1; }
+# Real files added later must remain visible and never replace the first icon.
+mkdir -p "$HOME/Desktop/Archivio" "$HOME/Desktop/Desktop" "$HOME/Desktop/Immagini" "$HOME/Desktop/Progetti"
+for _ in $(seq 1 100); do
+  if grep -Fqx 'MELANIA_DESKTOP_TRASH first=true files=4' "$log"; then break; fi
+  sleep .15
+done
+grep -Fqx 'MELANIA_DESKTOP_TRASH first=true files=4' "$log" || { cat "$log"; exit 1; }
+test "$(find "$HOME/Desktop" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 4
+sleep 1
 scrot -z -o "$out/melania-luna-a-desktop.png"
+# Xvfb has no window manager to assign X11 keyboard focus. Use the same
+# explicit host-focus procedure as the full real desktop keyboard test.
+HOST_WINDOW="$(xdotool search --onlyvisible --pid "$pid" 2>/dev/null | head -n1 || true)"
+if [[ -z "$HOST_WINDOW" ]]; then
+  HOST_WINDOW="$(xdotool search --onlyvisible --name . 2>/dev/null | head -n1 || true)"
+fi
+[[ -n "$HOST_WINDOW" ]]
+xdotool windowfocus --sync "$HOST_WINDOW"
 # Actual Start button press in the taskbar on the 1280x800 isolated host.
 xdotool mousemove 32 773 click 1
 sleep 1
 grep -Fqx 'MELANIA_APPROVED_START_LAYOUT=two-columns' "$log" || { cat "$log"; exit 1; }
 scrot -z -o "$out/melania-luna-a-start.png"
+# Exercise the real focused search entry after opening Start via the panel.
+for _ in $(seq 1 100); do
+  grep -Fqx 'MELANIA_START_SEARCH_CATALOG_READY' "$log" && break
+  sleep .1
+done
+grep -Fqx 'MELANIA_START_SEARCH_CATALOG_READY' "$log" || { cat "$log"; exit 1; }
+search() {
+  local text="$1" expected="$2"
+  xdotool key --clearmodifiers ctrl+a
+  xdotool type --clearmodifiers --delay 35 "$text"
+  for _ in $(seq 1 100); do
+    grep -Eq "$expected" "$log" && return 0
+    sleep .1
+  done
+  scrot -z -o "$out/melania-start-search-failure.png"
+  cat "$log"; return 1
+}
+search 'firef' '^MELANIA_START_RESULTS query=firef count=[1-9][0-9]* first=Firefox'
+scrot -z -o "$out/melania-start-search-firefox.png"
+search 'risoluzione' '^MELANIA_START_RESULTS query=risoluzione count=[1-9][0-9]* first=Impostazioni · Schermo$'
+search 'documenti' '^MELANIA_START_RESULTS query=documenti count=[1-9][0-9]* first=Cartella · Documenti$'
+search 'nonexistentzzqq987' '^MELANIA_START_RESULTS query=nonexistentzzqq987 count=0 first=-$'
+xdotool key Return
+test ! -e "$tmp/search-launched"
+search 'probe zeta' '^MELANIA_START_RESULTS query=probe zeta count=2 first=Zeta Melania Search Probe$'
+search 'ZETA MELANIA SEARCH PROBE' '^MELANIA_START_RESULTS query=zeta melania search probe count=2 first=Zeta Melania Search Probe$'
+scrot -z -o "$out/melania-start-search-ranked.png"
+xdotool key Return
+for _ in $(seq 1 100); do
+  [[ -f "$tmp/search-launched" ]] && break
+  sleep .1
+done
+grep -Fqx launched "$tmp/search-launched"
+echo 'MELANIA_START_SEARCH_REAL=PASS' | tee -a "$log"
 python3 - "$out" <<'PY'
 from PIL import Image,ImageChops
 from pathlib import Path
@@ -67,6 +177,12 @@ files=Image.open(out/'melania-luna-a-archive-copper-files.png').convert('RGB')
 start=Image.open(out/'melania-luna-a-start.png').convert('RGB')
 desktop=Image.open(out/'melania-luna-a-desktop.png').convert('RGB')
 assert files.size==desktop.size==start.size==(1280,800)
+fresh=Image.open(out/'melania-first-boot-desktop.png').convert('RGB')
+hidden=Image.open(out/'melania-first-boot-trash-hidden.png').convert('RGB')
+assert fresh.size==hidden.size==(1280,800)
+delta=ImageChops.difference(fresh.crop((12,15,140,130)),hidden.crop((12,15,140,130)))
+assert sum(1 for p in delta.getdata() if max(p)>12)>=300, 'Trash visibility did not change desktop pixels'
+
 assert sum(1 for p in ImageChops.difference(files,desktop).getdata() if max(p)>12)>=100000, 'Files did not minimize'
 difference=ImageChops.difference(desktop.crop((0,100,540,748)),start.crop((0,100,540,748)))
 changed=sum(1 for r,g,b in difference.getdata() if max(r,g,b)>12)

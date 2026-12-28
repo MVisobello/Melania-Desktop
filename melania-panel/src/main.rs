@@ -5,6 +5,7 @@ mod window_groups;
 mod session_actions;
 mod start_history;
 mod start_favorites;
+mod start_search;
 mod battery_indicator;
 mod battery_model;
 mod panel_preferences;
@@ -197,6 +198,7 @@ fn packaged_core_app_icon(name: &str) -> Option<Image> {
         "applications-office" => include_bytes!("../../branding/Melania/64x64/apps/applications-office.png"),
         "applications-science" => include_bytes!("../../branding/Melania/64x64/apps/accessories-calculator.png"),
         "applications-system" => include_bytes!("../../branding/Melania/64x64/apps/applications-system.png"),
+        "melania-start-favorites" => include_bytes!("../../branding/Melania/64x64/apps/melania-start-favorites.png"),
         "applications-other" => include_bytes!("../../branding/Melania/64x64/apps/system-file-manager.png"),
         "wine" => include_bytes!("../../branding/Melania/64x64/apps/system-software-install.png"),
         "preferences-system" => include_bytes!("../../branding/Melania/64x64/apps/preferences-system.png"),
@@ -427,6 +429,15 @@ impl StartApp {
     fn name(&self)->String{
         match self {Self::Builtin(_,name,_)=> (*name).into(),Self::Installed(app)=>app.name().to_string()}
     }
+    fn search_keywords(&self)->String {
+        match self {
+            Self::Builtin("melania-files",..)=>"melania files gestore file esplora cartelle".into(),
+            Self::Builtin(..)=>"melania settings preferenze configurazione".into(),
+            Self::Installed(app)=>format!("{} {} {} {}",
+                app.display_name(),app.description().unwrap_or_default(),
+                app.id().unwrap_or_default(),app.executable().unwrap_or_default().display()),
+        }
+    }
     fn icon(&self)->Image{
         match self {
             Self::Builtin(_,_,icon)=>icon_with_fallback(icon,if *icon=="org.melaniadesktop.Files" {"system-file-manager"}else{"preferences-system"}),
@@ -605,7 +616,7 @@ fn start_window(app:&Application)->ApplicationWindow {
     let nav=GtkBox::new(Orientation::Vertical,5);
     nav.add_css_class("melania-launcher-nav");
     let browse=icon_row("Tutte le app","view-grid-symbolic","melania-launcher-nav-item");
-    let back=icon_row("Preferiti","starred-symbolic","melania-launcher-nav-item");
+    let back=icon_row("Preferiti","melania-start-favorites","melania-launcher-nav-item");
     nav.append(&browse);
     nav.append(&back);
     nav.append(&label("Categorie","melania-launcher-category-heading"));
@@ -689,8 +700,11 @@ fn start_window(app:&Application)->ApplicationWindow {
     *repaint.borrow_mut()=Some(update_grid.clone());
     update_grid();
 
-    type LauncherRows=Rc<RefCell<Vec<(Button,String,Option<usize>,Option<String>)>>>;
+    type LauncherRows=Rc<RefCell<Vec<(Button,String,String,Option<usize>,Option<String>)>>>;
     let searchable:LauncherRows=Rc::new(RefCell::new(Vec::new()));
+    let first_search_result:Rc<RefCell<Option<Button>>>=Rc::new(RefCell::new(None));
+    let search_ordered=Rc::new(Cell::new(false));
+    let catalog_ready=Rc::new(Cell::new(false));
     let category=Rc::new(Cell::new(0usize));
     let selected_favorites=Rc::new(Cell::new(false));
     let apply_filter:Rc<dyn Fn()>={
@@ -699,6 +713,10 @@ fn start_window(app:&Application)->ApplicationWindow {
         let browse=browse.downgrade();let back=back.downgrade();
         let category_buttons=Rc::downgrade(&category_buttons);
         let selected_favorites=selected_favorites.clone();
+        let rows_box=rows.clone();
+        let first_search_result=first_search_result.clone();
+        let search_ordered=search_ordered.clone();
+        let catalog_ready=catalog_ready.clone();
         Rc::new(move ||{
             let term=query.text().trim().to_lowercase();
             let filter=category.get();
@@ -707,7 +725,7 @@ fn start_window(app:&Application)->ApplicationWindow {
             title.set_text(caption);
             let recent=if term.is_empty() && filter==start_favorites::RECENT_CATEGORY {start_history::recent()}else{Vec::new()};
             let rows=searchable.borrow();
-            let populated=rows.iter().filter_map(|(_,_,kind,_)|*kind).fold(0,|mask,group|mask|group);
+            let populated=rows.iter().filter_map(|(_,_,_,kind,_)|*kind).fold(0,|mask,group|mask|group);
             let highlight=|button:&Button,active|{
                 if active {button.add_css_class("melania-launcher-nav-active");}
                 else {button.remove_css_class("melania-launcher-nav-active");}
@@ -721,15 +739,43 @@ fn start_window(app:&Application)->ApplicationWindow {
                 }
             }
             let mut visible=0;
-            for (button,keywords,kind,id) in rows.iter(){
-                let matches=if !term.is_empty(){keywords.contains(&term)}
+            let mut matches_ranked=Vec::new();
+            for (index,(button,name,keywords,kind,id)) in rows.iter().enumerate(){
+                let rank=if !term.is_empty(){start_search::rank(&term,name,keywords)}else{None};
+                let matches=if !term.is_empty(){rank.is_some()}
                     else if filter==start_favorites::RECENT_CATEGORY {
                         id.as_ref().is_some_and(|id|recent.contains(id))
                     } else {kind.is_some_and(|mask|filter==0||mask & (1usize<<filter)!=0)};
                 button.set_visible(matches);
                 visible+=usize::from(matches);
+                if let Some(rank)=rank{matches_ranked.push((rank,index));}
             }
+            matches_ranked.sort_unstable();
+            *first_search_result.borrow_mut()=matches_ranked.first()
+                .map(|&(_,i)|rows[i].0.clone());
+            // Display exactly the order used by Enter. Restore the original
+            // catalog order when the query clears; no approved layout change.
+            if !term.is_empty() || search_ordered.replace(false) {
+                let mut ordered=matches_ranked.iter().map(|&(_,i)|i).collect::<Vec<_>>();
+                let mut matched=vec![false;rows.len()];
+                for &i in &ordered{matched[i]=true;}
+                ordered.extend((0..rows.len()).filter(|&i|!matched[i]));
+                let mut previous:Option<&Button>=None;
+                for i in ordered {
+                    let button=&rows[i].0;
+                    rows_box.reorder_child_after(button,previous);
+                    previous=Some(button);
+                }
+                search_ordered.set(!term.is_empty());
+            }
+            empty.set_text(if !catalog_ready.get() && !term.is_empty(){
+                "Ricerca applicazioni in corso…"
+            }else{"Nessun risultato."});
             empty.set_visible(visible==0);
+            if std::env::var_os("MELANIA_SMOKE_START_SEARCH").is_some() && catalog_ready.get() && !term.is_empty(){
+                let first=matches_ranked.first().map(|&(_,i)|rows[i].1.as_str()).unwrap_or("-");
+                eprintln!("MELANIA_START_RESULTS query={term} count={visible} first={first}");
+            }
         })
     };
     for (index,button) in std::iter::once((0,&browse)).chain(category_buttons.iter().map(|(index,button)|(*index,button))){
@@ -767,11 +813,11 @@ fn start_window(app:&Application)->ApplicationWindow {
         target.set_visible_child_name(if typed || !search_pref.get(){"catalog"}else{"favorites"});
         filter();
     });
-    let searchable_for_enter=searchable.clone();
+    let first_for_enter=first_search_result.clone();
+    let ready_for_enter=catalog_ready.clone();
     query.connect_activate(move |entry|{
-        if entry.text().trim().is_empty(){return;}
-        let first=searchable_for_enter.borrow().iter()
-            .find(|(button,_,_,_)|button.is_visible()).map(|(button,_,_,_)|button.clone());
+        if entry.text().trim().is_empty() || !ready_for_enter.get(){return;}
+        let first=first_for_enter.borrow().clone();
         if let Some(button)=first {button.emit_clicked();}
     });
     let reopened=body.clone();let reset_category=category.clone();
@@ -792,10 +838,11 @@ fn start_window(app:&Application)->ApplicationWindow {
             let Some(owner)=owner.upgrade()else{return;};
             let button=start_app_button(&app,&owner,false);
             if let Some(id)=app.id(){start_app_context(&button,id,ids.clone(),repaint.clone(),status.clone());}
-            let name=app.name().to_lowercase();
+            let name=app.name();
+            let keywords=app.search_keywords();
             let id=match &app {StartApp::Builtin(_,_,desktop)=>Some((*desktop).into()),_=>app.id()};
             rows.append(&button);
-            searchable.borrow_mut().push((button,name,Some(app.category()),id));
+            searchable.borrow_mut().push((button,name,keywords,Some(app.category()),id));
         })
     };
     for app in START_BUILTINS {catalog_app_row(app);}
@@ -815,7 +862,7 @@ fn start_window(app:&Application)->ApplicationWindow {
             if let Err(e)=app_command("melania-settings").and_then(|mut cmd|cmd.arg(page).spawn()){eprintln!("Melania settings search: {e}");}
             else if let Some(owner)=owner.upgrade(){hide_start_surface(&owner);}
         });
-        rows.append(&button);searchable.borrow_mut().push((button,format!("{} {keywords}",caption.to_lowercase()),None,None));
+        rows.append(&button);searchable.borrow_mut().push((button,caption,keywords.to_owned(),None,None));
     }
     for (name,kind,icon) in [
         ("Cartella personale","HOME","user-home"),("Scrivania","DESKTOP","user-desktop"),
@@ -831,7 +878,7 @@ fn start_window(app:&Application)->ApplicationWindow {
             } else if let Some(owner)=owner.upgrade(){hide_start_surface(&owner);}
         });
         rows.append(&button);
-        searchable.borrow_mut().push((button,format!("{} {}",caption.to_lowercase(),kind.to_lowercase()),None,None));
+        searchable.borrow_mut().push((button,caption,kind.to_owned(),None,None));
     }
     apply_filter();
     let once=Cell::new(false);
@@ -839,6 +886,7 @@ fn start_window(app:&Application)->ApplicationWindow {
         let _categories=&category_buttons;
         if !surface.is_visible() || once.replace(true){return;}
         let (cache,ids,paint,render,filter)=(installed.clone(),ids.clone(),update_grid.clone(),catalog_app_row.clone(),apply_filter.clone());
+        let catalog_ready=catalog_ready.clone();
         glib::timeout_add_local_once(Duration::from_millis(75),move ||{
             let started=Instant::now();
             let mut all=gio::AppInfo::all().into_iter()
@@ -857,13 +905,17 @@ fn start_window(app:&Application)->ApplicationWindow {
             let count=queued.len();
             glib::timeout_add_local(Duration::from_millis(16),move ||{
                 for _ in 0..12{if let Some(app)=queued.pop_front(){render(app);}else{break;}}
-                filter();
                 if queued.is_empty(){
+                    catalog_ready.set(true);
+                    filter();
+                    if std::env::var_os("MELANIA_SMOKE_START_SEARCH").is_some(){
+                        eprintln!("MELANIA_START_SEARCH_CATALOG_READY");
+                    }
                     if std::env::var_os("MELANIA_PROFILE_START").is_some(){
                         eprintln!("MELANIA_START_ROWS_MS={} count={count}",widget_started.elapsed().as_millis());
                     }
                     glib::ControlFlow::Break
-                }else{glib::ControlFlow::Continue}
+                }else{filter();glib::ControlFlow::Continue}
             });
         });
     });
@@ -2606,6 +2658,22 @@ fn setup_melania_icon_theme() {
             let path = icon.file().and_then(|file| file.path()).expect("Luna A must resolve to theme file");
             assert_eq!(std::fs::read(&path).expect("theme SVG must be readable"), include_bytes!("../../branding/icons/approved/melania-start.svg").as_slice());
             eprintln!("MELANIA_APPROVED_START_LOOKUP=LunaA");
+            // The actual Start-category lookups must not use duplicate gear art.
+            let category_art=|name:&str| {
+                let icon=icons.lookup_icon(name,&[],18,1,gtk::TextDirection::None,gtk::IconLookupFlags::empty());
+                let path=icon.file().and_then(|file|file.path()).expect("category icon must resolve to theme file");
+                std::fs::read(path).expect("category artwork readable")
+            };
+            let system_tools=category_art("applications-system");
+            let preferences=category_art("preferences-system");
+            assert_ne!(system_tools,preferences,"system tools and preferences must have distinct artwork");
+            assert!(String::from_utf8_lossy(&system_tools).contains("#8EF0C8"),"system tools should show activity trace");
+            eprintln!("MELANIA_APPROVED_START_CATEGORIES=distinct");
+            let favorites=category_art("melania-start-favorites");
+            assert_ne!(favorites,preferences,"favorites must not use a gear");
+            assert_ne!(favorites,system_tools,"favorites must not use a monitor");
+            assert!(String::from_utf8_lossy(&favorites).contains("#FFD45B"),"favorites should show the original gold star");
+            eprintln!("MELANIA_APPROVED_START_FAVORITES=gold-star");
             // The desktop entries on the integration runner provide real
             // Firefox, Chrome, Edge, htop and CMake icons. Verify the actual
             // GIcon lookups used in Start and pins, rather than theme aliases.

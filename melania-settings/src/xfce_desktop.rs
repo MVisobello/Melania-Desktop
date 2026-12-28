@@ -79,6 +79,19 @@ pub fn page()->GtkBox {
     row.append(&icons);
     body.append(&row);
 
+    let trash_row=GtkBox::new(Orientation::Horizontal,12);
+    trash_row.add_css_class("settings-card");
+    let trash_words=GtkBox::new(Orientation::Vertical,4);
+    trash_words.set_hexpand(true);
+    trash_words.append(&label("Mostra il Cestino","settings-row-title"));
+    trash_words.append(&label("Mostra o nasconde soltanto l'icona; il contenuto del Cestino resta intatto.",
+        "settings-row-description"));
+    trash_row.append(&trash_words);
+    let trash=Switch::builder().active(prefs.desktop_show_trash).build();
+    trash.set_valign(gtk::Align::Center);
+    trash_row.append(&trash);
+    body.append(&trash_row);
+
     let actions=GtkBox::new(Orientation::Horizontal,8);
     let apply=Button::with_label("Applica alla scrivania");
     apply.add_css_class("settings-save");
@@ -94,6 +107,7 @@ pub fn page()->GtkBox {
     let input=path.clone();
     let mode=fit.clone();
     let visibility=icons.clone();
+    let trash_visibility=trash.clone();
     let status=feedback.clone();
     apply.connect_clicked(move |_|{
         let image=input.text().trim().to_string();
@@ -110,6 +124,7 @@ pub fn page()->GtkBox {
             1=>"contain",2=>"fill",_=>"cover"
         }.to_owned();
         latest.desktop_show_icons=visibility.is_active();
+        latest.desktop_show_trash=trash_visibility.is_active();
         match melania_config::save(&latest){
             Ok(())=>status.set_text(
                 "Preferenze salvate. Lo sfondo e le icone verranno aggiornati sulla scrivania Melania."),
@@ -127,11 +142,13 @@ pub fn page()->GtkBox {
         latest.desktop_wallpaper=defaults.desktop_wallpaper;
         latest.desktop_wallpaper_fit=defaults.desktop_wallpaper_fit;
         latest.desktop_show_icons=defaults.desktop_show_icons;
+        latest.desktop_show_trash=defaults.desktop_show_trash;
         match melania_config::save(&latest){
             Ok(())=>{
                 path.set_text("");
                 fit.set_selected(0);
                 icons.set_active(true);
+                trash.set_active(true);
                 status.set_text("Sfondo originale e icone ripristinati, senza modificare i file.");
             }
             Err(error)=>status.set_text(&format!("Impossibile ripristinare: {error}")),

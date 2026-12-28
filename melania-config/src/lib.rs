@@ -37,6 +37,8 @@ pub struct Preferences {
     pub desktop_wallpaper: String,
     pub desktop_wallpaper_fit: String,
     pub desktop_show_icons: bool,
+    /// User can hide only the virtual Trash shortcut without changing any files.
+    pub desktop_show_trash: bool,
 }
 impl Default for Preferences {
     fn default() -> Self { Self {
@@ -48,7 +50,7 @@ impl Default for Preferences {
         panel_height: 52, panel_position: "bottom".into(),
         panel_auto_hide: false, panel_centered_apps: false, show_battery_percentage: false, panel_opacity: 94,
         desktop_wallpaper: String::new(), desktop_wallpaper_fit: "cover".into(),
-        desktop_show_icons: true,
+        desktop_show_icons: true, desktop_show_trash: true,
     } }
 }
 /// Per-user recent Start launches shared between Panel and Settings.
@@ -181,19 +183,20 @@ impl Preferences {
                 "desktop_wallpaper_fit" if matches!(v,"cover"|"contain"|"fill") =>
                     prefs.desktop_wallpaper_fit=v.to_owned(),
                 "desktop_show_icons" => if let Some(b)=as_bool(){prefs.desktop_show_icons=b;},
+                "desktop_show_trash" => if let Some(b)=as_bool(){prefs.desktop_show_trash=b;},
                 _ => {}, // future versions can read older/newer files
             }
         }
         prefs
     }
     pub fn to_text(&self) -> String { format!(
-        "# Melania Desktop preferences v1\ndark_mode={}\naero_glass={}\nanimations={}\nsnap_windows={}\npreview_windows={}\ndo_not_disturb={}\nblur_strength={}\nworkspace_count={}\ngroup_windows={}\nreduce_motion={}\nhigh_contrast={}\nicon_theme={}\npanel_height={}\npanel_position={}\npanel_auto_hide={}\npanel_centered_apps={}\nshow_battery_percentage={}\npanel_opacity={}\ndesktop_wallpaper={}\ndesktop_wallpaper_fit={}\ndesktop_show_icons={}\n",
+        "# Melania Desktop preferences v1\ndark_mode={}\naero_glass={}\nanimations={}\nsnap_windows={}\npreview_windows={}\ndo_not_disturb={}\nblur_strength={}\nworkspace_count={}\ngroup_windows={}\nreduce_motion={}\nhigh_contrast={}\nicon_theme={}\npanel_height={}\npanel_position={}\npanel_auto_hide={}\npanel_centered_apps={}\nshow_battery_percentage={}\npanel_opacity={}\ndesktop_wallpaper={}\ndesktop_wallpaper_fit={}\ndesktop_show_icons={}\ndesktop_show_trash={}\n",
         self.dark_mode, self.aero_glass, self.animations, self.snap_windows,
         self.preview_windows, self.do_not_disturb, self.blur_strength, self.workspace_count,
         self.group_windows, self.reduce_motion, self.high_contrast, self.icon_theme,
         self.panel_height, self.panel_position, self.panel_auto_hide, self.panel_centered_apps,
         self.show_battery_percentage, self.panel_opacity,
-        self.desktop_wallpaper, self.desktop_wallpaper_fit, self.desktop_show_icons)
+        self.desktop_wallpaper, self.desktop_wallpaper_fit, self.desktop_show_icons, self.desktop_show_trash)
     }
     pub fn read_from(path: &Path) -> io::Result<Self> {
         match fs::read_to_string(path) {
@@ -335,6 +338,15 @@ mod tests {
         let invalid=Preferences::from_text(
             "desktop_wallpaper=relative/path.png\ndesktop_wallpaper_fit=not-a-fit\ndesktop_show_icons=maybe");
         assert_eq!(invalid,defaults);
+    }
+    #[test] fn desktop_trash_is_visible_by_default_and_independently_persisted() {
+        let fresh=Preferences::default();
+        assert!(fresh.desktop_show_trash && fresh.desktop_show_icons);
+        assert!(Preferences::from_text("desktop_show_icons=false").desktop_show_trash);
+        let hidden=Preferences::from_text("desktop_show_trash=false");
+        assert!(!hidden.desktop_show_trash && hidden.desktop_show_icons);
+        assert_eq!(hidden,Preferences::from_text(&hidden.to_text()));
+        assert!(Preferences::from_text("desktop_show_trash=invalid").desktop_show_trash);
     }
     #[test] fn new_panel_options_are_opt_in_and_persisted(){
         let old=Preferences::from_text("panel_opacity=74");

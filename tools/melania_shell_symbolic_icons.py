@@ -83,7 +83,39 @@ WIDGETS = {
 }
 
 
+# Explicit-color, 24-unit outline glyphs for Files. Gtk's symbolic mask
+# can turn an outlined SVG into unreadable filled triangles or dots. These
+# names deliberately do not end in -symbolic and never overlap app IDs.
+FILES_COMMANDS = {
+    "back": '<path d="M20 12H4m7-7-7 7 7 7"/>',
+    "forward": '<path d="M4 12h16m-7-7 7 7-7 7"/>',
+    "up": '<path d="M12 20V4m-7 7 7-7 7 7"/>',
+    "folder": '<path d="M3 19V6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z"/>',
+    "search": '<circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/>',
+    "new": '<path d="M12 4v16M4 12h16"/>',
+    "copy": '<rect x="8" y="7" width="12" height="14" rx="2"/><path d="M16 4V3H4v14h1"/>',
+    "paste": '<path d="M9 5H6a2 2 0 0 0-2 2v13h16V7a2 2 0 0 0-2-2h-3"/><rect x="9" y="2" width="6" height="5" rx="1"/><path d="M8 12h8m-8 4h6"/>',
+    "cut": '<circle cx="5" cy="6" r="2.5"/><circle cx="5" cy="18" r="2.5"/><path d="m7 8 13 12M7 16 20 4"/>',
+    "rename": '<path d="M13 4H5v16h14v-8M10 15l2.5-.5L21 6l-3-3-8 8.5-.5 3.5Z"/>',
+    "trash": '<path d="M4 7h16M9 7V4h6v3m-9 0 1 14h10l1-14M10 11v6m4-6v6"/>',
+    "sort": '<path d="M5 19V5m-3 3 3-3 3 3M11 7h10M11 12h7M11 17h4"/>',
+    "view": '<path d="M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1"/>',
+    "more": '<circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/>',
+}
+FILES_TOOLBAR_NAMES = tuple(f"melania-files-{command}-{tone}" for command in FILES_COMMANDS
+                            for tone in ("light", "dark", "contrast"))
+
+def files_toolbar_artwork(name: str, size: int) -> str | None:
+    if name not in FILES_TOOLBAR_NAMES: return None
+    command, tone = name.removeprefix("melania-files-").rsplit("-", 1)
+    ink = {"light": "#284F72", "dark": "#E2EDF8", "contrast": "#FFFFFF"}[tone]
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="{size}" height="{size}">'
+            f'<g fill="none" stroke="{ink}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+            f'{FILES_COMMANDS[command]}</g></svg>')
+
 def artwork(name: str, category: str, variant: str = "light", size: int = 24) -> str | None:
+    if category == "actions" and name in FILES_TOOLBAR_NAMES:
+        return files_toolbar_artwork(name, size)
     if not name.endswith("-symbolic") and name not in TRAY:
         return None
     if name in SIDEBAR:

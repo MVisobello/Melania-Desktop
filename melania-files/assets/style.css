@@ -808,3 +808,23 @@ window.melania-files-window.high-contrast .files-toolbar.files-win11-navigation 
   color: #fff;
   border-color: #fff;
 }
+
+/* Clear single-weight outlines; equal clickable targets and readable hover/
+ * focus states without surrounding every icon with an opaque colored tile. */
+.files-toolbar.files-win11-navigation .files-nav-button,
+.files-actions.files-win11-commandbar button.files-command-icon,
+.files-actions.files-win11-commandbar menubutton.files-command-icon > button {
+  min-width: 32px; min-height: 32px; padding: 3px;
+  border: 1px solid transparent; border-radius: 6px;
+}
+.files-toolbar-glyph { -gtk-icon-size: 22px; }
+.files-toolbar.files-win11-navigation .files-nav-button:disabled,
+.files-actions.files-win11-commandbar button.files-command:disabled,
+.files-actions.files-win11-commandbar menubutton.files-command:disabled { opacity: .43; }
+.files-toolbar.files-win11-navigation .files-nav-button:focus-visible,
+.files-actions.files-win11-commandbar button.files-command:focus-visible,
+.files-actions.files-win11-commandbar menubutton.files-command > button:focus-visible {
+  outline: 2px solid #3478c8; outline-offset: -2px;
+}
+window.melania-files-window.high-contrast .files-toolbar-glyph { opacity: 1; }
+window.melania-files-window.high-contrast button:focus-visible { outline-color: #fff; }
