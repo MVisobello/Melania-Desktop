@@ -5,9 +5,12 @@ use gtk::{self,gdk,gdk_pixbuf::Pixbuf,gio,prelude::*};
 use gtk::{Application,ApplicationWindow,Picture};
 use gtk4_layer_shell::{Edge,Layer,LayerShell};
 use melania_config::{Preferences,output_wallpapers::{self as config,Mode,Rect}};
-use std::{path::{Path,PathBuf},time::Duration};
+use std::{cell::Cell,rc::Rc,path::{Path,PathBuf},time::{Duration,Instant}};
 
-struct Secondary {monitor:gdk::Monitor,window:ApplicationWindow,picture:Picture}
+struct Secondary {
+    monitor:gdk::Monitor,window:ApplicationWindow,picture:Picture,
+    entered:Rc<Cell<bool>>,created:Instant
+}
 impl Drop for Secondary {fn drop(&mut self){self.window.close();}}
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct Output {monitor:gdk::Monitor,key:Option<String>,rect:Rect}
@@ -44,8 +47,29 @@ fn secondary(app:&Application, monitor:&gdk::Monitor)->Secondary{
     picture.set_can_shrink(true);
     picture.set_can_target(false);
     window.set_child(Some(&picture));
+    // wl_surface enter/leave (via GDK) describes actual presentation on the
+    // requested output; wl_output alone can include disabled connectors.
+    // Avoid a persistent output-management client, which can expose old
+    // compositor bugs when custom display modes are re-enabled.
+    let entered=Rc::new(Cell::new(false));
+    let state=entered.clone();
+    let target=monitor.clone();
+    window.connect_realize(move |window|{
+        if let Some(surface)=window.surface(){
+            let state_on=state.clone();let target_on=target.clone();
+            surface.connect_enter_monitor(move |_,output|{
+                if output==&target_on{state_on.set(true);}
+            });
+            let state_off=state.clone();let target_off=target.clone();
+            surface.connect_leave_monitor(move |_,output|{
+                if output==&target_off{state_off.set(false);}
+            });
+        }
+    });
+    let vanished=entered.clone();
+    window.connect_unrealize(move |_|vanished.set(false));
     window.present();
-    Secondary{monitor:monitor.clone(),window,picture}
+    Secondary{monitor:monitor.clone(),window,picture,entered,created:Instant::now()}
 }
 fn admitted(path:&Path)->bool{
     path.is_absolute()&&std::fs::metadata(path).is_ok_and(|m|m.is_file()&&m.len()<=40_000_000)&&
@@ -100,25 +124,29 @@ pub fn install(app:&Application,primary:&ApplicationWindow,primary_picture:&Pict
     let weak_app=app.downgrade();
     let weak_primary=primary.downgrade();
     let weak_picture=primary_picture.downgrade();
-    let active=super::output_activity::start();
     let mut extra:Vec<Secondary>=Vec::new();
     let mut fallback=None;
     let mut last=None;
     gtk::glib::timeout_add_local(Duration::from_millis(650),move||{
         let (Some(app),Some(primary),Some(picture))=(weak_app.upgrade(),weak_primary.upgrade(),weak_picture.upgrade())else{return gtk::glib::ControlFlow::Break;};
         let mut list=outputs(&display);
-        // Some compositors still report a disabled but connected output
-        // through wl_output. Intersect GTK's geometry with the confirmed
-        // enabled head names from the read-only protocol observer.
-        if let Ok(active)=active.lock(){
-            if let Some(names)=active.as_ref(){
-                list.retain(|output|output.monitor.connector().as_deref().is_none_or(|name|names.contains(name)));
-            }
-        }
         let prefs=melania_config::load().unwrap_or_default();
         let options=config::load().unwrap_or_default();
         let common_signature=(prefs.desktop_wallpaper.clone(),prefs.desktop_wallpaper_fit.clone());
         let current=primary.surface().and_then(|s|display.monitor_at_surface(&s));
+        // Keep one inert secondary surface for each connected non-primary
+        // monitor, even while disabled. Its enter/leave events are how we
+        // discover enabled topology without issuing display configuration.
+        extra.retain(|background|current.as_ref()!=Some(&background.monitor)
+            &&list.iter().any(|o|o.monitor==background.monitor)
+            &&(background.window.is_visible()||background.created.elapsed()<Duration::from_secs(3)));
+        for output in list.iter().filter(|o|current.as_ref()!=Some(&o.monitor)){
+            if !extra.iter().any(|existing|existing.monitor==output.monitor){
+                extra.push(secondary(&app,&output.monitor));
+            }
+        }
+        list.retain(|output|current.as_ref()==Some(&output.monitor)
+            ||extra.iter().any(|background|background.monitor==output.monitor&&background.entered.get()));
         let primary_output=current.as_ref().and_then(|current|list.iter().find(|o|&o.monitor==current));
         if primary_output.is_none(){
             // During a topology transition retain the original interactive
@@ -127,19 +155,13 @@ pub fn install(app:&Application,primary:&ApplicationWindow,primary_picture:&Pict
                 ordinary(&picture,&super::wallpaper_path(&prefs),&prefs);
                 fallback=Some(common_signature);
             }
-            extra.retain(|background|list.iter().any(|o|o.monitor==background.monitor));
             last=None;
             return gtk::glib::ControlFlow::Continue;
         }
         fallback=None;
         let primary_output=primary_output.expect("matched active output");
         let current=primary_output.monitor.clone();
-        // Use the compositor-assigned surface monitor, not index 0; this is
-        // especially important after the primary connector is removed.
-        extra.retain(|background|background.monitor!=current&&list.iter().any(|o|o.monitor==background.monitor));
-        for output in list.iter().filter(|o|o.monitor!=current){
-            if !extra.iter().any(|existing|existing.monitor==output.monitor){extra.push(secondary(&app,&output.monitor));}
-        }
+        // Use the compositor-assigned surface monitor, not index 0.
         let signature=(list.clone(),current,prefs.desktop_wallpaper.clone(),prefs.desktop_wallpaper_fit.clone(),options.clone());
         if last.as_ref()==Some(&signature){return gtk::glib::ControlFlow::Continue;}
         last=Some(signature);

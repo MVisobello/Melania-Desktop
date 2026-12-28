@@ -8,7 +8,6 @@ use std::{cell::{Cell,RefCell}, path::{Path, PathBuf}, process::Command, rc::Rc,
 use melania_desktop_core::{Selection, list_desktop, create_unique_folder};
 
 mod output_wallpapers;
-mod output_activity;
 
 const APP_ID: &str = "org.melaniadesktop.Desktop";
 const WALLPAPER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/wallpaper.png");

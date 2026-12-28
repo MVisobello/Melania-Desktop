@@ -97,6 +97,20 @@ secondary="${heads[0]}"
 [[ "$secondary" != "$primary" ]] || secondary="${heads[1]}"
 wlr-randr --output "$secondary" --off
 wait_for '^MELANIA_WALLPAPER_MODE=Span outputs=1 span=true$'
+# A reduced topology must recompute the panorama over the single active
+# screen, not just report a marker with its previous half still painted.
+sleep .35
+grim -o "$primary" "$out/single-active.png"
+python3 - "$out/single-active.png" <<'PYPIX'
+from PIL import Image
+import sys
+im=Image.open(sys.argv[1]).convert("RGB")
+assert im.size==(640,480), im.size
+for x,target in [(120,(225,24,24)),(520,(15,191,34))]:
+    assert max(abs(a-b) for a,b in zip(im.getpixel((x,240)),target))<=4
+print("MELANIA_OUTPUT_WALLPAPER_SINGLE_ACTIVE=PASS")
+PYPIX
+kill -0 "$pid"
 wlr-randr --output "$secondary" --on --custom-mode 640x480 --pos "$([[ "$secondary" == "${heads[0]}" ]] && echo 0 || echo 640)",0
 # Require a fresh render marker, not a stale result from the pre-disconnect run.
 for _ in $(seq 1 100);do
@@ -105,6 +119,8 @@ for _ in $(seq 1 100);do
 done
 [[ "$(grep -c '^MELANIA_WALLPAPER_MODE=Span outputs=2 span=true$' "$tmp/surface.log")" -ge 2 ]]
 sleep .35
+kill -0 "$pid"
+kill -0 "$surface_pid"
 grim -o "${heads[0]}" "$out/restored-left.png"
 grim -o "${heads[1]}" "$out/restored-right.png"
 python3 - "$out" <<'PY'
