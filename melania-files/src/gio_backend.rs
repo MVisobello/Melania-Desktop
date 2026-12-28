@@ -53,8 +53,10 @@ fn with_gio_cancel<T>(
 pub struct CopyProgress {
     bytes: AtomicU64,
     finished_items: AtomicUsize,
+    flushing: AtomicBool,
 }
 impl CopyProgress {
+    pub fn is_flushing(&self)->bool{self.flushing.load(Ordering::Acquire)}
     pub fn snapshot(&self)->(u64,usize){
         (self.bytes.load(Ordering::Relaxed),
          self.finished_items.load(Ordering::Relaxed))
@@ -653,10 +655,13 @@ pub fn copy_uris_with_progress(sources:&[String],destination_uri:&str,
     if sources.is_empty() || sources.len()>100 {
         return Err(error("Seleziona da 1 a 100 elementi per trasferimento"));
     }
-    with_gio_cancel(cancelled, |provider|{
     let target=gio::File::for_uri(destination_uri);
+    let mut local_write=target.path().map(|path|melania_transfer::durability::WriteGuard::begin(&path))
+        .transpose().map_err(|error|format!("Destinazione non verificabile: {error}"))?;
+    let result=with_gio_cancel(cancelled, |provider|{
     let mut count=0;
     for uri in sources {
+        if let Some(write)=local_write.as_ref(){write.verify().map_err(|error|error.to_string())?;}
         validate_uri(uri)?;
         let src=gio::File::for_uri(uri);
         let name=src.basename().ok_or_else(||error("Origine senza nome"))?;
@@ -666,9 +671,20 @@ pub fn copy_uris_with_progress(sources:&[String],destination_uri:&str,
             return Err(error("Non è possibile copiare una cartella dentro se stessa"));
         }
         copy_tree(&src,&dst,cancelled,provider,&mut count,0,tracked)?;
+        if let Some(write)=local_write.as_ref(){write.verify().map_err(|error|error.to_string())?;}
     }
     Ok(count)
-    })
+    });
+    if let Some(write)=local_write.as_mut().filter(|write|write.requires_flush()){
+        if let Some(progress)=tracked{progress.flushing.store(true,Ordering::Release);}
+        let synced=write.flush();
+        if let Some(progress)=tracked{progress.flushing.store(false,Ordering::Release);}
+        if let Err(error)=synced{
+            let warning=format!("Sincronizzazione non confermata: {error}. Non scollegare il dispositivo.");
+            return Err(match result{Ok(_)=>warning,Err(previous)=>format!("{previous}; {warning}")});
+        }
+    }
+    result
 }
 
 /// Exclusive creation on both POSIX and GVfs backends: never truncate or

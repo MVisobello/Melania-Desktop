@@ -6,9 +6,12 @@ mod gio_remote;
 mod gio_mount;
 mod folder_hover;
 mod folder_memory;
+mod files_session;
+mod type_filter;
 mod temporary_drawer;
 mod zip_tab;
 mod recent_tab;
+mod collections_tab;
 mod transfer_review;
 mod history_ui;
 mod media_inspector;
@@ -515,7 +518,7 @@ fn start_gio_copy_into_local(browser:&Browser, sources:Vec<String>, dest:PathBuf
     if browser.active_job.borrow().is_some(){
         browser.status.set_text("C'è già un trasferimento attivo.");return;
     }
-    let destination=gio::File::for_path(dest).uri().to_string();
+    let destination=gio::File::for_path(&dest).uri().to_string();
     let cancel=Arc::new(AtomicBool::new(false));
     *browser.active_job.borrow_mut()=Some(cancel.clone());
     browser.transfer_progress.set_visible(true);
@@ -547,6 +550,9 @@ fn start_gio_copy_into_local(browser:&Browser, sources:Vec<String>, dest:PathBuf
         },
         Err(std::sync::mpsc::TryRecvError::Empty)=>{
             state.transfer_progress.pulse();
+            if mount_write_state(Some(&dest))==transfer::durability::State::Flushing{
+                state.status.set_text("Sincronizzazione sul dispositivo in corso… non scollegare.");
+            }
             glib::ControlFlow::Continue
         },
         Err(std::sync::mpsc::TryRecvError::Disconnected)=>{
@@ -909,6 +915,19 @@ fn watch_directory(browser: &Browser) {
     }
 }
 
+fn mount_write_state(path:Option<&Path>)->transfer::durability::State{
+    path.map(transfer::durability::state).unwrap_or(transfer::durability::State::Idle)
+}
+fn drive_write_state(roots:&[PathBuf])->transfer::durability::State{
+    use transfer::durability::State;
+    let states=roots.iter().map(|path|mount_write_state(Some(path))).collect::<Vec<_>>();
+    [State::Flushing,State::Writing,State::Releasing].into_iter()
+        .find(|state|states.contains(state)).unwrap_or(State::Idle)
+}
+fn mount_busy(mount:&gio::Mount)->bool{
+    drive_write_state(&gio_mount::drive_roots(mount))!=transfer::durability::State::Idle
+}
+
 fn repaint_volumes(browser: &Browser) {
     while let Some(child) = browser.mounts_box.first_child() { browser.mounts_box.remove(&child); }
     let heading = Label::new(Some("DISPOSITIVI E VOLUMI"));
@@ -919,6 +938,8 @@ fn repaint_volumes(browser: &Browser) {
     // offer unsafe forced unmount of the root filesystem.
     for mount in gio::VolumeMonitor::get().mounts() {
         let root=mount.root();
+        let drive_roots=gio_mount::drive_roots(&mount);
+        let mut release_buttons:Vec<glib::WeakRef<Button>>=Vec::new();
         let row=GtkBox::new(Orientation::Horizontal,5);
         let label=mount.name().to_string();
         if let Some(path)=root.path().filter(|p|p.is_dir()){
@@ -951,14 +972,16 @@ fn repaint_volumes(browser: &Browser) {
                 let selected=target.clone();
                 let state=active.clone();
                 let title=format!("Smontare {mount_label}?");
+                if mount_busy(&selected){active.status.set_text("Scrittura in corso: attendi prima di smontare il dispositivo.");return;}
                 gio_mount::confirm_mount_action(parent.as_ref(),&title,
                     "Chiudi i file aperti e completa eventuali copie prima di smontare. L'operazione non sarà forzata.",
                     "Smonta",move ||{
+                        if mount_busy(&selected){state.status.set_text("Scrittura in corso: smontaggio non avviato.");return;}
                         let parent=state.mounts_box.root().and_then(|r|r.downcast::<gtk::Window>().ok());
                         let state_done=state.clone();
                         match gio_mount::unmount(&selected,parent.as_ref(),move |result|{
                             state_done.status.set_text(match &result{
-                                Ok(())=>"Volume smontato correttamente.",
+                                Ok(())=>"Volume smontato. Se il dispositivo contiene altri volumi, espellili prima di scollegarlo.",
                                 Err(e)=>e.as_str()
                             });
                             repaint_volumes(&state_done);
@@ -968,7 +991,7 @@ fn repaint_volumes(browser: &Browser) {
                         }
                     });
             });
-            row.append(&button);
+            release_buttons.push(button.downgrade());row.append(&button);
         }
         if root.uri()!="file:///" && mount.can_eject() {
             let button=Button::from_icon_name("media-removable-symbolic");
@@ -981,14 +1004,16 @@ fn repaint_volumes(browser: &Browser) {
                 let selected=target.clone();
                 let state=active.clone();
                 let title=format!("Espellere {mount_label}?");
+                if mount_busy(&selected){active.status.set_text("Scrittura in corso: attendi prima di espellere il dispositivo.");return;}
                 gio_mount::confirm_mount_action(parent.as_ref(),&title,
                     "Verifica di aver salvato i file e terminato i trasferimenti. Nessuna espulsione forzata.",
                     "Espelli",move ||{
+                        if mount_busy(&selected){state.status.set_text("Scrittura in corso: espulsione non avviata.");return;}
                         let parent=state.mounts_box.root().and_then(|r|r.downcast::<gtk::Window>().ok());
                         let done=state.clone();
                         match gio_mount::eject(&selected,parent.as_ref(),move |result|{
                             done.status.set_text(match &result{
-                                Ok(())=>"Dispositivo espulso correttamente.",
+                                Ok(())=>"Espulsione confermata dal sistema: ora puoi scollegare il dispositivo.",
                                 Err(e)=>e.as_str()
                             });
                             repaint_volumes(&done);
@@ -998,7 +1023,28 @@ fn repaint_volumes(browser: &Browser) {
                         }
                     });
             });
-            row.append(&button);
+            release_buttons.push(button.downgrade());row.append(&button);
+        }
+        if !drive_roots.is_empty(){
+            // A removable device may be written by another Files tab. A
+            // lightweight timer updates only this row and releases on destroy.
+            let spinner=gtk::Spinner::new();spinner.set_visible(false);spinner.set_size_request(16,16);
+            row.append(&spinner);
+            let busy=drive_write_state(&drive_roots)!=transfer::durability::State::Idle;
+            for weak in &release_buttons{if let Some(button)=weak.upgrade(){button.set_sensitive(!busy);}}
+            let weak=spinner.downgrade();
+            glib::timeout_add_local(Duration::from_millis(220),move ||{
+                let Some(spinner)=weak.upgrade()else{return glib::ControlFlow::Break;};
+                let status=drive_write_state(&drive_roots);
+                let busy=status!=transfer::durability::State::Idle;
+                for weak in &release_buttons{if let Some(button)=weak.upgrade(){button.set_sensitive(!busy);}}
+                spinner.set_visible(busy);
+                if busy{spinner.start();spinner.set_tooltip_text(Some(if status==transfer::durability::State::Flushing{
+                    "Sincronizzazione sul dispositivo: non scollegare"
+                }else if status==transfer::durability::State::Releasing{"Rilascio del dispositivo in corso"}else{"Scrittura in corso: non scollegare il dispositivo"}));}
+                else{spinner.stop();}
+                glib::ControlFlow::Continue
+            });
         }
         browser.mounts_box.append(&row);
     }
@@ -1768,6 +1814,9 @@ fn render_listing(browser: &Browser,dir:&Path,mut entries:Vec<model::Entry>) {
         let _=std::io::stderr().write_all(line.as_bytes());
     }
     // CI-only proof that a real worker result reached the GTK renderer.
+    if std::env::var_os("MELANIA_SMOKE_FILES_TYPE_FILTER").is_some(){
+        eprintln!("MELANIA_FILES_TYPE_FILTER_RENDERED count={count} query_chars={}",browser.search.text().chars().count());
+    }
     if std::env::var_os("MELANIA_SMOKE_FILES_LISTING").is_some() {
         use std::io::Write as _;
         let line=format!("MELANIA_FILES_LISTING_READY count={count}\n");
@@ -1813,6 +1862,7 @@ fn navigate(browser: &Browser, target: PathBuf, keep_history: bool) {
     browser.suppress_search_refresh.set(false);
     refresh(browser);
     watch_directory(browser);
+    browser.scroll.grab_focus();
 }
 
 /// The GTK icon theme resolves these to Melania's compact 16–24 px
@@ -2541,6 +2591,9 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     other_choices.append(&home_button);
     other_choices.append(&recursive_search_button);
     other_choices.append(&gtk::Separator::new(Orientation::Horizontal));
+    files_session::Controller::shared().append_controls(&other_choices);
+    files_session::report_control("more",&more_menu);
+    other_choices.append(&gtk::Separator::new(Orientation::Horizontal));
     other_choices.append(&mark);
     other_choices.append(&unmark);
     other_choices.append(&import_bookmarks);
@@ -2804,13 +2857,27 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let open_recent=browser.open_remote.clone();
     recent.connect_clicked(move |_|open_recent(recent_tab::URI.to_owned()));
     sidebar.append(&recent);
+    let collections=Button::new();
+    let collection_row=GtkBox::new(Orientation::Horizontal,9);
+    collection_row.append(&sidebar_place_icon("folder-saved-search"));
+    let caption=Label::new(Some("Raccolte"));caption.set_xalign(0.);collection_row.append(&caption);
+    collections.set_child(Some(&collection_row));
+    collections.set_tooltip_text(Some("Crea raccolte locali per tipo di file, senza spostare i documenti"));
+    let open_collections=browser.open_remote.clone();
+    collections.connect_clicked(move |_|open_collections(collections_tab::URI.to_owned()));
+    sidebar.append(&collections);
     sidebar.append(&browser.mounts_box);
     repaint_volumes(&browser);
     let volumes = gio::VolumeMonitor::get();
     let on_mount = browser.clone();
     volumes.connect_mount_added(move |_, _| repaint_volumes(&on_mount));
     let on_unmount = browser.clone();
-    volumes.connect_mount_removed(move |_, _| repaint_volumes(&on_unmount));
+    volumes.connect_mount_removed(move |_, mount| {
+        if matches!(mount_write_state(mount.root().path().as_deref()),transfer::durability::State::Writing|transfer::durability::State::Flushing){
+            on_unmount.status.set_text("Dispositivo scollegato durante una scrittura. La sincronizzazione non è confermata; ricollegalo e verifica i file.");
+        }
+        repaint_volumes(&on_unmount)
+    });
     let on_vol_added=browser.clone();
     volumes.connect_volume_added(move |_,_|repaint_volumes(&on_vol_added));
     let on_vol_removed=browser.clone();
@@ -2840,7 +2907,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         if target.is_dir() {
             state.location_switch.set_visible_child_name("browse");
             navigate(&state, target, true);
-            state.location_button.grab_focus();
+            state.scroll.grab_focus();
         } else if target.is_file()&&zip_tab::is_zip(&target){
             finish_location_edit(&state);
             state.location_switch.set_visible_child_name("browse");
@@ -3292,6 +3359,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         glib::Propagation::Proceed
     });
     root.add_controller(key_nav);
+    type_filter::install(&scroll,&browser.search,&view_strip);
     // Drops from GTK/Qt file lists currently negotiate COPY only.
     attach_drop(&scroll, None, browser.clone());
     // Releasing a notebook page must stop outstanding monitor callbacks and
@@ -3357,7 +3425,7 @@ const MAX_RECENT_FILES_TABS: usize = 16;
 
 impl ClosedFilesTab {
     fn from_location(location: &str) -> Option<Self> {
-        if location==recent_tab::URI||zip_tab::path_from_uri(location).is_some(){return Some(Self::Remote(location.to_owned()));}
+        if location==recent_tab::URI||location==collections_tab::URI||zip_tab::path_from_uri(location).is_some(){return Some(Self::Remote(location.to_owned()));}
         if location.contains("://") {
             let file = gio::File::for_uri(location);
             if file.uri().as_str() == location {
@@ -3626,6 +3694,10 @@ fn append_remote_tab(
         let title=Label::new(Some("File recenti"));title.set_tooltip_text(Some(uri));
         let child=recent_tab::create(open_location);
         append_file_page(notebook,tab_strip,headers,window,title,child,"document-open-recent",new_button,recently_closed,next_tab_location);
+    }else if uri==collections_tab::URI{
+        let title=Label::new(Some("Raccolte"));title.set_tooltip_text(Some(uri));
+        let child=collections_tab::create(open_location);
+        append_file_page(notebook,tab_strip,headers,window,title,child,"folder-saved-search",new_button,recently_closed,next_tab_location);
     }else if let Some(path)=zip_tab::path_from_uri(uri){
         let title=Label::new(Some(&path.file_name().unwrap_or_default().to_string_lossy()));
         title.set_tooltip_text(Some(uri));
@@ -3990,6 +4062,7 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
         aero_header.add_css_class("high-contrast");
     }
     window_controls::install(&window, &aero_header);
+    files_session::report_close_button(&aero_header);
     if let Some(band)=appearance.aero_glass_band(){window.add_css_class(band);aero_header.add_css_class(band);}
     // Existing Aero windows update their glass intensity without restart.
     // Keep theme/icon selection at creation; do not make high-contrast glassy.
@@ -4078,6 +4151,17 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
     tabs.append_page(&loading,None::<&gtk::Widget>);
     let tab_headers: Rc<RefCell<Vec<(GtkBox, GtkBox, Label)>>> = Rc::new(RefCell::new(Vec::new()));
     let recently_closed: Rc<RefCell<Vec<ClosedFilesTab>>> = Rc::new(RefCell::new(Vec::new()));
+    let window_closed=Rc::new(Cell::new(false));
+    let closed_flag=window_closed.clone();
+    let closed_tabs=tabs.downgrade();
+    let closed_headers=Rc::downgrade(&tab_headers);
+    window.connect_close_request(move |_|{
+        closed_flag.set(true);
+        if let (Some(tabs),Some(headers))=(closed_tabs.upgrade(),closed_headers.upgrade()){
+            files_session::Controller::shared().closed(&tabs,&headers.borrow());
+        }
+        glib::Propagation::Proceed
+    });
     let next_tab_location: Rc<RefCell<Option<ClosedFilesTab>>> = Rc::new(RefCell::new(None));
     // Accept tab drops on empty titlebar space as well as directly on a tab.
     // The same process-local ticket prevents file-copy drags and external
@@ -4110,7 +4194,10 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
     let window_for_switch = window.clone();
     let scroll_for_switch = tab_scroll.clone();
     let strip_for_switch = tab_strip.clone();
-    tabs.connect_switch_page(move |notebook, _, _| {
+    // The switch-page signal is emitted before GTK commits current_page().
+    // Observe the actual page property instead, so the visible tab, title
+    // and saved session always describe the page now shown by the notebook.
+    tabs.connect_notify_local(Some("page"), move |notebook, _| {
         sync_tab_highlights(notebook, &headers_for_switch, &window_for_switch);
         reveal_active_files_tab(notebook,&strip_for_switch,&headers_for_switch,&scroll_for_switch);
     });
@@ -4275,6 +4362,11 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
     glib::timeout_add_local_once(Duration::from_millis(55),move || {
         // Only now perform path probes and instantiate the complete browser
         // widget tree. Initial async listing and thumbnails remain separate.
+        if window_closed.get(){return;}
+        let session=files_session::Controller::shared();
+        let saved=session.claim(!detached_window);
+        let finish=move |restored:Option<model::tab_session::Session>|{
+        if window_closed.get(){return;}
         let requested=explicitly_requested;
         let requested_uri=requested.as_deref()
             .filter(|value|value.contains("://")).map(ToOwned::to_owned)
@@ -4284,14 +4376,31 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
             .map(PathBuf::from).filter(|p|p.is_dir()).unwrap_or_else(home);
         let title=starting.file_name().map(|s|s.to_string_lossy().into_owned())
             .filter(|s|!s.is_empty()).unwrap_or_else(||"Home".to_owned());
-        if let Some(uri)=requested_uri {
-            first_remote(uri);
+        if let Some(snapshot)=restored.filter(|s|!s.tabs.is_empty()){
+            let count=snapshot.tabs.len();
+            for location in snapshot.tabs{
+                let path=location.path;
+                let title=path.file_name().map(|name|name.to_string_lossy().into_owned())
+                    .filter(|name|!name.is_empty()).unwrap_or_else(||path.display().to_string());
+                append_browser_tab(&first_tabs,&first_strip,&first_headers,&first_window,
+                    path,first_pending.clone(),shared_drawer.clone(),&title,first_remote.clone(),&first_add,
+                    &recent_first,&next_first);
+            }
+            first_tabs.remove_page(Some(0));
+            first_tabs.set_current_page(Some(snapshot.active.min(count-1) as u32));
+            if std::env::var_os("MELANIA_SMOKE_FILES_SESSION").is_some(){
+                eprintln!("MELANIA_FILES_SESSION_RESTORED count={count} active={}",snapshot.active.min(count-1));
+            }
         }else{
-            append_browser_tab(&first_tabs,&first_strip,&first_headers,&first_window,
-                starting,first_pending,shared_drawer,&title,first_remote.clone(),&first_add,
-                &recent_first,&next_first);
+            if let Some(uri)=requested_uri {
+                first_remote(uri);
+            }else{
+                append_browser_tab(&first_tabs,&first_strip,&first_headers,&first_window,
+                    starting,first_pending,shared_drawer,&title,first_remote.clone(),&first_add,
+                    &recent_first,&next_first);
+            }
+            first_tabs.remove_page(Some(0));
         }
-        first_tabs.remove_page(Some(0));
         if !detached_window {
             if let Ok(uri)=std::env::var("MELANIA_SMOKE_GIO_FILE_URI") {
                 if uri.starts_with("file:///") {first_remote(uri);}
@@ -4300,6 +4409,8 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
         if files_profile_enabled() {
             eprintln!("MELANIA_FILES_FIRST_TAB_MS={}",startup_clock.elapsed().as_millis());
         }
+        };
+        if let Some(saved)=saved{session.validated(saved,finish);}else{finish(None);}
     });
 }
 
@@ -4506,7 +4617,7 @@ fn main() -> gtk::glib::ExitCode {
     let app = Application::builder().application_id("org.melaniadesktop.Files")
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE).build();
     app.connect_activate(build_ui);
-    app.connect_shutdown(|_|{folder_memory::Store::flush();recent_tab::flush();});
+    app.connect_shutdown(|_|{files_session::Controller::flush();folder_memory::Store::flush();recent_tab::flush();});
     app.connect_command_line(|app, command_line| {
         let args=command_line.arguments();
         if args.len()==1 {

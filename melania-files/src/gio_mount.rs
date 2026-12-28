@@ -55,6 +55,21 @@ where F: FnOnce(Result<(),String>) + 'static {
     cancellable
 }
 
+/// Include every mounted partition exposed by the same physical drive,
+/// including a volume not visible in the currently selected sidebar row.
+pub fn drive_roots(mount:&gio::Mount)->Vec<std::path::PathBuf>{
+    let mut roots=Vec::new();
+    if let Some(path)=mount.root().path(){roots.push(path);}
+    if let Some(drive)=mount.drive(){
+        for volume in drive.volumes(){
+            if let Some(mounted)=volume.get_mount(){
+                if let Some(path)=mounted.root().path(){roots.push(path);}
+            }
+        }
+    }
+    roots.sort();roots.dedup();roots
+}
+
 /// The caller has shown a dedicated confirmation step. FORCE is forbidden:
 /// busy volumes must produce an error/dialog rather than dropping writes.
 pub fn unmount<F>(mount: &gio::Mount, parent: Option<&gtk::Window>, done:F)
@@ -63,11 +78,13 @@ where F: FnOnce(Result<(),String>) + 'static {
     if !mount.can_unmount() {
         return Err("Questo dispositivo non può essere smontato.".into());
     }
+    let release=melania_transfer::durability::ReleaseGuard::begin_many(drive_roots(mount))
+        .map_err(|error|error.to_string())?;
     let op=gtk::MountOperation::new(parent);
     let cancellable=gio::Cancellable::new();
     mount.unmount_with_operation(gio::MountUnmountFlags::NONE,
         Some(&op),Some(&cancellable),
-        move |result|done(result.map_err(|e|error_text(e,"Smontaggio"))));
+        move |result|{drop(release);done(result.map_err(|e|error_text(e,"Smontaggio")));});
     Ok(cancellable)
 }
 
@@ -79,11 +96,13 @@ where F:FnOnce(Result<(),String>)+'static {
     if !mount.can_eject(){
         return Err("Questo dispositivo non supporta l'espulsione.".into());
     }
+    let release=melania_transfer::durability::ReleaseGuard::begin_many(drive_roots(mount))
+        .map_err(|error|error.to_string())?;
     let op=gtk::MountOperation::new(parent);
     let cancellable=gio::Cancellable::new();
     mount.eject_with_operation(gio::MountUnmountFlags::NONE,Some(&op),
         Some(&cancellable),
-        move |result|done(result.map_err(|e|error_text(e,"Espulsione"))));
+        move |result|{drop(release);done(result.map_err(|e|error_text(e,"Espulsione")));});
     Ok(cancellable)
 }
 

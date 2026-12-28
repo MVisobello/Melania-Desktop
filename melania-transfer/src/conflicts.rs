@@ -224,13 +224,17 @@ pub struct Outcome{
     pub skipped:Vec<PathBuf>,
     pub error:Option<String>,
     pub cancelled:bool,
+    pub removable_synced:bool,
 }
 impl Plan{
     /// Preflight the COMPLETE reviewed plan before any mutation; then publish
     /// each result atomically. If a race/cancellation occurs after successful
     /// publication, completed outputs stay intact and are reported separately.
-    pub fn execute(&self,stop:&AtomicBool,mut on_progress:impl FnMut(background::Progress))->Outcome{
-        let mut result=Outcome{completed:Vec::new(),receipts:Vec::new(),remaining:Vec::new(),skipped:self.skipped.clone(),error:None,cancelled:false};
+    pub fn execute(&self,stop:&AtomicBool,on_progress:impl FnMut(background::Progress))->Outcome{
+        self.execute_with_sync_status(stop,on_progress,||{})
+    }
+    pub fn execute_with_sync_status(&self,stop:&AtomicBool,mut on_progress:impl FnMut(background::Progress),mut on_sync:impl FnMut())->Outcome{
+        let mut result=Outcome{completed:Vec::new(),receipts:Vec::new(),remaining:Vec::new(),skipped:self.skipped.clone(),error:None,cancelled:false,removable_synced:false};
         let checked=(||{
             check_directory(&self.directory,&self.directory_stamp)?;
             for item in &self.entries{valid_source(item)?;if exists(&item.target)?{return Err(conflict("Destinazione occupata dopo la revisione"));}}
@@ -239,12 +243,20 @@ impl Plan{
         if let Err(e)=checked{
             result.error=Some(e.to_string());result.remaining=self.entries.iter().map(|item|item.source.clone()).collect();return result;
         }
+        // Hold the real destination throughout the transfer, independently of
+        // the UI tab. The mount interlock includes unclassified local volumes.
+        let mut write=match crate::durability::WriteGuard::begin(&self.directory){
+            Ok(guard)=>guard,
+            Err(error)=>{
+                result.error=Some(error.to_string());result.remaining=self.entries.iter().map(|item|item.source.clone()).collect();return result;
+            }
+        };
         for (index,item) in self.entries.iter().enumerate(){
             if stop.load(Ordering::Acquire){
                 result.cancelled=true;result.remaining.extend(self.entries[index..].iter().map(|item|item.source.clone()));break;
             }
             let operation=(||{
-                valid_source(item)?;check_directory(&self.directory,&self.directory_stamp)?;
+                valid_source(item)?;check_directory(&self.directory,&self.directory_stamp)?;write.verify()?;
                 if self.moving{
                     rename_noreplace(&item.real_source,&item.target)?;
                     Ok(source_identity(&item.target).ok().filter(|current|current==&item.stamp))
@@ -262,6 +274,20 @@ impl Plan{
                     result.cancelled=e.kind()==io::ErrorKind::Interrupted;
                     if !result.cancelled{result.error=Some(e.to_string());}
                     result.remaining.extend(self.entries[index..].iter().map(|item|item.source.clone()));break;
+                }
+            }
+        }
+        // Once published, never delete successful destinations on a sync
+        // failure or cancellation. Report them, but do not claim durable data
+        // or allow the history to pretend a failed transfer succeeded.
+        if write.requires_flush()&&!self.entries.is_empty(){
+            on_sync();
+            match write.flush(){
+                Ok(verified)=>result.removable_synced=verified,
+                Err(error)=>{
+                    let warning=format!("Sincronizzazione non confermata: {error}. Non scollegare il dispositivo.");
+                    result.error=Some(match result.error.take(){Some(previous)=>format!("{previous}; {warning}"),None=>warning});
+                    result.receipts.clear();
                 }
             }
         }

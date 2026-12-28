@@ -320,5 +320,6 @@ mod tests {
 }
 
 pub mod background;
+pub mod durability;
 pub mod conflicts;
 pub mod history;
