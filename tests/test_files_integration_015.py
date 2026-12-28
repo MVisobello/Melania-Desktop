@@ -20,7 +20,7 @@ class FilesIntegration015(unittest.TestCase):
     def test_cut_is_local_atomic_no_replace(self):
         self.assertIn('pending.filter(|p|p.is_move)', SOURCE)
         self.assertIn('transfer::move_local(path,', SOURCE)
-        self.assertIn('start_local_mutation(&state,LocalMutationKind::Move', SOURCE)
+        self.assertIn('start_reviewed_move(&state', SOURCE)
         self.assertIn('source.set_actions(gdk::DragAction::COPY)', SOURCE)
         self.assertIn('gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY)', SOURCE)
         file_drag = SOURCE.split('fn attach_drag(',1)[1].split('fn show_properties(',1)[0]
@@ -47,8 +47,8 @@ class FilesIntegration015(unittest.TestCase):
 
     def test_background_drop_only_accepts_validated_copy(self):
         drop = SOURCE[SOURCE.index('fn attach_drop('):SOURCE.index('fn show_properties(')]
-        self.assertIn('transfer::plan_copy(&sources, &target)', drop)
-        self.assertIn('start_background_copy(&browser, sources, target)', drop)
+        self.assertIn('sources.len()>256', drop)
+        self.assertIn('start_reviewed_copy(&browser, sources, target)', drop)
         self.assertIn('gdk::DragAction::COPY', drop)
         self.assertIn('false', drop)
         self.assertIn('true', drop)

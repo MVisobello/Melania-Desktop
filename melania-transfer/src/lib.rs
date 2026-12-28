@@ -320,3 +320,4 @@ mod tests {
 }
 
 pub mod background;
+pub mod conflicts;

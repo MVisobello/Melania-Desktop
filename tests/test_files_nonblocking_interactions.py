@@ -18,7 +18,7 @@ class FilesNonblockingInteractions(unittest.TestCase):
             "return;",1)[0]
         trash = LOCAL.split("trash_button.connect_clicked(move |_| {",1)[1].split(
             "// Per-page keyboard navigation",1)[0]
-        self.assertIn("start_local_mutation(&state,LocalMutationKind::Move",cut)
+        self.assertIn("start_reviewed_move(&state",cut)
         self.assertIn("start_local_mutation(&state,LocalMutationKind::Trash",trash)
         self.assertNotIn("transfer::move_local",cut)
         self.assertNotIn("gio_backend::move_to_trash",trash)
