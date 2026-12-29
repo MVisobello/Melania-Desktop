@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from melania_fluent_artwork import CORE, artwork
+from test_melania_folder_geometry import FolderGeometry  # include in the existing icon workflow
 
 class FluentIconsTest(unittest.TestCase):
     def test_core_icons_are_valid_and_distinct(self):
