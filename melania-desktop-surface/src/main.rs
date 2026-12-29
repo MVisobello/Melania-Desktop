@@ -94,6 +94,28 @@ fn icon_name(path: &Path) -> &'static str {
 type IconRegistry = Rc<RefCell<Vec<(PathBuf, Button)>>>;
 type DesktopSelection = Rc<RefCell<Selection>>;
 
+/// Reserve the unchanged grid cell on a non-interactive layout widget.
+/// Only the natural button (image + caption + small padding) receives
+/// hover, clicks, focus and drag/drop feedback.
+fn desktop_icon_row(button: &Button) -> gtk::FlowBoxChild {
+    let slot = GtkBox::new(Orientation::Vertical, 0);
+    slot.add_css_class("melania-desktop-icon-slot");
+    slot.set_focusable(false);
+    button.set_halign(Align::Center);
+    button.set_valign(Align::Start);
+    button.set_focusable(true);
+    slot.append(button);
+    let row = gtk::FlowBoxChild::new();
+    row.set_focusable(false);
+    row.set_child(Some(&slot));
+    row
+}
+
+fn desktop_row_icon(row: &gtk::FlowBoxChild) -> Option<Button> {
+    row.child().and_downcast::<GtkBox>()
+        .and_then(|slot| slot.first_child()).and_downcast::<Button>()
+}
+
 fn icon_button(path: PathBuf, status: &Label, selection: &DesktopSelection, registry: &IconRegistry) -> Button {
     let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let button = Button::new();
@@ -105,9 +127,11 @@ fn icon_button(path: PathBuf, status: &Label, selection: &DesktopSelection, regi
     icon.set_pixel_size(46);
     content.append(&icon);
     let text = Label::new(Some(&name));
-    text.set_max_width_chars(15);
+    text.set_max_width_chars(12);
     text.set_ellipsize(gtk::pango::EllipsizeMode::End);
     text.set_wrap(true);
+    text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    text.set_lines(2);
     text.set_justify(gtk::Justification::Center);
     text.add_css_class("melania-desktop-caption");
     content.append(&text);
@@ -269,8 +293,14 @@ fn clear_file_icons(grid: &FlowBox) {
     while let Some(widget) = child {
         child = widget.next_sibling();
         if let Ok(row) = widget.downcast::<gtk::FlowBoxChild>() {
-            if row.child().is_some_and(|item| item.has_css_class("melania-desktop-trash")) {
+            let icon = desktop_row_icon(&row);
+            if icon.as_ref().is_some_and(|item| item.has_css_class("melania-desktop-trash")) {
                 continue;
+            }
+            // Sorting reuses the actual Button instances from IconRegistry.
+            // Unparent them explicitly before removing the layout slot.
+            if let Some((slot, icon)) = row.child().and_downcast::<GtkBox>().zip(icon) {
+                slot.remove(&icon);
             }
             row.set_child(None::<&gtk::Widget>);
             grid.remove(&row);
@@ -294,12 +324,12 @@ fn reload_icons(grid: &FlowBox, directory: &Path, status: &Label,
         let button = icon_button(item.path.clone(), status, selection, registry);
         if selection.borrow().is_selected(&item.path) {button.add_css_class("melania-icon-selected");}
         registry.borrow_mut().push((item.path.clone(),button.clone()));
-        grid.insert(&button, -1);
+        grid.insert(&desktop_icon_row(&button), -1);
     }
     if items.len() > 72 { status.set_text("Altri elementi disponibili in Melania Files."); }
     if std::env::var_os("MELANIA_SMOKE_APPROVED_ICONS").is_some() {
         let first = grid.first_child().and_downcast::<gtk::FlowBoxChild>()
-            .and_then(|row|row.child()).is_some_and(|item|item.has_css_class("melania-desktop-trash"));
+            .and_then(|row|desktop_row_icon(&row)).is_some_and(|item|item.has_css_class("melania-desktop-trash"));
         eprintln!("MELANIA_DESKTOP_TRASH first={first} files={}", registry.borrow().len());
     }
 }
@@ -382,8 +412,7 @@ fn build(app: &Application) {
     message.set_margin_bottom(70);
     overlay.add_overlay(&message);
     // The only built-in desktop shortcut occupies the first grid cell.
-    let trash_row=gtk::FlowBoxChild::new();
-    trash_row.set_child(Some(&trash_button(&message)));
+    let trash_row=desktop_icon_row(&trash_button(&message));
     trash_row.set_visible(initial_prefs.desktop_show_trash);
     grid.insert(&trash_row, 0);
     // Real live reload: Settings writes the shared per-user XDG file, and
@@ -585,7 +614,7 @@ fn build(app: &Application) {
                 order.then_with(||a.cmp(b))
             });
             clear_file_icons(&sort_grid);
-            for (_,icon) in rows.iter(){sort_grid.insert(icon,-1);}
+            for (_,icon) in rows.iter(){sort_grid.insert(&desktop_icon_row(icon),-1);}
             sort_context.set_visible(false);
         });
         sort_items.append(&button);
