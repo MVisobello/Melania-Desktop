@@ -28,7 +28,7 @@ class StartTrayDesignContracts(unittest.TestCase):
         self.assertNotIn('root.append(&heading);', panel)
         self.assertIn('mod session_actions;', panel)
         self.assertIn('confirm_session_action(', panel)
-        for phrase in ('melania-favorite-tile', 'icon.set_pixel_size(if tile {48}else{32});',
+        for phrase in ('melania-favorite-tile', 'icon.set_pixel_size(if tile {40}else{28});',
                        '"org.melaniadesktop.Settings"',
                        '"org.melaniadesktop.Files"',
                        'MELANIA_SMOKE_OPEN_START'):
@@ -40,9 +40,9 @@ class StartTrayDesignContracts(unittest.TestCase):
                       'melania-launcher .melania-launcher-heading'):
             self.assertIn(label,css)
         self.assertIn('min-height: 47px;',css)
-        self.assertIn('scroll.set_max_content_height(290);',panel)
+        self.assertIn('scroll.set_overlay_scrolling(false);',panel)
         self.assertIn('scroll.set_vexpand(true);',panel)
-        self.assertIn('scroll.set_max_content_height(290);',panel)
+        self.assertIn('scroll.set_overlay_scrolling(false);',panel)
         self.assertIn('body.set_vexpand(true);',panel)
         self.assertIn('root.append(&layout);',panel)
         self.assertIn('scroll.set_propagate_natural_height(false);',panel)
