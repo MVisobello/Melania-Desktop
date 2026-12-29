@@ -35,7 +35,7 @@ fn bool_row(title:&str,enabled:bool)->(GtkBox,Switch){
     row.add_css_class("settings-card");
     let description=heading(title);description.set_hexpand(true);row.append(&description);
     let toggle=Switch::builder().active(enabled).build();
-    toggle.set_valign(Align::Center);
+    crate::layout::prepare_switch(&toggle);
     row.append(&toggle);(row,toggle)
 }
 pub fn append(parent:&GtkBox){

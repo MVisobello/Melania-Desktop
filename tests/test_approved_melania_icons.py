@@ -49,7 +49,9 @@ class ApprovedMelaniaIcons(unittest.TestCase):
             self.assertIn('"archivio"|"archive"|"archives" => "folder-archive"',source)
             self.assertIn('"desktop"|"scrivania" => "folder-desktop"',source)
         panel=(ROOT/'melania-panel/src/main.rs').read_text()
-        self.assertIn('Image::from_icon_name("melania-start")',panel)
+        self.assertIn('theme.lookup_icon("melania-start"',panel)
+        self.assertIn('bytes.as_slice()==approved.as_slice()',panel)
+        self.assertIn('Image::from_gicon(&gio::FileIcon::new(&file))',panel)
         self.assertIn('include_bytes!("../assets/start-luna-a.png")',panel)
         self.assertIn('MELANIA_APPROVED_START_LOOKUP=LunaA',panel)
 

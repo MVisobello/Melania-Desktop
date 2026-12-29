@@ -40,7 +40,8 @@ class ReleaseInvariants(unittest.TestCase):
         reveal = panel.split('fn present_popup_surface(', 1)[1].split('fn toggle_surface(', 1)[0]
         self.assertIn('if !was_open', reveal)
         self.assertIn('w.lookup_action("refresh-quick-controls")', reveal)
-        self.assertIn('refresh_action.connect_activate(move |_,_|{for refresh in refreshers.iter(){refresh();}})', quick)
+        self.assertIn('refresh_action.connect_activate(move |_,_|{', quick)
+        self.assertIn('for refresh in refreshers.iter(){refresh();}', quick)
         self.assertNotIn('w.connect_map', quick)
         self.assertIn('Rc::new(move ||', binary)
         self.assertIn('Rc::new(move ||', slider)

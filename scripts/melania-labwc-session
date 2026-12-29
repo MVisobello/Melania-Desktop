@@ -46,8 +46,11 @@ check_login_tools() {
     fail "swaylock e swayidle necessari per proteggere il login Melania"
 }
 check_staged_apps() {
-  python3 "$ROOT/scripts/stage-melania-labwc-session.py" --bin "$BIN" --verify ||
-    fail "staging non coerente con la build selezionata: eseguire prima --stage"
+  local icon_data
+  icon_data="$(python3 "$ROOT/scripts/stage-melania-labwc-session.py" --bin "$BIN" --icon-data-dir)" ||
+    fail "staging o icone non coerenti con la build selezionata: eseguire prima --stage"
+  export MELANIA_BUNDLE_DATA_DIR="$icon_data"
+  echo "MELANIA_LABWC_STAGING_VERIFIED=true"
 }
 runtime_check() {
   [[ -n "${XDG_RUNTIME_DIR:-}" && "$XDG_RUNTIME_DIR" == /* && -d "$XDG_RUNTIME_DIR" ]] ||

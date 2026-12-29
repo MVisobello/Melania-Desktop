@@ -949,3 +949,24 @@ window.high-contrast .files-archive-list row:selected { background: #254c83; }
 window.melania-theme-dark .files-group-heading { color: #c4d9f0; }
 window.high-contrast .files-group-heading { color: #fff; }
 .files-group-sections flowbox { padding-top: 0; }
+
+/* Interface scale: keep a consistent 13–14 px text rhythm and predictable
+ * control targets without changing the approved icon-grid density or artwork. */
+.files-sidebar button { font-size: 13px; }
+.files-sidebar-heading { font-size: 12px; }
+.files-list-heading-label, .files-list-meta { font-size: 12px; }
+.files-preview .files-info, .files-info { font-size: 13px; }
+.files-grid-small .files-name { font-size: 12px; }
+.files-preview-heading { font-size: 18px; }
+.files-view-selector flowboxchild { padding: 1px 3px; border-radius: 0; background: transparent; }
+.files-view-selector checkbutton, .files-view-selector button { font-size: 13px; min-height: 28px; }
+.files-view-selector-label { padding: 2px 6px; font-size: 13px; }
+.files-drawer-sub, .files-folder-hover-sub { font-size: 13px; }
+.files-drawer-caption, .files-folder-hover-caption { font-size: 12px; }
+
+/* Compact Places rail: full-color 26 px glyph + 2 px vertical padding and
+ * 2 px between rows gives a consistent roughly 32 px target. */
+.files-sidebar button { min-height: 26px; padding: 2px 6px; border-radius: 6px; }
+.files-sidebar .files-place-active { background: #d7eafa; }
+window.melania-theme-dark .files-sidebar .files-place-active { background: #364d65; }
+window.high-contrast .files-sidebar .files-place-active { outline: 2px solid currentColor; outline-offset: -2px; }

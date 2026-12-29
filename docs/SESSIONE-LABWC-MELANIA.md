@@ -22,7 +22,11 @@ La prova annidata non sostituisce la sessione ospitante né acquisisce il DRM/VT
 Crea sempre un bus D-Bus privato anche se avviata da una sessione grafica
 già attiva; non aggiorna l'ambiente di attivazione D-Bus dell'host.
 Il comando --stage genera le voci nella directory target/melania-labwc-session
-e copia la sola libreria privata indicata nell'area di staging.
+e copia la sola libreria privata indicata nell'area di staging. Inoltre genera
+le icone Melania Fluent complete in una cache privata identificata dai sorgenti
+vettoriali. L'avvio verifica il pacchetto di icone e lo rende disponibile a GTK,
+senza installare temi o cambiare le preferenze del desktop ospitante. Ripetere
+`--stage` dopo aver cambiato il disegno delle icone.
 
 ## Aggiunta esplicita della sessione al login
 

@@ -2,6 +2,7 @@
 mod gnome_pages;
 mod notification_apps;
 mod lazy_pages;
+mod layout;
 mod settings_async;
 mod connectivity_controls;
 mod display_controls;
@@ -33,6 +34,7 @@ fn text(label: &str, style: &str) -> Label {
     let widget = Label::new(Some(label));
     widget.set_xalign(0.0);
     widget.set_wrap(true);
+    widget.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     widget.add_css_class(style);
     widget
 }
@@ -59,21 +61,16 @@ fn saved_option(
     change: fn(&mut Preferences, bool),
     after_change: Option<Rc<dyn Fn(&Preferences)>>,
 ) -> GtkBox {
-    let row = GtkBox::new(Orientation::Horizontal, 18);
+    let row = GtkBox::new(Orientation::Horizontal, layout::ROW_SPACING);
     row.add_css_class("settings-card");
-    let v = GtkBox::new(Orientation::Vertical, 5);
+    let v = GtkBox::new(Orientation::Vertical, layout::DESCRIPTION_SPACING);
     v.set_hexpand(true);
     v.append(&text(title, "settings-row-title"));
     v.append(&text(description, "settings-row-description"));
     row.append(&v);
     let toggle = Switch::builder().active(current).build();
     // Do not allow GTK's fill alignment to stretch the thumb vertically.
-    toggle.add_css_class("settings-switch");
-    toggle.set_valign(gtk::Align::Center);
-    toggle.set_halign(gtk::Align::End);
-    toggle.set_hexpand(false);
-    toggle.set_vexpand(false);
-    toggle.set_size_request(54, 30);
+    layout::prepare_switch(&toggle);
     toggle.set_tooltip_text(Some(title));
     toggle.connect_active_notify(move |sw| {
         match save_edit(&prefs, |latest| change(latest, sw.is_active())) {
@@ -90,13 +87,11 @@ fn saved_option(
 }
 
 fn page(title: &str) -> GtkBox {
-    let body = GtkBox::new(Orientation::Vertical, 12);
-    body.add_css_class("settings-body");
-    let introduction = GtkBox::new(Orientation::Vertical, 5);
-    introduction.add_css_class("settings-introduction");
-    introduction.append(&text(title, "settings-heading"));
-    body.append(&introduction);
-    body
+    let icon = SETTINGS_NAVIGATION.iter()
+        .find(|(name, _, _)| *name == title)
+        .map(|(_, _, icon)| *icon)
+        .unwrap_or("preferences-system");
+    layout::page(title, icon)
 }
 
 fn section(title: &str) -> Label { text(title, "settings-section-heading") }
@@ -203,8 +198,16 @@ fn build_ui(
         gtk::style_context_add_provider_for_display(&display, &rows_css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
         gtk::style_context_add_provider_for_display(&display, &chrome_css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
     }
+    let screen = gtk::gdk::Display::default()
+        .and_then(|display| display.monitors().item(0))
+        .and_then(|object| object.downcast::<gtk::gdk::Monitor>().ok())
+        .map(|monitor| monitor.geometry());
+    let (initial_width, initial_height) = screen.map_or_else(
+        || layout::initial_size(0, 0),
+        |rect| layout::initial_size(rect.width(), rect.height()),
+    );
     let window = ApplicationWindow::builder().application(app).title("Melania — Impostazioni")
-        .default_width(1020).default_height(690).build();
+        .default_width(initial_width).default_height(initial_height).build();
     window.add_css_class("melania-settings-window");
     // Shared component: same Win7 buttons, glyphs and actions as Files.
     let titlebar = HeaderBar::new();
@@ -213,7 +216,8 @@ fn build_ui(
     title_text.add_css_class("title");
     titlebar.set_title_widget(Some(&title_text));
     // Responsive navigation keeps the Settings sidebar usable on narrow screens.
-    let navigation_toggle = Button::with_label("☰");
+    let navigation_toggle = Button::new();
+    navigation_toggle.set_child(Some(&symbols::icon("open-menu-symbolic", 18)));
     navigation_toggle.add_css_class("settings-sidebar-toggle");
     navigation_toggle.set_tooltip_text(Some("Mostra o nascondi il menu (Ctrl+B)"));
     titlebar.pack_start(&navigation_toggle);
@@ -223,18 +227,18 @@ fn build_ui(
     root.add_css_class("settings-root");
     let sidebar = GtkBox::new(Orientation::Vertical, 5);
     sidebar.add_css_class("settings-sidebar");
-    sidebar.set_size_request(250, -1);
+    sidebar.set_size_request(layout::SIDEBAR_WIDTH, -1);
     sidebar.set_hexpand(false);
     let brand_row = GtkBox::new(Orientation::Horizontal, 10);
     brand_row.add_css_class("settings-brand");
-    let brand = symbols::icon("melania", 29);
+    let brand = symbols::icon("melania", 26);
     brand_row.append(&brand);
     brand_row.append(&text("Melania", "settings-brand-name"));
     sidebar.append(&brand_row);
     let category_search = Entry::new();
-    category_search.set_placeholder_text(Some("Cerca nelle impostazioni…"));
-    category_search.set_width_chars(16);
-    category_search.set_max_width_chars(22);
+    category_search.set_placeholder_text(Some("Cerca impostazioni…"));
+    category_search.set_width_chars(14);
+    category_search.set_max_width_chars(18);
     category_search.set_tooltip_text(Some("Filtra le categorie"));
     category_search.add_css_class("settings-search");
     sidebar.append(&category_search);
@@ -249,6 +253,10 @@ fn build_ui(
     let stack = Stack::new();
     stack.set_hexpand(true);
     stack.set_vexpand(true);
+    // Hidden and lazy categories must not dictate the visible page's minimum
+    // width or leave every short page as tall as the longest one.
+    stack.set_hhomogeneous(false);
+    stack.set_vhomogeneous(false);
     let prefs = Rc::new(RefCell::new(melania_config::load().unwrap_or_default()));
     refresh_theme(&window, &root, &titlebar, &prefs.borrow());
     let themed_window = window.clone();
@@ -258,7 +266,7 @@ fn build_ui(
         refresh_theme(&themed_window, &themed_root, &themed_header, p);
     });
     let appearance = page("Aspetto");
-    let appearance_row = GtkBox::new(Orientation::Horizontal, 14);
+    let appearance_row = GtkBox::new(Orientation::Horizontal, layout::ROW_SPACING);
     appearance_row.add_css_class("settings-card");
     let appearance_summary = GtkBox::new(Orientation::Vertical, 3);
     appearance_summary.set_hexpand(true);
@@ -267,6 +275,8 @@ fn build_ui(
     appearance_row.append(&appearance_summary);
     let appearance_picker = gtk::DropDown::from_strings(&["Light · Chiaro", "Dark · Scuro", "Aero · Classico"]);
     appearance_picker.add_css_class("settings-appearance-choice");
+    layout::align_control(&appearance_picker);
+    appearance_picker.set_halign(gtk::Align::End);
     let selected_theme = match prefs.borrow().appearance_theme() { "light" => 0, "dark" => 1, _ => 2 };
     appearance_picker.set_selected(selected_theme);
     let prefs_for_theme = prefs.clone();
@@ -294,6 +304,8 @@ fn build_ui(
         "Melania Aero Light", "Melania Aero Dark", "Melania Aero Light on Dark Panel"
     ]);
     icon_variants.add_css_class("settings-icon-choice");
+    layout::align_control(&icon_variants);
+    icon_variants.set_halign(gtk::Align::End);
     let selected = melania_config::ICON_THEMES.iter()
         .position(|&name|name==prefs.borrow().icon_theme).unwrap_or(0);
     icon_variants.set_selected(selected as u32);
@@ -329,7 +341,7 @@ fn build_ui(
             icon_dropdown.set_selected(index);
         }
     });
-    let icon_row = GtkBox::new(Orientation::Horizontal, 16);
+    let icon_row = GtkBox::new(Orientation::Horizontal, layout::ROW_SPACING);
     icon_row.add_css_class("settings-card");
     let icon_summary = GtkBox::new(Orientation::Vertical, 4);
     icon_summary.set_hexpand(true);
@@ -339,8 +351,10 @@ fn build_ui(
     icon_row.append(&icon_variants);
     appearance.append(&icon_row);
     appearance.append(&section("Effetti visivi"));
-    appearance.append(&text("Intensità vetro (trasparenza)", "settings-row-title"));
-    appearance.append(&text("Regola dal vetro quasi opaco al vetro più trasparente. Il testo e le icone restano nitidi. Su Labwc la trasparenza non sfoca lo sfondo; sfocatura GPU nativa in sviluppo.", "settings-row-description"));
+    let glass_card = GtkBox::new(Orientation::Vertical, layout::PAGE_SPACING);
+    glass_card.add_css_class("settings-card");
+    glass_card.append(&text("Intensità vetro (trasparenza)", "settings-row-title"));
+    glass_card.append(&text("Regola dal vetro quasi opaco al vetro più trasparente. Il testo e le icone restano nitidi. Su Labwc la trasparenza non sfoca lo sfondo; sfocatura GPU nativa in sviluppo.", "settings-row-description"));
     let blur = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
     blur.set_value(prefs.borrow().blur_strength as f64);
     blur.set_draw_value(true);
@@ -348,8 +362,9 @@ fn build_ui(
     blur.add_mark(100.0,gtk::PositionType::Bottom,Some("Più trasparente"));
     blur.add_css_class("settings-intensity");
     blur.set_tooltip_text(Some("Regola la trasparenza del vetro, non la sfocatura dello sfondo."));
-    appearance.append(&blur);
+    glass_card.append(&blur);
     let save_blur = Button::with_label("Applica intensità");
+    save_blur.set_halign(gtk::Align::Start);
     let slider = blur.clone();
     let preferences = prefs.clone();
     let update_blur_style = apply_style.clone();
@@ -362,7 +377,8 @@ fn build_ui(
             Err(e) => eprintln!("Melania Settings: {e}"),
         }
     });
-    appearance.append(&save_blur);
+    glass_card.append(&save_blur);
+    appearance.append(&glass_card);
     stack.add_titled(&appearance, Some("appearance"), "Aspetto");
     let desktop = page("Desktop e finestre");
     desktop.append(&saved_option("Snap finestre", "Aggancio ai bordi gestito dal compositore dal prossimo avvio della sessione.", prefs.borrow().snap_windows, prefs.clone(), |p,v| p.snap_windows = v, None));
@@ -372,13 +388,20 @@ fn build_ui(
     // Saved workspace count is applied on compositor/panel startup.
     // Changing mappings while windows are open would risk losing them.
     let workspaces = page("Spazi di lavoro");
-    workspaces.append(&text("Numero di spazi di lavoro fissi (da 1 a 8)", "settings-hero"));
+    let workspace_row = GtkBox::new(Orientation::Horizontal, layout::ROW_SPACING);
+    workspace_row.add_css_class("settings-card");
+    let workspace_label = text("Numero di spazi di lavoro fissi (da 1 a 8)", "settings-hero");
+    workspace_label.set_hexpand(true);
+    workspace_label.set_valign(gtk::Align::Center);
+    workspace_row.append(&workspace_label);
     let workspace_picker = SpinButton::with_range(1.0, 8.0, 1.0);
     workspace_picker.set_value(prefs.borrow().workspace_count as f64);
     workspace_picker.set_numeric(true);
-    workspace_picker.set_halign(gtk::Align::Start);
+    workspace_picker.set_halign(gtk::Align::End);
+    layout::align_control(&workspace_picker);
     workspace_picker.add_css_class("settings-workspace-picker");
-    workspaces.append(&workspace_picker);
+    workspace_row.append(&workspace_picker);
+    workspaces.append(&workspace_row);
     let apply_workspaces = Button::with_label("Salva numero di spazi di lavoro");
     apply_workspaces.add_css_class("settings-save");
     apply_workspaces.set_halign(gtk::Align::Start);
@@ -511,11 +534,11 @@ fn build_ui(
         button.set_tooltip_text(Some(name));
         let row = GtkBox::new(Orientation::Horizontal, 9);
         row.add_css_class("settings-nav-content");
-        row.append(&symbols::icon(icon_name, 19));
+        row.append(&symbols::icon(icon_name, layout::NAV_ICON_SIZE));
         let caption = Label::new(Some(name));
         caption.set_xalign(0.0);
         caption.set_hexpand(true);
-        caption.set_max_width_chars(25);
+        caption.set_max_width_chars(24);
         caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
         row.append(&caption);
         button.set_child(Some(&row));
@@ -556,11 +579,11 @@ fn build_ui(
             button.set_visible(query.is_empty() || label.contains(query.as_str()));
         }
     });
-    sidebar.append(&text("Melania Desktop  ·  Impostazioni locali", "settings-sidebar-footer"));
+    sidebar.append(&text("Impostazioni locali", "settings-sidebar-footer"));
     let sidebar_revealer = gtk::Revealer::new();
     sidebar_revealer.set_transition_type(gtk::RevealerTransitionType::SlideRight);
     sidebar_revealer.set_transition_duration(170);
-    sidebar_revealer.set_reveal_child(true);
+    sidebar_revealer.set_reveal_child(layout::show_sidebar_initially(initial_width));
     sidebar_revealer.set_child(Some(&sidebar));
     root.append(&sidebar_revealer);
     let side = sidebar_revealer.clone();
@@ -587,12 +610,26 @@ fn build_ui(
     scroll.add_css_class("settings-scroll");
     scroll.set_hexpand(true);
     scroll.set_vexpand(true);
-    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    // Compact pages fit at normal laptop sizes. In very narrow windows, or
+    // if a service supplies unusually long content, a horizontal scrollbar
+    // exposes all controls instead of clipping the right side permanently.
+    scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
     scroll.set_child(Some(&stack));
+    let scroll_on_navigation = scroll.downgrade();
+    stack.connect_visible_child_name_notify(move |_| {
+        // Navigation starts at the new page's heading, not at the scroll
+        // offset of a potentially much longer category just left. A weak
+        // reference avoids retaining the Stack through its parent scroller.
+        if let Some(scroll_on_navigation) = scroll_on_navigation.upgrade() {
+            scroll_on_navigation.vadjustment().set_value(0.0);
+            scroll_on_navigation.hadjustment().set_value(0.0);
+        }
+    });
     main_panel.append(&scroll);
     root.append(&main_panel);
     window.set_child(Some(&root));
     window.present();
+    layout::install_audit(&window, &sidebar_revealer, &scroll, &stack);
     if std::env::var_os("MELANIA_PROFILE_SETTINGS").is_some() {
         eprintln!("MELANIA_SETTINGS_FIRST_WINDOW_MS={}",first_window_start.elapsed().as_millis());
     }
