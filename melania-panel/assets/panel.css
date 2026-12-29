@@ -1,8 +1,6 @@
 /* Melania Aero UI v0.11 — GTK4 layer-shell; compositor blur is a separate milestone */
 window { background: transparent; color: #f4f8ff; }
 .melania-bar { background: rgba(7,23,45,0.94); border-top:1px solid rgba(227,242,255,0.33);box-shadow:0 -6px 24px rgba(1,13,31,0.40);padding:5px 11px;min-height:47px; }
-.melania-start {border-radius:12px;min-width:46px;background:linear-gradient(to bottom,#3d8df5,#165cc6);padding:4px;border:1px solid rgba(255,255,255,.25);}
-.melania-start:hover{background:#367fe2;}
 .melania-pin{background:rgba(201,227,255,.11);color:#f6fbff;border-radius:9px;min-height:38px;padding:0 14px;}
 .melania-pin:hover{background:rgba(166,205,255,.25);}
 .melania-system{background:rgba(255,255,255,.06);color:#f6fbff;border-radius:9px;min-height:38px;}
@@ -52,13 +50,6 @@ window { background: transparent; color: #f4f8ff; }
   padding:5px 12px;
   min-height:48px;
 }
-.melania-start {
-  background:linear-gradient(to bottom,rgba(65,166,253,.32),rgba(8,64,141,.28));
-  border:1px solid rgba(166,215,255,.26);
-  min-width:48px;
-  border-radius:11px;
-}
-.melania-start:hover {background:rgba(54,125,213,.40);}
 .melania-pin {
   border-radius:8px;
   background:linear-gradient(to bottom,rgba(228,246,255,.13),rgba(39,100,164,.12));
@@ -162,7 +153,6 @@ window { background: transparent; color: #f4f8ff; }
 
 /* Melania Phase A (0.27): disciplined density and consistent flyouts. */
 .melania-bar { min-height: 45px; padding: 3px 9px; }
-.melania-start { min-width: 44px; border-radius: 10px; }
 .melania-pin { min-height: 35px; border-radius: 8px; padding: 0 8px; }
 .melania-panel { border-radius: 15px; border-color: rgba(165,211,249,.35); }
 .melania-start-panel { padding: 11px; }
@@ -172,7 +162,6 @@ window { background: transparent; color: #f4f8ff; }
 
 /* Fase B1 (v0.28) — consistent compact symbolic tray and accurate Start anchor. */
 .melania-bar { padding: 3px 8px; min-height: 45px; }
-.melania-start { min-width: 47px; padding: 3px; border-radius: 10px; }
 .melania-start-panel { border-radius: 15px; padding: 12px; }
 .melania-tray-button { min-height: 31px; padding: 2px 7px; background: transparent; border: 1px solid transparent; }
 .melania-tray-button:hover { background: rgba(84,155,225,.24); border-color: rgba(192,228,255,.22); }
@@ -360,7 +349,6 @@ window.melania-theme-light .melania-bar {
 window.melania-theme-light .melania-bar button {
   color: #304252;
 }
-window.melania-theme-light .melania-start,
 window.melania-theme-light .melania-pin,
 window.melania-theme-light .melania-bar .melania-window,
 window.melania-theme-light .melania-bar .melania-icon-only {
@@ -368,7 +356,6 @@ window.melania-theme-light .melania-bar .melania-icon-only {
   border-color: #d0d7e1;
   box-shadow: none;
 }
-window.melania-theme-light .melania-start:hover,
 window.melania-theme-light .melania-pin:hover { background: #d3e2f1; }
 window.melania-theme-light .melania-panel {
   background: #f5f6f8;
@@ -401,7 +388,6 @@ window.melania-theme-dark .melania-bar {
   border-top: 1px solid #4a505a;
   color: #edf0f3;
 }
-window.melania-theme-dark .melania-start,
 window.melania-theme-dark .melania-pin,
 window.melania-theme-dark .melania-bar .melania-window,
 window.melania-theme-dark .melania-bar .melania-icon-only {
@@ -665,27 +651,47 @@ window.melania-theme-light .melania-bar .melania-tray-button .melania-tray-symbo
   border-radius: 4px;
 }
 
-/* Win7-inspired Start orb: only the launcher is round. All taskbar app
- * buttons keep their existing rectangular geometry. */
-.melania-bar button.melania-start {
-  min-width: 43px;
-  min-height: 43px;
-  /* Preserve the established 60px native GTK panel buffer geometry. */
-  padding: 4px;
-  border-radius: 999px;
-  /* Luna A already includes its own rim and Aero depth. No second orb. */
+/* Luna A has its own single circular rim. The clickable slot is fully
+ * transparent in every state: no GTK ring, outer orb, shadow or raised tile.
+ * Focus and the open menu use a short straight underline instead. */
+window .melania-bar button.melania-start,
+window .melania-bar button.melania-start:hover,
+window .melania-bar button.melania-start:active,
+window .melania-bar button.melania-start:checked,
+window .melania-bar button.melania-start:focus-visible,
+window .melania-bar button.melania-start.melania-start-open {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
   background: transparent;
-  border: 1px solid transparent;
+  background-image: none;
+  border: 0;
+  border-radius: 0;
   box-shadow: none;
+  outline-width: 0;
+  outline-style: none;
 }
-.melania-bar button.melania-start:hover {
-  background: rgba(156,204,250,.18);
-  border-color: rgba(182,221,255,.35);
+window .melania-bar button.melania-start image {
+  -gtk-icon-style: regular;
+  opacity: 1;
 }
-.melania-bar button.melania-start:active,
-.melania-bar button.melania-start.melania-start-open {
-  background: rgba(80,160,230,.23);
-  border-color: rgba(182,221,255,.35);
+window .melania-bar button.melania-start:hover image {
+  opacity: .88;
+}
+window .melania-bar button.melania-start:active image {
+  opacity: .74;
+}
+window .melania-bar button.melania-start.melania-start-open,
+window .melania-bar button.melania-start:focus-visible {
+  box-shadow: inset 0 -2px #a9ddff;
+}
+window.melania-theme-light .melania-bar button.melania-start.melania-start-open,
+window.melania-theme-light .melania-bar button.melania-start:focus-visible {
+  box-shadow: inset 0 -2px #245e94;
+}
+window.melania-high-contrast .melania-bar button.melania-start.melania-start-open,
+window.melania-high-contrast .melania-bar button.melania-start:focus-visible {
+  box-shadow: inset 0 -2px #fff;
 }
 /* GTK4 MenuButton owns a nested <button>; style the inner control
  * so the split power arrow matches the dark Start menu, not host Adwaita. */
@@ -1176,7 +1182,6 @@ window .melania-bar.melania-bar-top {
 window.melania-theme-dark .melania-bar.melania-bar-top { border-bottom-color: #4a505a; }
 window.melania-theme-light .melania-bar.melania-bar-top { border-bottom-color: #c5cdd6; }
 /* Compact the tallest minimums; honor the configured 52–96px bar height. */
-.melania-bar.melania-bar-top button.melania-start { min-height: 40px; padding: 2px; }
 .melania-bar.melania-bar-top .melania-window { min-height: 35px; padding: 1px 5px; }
 .melania-bar.melania-bar-top .melania-running-scroll { min-height: 35px; }
 .melania-bar.melania-bar-top .melania-tray-button { min-height: 31px; padding: 1px 4px; }

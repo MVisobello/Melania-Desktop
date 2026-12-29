@@ -59,7 +59,8 @@ class PanelFunctionalSettings(unittest.TestCase):
         self.assertIn('clock_row.append(&time_label);',PANEL)
         self.assertIn('clock_row.append(&date_label);',PANEL)
         self.assertIn('clock_row.set_size_request(84,-1);',PANEL)
-        self.assertIn('menu.set_size_request(43,43);',PANEL)
+        self.assertIn('button.set_size_request(size,size);',PANEL)
+        self.assertIn('crate::resize_start_button(bar,prefs);',LIVE)
         self.assertIn('trailing.append(&clock_separator);',PANEL)
 
 if __name__=="__main__":

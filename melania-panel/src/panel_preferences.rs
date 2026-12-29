@@ -119,6 +119,7 @@ fn apply_preferences(
     else { bar.remove_css_class("melania-bar-top"); }
     let vertical_padding=if top {4} else {10};
     bar.set_size_request(-1,i32::from(prefs.panel_height).saturating_sub(vertical_padding));
+    crate::resize_start_button(bar,prefs);
     set_revealed(panel,prefs,revealed);
 
     // The compositor accounts for the layer's exclusive top zone itself.

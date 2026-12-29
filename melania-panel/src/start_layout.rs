@@ -18,9 +18,29 @@ pub fn fit(output_width: i32, output_height: i32, panel_height: i32) -> StartFit
     StartFit {width,height,compact:height<540,narrow:width<520}
 }
 
+/// The logo grows a little at the default bar size and scales within the
+/// usable padded height on taller bars. Keep visual breathing room without
+/// reintroducing a CSS rim; dimensions are already in logical pixels.
+pub fn logo_size(panel_height:u16,top:bool)->i32 {
+    (i32::from(panel_height)-if top {6}else{8}).clamp(44,72)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn start_logo_scales_without_forcing_a_larger_panel(){
+        assert_eq!(logo_size(52,false),44);
+        assert_eq!(logo_size(52,true),46);
+        assert_eq!(logo_size(64,false),56);
+        assert_eq!(logo_size(64,true),58);
+        assert_eq!(logo_size(96,false),72);
+        for height in 52..=96{
+            assert!(logo_size(height,false)+8<=i32::from(height));
+            assert!(logo_size(height,true)+6<=i32::from(height));
+        }
+    }
+
     #[test]
     fn fits_nested_virtualbox_and_typical_logical_outputs() {
         for (width,height,panel) in [(640,480,52),(800,600,52),(1024,585,52),

@@ -22,7 +22,6 @@ use std::{cell::{Cell, RefCell}, collections::VecDeque, fs, io::Write, os::unix:
 use melania_control::{request as control_request, current_workspace, start_toggle_socket_path, Command as WindowCommand, WindowInfo, SOCKET_ENV};
 
 const APP_ID: &str = "org.melaniadesktop.Panel";
-const ICON: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.png");
 
 fn app_command(program: &str) -> std::io::Result<Command> {
     if program != "melania-settings" ||
@@ -2453,6 +2452,17 @@ fn calendar_window(app:&Application)->ApplicationWindow {
     w.set_child(Some(&root));w
 }
 
+/// Start's logo and invisible click target scale together when the user
+/// changes panel height. Keep the approved Luna artwork at native aspect.
+fn resize_start_button(bar:&GtkBox,prefs:&melania_config::Preferences) {
+    let Some(button)=bar.first_child().and_then(|child|child.downcast::<Button>().ok()) else{return;};
+    if !button.has_css_class("melania-start"){return;}
+    let Some(logo)=button.child().and_then(|child|child.downcast::<Image>().ok()) else{return;};
+    let size=start_layout::logo_size(prefs.panel_height,prefs.panel_position=="top");
+    logo.set_pixel_size(size);
+    button.set_size_request(size,size);
+}
+
 fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,notifications:&ApplicationWindow,calendar:&ApplicationWindow)->ApplicationWindow {
     let w=make_surface(app,Layer::Top,&[Edge::Bottom,Edge::Left,Edge::Right],0,52,0,"melania-panel",52);
     w.set_keyboard_mode(KeyboardMode::None);
@@ -2461,26 +2471,29 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
         bar.add_css_class("high-contrast");
     }
     let menu=Button::new();menu.add_css_class("melania-start");
-    let logo=if gdk::Display::default()
-        .map(|display| gtk::IconTheme::for_display(&display).has_icon("melania-start"))
-        .unwrap_or(false) {
-        Image::from_icon_name("melania-start")
-    } else {
-        let bytes = glib::Bytes::from_static(include_bytes!("../assets/start-luna-a.png"));
-        match gdk::Texture::from_bytes(&bytes) {
-            Ok(texture) => Image::from_paintable(Some(&texture)),
-            Err(_) => {
-                let icon = std::env::var_os("MELANIA_ROOT").map(PathBuf::from)
-                    .filter(|root| root.is_absolute())
-                    .map(|root| root.join("melania-panel/assets/start-luna-a.png"))
-                    .filter(|path| path.is_file())
-                    .unwrap_or_else(|| PathBuf::from(ICON));
-                Image::from_file(icon)
-            },
-        }
+    // Resolve the exact approved vector from the current pack. Bind the
+    // file GIcon, not a mutable theme name that could later substitute an
+    // older orb. The embedded PNG is the same Luna A artwork, and a
+    // loadable GIcon preserves GTK's scale and pixel-size semantics.
+    let approved=include_bytes!("../../branding/icons/approved/melania-start.svg");
+    let source=gdk::Display::default().and_then(|display|{
+        let theme=gtk::IconTheme::for_display(&display);
+        let icon=theme.lookup_icon("melania-start",&[],48,1,gtk::TextDirection::None,gtk::IconLookupFlags::empty());
+        icon.file().filter(|file|file.path().is_some_and(|path|
+            fs::metadata(&path).is_ok_and(|meta|meta.len()==approved.len() as u64) &&
+            fs::read(&path).is_ok_and(|bytes|bytes.as_slice()==approved.as_slice())))
+    });
+    let logo=if let Some(file)=source {
+        Image::from_gicon(&gio::FileIcon::new(&file))
+    }else{
+        let bytes=glib::Bytes::from_static(include_bytes!("../assets/start-luna-a.png"));
+        Image::from_gicon(&gio::BytesIcon::new(&bytes))
     };
-    logo.set_pixel_size(40);menu.set_child(Some(&logo));menu.set_tooltip_text(Some("Menu Melania"));
-    menu.set_size_request(43,43); // only Start is circular; other task buttons stay rectangular.
+    logo.set_halign(gtk::Align::Center);
+    logo.set_valign(gtk::Align::Center);
+    menu.set_valign(gtk::Align::Center);
+    menu.set_child(Some(&logo));
+    menu.set_tooltip_text(Some("Menu Melania"));
     let sm=start.clone();let qs=quick.clone();let nt=notifications.clone();
     menu.connect_clicked(move |_|{hide_popup_surface(&nt);toggle_surface(&sm,&qs);});
     for property in ["visible","opacity"] {
@@ -2492,6 +2505,7 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
         });
     }
     bar.append(&menu);
+    resize_start_button(&bar,&melania_config::load().unwrap_or_default());
     // All installed .desktop applications are pinnable. Changes from Start
     // appear automatically in the taskbar without restarting the session.
     let pinned=GtkBox::new(Orientation::Horizontal,3);
