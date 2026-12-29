@@ -1648,3 +1648,148 @@ window.melania-theme-light .melania-task-preview-state { color: #4a637c; }
 window.melania-high-contrast .melania-task-preview-layer {
   background: #101010; border: 2px solid #fff; color: #fff;
 }
+
+/* Quick Settings: a compact, separately scoped control center. The header
+ * and footer stay in the shell; only the content viewport scrolls. */
+window .melania-panel.melania-quick-modern.melania-qs-redesign {
+  padding: 12px; border-radius: 17px;
+  color: #eef4fa; background: #232933; border-color: #485261;
+}
+window .melania-qs-redesign .melania-quick-header {
+  padding: 0 0 8px; border-bottom: 1px solid rgba(211,228,244,0.17);
+}
+window .melania-qs-redesign .melania-quick-heading {
+  font-size: 15px; font-weight: 700; color: #eef4fa;
+}
+window .melania-qs-redesign .melania-qs-content { padding: 1px 5px 1px 0; }
+window .melania-qs-redesign .melania-quick-tiles { margin: 0; }
+window .melania-qs-redesign button.melania-quick-tile {
+  min-width: 0; min-height: 48px; padding: 7px 8px; border-radius: 12px;
+  border: 1px solid rgba(210,228,246,0.13); box-shadow: none;
+  background: #303b48; color: #eaf3fb;
+}
+window .melania-qs-redesign button.melania-quick-tile:hover { background: #405066; }
+window .melania-qs-redesign button.melania-quick-tile.melania-quick-active {
+  background: #205985; border-color: #79bdf0; color: #f5fbff;
+}
+window .melania-qs-redesign button.melania-quick-tile.melania-quick-active:hover { background: #2c6998; }
+window .melania-qs-redesign .melania-quick-tile-title {
+  font-size: 13px; font-weight: 650; color: #f2f7fc;
+}
+window .melania-qs-redesign .melania-quick-tile-state { color: #c6d6e5; font-size: 11px; }
+window .melania-qs-redesign .melania-quick-active .melania-quick-tile-title { color: #f5fbff; }
+window .melania-qs-redesign .melania-quick-active .melania-quick-tile-state { color: #deeffd; }
+window .melania-qs-redesign button.melania-qs-unavailable,
+window .melania-qs-redesign button.melania-quick-tile:disabled {
+  opacity: 1; background: #28313d; border-color: rgba(209,224,237,0.09);
+}
+window .melania-qs-redesign button.melania-qs-unavailable .melania-quick-tile-state { color: #adc0d3; }
+window .melania-qs-redesign .melania-qs-glyph {
+  background: #284765; color: #e6f4ff; border-radius: 8px; padding: 4px;
+}
+window .melania-qs-redesign button.melania-qs-icon-button {
+  min-width: 30px; min-height: 30px; padding: 0; margin: 0;
+  border-radius: 9px; background: transparent; border: 1px solid transparent; box-shadow: none;
+}
+window .melania-qs-redesign button.melania-qs-icon-button:hover { background: rgba(145,196,239,0.18); }
+window .melania-qs-redesign .melania-quick-footer {
+  padding-top: 6px; border-top: 1px solid rgba(211,228,244,0.17);
+}
+window .melania-qs-redesign .melania-qs-footer-brand,
+window .melania-qs-redesign .melania-qs-battery,
+window .melania-qs-redesign .melania-qs-feedback { color: #becfdf; font-size: 11px; }
+window .melania-qs-redesign .melania-quick-sliders { padding: 0; }
+window .melania-qs-redesign .melania-qs-slider-card {
+  padding: 8px; border-radius: 11px; background: rgba(109,141,174,0.13);
+}
+window .melania-qs-redesign .melania-quick-slider-label,
+window .melania-qs-redesign .melania-qs-slider-value { color: #eef4fa; font-size: 12px; font-weight: 650; }
+window .melania-qs-redesign .melania-qs-slider-value { font-weight: 500; color: #c6d9eb; }
+window .melania-qs-redesign scale { padding: 3px 4px; min-height: 24px; }
+window .melania-qs-redesign scale trough { min-height: 6px; background: #516174; border-radius: 5px; }
+window .melania-qs-redesign scale highlight { background: #83bff0; border-radius: 5px; }
+window .melania-qs-redesign scale slider {
+  min-width: 13px; min-height: 13px; margin: -4px; border: 1px solid #83bff0;
+  border-radius: 7px; background: #eaf5ff; box-shadow: none;
+}
+window .melania-qs-redesign button.melania-qs-apply,
+window .melania-qs-redesign combobox.melania-qs-select > box > button {
+  min-width: 0; min-height: 28px; padding: 3px 8px; border-radius: 7px;
+  background: #3a526a; color: #f4f9ff; border: 1px solid #617c98; box-shadow: none; font-size: 11px;
+}
+window .melania-qs-redesign button.melania-qs-apply:hover,
+window .melania-qs-redesign combobox.melania-qs-select > box > button:hover { background: #4b6a87; }
+window .melania-qs-redesign button.melania-qs-apply:disabled { opacity: 0.6; }
+window .melania-qs-redesign .melania-quick-details { background: rgba(113,148,183,0.13); padding: 8px; border-radius: 11px; }
+window .melania-qs-redesign .melania-quick-details title { color: #eaf3fb; font-weight: 600; }
+window .melania-qs-redesign .melania-quick-details-body { padding: 8px 0 0; }
+window .melania-qs-redesign .melania-qs-section {
+  padding: 7px; border: 1px solid rgba(210,228,246,0.12); border-radius: 9px; background: rgba(18,30,44,0.29);
+}
+window .melania-qs-redesign .melania-qs-section-title { color: #edf5fd; font-size: 12px; font-weight: 650; }
+window .melania-qs-redesign .melania-qs-device-title { color: #c5d5e5; font-size: 11px; font-weight: 500; }
+window .melania-qs-redesign scrollbar.vertical { background: transparent; }
+window .melania-qs-redesign scrollbar.vertical slider {
+  min-width: 5px; min-height: 24px; border-radius: 3px; border: 0; background: rgba(189,216,240,0.57);
+}
+window .melania-qs-redesign button:focus-visible,
+window .melania-qs-redesign scale:focus-visible,
+window .melania-qs-redesign combobox:focus-visible { outline: 2px solid #9ed5ff; outline-offset: -2px; }
+
+/* Light theme retains high contrast, with the same metrics and glyphs. */
+window.melania-theme-light .melania-panel.melania-quick-modern.melania-qs-redesign {
+  background: #f8fafc; border-color: #ccd6e0; color: #243648;
+}
+window.melania-theme-light .melania-qs-redesign .melania-quick-heading,
+window.melania-theme-light .melania-qs-redesign .melania-quick-tile-title,
+window.melania-theme-light .melania-qs-redesign .melania-quick-slider-label,
+window.melania-theme-light .melania-qs-redesign .melania-quick-details title,
+window.melania-theme-light .melania-qs-redesign .melania-qs-section-title { color: #243648; }
+window.melania-theme-light .melania-qs-redesign .melania-quick-tile-state,
+window.melania-theme-light .melania-qs-redesign .melania-qs-slider-value,
+window.melania-theme-light .melania-qs-redesign .melania-qs-device-title,
+window.melania-theme-light .melania-qs-redesign .melania-qs-battery,
+window.melania-theme-light .melania-qs-redesign .melania-qs-feedback,
+window.melania-theme-light .melania-qs-redesign .melania-qs-footer-brand { color: #445b70; }
+window.melania-theme-light .melania-qs-redesign button.melania-quick-tile { background: #e6edf4; color: #243648; border-color: #c6d4df; }
+window.melania-theme-light .melania-qs-redesign button.melania-quick-tile:hover { background: #d7e5f1; }
+window.melania-theme-light .melania-qs-redesign button.melania-quick-tile.melania-quick-active { background: #cee3f5; color: #153c61; border-color: #5895c7; }
+window.melania-theme-light .melania-qs-redesign .melania-quick-active .melania-quick-tile-title,
+window.melania-theme-light .melania-qs-redesign .melania-quick-active .melania-quick-tile-state { color: #153c61; }
+window.melania-theme-light .melania-qs-redesign button.melania-qs-unavailable,
+window.melania-theme-light .melania-qs-redesign button.melania-quick-tile:disabled { background: #edf1f5; border-color: #dde4eb; }
+window.melania-theme-light .melania-qs-redesign button.melania-qs-unavailable .melania-quick-tile-state { color: #52667b; }
+window.melania-theme-light .melania-qs-redesign .melania-quick-header,
+window.melania-theme-light .melania-qs-redesign .melania-quick-footer { border-color: #dbe3eb; }
+window.melania-theme-light .melania-qs-redesign .melania-quick-details,
+window.melania-theme-light .melania-qs-redesign .melania-qs-slider-card { background: #e9f0f7; }
+window.melania-theme-light .melania-qs-redesign .melania-qs-section { background: #f8fafc; border-color: #cedae6; }
+window.melania-theme-light .melania-qs-redesign scale trough { background: #c0cedb; }
+window.melania-theme-light .melania-qs-redesign scale highlight { background: #3677b4; }
+window.melania-theme-light .melania-qs-redesign scale slider { background: #fff; border-color: #3677b4; }
+window.melania-theme-light .melania-qs-redesign button.melania-qs-apply,
+window.melania-theme-light .melania-qs-redesign combobox.melania-qs-select > box > button { background: #f8fafc; color: #23435e; border-color: #9eb4c9; }
+window.melania-theme-light .melania-qs-redesign button.melania-qs-apply:hover,
+window.melania-theme-light .melania-qs-redesign combobox.melania-qs-select > box > button:hover { background: #e0edf7; }
+window.melania-theme-light .melania-qs-redesign scrollbar.vertical slider { background: #819cb5; }
+window.melania-theme-light .melania-qs-redesign button:focus-visible,
+window.melania-theme-light .melania-qs-redesign scale:focus-visible,
+window.melania-theme-light .melania-qs-redesign combobox:focus-visible { outline-color: #205b92; }
+
+/* Preserve the Aero shell's reflective glass; controls themselves remain
+ * readable and their active state is not conveyed by color alone. */
+window.melania-theme-aero:not(.melania-high-contrast) .melania-panel.melania-quick-modern.melania-qs-redesign {
+  background: linear-gradient(to bottom,rgba(86,137,187,.95),rgba(22,56,89,.94) 27%,rgba(12,35,63,.95));
+  border-color: rgba(221,241,255,.82); box-shadow: inset 0 1px rgba(255,255,255,.79);
+}
+window.melania-theme-aero:not(.melania-high-contrast) .melania-qs-redesign button.melania-quick-tile { background: rgba(31,68,105,.90); border-color: rgba(195,225,249,.25); }
+window.melania-theme-aero:not(.melania-high-contrast) .melania-qs-redesign button.melania-quick-tile:hover { background: #395e83; }
+window.melania-theme-aero:not(.melania-high-contrast) .melania-qs-redesign button.melania-quick-tile.melania-quick-active { background: #215e8c; color: #eef8ff; border-color: #a4d5fb; }
+window.melania-theme-aero:not(.melania-high-contrast) .melania-qs-redesign button.melania-qs-unavailable,
+window.melania-theme-aero:not(.melania-high-contrast) .melania-qs-redesign button.melania-quick-tile:disabled { background: rgba(25,49,75,.76); }
+window.melania-high-contrast .melania-panel.melania-quick-modern.melania-qs-redesign { background: #101010; border: 2px solid #fff; color: #fff; }
+window.melania-high-contrast .melania-qs-redesign button.melania-quick-tile { background: #212121; border-color: #b6b6b6; }
+window.melania-high-contrast .melania-qs-redesign button.melania-quick-active { background: #164b74; border-color: #fff; }
+window.melania-high-contrast .melania-qs-redesign .melania-quick-tile-title,
+window.melania-high-contrast .melania-qs-redesign .melania-quick-tile-state,
+window.melania-high-contrast .melania-qs-redesign .melania-quick-heading { color: #fff; }
