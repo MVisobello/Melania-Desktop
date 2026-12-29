@@ -31,7 +31,8 @@ class DefaultTrash(unittest.TestCase):
         self.assertIn('create_files_window(app,Some(value.to_owned()));',FILES)
         self.assertIn('show_trash(&trash_browser,true)',FILES)
         self.assertIn('place_stack.add_named(&trash,Some("trash"))',FILES)
-        self.assertIn('source.move_(&destination, gio::FileCopyFlags::NONE',FILES)
+        trash=(ROOT/'melania-files/src/trash_tab.rs').read_text()
+        self.assertIn('source.move_(&gio::File::for_path(original),gio::FileCopyFlags::NONE',trash)
     def test_real_empty_profile_and_later_files(self):
         self.assertIn('MELANIA_DESKTOP_TRASH first=true files=0',SMOKE)
         self.assertIn('MELANIA_DESKTOP_TRASH first=true files=4',SMOKE)
