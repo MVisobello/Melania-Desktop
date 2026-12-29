@@ -11,7 +11,7 @@ FILES=(Path(__file__).resolve().parents[1] / "melania-files/src/main.rs").read_t
 
 class FilesClosedTabCancellation(unittest.TestCase):
     def test_unrealize_invalidates_pending_render_and_search(self):
-        cleanup=FILES.split("root.connect_unrealize(move |_| {",1)[1].split(
+        cleanup=FILES.split("page.connect_unrealize(move |_| {",1)[1].split(
             "    });\n    refresh(&browser);",1)[0]
         # Make stale render slices, search debounce and monitor callbacks
         # observe their new generation before cancellation releases state.

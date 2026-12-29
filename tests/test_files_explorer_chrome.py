@@ -9,8 +9,8 @@ CSS=(ROOT/"melania-files/assets/style.css").read_text()
 class ExplorerChrome(unittest.TestCase):
     def test_address_precedes_commands_and_body(self):
         tab=FILES.split("fn file_tab(",1)[1]
-        self.assertLess(tab.index("root.append(&toolbar)"),tab.index("root.append(&actions_scroll)"))
-        self.assertLess(tab.index("root.append(&actions_scroll)"),tab.index("root.append(&content)"))
+        self.assertLess(tab.index("root.append(&toolbar)"),tab.index("root.append(&command_row)"))
+        self.assertLess(tab.index("root.append(&command_row)"),tab.index("root.append(&content)"))
         for marker in ("files-win11-address","files-win11-search","files-win11-navigation"):
             self.assertIn(marker,tab)
             self.assertIn(marker,CSS)
@@ -29,8 +29,8 @@ class ExplorerChrome(unittest.TestCase):
 
     def test_compact_commands_keep_existing_callbacks_and_menus(self):
         for marker in ("actions.append(&copy_button)", "actions.append(&paste_button)",
-                       "actions.append(&rename_menu)", "actions.append(&sort_menu)",
-                       "actions.append(&view_menu)", "actions.append(&more_menu)",
+                       "actions.append(&rename_menu)", "command_end.append(&sort_menu)",
+                       "command_end.append(&view_menu)", "command_end.append(&more_menu)",
                        "new_menu.set_popover(Some(&new_popover))",
                        "actions.append(&cut_button)", "actions.append(&trash_button)",
                        "actions.append(&refresh_button)", "other_choices.append(&home_button)",
