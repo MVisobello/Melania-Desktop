@@ -18,8 +18,12 @@ fn message(value:&str,class:&str)->Label {
 pub fn is_valid_type(mime:&str)->bool {
     let Some((group,subtype))=mime.split_once('/') else {return false;};
     if mime.len()>160 || group.is_empty() || subtype.is_empty(){return false;}
-    [group,subtype].iter().all(|part|part.bytes().all(|c|
-        c.is_ascii_alphanumeric() || matches!(c,b'.'|b'_'|b'-'|b'+')))
+    // A type and subtype must each start with an alphanumeric character.
+    // In particular, do not pass dot-only or path-like groups to GIO.
+    [group,subtype].iter().all(|part|{
+        part.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) &&
+        part.bytes().all(|c|c.is_ascii_alphanumeric() || matches!(c,b'.'|b'_'|b'-'|b'+'))
+    })
 }
 
 /// Each button modifies the *actual* XDG MIME association after an explicit
@@ -137,11 +141,13 @@ mod tests {
     #[test]
     fn reject_invalid_or_command_like_mime_types() {
         for name in ["", "text", "../exec", "text/plain\nExec=bad", "x-scheme-handler/../bad",
-                     "image/png;rm", "image//png", "/pdf"] {
+                     "image/png;rm", "image//png", "/pdf", "text/..", "./plain",
+                     "application/.hidden", "application/-invalid", "application/+invalid", "application/_invalid"] {
             assert!(!is_valid_type(name),"{name}");
         }
         for name in ["text/plain","image/png","application/vnd.oasis.opendocument.text",
-                     "x-scheme-handler/http"]{
+                     "x-scheme-handler/http", "x-scheme-handler/https", "application/ld+json",
+                     "application/x-7z-compressed"]{
             assert!(is_valid_type(name),"{name}");
         }
     }
