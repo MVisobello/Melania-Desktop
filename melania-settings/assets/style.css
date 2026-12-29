@@ -26,19 +26,19 @@ headerbar.settings-titlebar .title {
 .settings-sidebar {
   background: #f0f2f5;
   border-right: 1px solid #dbe0e8;
-  padding: 10px 8px 8px;
+  padding: 8px 7px 7px;
 }
 .settings-brand {
-  padding: 3px 10px 5px;
+  padding: 3px 9px 4px;
 }
 .settings-brand-name {
   font-weight: 750;
-  font-size: 17px;
+  font-size: 1.18em;
   color: #263747;
 }
 .settings-search {
-  min-height: 34px;
-  border-radius: 9px;
+  min-height: 30px;
+  border-radius: 8px;
   background: #ffffff;
   color: #273b52;
   border: 1px solid #d2dae4;
@@ -54,13 +54,14 @@ headerbar.settings-titlebar .title {
   padding: 1px 2px 7px;
 }
 button.settings-nav-item {
-  min-height: 35px;
-  padding: 4px 10px;
+  min-height: 28px;
+  padding: 3px 9px;
   border: 1px solid transparent;
   border-radius: 9px;
   background: transparent;
   box-shadow: none;
   color: #3d4755;
+  font-size: 1em;
   font-weight: 500;
 }
 button.settings-nav-item:hover {
@@ -78,64 +79,72 @@ button.settings-nav-item.active-section image { color: #1765b6; }
   border-spacing: 8px;
 }
 .settings-sidebar-footer {
-  font-size: 11px;
-  color: #7b8796;
+  font-size: 0.9em;
+  color: #526275;
   margin: 5px 8px 2px;
 }
 .settings-main, .settings-scroll, .settings-scroll > viewport {
   background: #fafbfc;
 }
 .settings-body {
-  padding: 21px 25px 27px;
-  border-spacing: 7px;
+  padding: 16px 20px 20px;
 }
-.settings-introduction {
-  margin-bottom: 6px;
+.settings-page-heading {
+  margin: 0 0 4px;
 }
 .settings-heading {
-  font-size: 27px;
+  font-size: 1.65em;
   font-weight: 750;
   color: #252e3b;
 }
 .settings-subtitle, .settings-row-description {
-  font-size: 12px;
-  color: #747f8e;
+  font-size: 0.96em;
+  color: #526275;
 }
-.settings-row-description { color: #747f8e; }
 .settings-section-heading {
-  margin: 9px 2px 2px;
+  margin: 7px 2px 1px;
   color: #3b444e;
-  font-size: 14px;
+  font-size: 1em;
   font-weight: 700;
 }
 .settings-hero, .settings-row-title {
-  font-size: 14px;
+  font-size: 1.08em;
   font-weight: 600;
   color: #2c3540;
 }
 .settings-card {
   background: #ffffff;
   border: 1px solid #e0e5ec;
-  border-radius: 12px;
-  padding: 10px 14px;
-  min-height: 50px;
+  border-radius: 10px;
+  padding: 8px 12px;
+  min-height: 40px;
   box-shadow: 0 1px 2px rgba(24,38,61,.04);
 }
 .settings-card:hover {
   border-color: #cbd8e8;
 }
 .settings-icon-choice, .settings-workspace-picker {
-  min-height: 34px;
-  min-width: 190px;
-  color: #293a4e;
+  min-width: 0;
+}
+.settings-body .settings-workspace-picker {
+  min-width: 108px;
+}
+/* GTK drop-downs have an internal button; style that rather than drawing a
+ * second decorative control behind it. The same metrics apply to lazy pages. */
+.settings-body dropdown > button,
+.settings-body spinbutton,
+.settings-body entry {
+  min-height: 28px;
   background: #f8fafc;
+  color: #293a4e;
   border: 1px solid #d4dce7;
-  border-radius: 9px;
+  border-radius: 8px;
+  padding: 3px 9px;
   box-shadow: none;
 }
-.settings-icon-choice:hover, .settings-workspace-picker:hover {
-  background: #eff5fc;
-}
+.settings-body dropdown > button:hover,
+.settings-body spinbutton:hover,
+.settings-body entry:hover { background: #eff5fc; }
 .settings-intensity {
   margin: 4px 0;
 }
@@ -158,8 +167,8 @@ button.settings-nav-item.active-section image { color: #1765b6; }
   box-shadow: 0 1px 3px rgba(36,60,90,.18);
 }
 switch.settings-switch {
-  min-width: 50px;
-  min-height: 27px;
+  min-width: 44px;
+  min-height: 24px;
   padding: 2px;
   border-radius: 50px;
   background: #d2d7df;
@@ -171,8 +180,8 @@ switch.settings-switch:checked {
   border-color: #2473bf;
 }
 switch.settings-switch > slider {
-  min-width: 23px;
-  min-height: 23px;
+  min-width: 20px;
+  min-height: 20px;
   border-radius: 50px;
   background: #ffffff;
   border: 1px solid rgba(56,89,125,.15);
@@ -182,9 +191,9 @@ switch.settings-switch > slider {
   background: #e8f1fc;
   border: 1px solid #bcd4ef;
   color: #195d9e;
-  border-radius: 9px;
-  min-height: 34px;
-  padding: 6px 14px;
+  border-radius: 8px;
+  min-height: 28px;
+  padding: 4px 12px;
   box-shadow: none;
 }
 .settings-save:hover { background: #dcecff; }
@@ -201,7 +210,8 @@ switch.settings-switch > slider {
   box-shadow: none;
 }
 .settings-search:focus-visible, .settings-save:focus-visible,
-button.settings-nav-item:focus-visible, .settings-icon-choice:focus-visible {
+button.settings-nav-item:focus-visible, .settings-body dropdown > button:focus-visible,
+.settings-body entry:focus-visible, switch.settings-switch:focus-visible {
   outline: 2px solid #3a92e9;
   outline-offset: 2px;
 }
@@ -223,7 +233,7 @@ button.settings-nav-item:focus-visible, .settings-icon-choice:focus-visible {
 .settings-root.settings-dark .settings-hero { color: #eef2f7; }
 .settings-root.settings-dark .settings-subtitle,
 .settings-root.settings-dark .settings-row-description,
-.settings-root.settings-dark .settings-sidebar-footer { color: #a7b2bf; }
+.settings-root.settings-dark .settings-sidebar-footer { color: #b7c4d2; }
 .settings-root.settings-dark .settings-main,
 .settings-root.settings-dark .settings-scroll,
 .settings-root.settings-dark .settings-scroll > viewport { background: #1d2229; }
@@ -240,8 +250,9 @@ button.settings-nav-item:focus-visible, .settings-icon-choice:focus-visible {
   border-color: #46698a;
 }
 .settings-root.settings-dark .settings-search,
-.settings-root.settings-dark .settings-icon-choice,
-.settings-root.settings-dark .settings-workspace-picker {
+.settings-root.settings-dark .settings-body dropdown > button,
+.settings-root.settings-dark .settings-body spinbutton,
+.settings-root.settings-dark .settings-body entry {
   background: #343c48;
   color: #f0f7ff;
   border-color: #516071;
@@ -283,23 +294,18 @@ headerbar.settings-titlebar.settings-dark .title { color: #f2f7ff; }
 .settings-root.high-contrast .settings-main,
 .settings-root.high-contrast .settings-scroll,
 .settings-root.high-contrast .settings-scroll > viewport { background: #ffffff; }
+.settings-root.high-contrast .settings-body dropdown > button,
+.settings-root.high-contrast .settings-body entry,
+.settings-root.high-contrast .settings-body spinbutton {
+  background: #ffffff;
+  color: #080f17;
+  border: 2px solid #285f92;
+}
 /* Disabling transparency never changes the flat preferences layout. */
 .settings-root.aero-off .settings-card { box-shadow: none; }
 
-/* Explicit Light / Dark / Aero appearance selector. */
-.settings-appearance-choice {
-  min-width: 176px;
-  min-height: 34px;
-  background: #fff;
-  color: #263b4e;
-  border: 1px solid #cbd7e3;
-  border-radius: 8px;
-}
-.settings-root.settings-dark .settings-appearance-choice {
-  background: #343b45;
-  color: #eef3f9;
-  border-color: #52606d;
-}
+/* Style and icon selectors use the same compact GTK dropdown geometry. */
+.settings-appearance-choice { min-width: 0; }
 .settings-root.melania-theme-light .settings-card {
   box-shadow: none;
   border-color: #dfe3e9;
