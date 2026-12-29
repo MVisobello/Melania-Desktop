@@ -7,8 +7,12 @@ the desktop entry is a separate, explicit administrator action.
 """
 from __future__ import annotations
 import argparse
+import hashlib
+import json
 import os
 import stat
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 import re
@@ -16,6 +20,16 @@ import re
 ROOT = Path(__file__).resolve().parents[1]
 STAGE = ROOT / "target/melania-labwc-session"
 SAFE_EXEC = re.compile(r"^/[A-Za-z0-9_./+\-]+$")
+FLUENT_THEMES = ("Melania-Fluent-Light", "Melania-Fluent-Dark",
+                 "Melania-Fluent-Light-on-Dark-Panel")
+ICON_GENERATOR = "tools/build_melania_fluent_themes.py"
+ICON_SOURCES = (ICON_GENERATOR, "tools/melania_fluent_artwork.py",
+                "tools/melania_fluent_settings_icons.py",
+                "tools/melania_shell_symbolic_icons.py", "tools/melania_office_artwork.py",
+                "branding/coverage/reference-dark-paths.txt",
+                "branding/coverage/reference-light-paths.txt",
+                "branding/icons/melania-symbol.svg", "branding/icons/approved/melania-start.svg",
+                "branding/icons/approved/folder-desktop.svg", "branding/icons/approved/folder-archive.svg")
 
 def checked(path: Path) -> str:
     value = str(path.resolve())
@@ -81,6 +95,73 @@ def atomic_write(path: Path, content: bytes, mode: int) -> None:
             os.unlink(temporary)
 
 
+def icon_source_digest() -> str:
+    """Key the generated cache to the artwork and all generator inputs."""
+    digest = hashlib.sha256()
+    for relative in ICON_SOURCES:
+        digest.update(relative.encode("utf-8") + b"\0")
+        digest.update(hashlib.sha256((ROOT / relative).read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def verify_icon_bundle(icons: Path) -> None:
+    """Reject absent/partial themes rather than silently showing the fallback."""
+    if icons.is_symlink() or not icons.is_dir():
+        raise ValueError("Pacchetto icone Melania mancante: " + str(icons))
+    report = icons / "BUILD-REPORT.json"
+    try:
+        metadata = json.loads(report.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError("Pacchetto icone Melania incompleto: " + str(icons)) from error
+    if (not isinstance(metadata, dict) or metadata.get("verified") is not True
+            or metadata.get("themes") != list(FLUENT_THEMES)):
+        raise ValueError("Rapporto generazione icone Melania non valido")
+    for theme in FLUENT_THEMES:
+        directory = icons / theme
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError("Tema Melania mancante: " + theme)
+        for relative in ("index.theme", "places/scalable/folder.svg",
+                         "places/scalable/folder-desktop.svg", "places/scalable/folder-archive.svg"):
+            path = directory / relative
+            if not path.is_file() or not path.resolve().is_relative_to(icons.resolve()):
+                raise ValueError("Icona Melania mancante o non valida: " + str(path))
+
+
+def icon_data_directory(*, prepare: bool = False) -> Path:
+    """Return the exact data root used by GTK's Melania icon resolver.
+
+    Source checkouts stage a full, versioned theme below target/ so that neither
+    the host GTK preferences nor the user's installed themes are touched. The
+    generated package already contains the same complete theme under dist/.
+    """
+    generator = ROOT / ICON_GENERATOR
+    if not generator.is_file():
+        verify_icon_bundle(ROOT / "dist/melania-fluent-icons")
+        return ROOT
+    key = icon_source_digest()
+    data = STAGE / "icon-bundles" / key
+    icons = data / "icons"
+    # The cache path must stay under staging and must never follow symlinks.
+    check_destination(icons / "BUILD-REPORT.json")
+    if not data.exists() and prepare:
+        data.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".melania-icons-", dir=data.parent) as temp:
+            prepared = Path(temp) / "bundle"
+            prepared.mkdir()
+            subprocess.run([sys.executable, str(generator), "--output", str(prepared / "icons")],
+                           check=True, stdout=subprocess.DEVNULL)
+            verify_icon_bundle(prepared / "icons")
+            # Two concurrent staging processes may both generate; publish only
+            # a complete directory without replacing another successful bundle.
+            try:
+                prepared.rename(data)
+            except OSError:
+                if not data.is_dir():
+                    raise
+    verify_icon_bundle(icons)
+    return data
+
+
 def stage(bin_dir: Path) -> list[Path]:
     if not bin_dir.is_absolute():
         raise ValueError("--bin deve essere un percorso assoluto")
@@ -125,18 +206,26 @@ def main() -> int:
     p.add_argument("--bin", required=True, type=Path)
     p.add_argument("--verify", action="store_true",
                    help="controlla lo staging senza modificarlo")
+    p.add_argument("--icon-data-dir", action="store_true",
+                   help="restituisce solo il percorso delle icone verificate")
     args = p.parse_args()
     try:
-        if args.verify:
+        if args.verify or args.icon_data_dir:
             verify_stage(args.bin)
-            print("MELANIA_LABWC_STAGING_VERIFIED=true")
+            data = icon_data_directory()
+            if args.icon_data_dir:
+                print(data)
+            else:
+                print("MELANIA_LABWC_STAGING_VERIFIED=true")
             return 0
         files = stage(args.bin)
-    except (ValueError, OSError) as error:
+        data = icon_data_directory(prepare=True)
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
         print("MELANIA_LABWC_STAGING_BLOCKED=" + str(error))
         return 78
     for item in files:
         print("MELANIA_LABWC_STAGED=" + str(item))
+    print("MELANIA_LABWC_ICON_DATA=" + str(data))
     print("MELANIA_LABWC_HOST_CHANGED=false")
     print("Per il login, dopo --nested-test e --check-login:")
     print("python3 scripts/manage-melania-labwc-login.py --register-user")

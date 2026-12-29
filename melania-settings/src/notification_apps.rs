@@ -57,12 +57,7 @@ pub fn append(page:&GtkBox){
             row.append(&details);
             let enabled=!rules.blocked.contains(&key);
             let toggle=Switch::builder().active(enabled).build();
-            toggle.add_css_class("settings-switch");
-            toggle.set_valign(gtk::Align::Center);
-            toggle.set_halign(gtk::Align::End);
-            toggle.set_hexpand(false);
-            toggle.set_vexpand(false);
-            toggle.set_size_request(54,30);
+            crate::layout::prepare_switch(&toggle);
             toggle.set_tooltip_text(Some(&format!("Consenti gli avvisi ordinari di {name}")));
             let updating=Rc::new(Cell::new(false));
             let previous=Rc::new(Cell::new(enabled));

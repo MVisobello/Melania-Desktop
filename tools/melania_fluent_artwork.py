@@ -163,18 +163,19 @@ def recolor_yellow_folder(svg, palette):
 def _folder(kind, compact):
     a,b,c=FOLDER_COLOR.get(kind,FOLDER_COLOR['folder'])
     defs=_grad('f',a,b,c)+_grad('tab',a,c)
-    # New Windows-style flat front face, short tab, subtly offset back plate.
-    base=(_shadow(48,84,36)+
-       '<path d="M8 28Q8 23 14 23h24l8 8h35q7 0 7 7v7H8Z" fill="url(#tab)"/>'+
-       '<path d="M10 37h74q7 0 7 8v30q0 8-9 8H13q-8 0-8-8V44q0-7 5-7Z" '
+    # Slightly taller shell (3/96 units). Keep the glyph, width and palette exactly as before.
+    # The tab rises 2 units and the front bottom extends 1, so the existing glyph remains centered.
+    base=(_shadow(48,85,36)+
+       '<path d="M8 26Q8 21 14 21h24l8 8h35q7 0 7 7v7H8Z" fill="url(#tab)"/>'+
+       '<path d="M10 35h74q7 0 7 8v33q0 8-9 8H13q-8 0-8-8V42q0-7 5-7Z" '
        'fill="url(#f)"/>'+
-       '<path d="M11 39h72" stroke="#FFFFFF" stroke-width="2" opacity=".32"/>'+
-       '<path d="M8 74h81" stroke="#172B48" stroke-width="2" opacity=".09"/>')
+       '<path d="M11 37h72" stroke="#FFFFFF" stroke-width="2" opacity=".32"/>'+
+       '<path d="M8 75h81" stroke="#172B48" stroke-width="2" opacity=".09"/>')
     if kind=='folder-open':
-        base=(_shadow(48,84,36)+
-              '<path d="M8 27h29l9 9h38v37H8Z" fill="url(#tab)"/>'+
-              '<path d="M16 38h75L79 84H6Z" fill="url(#f)"/>'+
-              '<path d="M18 40h69" stroke="#fff" opacity=".35" stroke-width="2"/>')
+        base=(_shadow(48,85,36)+
+              '<path d="M8 25h29l9 9h38v40H8Z" fill="url(#tab)"/>'+
+              '<path d="M16 36h75L79 85H6Z" fill="url(#f)"/>'+
+              '<path d="M18 38h69" stroke="#fff" opacity=".35" stroke-width="2"/>')
     glyphs={
       'documents':'<path d="M31 51h34M31 61h34M31 71h23"/>',
       'downloads':'<path d="M48 46v23m-11-11 11 11 11-11M34 75h28"/>',

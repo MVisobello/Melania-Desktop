@@ -104,9 +104,7 @@ fn output_wallpaper_controls(body:&GtkBox) {
 
 pub fn page()->GtkBox {
     let prefs=melania_config::load().unwrap_or_default();
-    let body=GtkBox::new(Orientation::Vertical,12);
-    body.add_css_class("settings-body");
-    body.append(&label("Scrivania e sfondo","settings-heading"));
+    let body=crate::layout::page("Scrivania e sfondo","user-desktop");
     let path=Entry::new();
     path.set_text(&prefs.desktop_wallpaper);
     path.set_placeholder_text(Some("Vuoto = sfondo originale di Melania"));
@@ -158,7 +156,7 @@ pub fn page()->GtkBox {
         "settings-row-description"));
     row.append(&words);
     let icons=Switch::builder().active(prefs.desktop_show_icons).build();
-    icons.set_valign(gtk::Align::Center);
+    crate::layout::prepare_switch(&icons);
     row.append(&icons);
     body.append(&row);
 
@@ -171,7 +169,7 @@ pub fn page()->GtkBox {
         "settings-row-description"));
     trash_row.append(&trash_words);
     let trash=Switch::builder().active(prefs.desktop_show_trash).build();
-    trash.set_valign(gtk::Align::Center);
+    crate::layout::prepare_switch(&trash);
     trash_row.append(&trash);
     body.append(&trash_row);
 

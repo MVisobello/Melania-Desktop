@@ -71,6 +71,7 @@ pub fn append(parent:&GtkBox){
         picker.set_sensitive(supported);
         picker.set_hexpand(false);
         picker.set_halign(Align::End);
+        crate::layout::align_control(&picker);
         row.append(&picker);
         parent.append(&row);
         pickers.push(picker);

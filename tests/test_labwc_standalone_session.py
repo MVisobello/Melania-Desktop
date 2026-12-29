@@ -310,6 +310,63 @@ class LabwcStandaloneSession(unittest.TestCase):
             finally:
                 stage.STAGE=origin
 
+    def test_source_stage_generates_complete_themes_and_reuses_exact_artwork(self):
+        # Exercise the actual generator in a private temporary directory, not
+        # a fake GTK icon name whose absence would cause the host fallback.
+        with tempfile.TemporaryDirectory() as temp:
+            with patch.object(stage, "STAGE", Path(temp) / "staging"):
+                with self.assertRaisesRegex(ValueError, "icone Melania mancante"):
+                    stage.icon_data_directory()
+                first = stage.icon_data_directory(prepare=True)
+                self.assertEqual(first.name, stage.icon_source_digest())
+                icons = first / "icons"
+                self.assertTrue((icons / "Melania-Fluent-Light/places/scalable/folder.svg").is_file())
+                self.assertEqual((icons / "Melania-Fluent-Light/places/scalable/folder-desktop.svg").read_bytes(),
+                                 (ROOT / "branding/icons/approved/folder-desktop.svg").read_bytes())
+                self.assertEqual((icons / "Melania-Fluent-Light/places/scalable/folder-archive.svg").read_bytes(),
+                                 (ROOT / "branding/icons/approved/folder-archive.svg").read_bytes())
+                with patch.object(stage.subprocess, "run", side_effect=AssertionError("cache rebuilt")):
+                    self.assertEqual(stage.icon_data_directory(prepare=True), first)
+                    self.assertEqual(stage.icon_data_directory(), first)
+                with patch.object(stage, "icon_source_digest", return_value="0" * 64):
+                    # Changed vector artwork must never silently use stale icons.
+                    with self.assertRaisesRegex(ValueError, "icone Melania mancante"):
+                        stage.icon_data_directory()
+                (icons / "Melania-Fluent-Light/places/scalable/folder.svg").unlink()
+                with self.assertRaisesRegex(ValueError, "Icona Melania mancante"):
+                    stage.icon_data_directory()
+
+    def test_installed_preview_reuses_its_packaged_theme_without_generation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            package = Path(temp) / "package"
+            package.mkdir()
+            destination = package / "dist/melania-fluent-icons"
+            subprocess.run(["python3", str(ROOT / stage.ICON_GENERATOR), "--output", str(destination)],
+                           check=True, stdout=subprocess.DEVNULL)
+            with patch.object(stage, "ROOT", package), patch.object(stage, "STAGE", package / "target/stage"):
+                with patch.object(stage.subprocess, "run", side_effect=AssertionError("package regenerated")):
+                    self.assertEqual(stage.icon_data_directory(), package)
+                    self.assertEqual(stage.icon_data_directory(prepare=True), package)
+                self.assertFalse(stage.STAGE.exists())
+
+    def test_icon_staging_refuses_symlinked_version_root_without_writing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            outside = root / "outside"
+            outside.mkdir()
+            with patch.object(stage, "STAGE", root / "staging"):
+                stage.STAGE.mkdir()
+                (stage.STAGE / "icon-bundles").symlink_to(outside, target_is_directory=True)
+                with self.assertRaisesRegex(ValueError, "Directory non sicura"):
+                    stage.icon_data_directory(prepare=True)
+                self.assertEqual(list(outside.iterdir()), [])
+
+    def test_launcher_sets_resolved_icon_bundle_for_all_melania_processes(self):
+        self.assertIn('--icon-data-dir)', SESSION)
+        self.assertIn('export MELANIA_BUNDLE_DATA_DIR="$icon_data"', SESSION)
+        self.assertLess(SESSION.index('export MELANIA_BUNDLE_DATA_DIR="$icon_data"'),
+                        SESSION.index('exec labwc -C'))
+
     def test_no_automatic_host_install_or_cinnamon_replacement(self):
         self.assertIn("--nested-test",SESSION)
         self.assertIn("--run",SESSION)

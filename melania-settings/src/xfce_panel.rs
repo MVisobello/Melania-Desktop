@@ -20,9 +20,7 @@ fn row(title:&str,description:&str,control:&impl IsA<gtk::Widget>)->GtkBox {
 }
 pub fn page()->GtkBox {
     let prefs=melania_config::load().unwrap_or_default();
-    let body=GtkBox::new(Orientation::Vertical,12);
-    body.add_css_class("settings-body");
-    body.append(&label("Pannello e barra delle applicazioni","settings-heading"));
+    let body=crate::layout::page("Pannello e barra delle applicazioni","preferences-desktop-toolbar");
     let height=SpinButton::with_range(52.0,96.0,1.0);
     height.set_value(prefs.panel_height as f64);
     height.set_numeric(true);
@@ -44,12 +42,12 @@ pub fn page()->GtkBox {
         "Start resta a sinistra e lo stato del sistema a destra.",&alignment));
 
     let battery_percentage=Switch::builder().active(prefs.show_battery_percentage).build();
-    battery_percentage.set_valign(gtk::Align::Center);
+    crate::layout::prepare_switch(&battery_percentage);
     body.append(&row("Percentuale della batteria",
         "Mostra il numero accanto all’icona quando il computer ha una batteria.",&battery_percentage));
 
     let auto_hide=Switch::builder().active(prefs.panel_auto_hide).build();
-    auto_hide.set_valign(gtk::Align::Center);
+    crate::layout::prepare_switch(&auto_hide);
     body.append(&row("Nascondi automaticamente",
         "Lascia una sottile zona di richiamo sul bordo; sposta il puntatore per riaprire la barra.",
         &auto_hide));
