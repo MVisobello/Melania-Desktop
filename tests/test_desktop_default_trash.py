@@ -28,8 +28,9 @@ class DefaultTrash(unittest.TestCase):
     def test_opens_native_recoverable_trash(self):
         self.assertIn('Command::new("melania-files").arg("trash:///")',SURFACE)
         self.assertIn('if value=="trash:///"',FILES)
-        self.assertIn('open_trash_window(None);',FILES)
-        self.assertIn('open_trash_window(Some(&trash_browser))',FILES)
+        self.assertIn('create_files_window(app,Some(value.to_owned()));',FILES)
+        self.assertIn('show_trash(&trash_browser,true)',FILES)
+        self.assertIn('place_stack.add_named(&trash,Some("trash"))',FILES)
         self.assertIn('source.move_(&destination, gio::FileCopyFlags::NONE',FILES)
     def test_real_empty_profile_and_later_files(self):
         self.assertIn('MELANIA_DESKTOP_TRASH first=true files=0',SMOKE)

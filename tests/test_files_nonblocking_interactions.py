@@ -57,7 +57,7 @@ class FilesNonblockingInteractions(unittest.TestCase):
             import re
             self.assertGreaterEqual(len(re.findall(r"!=\s*epoch", code)),2)
             self.assertIn("refresh_pending.set(false)",code)
-        self.assertIn("root.connect_unrealize(move |_|",LOCAL)
+        self.assertIn("page.connect_unrealize(move |_|",LOCAL)
         self.assertIn("root.connect_unrealize(move |_|",REMOTE)
 
     def test_remote_search_debounces_before_enumeration(self):

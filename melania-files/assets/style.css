@@ -964,23 +964,9 @@ window.high-contrast .files-group-heading { color: #fff; }
 .files-drawer-sub, .files-folder-hover-sub { font-size: 13px; }
 .files-drawer-caption, .files-folder-hover-caption { font-size: 12px; }
 
-/* Trash is a regular Melania Files window, with the same theme and chrome. */
-.files-trash-content { padding: 16px; }
-.files-trash-title { font-size: 21px; font-weight: 700; }
-.files-trash-items { padding: 5px 8px; background: #fff; border: 1px solid #cbdceb; border-radius: 8px; }
-.files-trash-item { padding: 8px 6px; border-bottom: 1px solid #e4ecf4; }
-.files-trash-item:last-child { border-bottom: none; }
-.files-trash-name { color: #173c60; font-size: 14px; font-weight: 600; }
-.files-trash-subtitle { color: #4a637c; font-size: 13px; }
-.files-trash-restore { min-height: 32px; min-width: 90px; font-size: 13px; }
-.files-trash-empty { padding: 20px; font-size: 14px; color: #4a637c; }
-window.melania-theme-dark .files-trash-items { background: #292f38; border-color: #46505e; }
-window.melania-theme-dark .files-trash-item { border-color: #46505e; }
-window.melania-theme-dark .files-trash-name,
-window.melania-theme-dark .files-trash-subtitle,
-window.melania-theme-dark .files-trash-empty { color: #e3ecf5; }
-window.high-contrast .files-trash-items { background: #121b25; border: 2px solid #fff; }
-window.high-contrast .files-trash-item { border-color: #fff; }
-window.high-contrast .files-trash-name,
-window.high-contrast .files-trash-subtitle,
-window.high-contrast .files-trash-empty { color: #fff; }
+/* Compact Places rail: full-color 26 px glyph + 2 px vertical padding and
+ * 2 px between rows gives a consistent roughly 32 px target. */
+.files-sidebar button { min-height: 26px; padding: 2px 6px; border-radius: 6px; }
+.files-sidebar .files-place-active { background: #d7eafa; }
+window.melania-theme-dark .files-sidebar .files-place-active { background: #364d65; }
+window.high-contrast .files-sidebar .files-place-active { outline: 2px solid currentColor; outline-offset: -2px; }
