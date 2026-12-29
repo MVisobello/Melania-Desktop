@@ -46,7 +46,7 @@ class StartResponsiveLayout(unittest.TestCase):
         self.assertIn("melania-launcher-compact", CSS)
         self.assertIn("melania-launcher-narrow", CSS)
         # Compact mode takes padding/density away rather than shrinking text.
-        compact = CSS.split("/* On short displays", 1)[1]
+        compact = CSS.split("/* On short displays", 1)[1].split("/* Quick Settings:", 1)[0].split("/* Notification center:", 1)[0]
         self.assertNotIn("font-size:", compact)
         self.assertIn("min-width: 134px;", compact)
 

@@ -485,9 +485,11 @@ class LabwcStandaloneSession(unittest.TestCase):
         self.assertIn("sha256sum melania-* COMMIT > SHA256SUMS",prepare)
         self.assertIn("git rev-parse HEAD",prepare)
         for relative in ("melania-config/src/lib.rs",
-                         "melania-desktop-surface/src/main.rs",
-                         "melania-panel/src/main.rs"):
+                         "melania-desktop-surface/src/main.rs"):
             self.assertIn('var_os("MELANIA_ROOT")',(ROOT/relative).read_text())
+        panel=(ROOT/"melania-panel/src/main.rs").read_text()
+        self.assertIn("melania_config::bundled_icon_paths()",panel)
+        self.assertIn('include_bytes!("../../branding/icons/approved/melania-start.svg")',panel)
     
     def test_labwc_shortcuts_and_isolated_config_are_well_formed(self):
         xml=ET.parse(ROOT/"integration/labwc/rc.xml").getroot()

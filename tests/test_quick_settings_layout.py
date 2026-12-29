@@ -59,7 +59,7 @@ class QuickSettingsLayout(unittest.TestCase):
         self.assertIn('controls.set_visible(false)',QUICK)
 
     def test_panel_css_scope_and_themes(self):
-        redesign=CSS.split('/* Quick Settings: a compact, separately scoped control center.',1)[1]
+        redesign=CSS.split('/* Quick Settings: a compact, separately scoped control center.',1)[1].split('/* Notification center:',1)[0]
         for selector in ('melania-theme-light','melania-theme-aero','melania-high-contrast','melania-qs-unavailable',
                          'melania-qs-select','melania-qs-apply','melania-quick-active','scrollbar.vertical slider'):
             self.assertIn(selector,redesign)
