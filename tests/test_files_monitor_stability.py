@@ -53,14 +53,20 @@ class FilesMonitorStability(unittest.TestCase):
             self.assertIn(f"command_end.append({widget})",UI)
 
     def test_trash_uses_the_same_theme_and_safe_restore(self):
-        trash=UI.split("fn open_trash_window(",1)[1].split("fn watch_directory(",1)[0]
-        self.assertIn("install_files_styles()",trash)
-        self.assertIn("window_controls::install(&window,&header)",trash)
-        self.assertIn("melania-theme-",trash)
-        self.assertIn("restore_trash_item(&uri,&original)",trash)
-        self.assertIn("restore.set_sensitive(item.original.is_some())",trash)
-        self.assertIn(".files-trash-item",CSS)
-        self.assertIn("window.melania-theme-dark .files-trash-items",CSS)
+        trash=(ROOT/"melania-files/src/trash_tab.rs").read_text()
+        self.assertIn('place_stack.add_named(&trash,Some("trash"))',UI)
+        self.assertIn('show_trash(&trash_browser,true)',UI)
+        self.assertIn('files-win11-navigation',trash)
+        self.assertIn('files-win11-commandbar',trash)
+        self.assertIn('super::apply_files_view_layout',trash)
+        self.assertIn('source.move_(&gio::File::for_path(original),gio::FileCopyFlags::NONE',trash)
+        self.assertIn('original_path(&live).as_ref()!=Some(original)',trash)
+        self.assertNotIn('OVERWRITE',trash)
+        self.assertNotIn('remove_file(',trash)
+        self.assertNotIn('gtk::Window::builder',trash)
+        self.assertNotIn('attach_drag(',trash)
+        self.assertIn('.files-place-active',CSS)
+
 
 
 if __name__=="__main__":
