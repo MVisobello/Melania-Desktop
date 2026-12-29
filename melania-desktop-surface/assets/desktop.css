@@ -1,10 +1,18 @@
 /* Melania approved desktop direction — classic icons, deep-blue Aero shell. */
 window, .melania-desktop-root { background-color: #102b4d; }
 .melania-icon-grid { background: transparent; }
-.melania-desktop-icon {
-  min-width: 94px; min-height: 92px; padding: 8px;
+/* Keep the original desktop grid geometry (112×110 logical px including
+   padding/border), but leave its empty area outside the interactive icon.
+   The 4px top + the compact button's 3px padding and two 1px borders
+   preserve the previous 9px offset of the image from the cell. */
+.melania-desktop-icon-slot {
+  min-width: 94px; min-height: 92px; padding: 4px 8px 12px;
   background: transparent; border: 1px solid transparent;
-  border-radius: 10px; color: #fff;
+}
+.melania-desktop-icon {
+  min-width: 0; min-height: 0; padding: 3px 4px;
+  background: transparent; border: 1px solid transparent;
+  border-radius: 6px; color: #fff; box-shadow: none;
 }
 .melania-desktop-icon:hover, .melania-desktop-icon:focus-visible {
   background: alpha(#9ccfff, 0.22);
@@ -26,7 +34,8 @@ window, .melania-desktop-root { background-color: #102b4d; }
 }
 .melania-desktop-icon.melania-folder-drop-ready {
   background: alpha(#3a9dff, 0.48);
-  border: 2px solid #a6dbff;
+  border-color: #a6dbff;
+  box-shadow: inset 0 0 0 1px #a6dbff;
 }
 .melania-desktop-context {
   background: alpha(#071d37, 0.96);
