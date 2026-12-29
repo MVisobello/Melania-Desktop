@@ -2161,39 +2161,128 @@ fn workspace_switcher() -> gtk::MenuButton {
     toggle
 }
 
+/// Compact center geometry in logical pixels; only the notification history
+/// scrolls. A short/empty history does not leave a large blank glass panel.
+fn notification_center_size(width:i32,height:i32,panel_height:i32,count:usize)->(i32,i32){
+    let desired_height=match count{0=>258,1=>336,2=>414,_=>470};
+    let available_width=if width>0 {(width-24).max(1)}else{380};
+    // Account for the panel's exclusive zone and the popup margin; leave a
+    // little extra room when a small nested output is used.
+    let reserved=panel_height.clamp(52,96)+74;
+    let available_height=if height>0 {(height-reserved).max(1)}else{470};
+    (380.min(available_width),desired_height.min(available_height))
+}
+#[cfg(test)]
+mod notification_center_geometry_tests{
+    use super::notification_center_size;
+    #[test]
+    fn history_grows_but_never_exceeds_available_output(){
+        assert_eq!(notification_center_size(1024,585,52,0),(380,258));
+        assert_eq!(notification_center_size(1024,585,52,1),(380,336));
+        assert_eq!(notification_center_size(1024,585,52,40),(380,459));
+        assert_eq!(notification_center_size(800,480,52,100),(380,354));
+        assert_eq!(notification_center_size(320,400,52,40),(296,274));
+        assert_eq!(notification_center_size(0,0,52,3),(380,470));
+        assert_eq!(notification_center_size(1024,585,96,40),(380,415));
+    }
+}
+fn fit_notification_center(w:&ApplicationWindow,count:usize,panel_height:i32){
+    let geometry=gdk::Display::default().and_then(|d|{
+        w.surface().and_then(|s|d.monitor_at_surface(&s))
+            .filter(|m|m.is_valid())
+            .or_else(||d.monitors().item(0).and_then(|item|item.downcast::<gdk::Monitor>().ok()))
+    }).map(|m|m.geometry());
+    let (width,height)=geometry.map_or_else(||notification_center_size(0,0,panel_height,count),
+        |g|notification_center_size(g.width(),g.height(),panel_height,count));
+    if w.default_width()!=width || w.default_height()!=height {w.set_default_size(width,height);}
+}
+
+/// The label remains visible and gives assistive technology the same action
+/// name as the icon. These are not generic, unlabeled action button tiles.
+fn notification_center_action(icon:&str,text:&str,tooltip:&str)->Button{
+    let button=Button::new();
+    button.add_css_class("melania-notification-action");
+    let row=GtkBox::new(Orientation::Horizontal,6);row.set_halign(gtk::Align::Center);
+    let image=Image::from_icon_name(icon);image.set_pixel_size(16);row.append(&image);
+    row.append(&label(text,"melania-notification-action-text"));
+    button.set_child(Some(&row));button.set_tooltip_text(Some(tooltip));button
+}
+fn notification_center_placeholder(title:&str,description:&str,icon:&str)->GtkBox{
+    let empty=GtkBox::new(Orientation::Vertical,4);
+    empty.add_css_class("melania-notice-empty");empty.set_vexpand(true);
+    empty.set_valign(gtk::Align::Center);
+    let glyph=Image::from_icon_name(icon);glyph.set_pixel_size(28);
+    glyph.add_css_class("melania-notification-empty-glyph");empty.append(&glyph);
+    let title=label(title,"melania-notification-empty-title");title.set_xalign(0.5);empty.append(&title);
+    let detail=label(description,"melania-notification-secondary");detail.set_xalign(0.5);
+    detail.set_wrap(true);detail.set_justify(gtk::Justification::Center);empty.append(&detail);empty
+}
+
 /// Freedesktop notifications are received by melania-notifyd over D-Bus.
 /// This panel reads its atomic per-session snapshot and never trusts unbounded content.
 fn notifications_window(app: &Application) -> ApplicationWindow {
-    let w=make_surface(app,Layer::Overlay,&[Edge::Right,Edge::Bottom],380,440,12,"melania-notifications",0);
+    let w=make_surface(app,Layer::Overlay,&[Edge::Right,Edge::Bottom],380,258,12,"melania-notifications",0);
     w.set_margin(Edge::Bottom,65);
     w.set_keyboard_mode(KeyboardMode::OnDemand);
-    let root=GtkBox::new(Orientation::Vertical,10);root.add_css_class("melania-panel");root.add_css_class("melania-notifications-modern");
+    let root=GtkBox::new(Orientation::Vertical,8);root.add_css_class("melania-panel");root.add_css_class("melania-notifications-modern");
     if melania_config::load().unwrap_or_default().high_contrast {root.add_css_class("high-contrast");}
-    let tabs=GtkBox::new(Orientation::Horizontal,6);
-    tabs.add_css_class("melania-quick-header");
-    let current=label("Notifiche","melania-quick-heading");current.set_hexpand(true);
-    tabs.append(&current);
-    root.append(&tabs);
-    let toolbar=GtkBox::new(Orientation::Horizontal,8);
-    let quiet=gtk::CheckButton::with_label("Non disturbare");quiet.set_sensitive(false);
+
+    // Header and settings are outside the scrollable history. Keep control
+    // names visible rather than requiring users to guess icon-only actions.
+    let header=GtkBox::new(Orientation::Horizontal,8);header.add_css_class("melania-notification-header");
+    let heading=GtkBox::new(Orientation::Vertical,2);heading.set_hexpand(true);
+    heading.append(&label("Notifiche","melania-notification-heading"));
+    let count_label=label("","melania-notification-secondary");
+    count_label.set_ellipsize(gtk::pango::EllipsizeMode::End);heading.append(&count_label);
+    header.append(&heading);
+    let settings=notification_center_action("preferences-system-symbolic","Regole app",
+        "Configura gli avvisi ordinari delle singole applicazioni");
+    settings.add_css_class("melania-notification-settings");settings.set_valign(gtk::Align::Center);
+    let center=w.downgrade();
+    settings.connect_clicked(move |_|{
+        match app_command("melania-settings").and_then(|mut cmd|cmd.arg("notifications").spawn()){
+            Ok(_)=>{if let Some(center)=center.upgrade(){hide_popup_surface(&center);}},
+            Err(error)=>eprintln!("Melania Settings notifiche: {error}"),
+        }
+    });
+    header.append(&settings);root.append(&header);
+
+    let quiet_row=GtkBox::new(Orientation::Horizontal,10);quiet_row.add_css_class("melania-notification-quiet");
+    let quiet_icon=Image::from_icon_name("preferences-system-notifications-symbolic");quiet_icon.set_pixel_size(22);
+    quiet_icon.add_css_class("melania-notification-quiet-glyph");quiet_row.append(&quiet_icon);
+    let quiet_copy=GtkBox::new(Orientation::Vertical,2);quiet_copy.set_hexpand(true);
+    quiet_copy.append(&label("Non disturbare","melania-notification-control-title"));
+    let quiet_hint=label("Verifica dello stato…","melania-notification-secondary");quiet_hint.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    quiet_copy.append(&quiet_hint);quiet_row.append(&quiet_copy);
+    let quiet=gtk::Switch::new();quiet.add_css_class("melania-notification-switch");quiet.set_sensitive(false);
+    quiet.set_valign(gtk::Align::Center);quiet.set_halign(gtk::Align::End);
+    quiet.set_tooltip_text(Some("Non disturbare · silenzia gli avvisi senza cancellarli"));
     let quiet_sync=Rc::new(Cell::new(false));let guard=quiet_sync.clone();
-    quiet.connect_toggled(move |check|{
+    quiet.connect_active_notify(move |check|{
         if guard.get(){return;}
         if let Err(error)=melania_config::load().and_then(|mut p|{p.do_not_disturb=check.is_active();melania_config::save(&p)}){eprintln!("Melania quiet mode: {error}");}
     });
-    toolbar.append(&quiet);
-    let spacer=GtkBox::new(Orientation::Horizontal,1);spacer.set_hexpand(true);toolbar.append(&spacer);
-    let mark_read=Button::with_label("Segna lette");
-    mark_read.add_css_class("melania-action");
-    mark_read.set_tooltip_text(Some("Segna come lette senza chiudere le notifiche"));
+    quiet_row.append(&quiet);root.append(&quiet_row);
+
+    // Only the history scrolls. Header, DND and actions remain directly
+    // accessible even when there are many long notifications.
+    let scroll=gtk::ScrolledWindow::new();scroll.add_css_class("melania-notification-scroll");scroll.set_vexpand(true);
+    scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);scroll.set_overlay_scrolling(false);
+    scroll.set_propagate_natural_height(false);scroll.set_min_content_height(1);
+    let entries=GtkBox::new(Orientation::Vertical,7);
+    scroll.set_child(Some(&entries));root.append(&scroll);
+
+    let toolbar=GtkBox::new(Orientation::Horizontal,6);
+    toolbar.set_homogeneous(true);toolbar.add_css_class("melania-notification-footer");
+    let mark_read=notification_center_action("edit-select-all-symbolic","Segna lette","Segna come lette senza chiudere le notifiche");
+    mark_read.set_sensitive(false);
     mark_read.connect_clicked(|_| {
         if let Err(error)=Command::new("melania-notifyctl").arg("mark-read").spawn() {
             eprintln!("Melania notifications mark read: {error}");
         }
     });
     toolbar.append(&mark_read);
-    let clear=Button::with_label("Cancella tutto");clear.add_css_class("melania-action");clear.set_sensitive(false);
-    clear.set_tooltip_text(Some("Chiudi tutte le notifiche presenti"));
+    let clear=notification_center_action("edit-delete-symbolic","Cancella tutto","Chiudi tutte le notifiche presenti");clear.set_sensitive(false);
     let clear_busy=Rc::new(Cell::new(false));let busy=clear_busy.clone();
     clear.connect_clicked(move |button|{
         if busy.replace(true){return;}
@@ -2213,69 +2302,89 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
             else{button.set_tooltip_text(Some("Chiudi tutte le notifiche presenti"));}
         });
     });
-    let tools=GtkBox::new(Orientation::Horizontal,6);tools.append(&clear);
-    let settings=Button::with_label("Regole app");
-    settings.add_css_class("melania-action");
-    settings.set_tooltip_text(Some("Configura gli avvisi ordinari delle singole applicazioni"));
-    let center=w.downgrade();
-    settings.connect_clicked(move |_|{
-        match app_command("melania-settings").and_then(|mut cmd|cmd.arg("notifications").spawn()){
-            Ok(_)=>{if let Some(center)=center.upgrade(){hide_popup_surface(&center);}},
-            Err(error)=>eprintln!("Melania Settings notifiche: {error}"),
-        }
-    });
-    tools.append(&settings);
-    root.append(&toolbar);root.append(&tools);
-    let scroll=gtk::ScrolledWindow::new();scroll.set_vexpand(true);
-    scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
-    let entries=GtkBox::new(Orientation::Vertical,8);
-    scroll.set_child(Some(&entries));root.append(&scroll);
-    let hint=label("","melania-status");
-    hint.set_wrap(true);root.append(&hint);
+    toolbar.append(&clear);toolbar.set_visible(false);root.append(&toolbar);
     w.set_child(Some(&root));
+
+    let displayed_count=Rc::new(Cell::new(0usize));let map_count=displayed_count.clone();
+    w.connect_map(move |surface|fit_notification_center(surface,map_count.get(),i32::from(melania_config::load().unwrap_or_default().panel_height)));
+    // The mapped layer role remains intact when hidden. The refresh below
+    // also fits the center after a hotplug or output-size change.
     let path=melania_notify_core::snapshot_path().ok();
     let previous=Rc::new(Cell::new(None::<u64>));
+    let window=w.downgrade();
     let refresh={
-        let entries=entries.clone();let previous=previous.clone();let hint=hint.clone();
+        let entries=entries.clone();let previous=previous.clone();let toolbar=toolbar.clone();
+        let clear=clear.clone();let mark_read=mark_read.clone();let quiet=quiet.clone();let displayed_count=displayed_count.clone();
         move || {
             let result=path.as_ref().and_then(|p|melania_notify_core::read_snapshot(p).ok());
             let preference=melania_config::load();
             quiet.set_sensitive(preference.is_ok());
-            let quiet_mode=preference.map(|p|p.do_not_disturb).unwrap_or(true);
+            let quiet_mode=preference.as_ref().map(|p|p.do_not_disturb).unwrap_or(true);
+            let panel_height=preference.as_ref().map(|p|i32::from(p.panel_height)).unwrap_or(52);
             quiet_sync.set(true);quiet.set_active(quiet_mode);quiet_sync.set(false);
-            hint.set_text(if quiet_mode {"Avvisi silenziati"} else {""});hint.set_visible(quiet_mode);
+            quiet_hint.set_text(if preference.is_err(){"Stato non disponibile"}else if quiet_mode{"Avvisi silenziati"}else{"Avvisi attivi"});
+            if quiet_mode {quiet_row.add_css_class("melania-notification-quiet-active");}
+            else{quiet_row.remove_css_class("melania-notification-quiet-active");}
             let Some(snapshot)=result else {
-                clear.set_sensitive(false);
+                displayed_count.set(0);
+                count_label.set_text("Servizio non disponibile");
+                mark_read.set_sensitive(false);clear.set_sensitive(false);toolbar.set_visible(false);
                 if previous.take().is_some() || entries.first_child().is_none(){
                     while let Some(child)=entries.first_child(){entries.remove(&child);}
-                    entries.append(&label("Servizio notifiche non disponibile", "melania-sub"));
+                    entries.append(&notification_center_placeholder("Servizio notifiche non disponibile","Gli avvisi compariranno quando il servizio sarà disponibile.","dialog-information-symbolic"));
                 }
+                if let Some(window)=window.upgrade(){fit_notification_center(&window,0,panel_height);}
                 return;
             };
+            let total=snapshot.notifications.len();
+            let unread=snapshot.notifications.iter().filter(|n|n.unread).count();
+            displayed_count.set(total);
+            if let Some(window)=window.upgrade(){fit_notification_center(&window,total,panel_height);}
+            mark_read.set_sensitive(unread>0);
             clear.set_sensitive(!clear_busy.get() && !snapshot.notifications.is_empty());
+            toolbar.set_visible(total>0);
+            // Count all retained notices. Preserve the existing display limit.
+            let summary=if total==0{"Nessun avviso".to_owned()}
+                else if total==1 && unread==1{"1 notifica · Non letta".to_owned()}
+                else if total==1{"1 notifica · Letta".to_owned()}
+                else if unread==0{format!("{total} notifiche · Tutte lette")}
+                else if unread==1{format!("{total} notifiche · 1 non letta")}
+                else{format!("{total} notifiche · {unread} non lette")};
+            count_label.set_text(&summary);
             if previous.get()==Some(snapshot.generation) {return;}
             previous.set(Some(snapshot.generation));
             while let Some(child)=entries.first_child(){entries.remove(&child);}
             if snapshot.notifications.is_empty(){
-                let empty=GtkBox::new(Orientation::Vertical,10);empty.add_css_class("melania-notice-empty");empty.set_vexpand(true);empty.set_valign(gtk::Align::Center);
-                let icon=Image::from_icon_name("preferences-system-notifications-symbolic");icon.set_pixel_size(42);empty.append(&icon);
-                let message=label("Nessuna notifica","melania-quick-heading");message.set_xalign(0.5);empty.append(&message);entries.append(&empty);
+                entries.append(&notification_center_placeholder("Nessuna notifica","Le nuove notifiche verranno mostrate qui.","preferences-system-notifications-symbolic"));
             }else{
+                let today=glib::DateTime::now_local().ok();
                 for notice in snapshot.notifications.into_iter().take(30) {
                     let tile=GtkBox::new(Orientation::Vertical,4);
                     tile.add_css_class("melania-notice");
-                    let head=GtkBox::new(Orientation::Horizontal,6);
-                    let icon=Image::from_icon_name("application-x-executable-symbolic");icon.set_pixel_size(16);head.append(&icon);
+                    let head=GtkBox::new(Orientation::Horizontal,7);
                     let verified=notice.verified_executable.as_deref();
-                    let source=verified.and_then(|path|std::path::Path::new(path).file_name()).and_then(|name|name.to_str())
-                        .map(str::to_owned).unwrap_or_else(||format!("Non verificata · {}",notice.app));
+                    let source=verified.and_then(|path|std::path::Path::new(path).file_name()).and_then(|name|name.to_str());
+                    // Never resolve an icon from the untrusted claimed app
+                    // name. Only a verified executable basename may select a
+                    // themed icon; otherwise use a neutral application glyph.
+                    let icon=source.map(|name|icon_with_fallback(name,"application-x-executable-symbolic"))
+                        .unwrap_or_else(||Image::from_icon_name("application-x-executable-symbolic"));
+                    icon.set_pixel_size(22);icon.add_css_class("melania-notification-app-icon");head.append(&icon);
+                    let source=source.map(str::to_owned).unwrap_or_else(||format!("Non verificata · {}",notice.app));
                     let app_name=label(&source,"melania-notice-app");
                     let provenance=if let Some(path)=verified{format!("Eseguibile verificato: {path}\nNome dichiarato: {}",notice.app)}
                         else{format!("Nome dichiarato dall'origine non verificata: {}",notice.app)};
                     app_name.set_tooltip_text(Some(&provenance));
                     app_name.set_ellipsize(gtk::pango::EllipsizeMode::End);app_name.set_hexpand(true);head.append(&app_name);
-                    let stretch=GtkBox::new(Orientation::Horizontal,1);
-                    stretch.set_hexpand(true);head.append(&stretch);
+                    if let Ok(date)=glib::DateTime::from_unix_local((notice.created_ms/1000).min(i64::MAX as u64) as i64){
+                        let same_day=today.as_ref().is_some_and(|t|t.year()==date.year()&&t.month()==date.month()&&t.day_of_month()==date.day_of_month());
+                        if let Ok(time)=date.format(if same_day{"%H:%M"}else{"%d/%m · %H:%M"}){head.append(&label(time.as_str(),"melania-notification-time"));}
+                    }
+                    if notice.unread {
+                        let dot=GtkBox::new(Orientation::Horizontal,0);dot.set_valign(gtk::Align::Center);
+                        dot.add_css_class("melania-notification-unread-dot");dot.set_tooltip_text(Some("Non letta"));head.append(&dot);
+                        tile.add_css_class("melania-notice-unread");
+                    }
                     let close=Button::from_icon_name("window-close-symbolic");
                     close.add_css_class("melania-close-notice");
                     close.set_tooltip_text(Some("Chiudi la notifica"));
@@ -2286,18 +2395,22 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
                             eprintln!("Melania notifications close: {error}");
                         }
                     });
-                    if let Ok(date)=glib::DateTime::from_unix_local((notice.created_ms/1000).min(i64::MAX as u64) as i64){
-                        if let Ok(time)=date.format("%H:%M"){head.append(&label(time.as_str(),"melania-notice-app"));}
-                    }
                     head.append(&close);tile.append(&head);
-                    if notice.unread {tile.add_css_class("melania-notice-unread");}
                     let title=label(&notice.summary,"melania-notice-title");
-                    title.set_wrap(true);tile.append(&title);
+                    title.set_wrap(true);title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                    title.set_lines(2);title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                    title.set_tooltip_text(Some(&notice.summary));tile.append(&title);
                     if !notice.body.is_empty(){
                         let content=label(&notice.body,"melania-notice-body");
-                        content.set_wrap(true);content.set_lines(3);tile.append(&content);
+                        content.set_wrap(true);content.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                        content.set_lines(3);content.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                        content.set_tooltip_text(Some(&notice.body));tile.append(&content);
                     }
                     entries.append(&tile);
+                }
+                if total>30 {
+                    let shown=label("Mostrate le 30 notifiche più recenti.","melania-notification-secondary");
+                    shown.set_wrap(true);entries.append(&shown);
                 }
             }
         }
@@ -2306,6 +2419,25 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
     glib::timeout_add_local(Duration::from_millis(600),move ||{
         refresh();glib::ControlFlow::Continue
     });
+    // Opt-in allocation evidence for the isolated GTK smoke. No notification
+    // contents are logged; only geometry, unread/control state and counts.
+    if std::env::var_os("MELANIA_SMOKE_NOTIFICATION_LAYOUT").is_some(){
+        let window=w.downgrade();
+        glib::timeout_add_local(Duration::from_millis(400),move ||{
+            let Some(window)=window.upgrade() else{return glib::ControlFlow::Break;};
+            if popup_is_open(&window){
+                let h=header.compute_bounds(&root);let v=scroll.compute_bounds(&root);
+                let f=toolbar.compute_bounds(&root);
+                let bounded=h.zip(v).is_some_and(|(header,view)|header.y()>=0.0 && view.y()>=header.y()+header.height()-1.0 &&
+                    view.y()+view.height()<=root.height() as f32+1.0 && (!toolbar.is_visible() ||
+                    f.is_some_and(|footer|footer.y()>=view.y()+view.height()-1.0 && footer.y()+footer.height()<=root.height() as f32+1.0)));
+                let adj=scroll.vadjustment();
+                eprintln!("MELANIA_NOTIFICATION_LAYOUT notices={} window={}x{} bounded={} actions={} read={} clear={} dnd={} scroll={:.0}",
+                    displayed_count.get(),window.width(),window.height(),bounded,toolbar.is_visible(),mark_read.is_sensitive(),clear.is_sensitive(),quiet.is_active(),(adj.upper()-adj.page_size()).max(0.0));
+            }
+            glib::ControlFlow::Continue
+        });
+    }
     w
 }
 
