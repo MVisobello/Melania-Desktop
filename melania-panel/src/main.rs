@@ -1048,36 +1048,81 @@ fn quick_service_async<T: Send + 'static>(
 
 type QuickRefresh = Rc<dyn Fn()>;
 
-fn binary(parent:&GtkBox,title:&'static str,getter:fn()->services::Result<bool>,setter:fn(bool)->services::Result<()>,status:&Label)->QuickRefresh{
-    let b=Button::new();b.add_css_class("melania-action");b.add_css_class("melania-quick-tile");b.set_hexpand(true);
-    let row=GtkBox::new(Orientation::Horizontal,10);
-    let icon=Image::from_icon_name(match title {
-        "Wi-Fi"=>"network-wireless-symbolic", "Bluetooth"=>"bluetooth-active-symbolic",
-        "Audio muto"=>"audio-volume-muted-symbolic", _=>"preferences-system-symbolic"
-    });
-    icon.set_pixel_size(23);row.append(&icon);
+/// Render the same compact, original outline glyphs in every quick-control
+/// state. These are deliberately not symbolic masks: some icon-theme aliases
+/// render Wi-Fi and Bluetooth as generic rectangles under GTK4.
+fn quick_glyph(name:&str,size:i32)->Image{
+    let body=match name {
+        "wifi"=>r##"<path d="M2.5 8.5c5.3-4.7 13.7-4.7 19 0M6 12.4c3.3-2.9 8.7-2.9 12 0M9.5 16.2c1.4-1.2 3.6-1.2 5 0"/><circle cx="12" cy="20.2" r="1.25" fill="#e6f4ff" stroke="none"/>"##,
+        "bluetooth"=>r##"<path d="M11.5 3.5v17l5-4-9-8.5m4-4.5 5 4-9 8.5"/>"##,
+        "mute"=>r##"<path d="M3 9h4l5-4v14l-5-4H3z"/><path d="m15.5 9 5 6m0-6-5 6"/>"##,
+        "volume"=>r##"<path d="M3 9h4l5-4v14l-5-4H3zM15 8.8c2.5 1.8 2.5 4.6 0 6.4M18 5.6c4.4 3.4 4.4 9.4 0 12.8"/>"##,
+        "brightness"=>r##"<circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/>"##,
+        "dnd"=>r##"<path d="M18.5 14.5A7.8 7.8 0 0 1 9.5 5a8.3 8.3 0 1 0 9 9.5z"/>"##,
+        "battery"=>r##"<rect x="3" y="7" width="17" height="10" rx="2"/><path d="M22 10v4M6 12h8"/>"##,
+        "bell"=>r##"<path d="M5.5 17h13l-2-3V9.5a4.5 4.5 0 0 0-9 0V14zM10 20c1 1 3 1 4 0"/>"##,
+        "refresh"=>r##"<path d="M20 5v6h-6M20 11a8 8 0 1 0-2 7"/>"##,
+        "settings"=>r##"<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.8 4.8l2.1 2.1m10.2 10.2 2.1 2.1M4.8 19.2l2.1-2.1M17.1 6.9l2.1-2.1"/><circle cx="12" cy="12" r="7"/>"##,
+        _=>r##"<path d="m5 12 5 5 9-10"/>"##,
+    };
+    let svg=format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}" viewBox="0 0 24 24"><g fill="none" stroke="#e6f4ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{body}</g></svg>"##,size,size);
+    let image=match gtk::gdk_pixbuf::Pixbuf::from_read(std::io::Cursor::new(svg.into_bytes())){
+        Ok(pixbuf)=>Image::from_pixbuf(Some(&pixbuf)),
+        Err(_)=>Image::from_icon_name(match name{
+            "wifi"=>"network-wireless-signal-excellent-symbolic", "bluetooth"=>"bluetooth-active-symbolic",
+            "mute"=>"audio-volume-muted-symbolic", "volume"=>"audio-volume-high-symbolic",
+            "brightness"=>"display-brightness-symbolic", "battery"=>"battery-good-symbolic",
+            "dnd"|"bell"=>"preferences-system-notifications-symbolic", "refresh"=>"view-refresh-symbolic",
+            "settings"=>"emblem-system-symbolic", _=>"object-select-symbolic",
+        }),
+    };
+    image.set_pixel_size(size);
+    image.add_css_class("melania-qs-glyph");image
+}
+fn quick_icon_button(glyph:&str,tooltip:&str)->Button{
+    let b=Button::new();b.add_css_class("melania-qs-icon-button");
+    b.set_tooltip_text(Some(tooltip));b.set_child(Some(&quick_glyph(glyph,18)));b
+}
+fn quick_tile(title:&str,glyph:&str)->(Button,Label){
+    let button=Button::new();button.add_css_class("melania-quick-tile");button.set_hexpand(true);
+    let row=GtkBox::new(Orientation::Horizontal,9);
+    row.append(&quick_glyph(glyph,22));
     let text=GtkBox::new(Orientation::Vertical,2);text.set_hexpand(true);
-    let heading=label(title,"melania-quick-tile-title");text.append(&heading);
-    let caption=label("Verifica…","melania-quick-tile-state");text.append(&caption);row.append(&text);
-    b.set_child(Some(&row));b.set_sensitive(false);
+    let heading=label(title,"melania-quick-tile-title");heading.set_wrap(true);
+    heading.set_wrap_mode(gtk::pango::WrapMode::WordChar);heading.set_max_width_chars(18);
+    let caption=label("Verifica…","melania-quick-tile-state");caption.set_wrap(true);
+    caption.set_wrap_mode(gtk::pango::WrapMode::WordChar);caption.set_max_width_chars(20);
+    text.append(&heading);text.append(&caption);row.append(&text);button.set_child(Some(&row));
+    button.set_sensitive(false);(button,caption)
+}
+fn quick_tile_state(button:&Button,caption:&Label,state:&str,active:bool,available:bool){
+    caption.set_text(state);
+    if active {button.add_css_class("melania-quick-active");} else {button.remove_css_class("melania-quick-active");}
+    if available {button.remove_css_class("melania-qs-unavailable");} else {button.add_css_class("melania-qs-unavailable");}
+    button.set_sensitive(available);
+}
+fn quick_binary_caption(title:&str,active:bool)->&'static str{
+    if title=="Audio muto" {if active{"Silenziato"}else{"Audio attivo"}}
+    else if active {"Attivo"} else {"Disattivato"}
+}
+fn binary(parent:&GtkBox,title:&'static str,getter:fn()->services::Result<bool>,setter:fn(bool)->services::Result<()>,status:&Label)->QuickRefresh{
+    let (b,caption)=quick_tile(title,match title{"Wi-Fi"=>"wifi","Bluetooth"=>"bluetooth",_=>"mute"});
     let busy=Rc::new(Cell::new(false));
     let refresh:QuickRefresh={
         let button=b.clone();let caption=caption.clone();let busy=busy.clone();
         Rc::new(move || {
             if busy.replace(true){return;}
-            button.set_sensitive(false);
-            caption.set_text("Verifica…");
+            quick_tile_state(&button,&caption,"Verifica…",false,false);
             let button=button.clone();let caption=caption.clone();let busy=busy.clone();
             quick_service_async(title,getter,move |result|{
                 busy.set(false);
                 match result{
                     Ok(active)=>{
-                        caption.set_text(if active{"Attivo"}else{"Spento"});
-                        if active{button.add_css_class("melania-quick-active");}else{button.remove_css_class("melania-quick-active");}
-                        button.set_tooltip_text(None);button.set_sensitive(true);
+                        quick_tile_state(&button,&caption,quick_binary_caption(title,active),active,true);
+                        button.set_tooltip_text(None);
                     }
                     Err(error)=>{
-                        caption.set_text("Non disponibile");button.remove_css_class("melania-quick-active");
+                        quick_tile_state(&button,&caption,"Non disponibile",false,false);
                         button.set_tooltip_text(Some(&error.to_string()));
                     }
                 }
@@ -1098,13 +1143,12 @@ fn binary(parent:&GtkBox,title:&'static str,getter:fn()->services::Result<bool>,
             busy.set(false);
             match result{
                 Ok((requested,actual))=>{
-                    caption.set_text(if actual{"Attivo"}else{"Spento"});
-                    if actual{button.add_css_class("melania-quick-active");}else{button.remove_css_class("melania-quick-active");}
+                    quick_tile_state(&button,&caption,quick_binary_caption(title,actual),actual,true);
                     feedback.set_text(if requested==actual{"Impostazione verificata"}else{"Il sistema non ha applicato la richiesta"});
-                    button.set_tooltip_text(None);button.set_sensitive(true);
+                    button.set_tooltip_text(None);
                 }
                 Err(error)=>{
-                    caption.set_text("Da verificare");button.remove_css_class("melania-quick-active");
+                    quick_tile_state(&button,&caption,"Da verificare",false,false);
                     feedback.set_text(&format!("{title}: {error}"));
                     button.set_tooltip_text(Some(&error.to_string()));
                 }
@@ -1114,65 +1158,110 @@ fn binary(parent:&GtkBox,title:&'static str,getter:fn()->services::Result<bool>,
     parent.append(&b);refresh
 }
 fn slider(parent:&GtkBox,title:&'static str,get:fn()->services::Result<u8>,set:fn(u8)->services::Result<()>,status:&Label)->QuickRefresh{
-    let heading=label(title,"melania-quick-slider-label");parent.append(&heading);
+    let card=GtkBox::new(Orientation::Vertical,5);card.add_css_class("melania-qs-slider-card");
+    let header=GtkBox::new(Orientation::Horizontal,8);
+    header.append(&quick_glyph(if title=="Volume"{"volume"}else{"brightness"},18));
+    let heading=label(title,"melania-quick-slider-label");heading.set_hexpand(true);header.append(&heading);
+    let value_label=label("Verifica…","melania-qs-slider-value");value_label.set_xalign(1.0);header.append(&value_label);
+    card.append(&header);
     let row=GtkBox::new(Orientation::Horizontal,8);
-    let icon=Image::from_icon_name(if title=="Volume"{"audio-volume-high-symbolic"}else{"display-brightness-symbolic"});icon.set_pixel_size(20);row.append(&icon);
     let scale=gtk::Scale::with_range(Orientation::Horizontal,0.0,100.0,1.0);
-    scale.set_hexpand(true);scale.set_sensitive(false);scale.set_draw_value(true);
-    let apply=Button::from_icon_name("object-select-symbolic");apply.set_tooltip_text(Some("Applica valore"));apply.set_sensitive(false);
-    let busy=Rc::new(Cell::new(false));
+    scale.set_hexpand(true);scale.set_sensitive(false);scale.set_draw_value(false);
+    scale.set_tooltip_text(Some(title));
+    let apply=Button::with_label("Applica");apply.add_css_class("melania-qs-apply");
+    apply.set_tooltip_text(Some("Applica valore"));apply.set_sensitive(false);
+    let busy=Rc::new(Cell::new(false));let actual=Rc::new(Cell::new(None::<u8>));
+    let change_label=value_label.clone();let change_apply=apply.clone();let settled=actual.clone();let change_busy=busy.clone();
+    scale.connect_value_changed(move |s|{
+        let requested=s.value().round().clamp(0.0,100.0) as u8;
+        if let Some(value)=settled.get(){
+            change_label.set_text(&format!("{requested}%"));
+            change_apply.set_sensitive(!change_busy.get()&&requested!=value);
+        }
+    });
     let refresh:QuickRefresh={
         let scale=scale.clone();let apply=apply.clone();let heading=heading.clone();let busy=busy.clone();
+        let controls=row.clone();let value_label=value_label.clone();let actual=actual.clone();
         Rc::new(move ||{
             if busy.replace(true){return;}
-            scale.set_sensitive(false);apply.set_sensitive(false);
-            heading.set_text(&format!("{title} · Verifica…"));
+            actual.set(None);scale.set_sensitive(false);apply.set_sensitive(false);
+            value_label.set_text("Verifica…");controls.set_visible(false);
             let scale=scale.clone();let apply=apply.clone();let heading=heading.clone();let busy=busy.clone();
+            let controls=controls.clone();let value_label=value_label.clone();let actual=actual.clone();
             quick_service_async(title,get,move |result|{
                 busy.set(false);
                 match result{
-                    Ok(value)=>{heading.set_text(title);heading.set_tooltip_text(None);scale.set_value(value as f64);scale.set_sensitive(true);apply.set_sensitive(true);}
-                    Err(error)=>{heading.set_text(&format!("{title} · Non disponibile"));heading.set_tooltip_text(Some(&error.to_string()));}
+                    Ok(value)=>{
+                        actual.set(Some(value));scale.set_value(value as f64);value_label.set_text(&format!("{value}%"));
+                        heading.set_tooltip_text(None);controls.set_visible(true);scale.set_sensitive(true);apply.set_sensitive(false);
+                    }
+                    Err(error)=>{value_label.set_text("Non disponibile");heading.set_tooltip_text(Some(&error.to_string()));}
                 }
             });
         })
     };
-    let s=scale.clone();let feedback=status.clone();let action_busy=busy.clone();
+    let s=scale.clone();let feedback=status.clone();let action_busy=busy.clone();let confirmed=actual.clone();
     apply.connect_clicked(move |button|{
         if action_busy.replace(true){return;}
         button.set_sensitive(false);s.set_sensitive(false);
         feedback.set_text(&format!("{title}: applicazione…"));
         let value=s.value().round().clamp(0.0,100.0) as u8;
         let button=button.clone();let feedback=feedback.clone();let scale=s.clone();let busy=action_busy.clone();
+        let actual=confirmed.clone();let value_label=value_label.clone();
         quick_service_async(title,move ||{set(value)?;get()},move |result|{
             busy.set(false);
             match result{
-                Ok(actual)=>{
-                    scale.set_value(actual as f64);
-                    feedback.set_text(&format!("{title}: valore effettivo {actual}%"));
-                    scale.set_sensitive(true);button.set_sensitive(true);
+                Ok(value)=>{
+                    actual.set(Some(value));scale.set_value(value as f64);value_label.set_text(&format!("{value}%"));
+                    feedback.set_text(&format!("{title}: valore effettivo {value}%"));
+                    scale.set_sensitive(true);button.set_sensitive(false);
                 }
-                Err(error)=>feedback.set_text(&format!("{title}: {error}. Aggiornare lo stato.")),
+                Err(error)=>{
+                    actual.set(None);value_label.set_text("Da verificare");
+                    feedback.set_text(&format!("{title}: {error}. Aggiornare lo stato."));
+                }
             }
         });
     });
-    row.append(&scale);row.append(&apply);parent.append(&row);refresh
+    row.append(&scale);row.append(&apply);row.set_visible(false);card.append(&row);parent.append(&card);refresh
+}
+
+fn quick_device_controls(title:&str,action:&str)->(GtkBox,Label,gtk::ComboBoxText,Button,GtkBox){
+    let card=GtkBox::new(Orientation::Vertical,6);card.add_css_class("melania-qs-device-card");
+    let heading=label(title,"melania-qs-device-title");heading.set_wrap(true);card.append(&heading);
+    let row=GtkBox::new(Orientation::Horizontal,8);row.add_css_class("melania-qs-device-controls");
+    let choices=gtk::ComboBoxText::new();choices.add_css_class("melania-qs-select");choices.set_hexpand(true);choices.set_sensitive(false);
+    let apply=Button::with_label(action);apply.add_css_class("melania-qs-apply");apply.set_sensitive(false);
+    row.append(&choices);row.append(&apply);row.set_visible(false);card.append(&row);
+    (card,heading,choices,apply,row)
+}
+/// Display useful profile descriptions for ordinary ALSA/PipeWire IDs. The
+/// original validated active_id remains the only value handed to the adapter.
+fn quick_device_label(title:&str,raw:&str,index:usize)->String{
+    let clean:String=raw.chars().filter(|c|!c.is_control()).collect();
+    let friendly=if title=="Uscita audio"&&clean.starts_with("alsa_output.") {
+        let source=if clean.contains(".pci-"){"Audio integrato"}else if clean.contains(".usb-"){"Audio USB"}else if clean.contains(".platform-"){"Audio di sistema"}else{"Uscita audio"};
+        let kind=if clean.contains("hdmi"){"HDMI"}else if clean.contains("analog-stereo"){"Stereo analogico"}else if clean.contains("digital-stereo"){"Stereo digitale"}else if clean.contains("surround"){"Multicanale"}else{""};
+        if kind.is_empty(){format!("{source} {}",index+1)}else{format!("{source} · {kind}")}
+    }else if title=="Uscita audio"&&clean.starts_with("bluez_output."){format!("Audio Bluetooth {}",index+1)}
+    else if title=="Uscita audio"&&clean=="auto_null"{"Nessuna uscita fisica".into()}
+    else{clean};
+    // Bound the collapsed native dropdown width; no unbounded technical ID.
+    let mut short:String=friendly.chars().take(30).collect();
+    if friendly.chars().count()>30{short.push('…');}short
 }
 
 fn quick_power(parent:&GtkBox,status:&Label)->QuickRefresh{
     use services::PowerProfile;
-    let heading=label("Profilo energetico","melania-sub");parent.append(&heading);
-    let row=GtkBox::new(Orientation::Horizontal,8);
-    let choices=gtk::ComboBoxText::new();choices.set_hexpand(true);choices.set_sensitive(false);
-    let apply=Button::with_label("Applica");apply.set_sensitive(false);
+    let (card,heading,choices,apply,row)=quick_device_controls("Profilo energetico","Applica");
     let busy=Rc::new(Cell::new(false));
     let refresh:QuickRefresh={
-        let choices=choices.clone();let apply=apply.clone();let heading=heading.clone();let busy=busy.clone();
+        let choices=choices.clone();let apply=apply.clone();let heading=heading.clone();let busy=busy.clone();let controls=row.clone();
         Rc::new(move ||{
             if busy.replace(true){return;}
-            choices.set_sensitive(false);apply.set_sensitive(false);choices.remove_all();
+            choices.set_sensitive(false);apply.set_sensitive(false);choices.remove_all();controls.set_visible(false);
             heading.set_text("Profilo energetico · Verifica…");
-            let choices=choices.clone();let apply=apply.clone();let heading=heading.clone();let busy=busy.clone();
+            let choices=choices.clone();let apply=apply.clone();let heading=heading.clone();let busy=busy.clone();let controls=controls.clone();
             quick_service_async("power-profile",move ||{
                 let profiles=services::available_power_profiles()?;
                 let active=services::power_profile()?;
@@ -1189,7 +1278,7 @@ fn quick_power(parent:&GtkBox,status:&Label)->QuickRefresh{
                         }
                         choices.set_active_id(Some(active.as_str()));
                         heading.set_text("Profilo energetico");heading.set_tooltip_text(None);
-                        choices.set_sensitive(true);apply.set_sensitive(true);
+                        controls.set_visible(true);choices.set_sensitive(true);apply.set_sensitive(true);
                     }
                     Err(error)=>{heading.set_text("Profilo energetico · Non disponibile");heading.set_tooltip_text(Some(&error.to_string()));}
                 }
@@ -1223,39 +1312,39 @@ fn quick_power(parent:&GtkBox,status:&Label)->QuickRefresh{
             }
         });
     });
-    row.append(&choices);row.append(&apply);parent.append(&row);refresh
+    parent.append(&card);refresh
 }
 /// Enumerate only existing choices. Bluetooth association and Wi-Fi
 /// credentials remain in Settings; no discovery/pairing on popup opening.
 fn quick_devices(parent:&GtkBox,title:&'static str,action:&'static str,
     list:fn()->services::Result<Vec<services::QuickDevice>>,
     select:fn(&str)->services::Result<()>,status:&Label)->QuickRefresh{
-    let heading=label(title,"melania-sub");parent.append(&heading);
-    let row=GtkBox::new(Orientation::Horizontal,8);
-    let choices=gtk::ComboBoxText::new();choices.set_hexpand(true);choices.set_sensitive(false);
-    let apply=Button::with_label(action);apply.set_sensitive(false);
+    let (card,heading,choices,apply,row)=quick_device_controls(title,action);
     let busy=Rc::new(Cell::new(false));
     let refresh:QuickRefresh={
-        let heading=heading.clone();let choices=choices.clone();let apply=apply.clone();let busy=busy.clone();
+        let heading=heading.clone();let choices=choices.clone();let apply=apply.clone();let busy=busy.clone();let controls=row.clone();
         Rc::new(move ||{
             if busy.replace(true){return;}
-            choices.remove_all();choices.set_sensitive(false);apply.set_sensitive(false);
+            choices.remove_all();choices.set_sensitive(false);apply.set_sensitive(false);controls.set_visible(false);
             heading.set_text(&format!("{title} · Verifica…"));
-            let heading=heading.clone();let choices=choices.clone();let apply=apply.clone();let busy=busy.clone();
+            let heading=heading.clone();let choices=choices.clone();let apply=apply.clone();let busy=busy.clone();let controls=controls.clone();
             quick_service_async(title,list,move |result|{
                 busy.set(false);
                 match result{
                     Ok(devices) if !devices.is_empty()=>{
                         let mut active=None;
-                        for device in devices{
-                            let text:String=device.label.chars().filter(|c|!c.is_control()).take(72).collect();
+                        let mut names=std::collections::BTreeMap::<String,usize>::new();
+                        for (index,device) in devices.into_iter().enumerate(){
+                            let base=quick_device_label(title,&device.label,index);
+                            let duplicate=names.entry(base.clone()).or_default();*duplicate+=1;
+                            let text=if *duplicate==1{base}else{format!("{base} ({duplicate})")};
                             choices.append(Some(&device.id),&text);
                             if device.active && active.is_none(){active=Some(device.id);}
                         }
                         if let Some(id)=active {choices.set_active_id(Some(&id));}
                         else {choices.set_active(Some(0));}
                         heading.set_text(title);heading.set_tooltip_text(None);
-                        choices.set_sensitive(true);apply.set_sensitive(true);
+                        controls.set_visible(true);choices.set_sensitive(true);apply.set_sensitive(true);
                     }
                     Ok(_)=>heading.set_text(&format!("{title} · Nessun dispositivo")),
                     Err(error)=>{heading.set_text(&format!("{title} · Non disponibile"));heading.set_tooltip_text(Some(&error.to_string()));}
@@ -1279,43 +1368,93 @@ fn quick_devices(parent:&GtkBox,title:&'static str,action:&'static str,
             refresh();
         });
     });
-    row.append(&choices);row.append(&apply);parent.append(&row);refresh
+    parent.append(&card);refresh
+}
+fn quick_section(parent:&GtkBox,title:&str,glyph:&str)->GtkBox{
+    let group=GtkBox::new(Orientation::Vertical,7);group.add_css_class("melania-qs-section");
+    let heading=GtkBox::new(Orientation::Horizontal,8);heading.append(&quick_glyph(glyph,16));
+    heading.append(&label(title,"melania-qs-section-title"));group.append(&heading);
+    parent.append(&group);group
+}
+fn quick_fit_device_rows(widget:&gtk::Widget,narrow:bool){
+    if widget.has_css_class("melania-qs-device-controls"){
+        if let Some(row)=widget.downcast_ref::<GtkBox>(){
+            row.set_orientation(if narrow{Orientation::Vertical}else{Orientation::Horizontal});
+        }
+    }
+    let mut child=widget.first_child();while let Some(current)=child{
+        child=current.next_sibling();quick_fit_device_rows(&current,narrow);
+    }
+}
+fn fit_quick_surface(w:&ApplicationWindow,first:&GtkBox,second:&GtkBox){
+    let Some(display)=gdk::Display::default()else{return;};
+    let monitor=w.surface().and_then(|surface|display.monitor_at_surface(&surface)).filter(|m|m.is_valid())
+        .or_else(||{let monitors=display.monitors();(0..monitors.n_items()).filter_map(|i|monitors.item(i)).filter_map(|item|item.downcast::<gdk::Monitor>().ok()).find(|m|m.is_valid())});
+    let Some(monitor)=monitor else{return;};let geometry=monitor.geometry();
+    let panel=i32::from(melania_config::load().unwrap_or_default().panel_height);
+    let width=400.min((geometry.width()-24).max(200));
+    let height=450.min((geometry.height()-panel-24).max(180));
+    let orientation=if width<310{Orientation::Vertical}else{Orientation::Horizontal};
+    first.set_orientation(orientation);second.set_orientation(orientation);
+    if let Some(root)=w.child(){quick_fit_device_rows(&root,width<350);}
+    w.set_margin(Edge::Bottom,panel+12);
+    if w.default_width()!=width || w.default_height()!=height {w.set_default_size(width,height);}
+    if std::env::var_os("MELANIA_SMOKE_QUICK_LAYOUT").is_some(){
+        eprintln!("MELANIA_QUICK_LAYOUT output={}x{} requested={}x{}",geometry.width(),geometry.height(),width,height);
+        let weak=w.downgrade();glib::timeout_add_local_once(Duration::from_millis(300),move ||{
+            if let Some(window)=weak.upgrade(){if let Some(root)=window.child(){
+                if let (Some(header),Some(footer))=(root.first_child(),root.last_child()){
+                    if let Some(viewport)=header.next_sibling().and_then(|child|child.downcast::<gtk::ScrolledWindow>().ok()){
+                        let horizontal=viewport.hadjustment();let vertical=viewport.vadjustment();
+                        eprintln!("MELANIA_QUICK_LAYOUT_ACTUAL window={}x{} header={} viewport={} footer={} horizontal_overflow={:.0} scrollable={}",window.width(),window.height(),header.height(),viewport.height(),footer.height(),(horizontal.upper()-horizontal.page_size()).max(0.0),vertical.upper()>vertical.page_size());
+                    }
+                }
+            }}
+        });
+    }
 }
 fn quick_window(app:&Application, notifications:&ApplicationWindow)->ApplicationWindow {
-    let w=make_surface(app,Layer::Overlay,&[Edge::Right,Edge::Bottom],390,420,12,"melania-quick",0);
+    let w=make_surface(app,Layer::Overlay,&[Edge::Right,Edge::Bottom],400,450,12,"melania-quick",0);
     w.set_margin(Edge::Bottom,65);
     w.set_keyboard_mode(KeyboardMode::OnDemand);
-    let root=GtkBox::new(Orientation::Vertical,10);root.add_css_class("melania-panel");root.add_css_class("melania-quick-modern");
+    let root=GtkBox::new(Orientation::Vertical,10);root.add_css_class("melania-panel");root.add_css_class("melania-quick-modern");root.add_css_class("melania-qs-redesign");
     if melania_config::load().unwrap_or_default().high_contrast {root.add_css_class("high-contrast");}
-    let tabs=GtkBox::new(Orientation::Horizontal,6);
+    let tabs=GtkBox::new(Orientation::Horizontal,8);
     tabs.add_css_class("melania-quick-header");
-    let notifications_button=Button::from_icon_name("preferences-system-notifications-symbolic");notifications_button.set_tooltip_text(Some("Apri notifiche"));
+    let notifications_button=quick_icon_button("bell","Apri notifiche");
     notifications_button.add_css_class("melania-tab");
     let current=label("Impostazioni rapide","melania-quick-heading");current.set_hexpand(true);
     let other=notifications.clone();let myself=w.clone();
     notifications_button.connect_clicked(move |_| {hide_popup_surface(&myself);present_popup_surface(&other);});
     tabs.append(&current);tabs.append(&notifications_button);root.append(&tabs);
+    let body=GtkBox::new(Orientation::Vertical,9);body.add_css_class("melania-qs-content");
+    let scroll=gtk::ScrolledWindow::new();scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
+    scroll.set_propagate_natural_height(false);scroll.set_overlay_scrolling(false);scroll.set_vexpand(true);
+    scroll.set_child(Some(&body));root.append(&scroll);
     let row=GtkBox::new(Orientation::Horizontal,8);
-    let feedback=label("Servizi Linux del dispositivo", "melania-status");
+    let feedback=label("", "melania-qs-feedback");feedback.set_visible(false);
+    feedback.connect_notify_local(Some("label"),|l,_|{l.set_visible(!l.text().is_empty());l.set_tooltip_text(Some(l.text().as_str()));});
     let mut refreshers=vec![
         binary(&row,"Wi-Fi",services::wifi_enabled,services::set_wifi,&feedback),
         binary(&row,"Bluetooth",services::bluetooth_enabled,services::set_bluetooth,&feedback),
     ];
-    row.add_css_class("melania-toggle-row");root.append(&row);
-    let second=GtkBox::new(Orientation::Horizontal,8);second.add_css_class("melania-quick-tiles");root.append(&second);
+    body.append(&row);
+    let second=GtkBox::new(Orientation::Horizontal,8);second.add_css_class("melania-quick-tiles");body.append(&second);
     refreshers.push(binary(&second,"Audio muto",services::audio_muted,services::set_audio_muted,&feedback));
     row.add_css_class("melania-quick-tiles");row.set_homogeneous(true);second.set_homogeneous(true);
-    let sliders=GtkBox::new(Orientation::Vertical,5);sliders.add_css_class("melania-quick-sliders");root.append(&sliders);
+    let sliders=GtkBox::new(Orientation::Vertical,5);sliders.add_css_class("melania-quick-sliders");body.append(&sliders);
     refreshers.push(slider(&sliders,"Volume",services::volume,services::set_volume,&feedback));
     refreshers.push(slider(&sliders,"Luminosità",services::brightness,services::set_brightness,&feedback));
-    let details=gtk::Expander::new(Some("Reti, dispositivi e alimentazione"));details.add_css_class("melania-quick-details");
-    let details_body=GtkBox::new(Orientation::Vertical,8);details_body.add_css_class("melania-quick-details-body");details.set_child(Some(&details_body));root.append(&details);
-    refreshers.push(quick_devices(&details_body,"Reti Wi-Fi salvate","Connetti",services::wifi_profiles,services::activate_wifi_profile,&feedback));
-    refreshers.push(quick_devices(&details_body,"Bluetooth associati","Connetti",services::paired_bluetooth_devices,services::connect_paired_bluetooth,&feedback));
-    refreshers.push(quick_devices(&details_body,"Uscita audio","Seleziona",services::audio_sinks,services::select_audio_sink,&feedback));
-    refreshers.push(quick_power(&details_body,&feedback));
-    let battery=label("Batteria · Da verificare","melania-sub");
-    root.append(&battery);
+    let details=gtk::Expander::new(Some("Dispositivi e alimentazione"));details.add_css_class("melania-quick-details");
+    let details_body=GtkBox::new(Orientation::Vertical,8);details_body.add_css_class("melania-quick-details-body");details.set_child(Some(&details_body));body.append(&details);
+    let network_group=quick_section(&details_body,"Rete e Bluetooth","wifi");
+    refreshers.push(quick_devices(&network_group,"Reti Wi-Fi salvate","Connetti",services::wifi_profiles,services::activate_wifi_profile,&feedback));
+    refreshers.push(quick_devices(&network_group,"Bluetooth associati","Connetti",services::paired_bluetooth_devices,services::connect_paired_bluetooth,&feedback));
+    let audio_group=quick_section(&details_body,"Audio","volume");
+    refreshers.push(quick_devices(&audio_group,"Uscita audio","Seleziona",services::audio_sinks,services::select_audio_sink,&feedback));
+    let power_group=quick_section(&details_body,"Alimentazione","battery");
+    refreshers.push(quick_power(&power_group,&feedback));
+    let battery=label("Batteria · Da verificare","melania-qs-battery");battery.set_ellipsize(gtk::pango::EllipsizeMode::End);battery.set_max_width_chars(28);battery.set_hexpand(true);let battery_summary=battery.clone();
     let battery_busy=Rc::new(Cell::new(false));
     let battery_refresh:QuickRefresh=Rc::new(move ||{
         if battery_busy.replace(true){return;}
@@ -1340,14 +1479,13 @@ fn quick_window(app:&Application, notifications:&ApplicationWindow)->Application
         });
     });
     refreshers.push(battery_refresh);
-    let dnd=Button::with_label("Non disturbare");dnd.add_css_class("melania-quick-tile");dnd.set_hexpand(true);
-    dnd.set_sensitive(false);
+    let (dnd,dnd_caption)=quick_tile("Non disturbare","dnd");
     let dnd_refresh:QuickRefresh={
-        let button=dnd.clone();
+        let button=dnd.clone();let caption=dnd_caption.clone();
         Rc::new(move ||{
             match melania_config::load(){
-                Ok(p)=>{button.set_label("Non disturbare");if p.do_not_disturb{button.add_css_class("melania-quick-active");}else{button.remove_css_class("melania-quick-active");}button.set_sensitive(true);button.set_tooltip_text(Some(if p.do_not_disturb{"Attivo"}else{"Spento"}));}
-                Err(error)=>{button.set_label("Non disturbare: non disponibile");button.set_sensitive(false);button.set_tooltip_text(Some(&error.to_string()));}
+                Ok(p)=>{quick_tile_state(&button,&caption,if p.do_not_disturb{"Attivo"}else{"Disattivato"},p.do_not_disturb,true);button.set_tooltip_text(None);}
+                Err(error)=>{quick_tile_state(&button,&caption,"Non disponibile",false,false);button.set_tooltip_text(Some(&error.to_string()));}
             }
         })
     };
@@ -1366,24 +1504,26 @@ fn quick_window(app:&Application, notifications:&ApplicationWindow)->Application
         update_dnd();
     });
     refreshers.push(dnd_refresh);
-    let refresh_button=Button::from_icon_name("view-refresh-symbolic");refresh_button.set_tooltip_text(Some("Aggiorna stato"));
+    let refresh_button=quick_icon_button("refresh","Aggiorna stato");
     let refreshers=Rc::new(refreshers);
     // Register an explicit window action rather than relying on GTK map,
     // which only runs on first presentation of a retained layer surface.
     let refresh_action=gio::SimpleAction::new("refresh-quick-controls",None);
-    refresh_action.connect_activate(move |_,_|{for refresh in refreshers.iter(){refresh();}});
+    let owner=w.downgrade();let top_row=row.clone();let bottom_row=second.clone();
+    refresh_action.connect_activate(move |_,_|{
+        if let Some(owner)=owner.upgrade(){fit_quick_surface(&owner,&top_row,&bottom_row);}
+        for refresh in refreshers.iter(){refresh();}
+    });
     w.add_action(&refresh_action);
     let manual=refresh_action.clone();
     refresh_button.connect_clicked(move |_|{manual.activate(None);});
     second.append(&dnd);
-    feedback.set_wrap(true);feedback.set_max_width_chars(38);root.append(&feedback);
+    feedback.set_wrap(true);feedback.set_wrap_mode(gtk::pango::WrapMode::WordChar);feedback.set_max_width_chars(38);body.append(&feedback);
     let footer=GtkBox::new(Orientation::Horizontal,8);footer.add_css_class("melania-quick-footer");
-    let filler=GtkBox::new(Orientation::Horizontal,0);filler.set_hexpand(true);footer.append(&filler);
+    footer.append(&quick_glyph("battery",15));footer.append(&battery_summary);
     footer.append(&refresh_button);
-    let setting=Button::from_icon_name("emblem-system-symbolic");setting.set_tooltip_text(Some("Apri Impostazioni"));setting.connect_clicked(|_|run("melania-settings"));footer.append(&setting);root.append(&footer);
-    let scroll=gtk::ScrolledWindow::new();
-    scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
-    scroll.set_child(Some(&root));w.set_child(Some(&scroll));w
+    let setting=quick_icon_button("settings","Apri Impostazioni");setting.connect_clicked(|_|run("melania-settings"));footer.append(&setting);root.append(&footer);
+    w.set_child(Some(&root));w
 }
 /// Metadata-only change detection keeps installed-app enumeration off the
 /// periodic UI tick. Atomic XDG file replacement changes the inode.
