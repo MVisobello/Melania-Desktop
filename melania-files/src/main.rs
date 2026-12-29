@@ -139,6 +139,13 @@ struct Browser {
     // GIO filesystem events refresh the active tab without polling.
     monitor: Rc<RefCell<Option<gio::FileMonitor>>>,
     refresh_pending: Rc<Cell<bool>>,
+    // Monitor scans preserve the current widgets and only repaint actual
+    // visual changes. Keep this snapshot only once rendering is complete.
+    monitor_dirty: Rc<Cell<bool>>,
+    rendered_listing: Rc<RefCell<Option<Vec<model::Entry>>>>,
+    rendering_listing: Rc<Cell<bool>>,
+    detail_cells: Rc<RefCell<std::collections::BTreeMap<PathBuf,(Label,Label)>>>,
+    file_drag_active: Rc<Cell<bool>>,
     // Reject delayed monitor events and timers from folders already left.
     monitor_epoch: Rc<Cell<u64>>,
     // A navigation invalidates pending search-as-you-type debounce callbacks.
@@ -289,9 +296,13 @@ fn attach_drag(widget: &impl IsA<gtk::Widget>, path: PathBuf, browser: Browser) 
         let list = gdk::FileList::from_array(&files);
         Some(gdk::ContentProvider::for_value(&list.to_value()))
     });
-    let status = browser.status.clone();
+    let drag_active=browser.file_drag_active.clone();
+    source.connect_drag_begin(move |_,_|drag_active.set(true));
+    let state=browser.clone();
     source.connect_drag_end(move |_, _, _| {
-        status.set_text("Trascinamento terminato. L'originale non viene cancellato.");
+        state.file_drag_active.set(false);
+        state.status.set_text("Trascinamento terminato. L'originale non viene cancellato.");
+        if state.monitor_dirty.get(){refresh_from_monitor(&state);}
     });
     widget.add_controller(source.clone());
     source
@@ -731,6 +742,7 @@ struct TrashedItem {
     title: String,
     uri: String,
     original: Option<PathBuf>,
+    is_directory: bool,
 }
 
 /// Use GIO's trash:// backend so recoverability is not restricted to
@@ -738,7 +750,7 @@ struct TrashedItem {
 fn read_trash_entries() -> Result<(Vec<TrashedItem>, bool), String> {
     let trash = gio::File::for_uri("trash:///");
     let enumerator = trash.enumerate_children(
-        "standard::name,standard::display-name,trash::orig-path",
+        "standard::name,standard::display-name,standard::type,trash::orig-path",
         gio::FileQueryInfoFlags::NONE,None::<&gio::Cancellable>
     ).map_err(|err|format!("Cestino GIO non disponibile: {err}"))?;
     let mut entries = Vec::new();
@@ -756,6 +768,7 @@ fn read_trash_entries() -> Result<(Vec<TrashedItem>, bool), String> {
             title: info.display_name().to_string(),
             uri: child.uri().to_string(),
             original,
+            is_directory:info.file_type()==gio::FileType::Directory,
         });
     }
     entries.sort_by(|a,b|a.title.to_lowercase().cmp(&b.title.to_lowercase()));
@@ -779,26 +792,52 @@ fn restore_trash_item(uri: &str, original: &Path) -> Result<(), String> {
 /// Native, recoverable Trash listing instead of delegating trash:/// to a
 /// different file manager. GIO I/O stays off the GTK thread.
 fn open_trash_window(browser: Option<&Browser>) {
-    let window=gtk::Window::builder().title("Cestino — Melania Files")
-        .default_width(650).default_height(510).build();
+    install_files_styles();
+    let appearance=melania_config::load().unwrap_or_default();
+    let window=ApplicationWindow::builder().title("Cestino — Melania Files")
+        .default_width(660).default_height(480).build();
+    window.add_css_class("melania-files-window");
+    window.add_css_class("files-trash-window");
+    window.add_css_class(&format!("melania-theme-{}",appearance.appearance_theme()));
+    let header=gtk::HeaderBar::new();
+    header.add_css_class("files-aero-header");
+    header.add_css_class(&format!("melania-theme-{}",appearance.appearance_theme()));
+    let title=Label::new(Some("Cestino"));
+    header.set_title_widget(Some(&title));
+    window_controls::install(&window,&header);
+    if appearance.high_contrast{window.add_css_class("high-contrast");header.add_css_class("high-contrast");}
+    if let Some(band)=appearance.aero_glass_band(){window.add_css_class(band);header.add_css_class(band);}
+    window.set_titlebar(Some(&header));
     if let Some(app)=gio::Application::default().and_downcast::<Application>() {
         window.set_application(Some(&app));
     }
-    let outer=GtkBox::new(Orientation::Vertical, 9);
-    outer.set_margin_top(12);
-    outer.set_margin_bottom(12);
-    outer.set_margin_start(12);
-    outer.set_margin_end(12);
+    let outer=GtkBox::new(Orientation::Vertical,10);
+    outer.add_css_class("files-trash-content");
+    let heading=GtkBox::new(Orientation::Horizontal,12);
+    let glyph=sidebar_place_icon("user-trash");
+    glyph.set_pixel_size(44);
+    heading.append(&glyph);
+    let copy=GtkBox::new(Orientation::Vertical,3);
+    copy.set_hexpand(true);
+    let title=Label::new(Some("Cestino"));
+    title.set_xalign(0.0);title.add_css_class("files-trash-title");
+    copy.append(&title);
     let status=Label::new(Some("Lettura del Cestino in corso…"));
     status.set_xalign(0.0);
     status.set_wrap(true);
-    outer.append(&status);
+    status.add_css_class("files-trash-subtitle");
+    copy.append(&status);
+    heading.append(&copy);outer.append(&heading);
     let scroll=ScrolledWindow::new();
     scroll.set_vexpand(true);
-    let items_box=GtkBox::new(Orientation::Vertical, 4);
+    let items_box=GtkBox::new(Orientation::Vertical,4);
+    items_box.add_css_class("files-trash-items");
+    scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
     scroll.set_child(Some(&items_box));
     outer.append(&scroll);
     let close=Button::with_label("Chiudi");
+    close.set_halign(Align::End);
+    close.add_css_class("files-trash-restore");
     let close_window=window.clone();
     close.connect_clicked(move |_| close_window.close());
     outer.append(&close);
@@ -815,19 +854,33 @@ fn open_trash_window(browser: Option<&Browser>) {
             let len=entries.len();
             status.set_text(&format!("{len} elementi nel Cestino{} · Nessuna eliminazione permanente",
                 if truncated {" (primi 300)"} else {""}));
-            if len==0 {items_box.append(&Label::new(Some("Il Cestino è vuoto.")));}
+            if len==0 {let empty=Label::new(Some("Il Cestino è vuoto."));empty.add_css_class("files-trash-empty");items_box.append(&empty);}
             for item in entries {
-                let row=GtkBox::new(Orientation::Horizontal, 8);
+                let row=GtkBox::new(Orientation::Horizontal,12);
+                row.add_css_class("files-trash-item");
+                let path=item.original.clone().unwrap_or_else(||PathBuf::from(&item.title));
+                let icon=Image::from_icon_name(entry_icon(&path,item.is_directory));
+                icon.set_pixel_size(32);
+                row.append(&icon);
+                let text=GtkBox::new(Orientation::Vertical,2);
+                text.set_hexpand(true);
+                let name=Label::new(Some(&item.title));
+                name.set_xalign(0.0);name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                name.add_css_class("files-trash-name");
+                name.set_tooltip_text(Some(&item.title));
+                text.append(&name);
                 let subtitle=match &item.original {
-                    Some(p)=>format!("{}\nOrigine: {}",item.title,p.display()),
-                    None=>format!("{}\nPercorso di origine non disponibile",item.title)
+                    Some(p)=>format!("Origine: {}",p.display()),
+                    None=>"Percorso di origine non disponibile".into()
                 };
-                let name=Label::new(Some(&subtitle));
-                name.set_xalign(0.0);
-                name.set_wrap(true);
-                name.set_hexpand(true);
-                row.append(&name);
+                let origin=Label::new(Some(&subtitle));
+                origin.set_xalign(0.0);origin.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                origin.set_tooltip_text(Some(&subtitle));
+                origin.add_css_class("files-trash-subtitle");
+                text.append(&origin);row.append(&text);
                 let restore=Button::with_label("Ripristina");
+                restore.add_css_class("files-trash-restore");
+                restore.set_valign(Align::Center);
                 restore.set_sensitive(item.original.is_some());
                 if let Some(original)=item.original {
                     let uri=item.uri.clone();
@@ -895,6 +948,7 @@ fn watch_directory(browser: &Browser) {
     browser.monitor_epoch.set(epoch);
     if let Some(previous) = browser.monitor.borrow_mut().take() { previous.cancel(); }
     browser.refresh_pending.set(false);
+    browser.monitor_dirty.set(false);
     let dir = browser.current.borrow().clone();
     if let Ok(monitor) = gio::File::for_path(&dir).monitor_directory(
         gio::FileMonitorFlags::NONE, None::<&gio::Cancellable>) {
@@ -908,7 +962,7 @@ fn watch_directory(browser: &Browser) {
                 if update.monitor_epoch.get() != epoch ||
                     *update.current.borrow() != watched { return; }
                 update.refresh_pending.set(false);
-                refresh(&update);
+                refresh_from_monitor(&update);
             });
         });
         *browser.monitor.borrow_mut() = Some(monitor);
@@ -1089,6 +1143,7 @@ struct ListingRequest {
     query: String,
     options: model::ListingOptions,
     cancelled: Arc<AtomicBool>,
+    monitor_only: bool,
 }
 
 /// Run no more than one filesystem scan per browser tab. A later filter or
@@ -1111,7 +1166,7 @@ fn start_listing_worker(browser: &Browser) {
     glib::timeout_add_local(Duration::from_millis(35),move || {
         match receiver.try_recv() {
             Ok((request,result,elapsed)) => {
-                if files_profile_enabled() && tab.listing_generation.get()==request.generation {
+                if files_profile_enabled() && !request.monitor_only && tab.listing_generation.get()==request.generation {
                     // A single short write keeps this profiling record intact
                     // when compositor and multiple GTK clients share stderr.
                     use std::io::Write as _;
@@ -1122,8 +1177,11 @@ fn start_listing_worker(browser: &Browser) {
                 tab.listing_running.set(false);
                 if tab.listing_generation.get()==request.generation {
                     match result {
+                        Ok(entries) if request.monitor_only => apply_monitor_listing(&tab,&request.directory,entries),
                         Ok(entries)=>render_listing(&tab,&request.directory,entries),
+                        Err(_) if request.monitor_only => refresh(&tab),
                         Err(error)=>{
+                            tab.monitor_dirty.set(false);
                             tab.status.set_text(&format!("Impossibile accedere: {error}"));
                             tab.preview.set_text("La cartella non è disponibile.");
                             tab.preview_image.set_visible(false);
@@ -1134,6 +1192,7 @@ fn start_listing_worker(browser: &Browser) {
                     }
                 }
                 start_listing_worker(&tab);
+                if tab.monitor_dirty.get(){refresh_from_monitor(&tab);}
                 glib::ControlFlow::Break
             }
             Err(std::sync::mpsc::TryRecvError::Empty)=>glib::ControlFlow::Continue,
@@ -1343,7 +1402,136 @@ fn restore_folder_scroll(browser:&Browser,generation:u64){
         glib::ControlFlow::Break
     });
 }
+/// Directory monitor notifications can be continuous (e.g. labwc writes a
+/// log in Home). Do not clear the grid or interrupt a drag while checking it.
+fn refresh_from_monitor(browser:&Browser) {
+    if browser.listing_running.get() || browser.file_drag_active.get() ||
+       browser.rendering_listing.get(){
+        browser.monitor_dirty.set(true);
+        return;
+    }
+    browser.monitor_dirty.set(false);
+    if browser.rendered_listing.borrow().is_none(){refresh(browser);return;}
+    let cancelled=Arc::new(AtomicBool::new(false));
+    *browser.listing_cancel.borrow_mut()=Some(cancelled.clone());
+    *browser.listing_pending.borrow_mut()=Some(ListingRequest{
+        generation:browser.listing_generation.get(),
+        directory:browser.current.borrow().clone(),
+        query:browser.search.text().to_lowercase(),
+        options:model::ListingOptions{
+            show_hidden:browser.show_hidden.get(),pictures_only:browser.only_images.get(),
+            sort_by:browser.sort_by.get(),descending:browser.descending.get(),
+            ..Default::default()
+        },
+        cancelled,monitor_only:true,
+    });
+    start_listing_worker(browser);
+}
+
+/// GTK requires manually parented popovers to be explicitly detached.
+/// In particular, closing a directory while a context menu is open must
+/// not finalize a GtkButton with a GtkPopover child still attached.
+fn detach_child_popovers(widget:&impl IsA<gtk::Widget>){
+    let mut child=widget.first_child();
+    while let Some(current)=child{
+        child=current.next_sibling();
+        if let Ok(popover)=current.downcast::<gtk::Popover>(){
+            popover.popdown();
+            if popover.parent().is_some(){popover.unparent();}
+        }
+    }
+}
+fn detach_tile_popovers(browser:&Browser){
+    for (_,button) in browser.tile_buttons.borrow().iter(){detach_child_popovers(button);}
+}
+
+/// Metadata-only changes with the same ordering and icon identity update
+/// labels in place; only changes that actually affect the visual grid need
+/// a rebuild. A picture modified on disk must get a fresh thumbnail.
+fn same_tile_layout(previous:&[model::Entry],next:&[model::Entry],view:FilesViewMode)->bool{
+    previous.len()==next.len()&&previous.iter().zip(next).all(|(a,b)|{
+        a.path==b.path&&a.name==b.name&&a.is_directory==b.is_directory&&
+        a.is_symlink==b.is_symlink&&a.is_picture==b.is_picture&&
+        (matches!(view,FilesViewMode::SmallIcons|FilesViewMode::Details|FilesViewMode::List)||
+         !local_thumbnail_candidate(&b.path)||b.is_directory||b.is_symlink||
+         (a.size==b.size&&a.modified==b.modified))
+    })
+}
+
+fn apply_monitor_listing(browser:&Browser,dir:&Path,entries:Vec<model::Entry>){
+    if browser.file_drag_active.get(){
+        browser.monitor_dirty.set(true);
+        return;
+    }
+    let previous=browser.rendered_listing.borrow_mut().take();
+    if let Some(old)=previous.as_ref(){
+        if same_tile_layout(old,&entries,browser.view_mode.get()){
+            // A log append must not replace any tile, cancel thumbnails,
+            // close the hover preview, or steal scroll/selection/focus.
+            for (a,b) in old.iter().zip(&entries){
+                if a.size==b.size&&a.modified==b.modified {continue;}
+                if let Some((size,date))=browser.detail_cells.borrow().get(&b.path){
+                    let size_text=if b.is_directory{"—".to_owned()}else{human_size(b.size)};
+                    let date_text=modified_time_label(b.modified);
+                    if size.text().as_str()!=size_text{size.set_text(&size_text);}
+                    if date.text().as_str()!=date_text{date.set_text(&date_text);}
+                }
+                if browser.selected_paths.borrow().len()==1&&browser.selected.borrow().as_ref()==Some(&b.path){
+                    // Refresh the displayed size without restarting active media.
+                    let text=browser.preview.text();
+                    let new_size=format!("Dimensione: {}",human_size(b.size));
+                    let updated=text.lines().map(|line|if line.starts_with("Dimensione: "){new_size.as_str()}else{line}).collect::<Vec<_>>().join("\n");
+                    if updated!=text.as_str(){browser.preview.set_text(&updated);}
+                    if b.is_picture&&!b.is_directory&&browser.preview_image.is_visible(){
+                        browser.preview_image.set_filename(None::<&Path>);
+                        browser.preview_image.set_filename(Some(&b.path));
+                    }
+                }
+            }
+            *browser.rendered_listing.borrow_mut()=Some(entries);
+            if std::env::var_os("MELANIA_SMOKE_FILES_MONITOR_STABILITY").is_some(){
+                eprintln!("MELANIA_MONITOR_RETAINED_WIDGETS selected={} scroll={:.0}",browser.selected_paths.borrow().len(),browser.adjustment.value());
+            }
+            return;
+        }
+    }
+    // Genuine additions/removals/renames/order changes: preserve scroll and
+    // surviving selected paths, but invalidate obsolete thumbnail callbacks.
+    browser.pending_scroll.set(browser.adjustment.value());
+    browser.restoring_scroll.set(true);
+    browser.folder_hover.hide();
+    if let Some(old)=browser.thumbnail_cancel.borrow_mut().take(){old.store(true,Ordering::Release);}
+    if let Some(old)=browser.thumbnail_pending.borrow_mut().take(){old.cancelled.store(true,Ordering::Release);}
+    browser.listing_generation.set(browser.listing_generation.get().wrapping_add(1));
+    let identities=|items:&[model::Entry]|items.iter().map(|entry|
+        (entry.path.clone(),(entry.is_directory,entry.is_symlink))).collect::<std::collections::BTreeMap<_,_>>();
+    let old_ids=previous.as_ref().map(|old|identities(old)).unwrap_or_default();
+    let new_ids=identities(&entries);
+    let survives=|path:&Path|old_ids.get(path).is_some_and(|old|new_ids.get(path)==Some(old));
+    browser.selected_paths.borrow_mut().retain(|path|survives(path));
+    if browser.selected.borrow().as_ref().is_some_and(|path|!survives(path)){
+        *browser.selected.borrow_mut()=None;
+        browser.media_preview.clear();
+    }
+    if browser.selection_anchor.borrow().as_ref().is_some_and(|path|!survives(path)){
+        *browser.selection_anchor.borrow_mut()=None;
+    }
+    browser.highlighted.borrow_mut().take();
+    detach_tile_popovers(browser);
+    browser.tile_buttons.borrow_mut().clear();
+    browser.detail_cells.borrow_mut().clear();
+    while let Some(section)=browser.group_sections.first_child(){browser.group_sections.remove(&section);}
+    while let Some(child)=browser.tiles.first_child(){
+        if let Ok(tile)=child.downcast::<gtk::FlowBoxChild>(){browser.tiles.remove(&tile);}else{break;}
+    }
+    render_listing(browser,dir,entries);
+}
+
 fn refresh(browser: &Browser) {
+    browser.rendered_listing.borrow_mut().take();
+    browser.rendering_listing.set(false);
+    browser.detail_cells.borrow_mut().clear();
+    browser.monitor_dirty.set(false);
     browser.media_preview.clear();
     if !browser.restoring_scroll.get(){
         browser.pending_scroll.set(browser.adjustment.value());
@@ -1390,6 +1578,7 @@ fn refresh(browser: &Browser) {
     // Stale rows and paths must not remain actionable while another folder
     // or search filter is loading; never allow deleting a hidden old item.
     browser.highlighted.borrow_mut().take();
+    detach_tile_popovers(browser);
     browser.tile_buttons.borrow_mut().clear();
     browser.visible_paths.borrow_mut().clear();
     browser.selected_paths.borrow_mut().clear();
@@ -1416,7 +1605,7 @@ fn refresh(browser: &Browser) {
     browser.preview_image.set_visible(false);
     browser.status.set_text("Caricamento…");
     *browser.listing_pending.borrow_mut()=Some(ListingRequest{
-        generation,directory,query,options,cancelled,
+        generation,directory,query,options,cancelled,monitor_only:false,
     });
     start_listing_worker(browser);
 }
@@ -1446,6 +1635,8 @@ fn apply_files_view_layout(tiles:&FlowBox,header:&GtkBox,mode:FilesViewMode) {
 }
 fn render_listing(browser: &Browser,dir:&Path,mut entries:Vec<model::Entry>) {
     use model::grouping::{FileGroup,group_by_type};
+    browser.rendering_listing.set(true);
+    let mut snapshot=entries.clone();
     let grouped=browser.group_by_type.get();
     let mut group_flows=std::collections::BTreeMap::<FileGroup,FlowBox>::new();
     if grouped{
@@ -1543,6 +1734,7 @@ fn render_listing(browser: &Browser,dir:&Path,mut entries:Vec<model::Entry>) {
             let changed_cell = list_heading_label(&changed, 132, false);
             changed_cell.add_css_class("files-list-meta");
             row.append(&changed_cell);
+            browser.detail_cells.borrow_mut().insert(path.clone(),(size_cell,changed_cell));
             }
             button.set_child(Some(&row));
         } else {
@@ -1710,7 +1902,7 @@ fn render_listing(browser: &Browser,dir:&Path,mut entries:Vec<model::Entry>) {
             entry.add_css_class("files-context-entry");
             let state = browser.clone();
             let target = path.clone();
-            let pop = popover.clone();
+            let pop = popover.downgrade();
             entry.connect_clicked(move |_| {
                 if !state.selected_paths.borrow().contains(&target) {
                     let mut selected=state.selected_paths.borrow_mut();
@@ -1719,7 +1911,7 @@ fn render_listing(browser: &Browser,dir:&Path,mut entries:Vec<model::Entry>) {
                 }
                 *state.selected.borrow_mut() = Some(target.clone());
                 update_toolbar_selection(&state);
-                pop.popdown();
+                if let Some(pop)=pop.upgrade(){pop.popdown();}
                 match command {
                     "open" => activate_local_entry(&state,&target,target.is_dir()),
                     "openwith" => open_with_dialog(&target),
@@ -1762,6 +1954,8 @@ fn render_listing(browser: &Browser,dir:&Path,mut entries:Vec<model::Entry>) {
         if !remaining.is_empty() {
             return glib::ControlFlow::Continue;
         }
+    *browser.rendered_listing.borrow_mut()=Some(std::mem::take(&mut snapshot));
+    browser.rendering_listing.set(false);
     restore_folder_scroll(&browser,generation);
     if std::env::var_os("MELANIA_SMOKE_FILES_VIEW").is_some(){
         eprintln!("MELANIA_FILES_VIEW_RENDERED mode={} count={count}",view_mode.key());
@@ -1822,6 +2016,7 @@ fn render_listing(browser: &Browser,dir:&Path,mut entries:Vec<model::Entry>) {
         let line=format!("MELANIA_FILES_LISTING_READY count={count}\n");
         let _=std::io::stderr().write_all(line.as_bytes());
     }
+    if browser.monitor_dirty.get(){refresh_from_monitor(&browser);}
     glib::ControlFlow::Break
     });
 }
@@ -2317,10 +2512,17 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     view_menu.set_tooltip_text(Some("Visualizzazione e dettagli"));
     view_menu.add_css_class("files-command-icon");
     view_menu.set_child(Some(&files_toolbar_icon("view-list-symbolic")));
-    let view_choices=GtkBox::new(Orientation::Horizontal,12);
+    let view_choices=FlowBox::new();
+    view_choices.set_selection_mode(gtk::SelectionMode::None);
+    view_choices.set_homogeneous(false);
+    view_choices.set_min_children_per_line(1);
+    view_choices.set_max_children_per_line(12);
+    view_choices.set_column_spacing(6);
+    view_choices.set_row_spacing(4);
     view_choices.add_css_class("files-view-selector");
     let view_scroll=ScrolledWindow::new();
-    view_scroll.set_policy(gtk::PolicyType::Automatic,gtk::PolicyType::Never);
+    view_scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
+    view_scroll.set_max_content_height(156);
     view_scroll.set_propagate_natural_height(true);
     view_scroll.set_child(Some(&view_choices));
     // Hide the scrolled strip itself: a collapsed revealer can still reserve
@@ -2335,8 +2537,29 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         }
     });
     let view_btn=view_menu.clone();
+    let choices_for_geometry=view_choices.downgrade();
     view_strip.connect_notify_local(Some("visible"),move |strip,_|{
-        if strip.is_visible(){view_btn.add_css_class("files-view-menu-open");}
+        if strip.is_visible(){
+            view_btn.add_css_class("files-view-menu-open");
+            if std::env::var_os("MELANIA_SMOKE_FILES_MONITOR_STABILITY").is_some(){
+                let weak=choices_for_geometry.clone();
+                glib::timeout_add_local_once(Duration::from_millis(180),move ||{
+                    if let Some(choices)=weak.upgrade(){
+                        let mut count=0;
+                        let mut inside=true;
+                        let mut child=choices.first_child();
+                        while let Some(widget)=child{
+                            child=widget.next_sibling();
+                            if let Some(rect)=widget.compute_bounds(&choices){
+                                count+=1;
+                                inside&=rect.x()>=-1.&&rect.x()+rect.width()<=choices.width() as f32+1.;
+                            }
+                        }
+                        eprintln!("MELANIA_VIEW_WRAP controls={count} inside_horizontal={inside}");
+                    }
+                });
+            }
+        }
         else {view_btn.remove_css_class("files-view-menu-open");}
     });
 
@@ -2377,9 +2600,9 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
 
     let view_label=Label::new(Some("Visualizzazione"));
     view_label.add_css_class("files-view-selector-label");
-    view_choices.append(&view_label);
-    for (_,button) in &view_options{view_choices.append(button);}
-    view_choices.append(&grouping_toggle);
+    view_choices.insert(&view_label,-1);
+    for (_,button) in &view_options{view_choices.insert(button,-1);}
+    view_choices.insert(&grouping_toggle,-1);
     if std::env::var_os("MELANIA_SMOKE_FILES_GROUPS").is_some(){
         grouping_toggle.connect_map(move |check|{
             let weak=check.downgrade();
@@ -2394,25 +2617,30 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
             });
         });
     }
-    view_choices.append(&gtk::Separator::new(Orientation::Vertical));
-    view_choices.append(&inspector_toggle);
-    view_choices.append(&hidden_toggle);
-    view_choices.append(&images_toggle);
+    view_choices.insert(&inspector_toggle,-1);
+    view_choices.insert(&hidden_toggle,-1);
+    view_choices.insert(&images_toggle,-1);
     let hover_toggle=CheckButton::with_label("Anteprima cartelle");
     hover_toggle.set_active(true);
     hover_toggle.set_tooltip_text(Some("Mostra il contenuto passando sulle icone delle cartelle"));
-    view_choices.append(&hover_toggle);
+    view_choices.insert(&hover_toggle,-1);
     let memory_toggle=CheckButton::with_label("Memorizza cartelle");
     memory_toggle.set_active(folder_memory.enabled());
     memory_toggle.set_tooltip_text(Some("Ricorda visualizzazione, ordine e scorrimento delle cartelle locali"));
-    view_choices.append(&memory_toggle);
+    view_choices.insert(&memory_toggle,-1);
     let forget_folder=Button::with_label("Dimentica cartella");
     forget_folder.set_tooltip_text(Some("Ripristina visualizzazione e ordine predefiniti per questa cartella"));
-    view_choices.append(&forget_folder);
+    view_choices.insert(&forget_folder,-1);
 
     // Explorer order: titlebar tabs, address/navigation, then command bar.
     root.append(&toolbar);
-    root.append(&actions_scroll);
+    let command_row=GtkBox::new(Orientation::Horizontal,0);
+    actions_scroll.set_hexpand(true);
+    command_row.append(&actions_scroll);
+    let command_end=GtkBox::new(Orientation::Horizontal,3);
+    command_end.add_css_class("files-actions");command_end.add_css_class("files-win11-commandbar");
+    command_row.append(&command_end);
+    root.append(&command_row);
     root.append(&view_strip);
     // A pair of native GTK Paned containers guarantee that the sidebar,
     // adaptive file FlowBox, and inspector never paint on top of each other.
@@ -2579,14 +2807,12 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let redo_button=file_command_button("Ripeti","edit-redo-symbolic","Ripeti ultimo trasferimento annullato (Ctrl+Y)",false);
     let separator=gtk::Separator::new(Orientation::Vertical);separator.add_css_class("files-command-divider");actions.append(&separator);
     actions.append(&undo_button);actions.append(&redo_button);
-    let spacer=GtkBox::new(Orientation::Horizontal,0);
-    spacer.set_hexpand(true);
-    actions.append(&spacer);
-    actions.append(&sort_menu);
-    actions.append(&view_menu);
+    // Keep view/drawer/overflow reachable when the common commands scroll.
+    command_end.append(&sort_menu);
+    command_end.append(&view_menu);
     let drawer=temporary_drawer::Drawer::new(shared_drawer);
-    actions.append(drawer.toggle());
-    actions.append(&more_menu);
+    command_end.append(drawer.toggle());
+    command_end.append(&more_menu);
 
     other_choices.append(&home_button);
     other_choices.append(&recursive_search_button);
@@ -2670,6 +2896,11 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         highlighted: Rc::new(RefCell::new(None)),
         monitor: Rc::new(RefCell::new(None)),
         refresh_pending: Rc::new(Cell::new(false)),
+        monitor_dirty: Rc::new(Cell::new(false)),
+        rendered_listing: Rc::new(RefCell::new(None)),
+        rendering_listing: Rc::new(Cell::new(false)),
+        detail_cells: Rc::new(RefCell::new(std::collections::BTreeMap::new())),
+        file_drag_active: Rc::new(Cell::new(false)),
         monitor_epoch: Rc::new(Cell::new(0)),
         search_revision: Rc::new(Cell::new(0)),
         suppress_search_refresh: Rc::new(Cell::new(false)),
@@ -3375,6 +3606,12 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         // restart a worker after the tab has been detached.
         closing.search_revision.set(closing.search_revision.get().wrapping_add(1));
         closing.monitor_epoch.set(closing.monitor_epoch.get().wrapping_add(1));
+        closing.monitor_dirty.set(false);
+        closing.rendered_listing.borrow_mut().take();
+        closing.rendering_listing.set(false);
+        detach_tile_popovers(&closing);
+        closing.tile_buttons.borrow_mut().clear();
+        closing.detail_cells.borrow_mut().clear();
         if let Some(monitor)=closing.monitor.borrow_mut().take(){monitor.cancel();}
         if let Some(cancel)=closing.listing_cancel.borrow_mut().take(){
             cancel.store(true,Ordering::Release);
@@ -3579,6 +3816,7 @@ fn close_files_tab(notebook:&gtk::Notebook,strip:&GtkBox,
         .map(|(_,heading,title)|(heading.clone(),title.clone()));
     if let Some((heading,title))=entry {
         if remember { remember_closed_files_tab(recently_closed,&title); }
+        detach_child_popovers(&heading);
         strip.remove(&heading);
     }
     headers.borrow_mut().retain(|(candidate,_,_)|candidate!=page);
@@ -4020,11 +4258,9 @@ fn files_initial_size(screen_width: i32, screen_height: i32) -> (i32, i32) {
     (width,height)
 }
 
-fn create_files_window(app: &Application, explicitly_requested: Option<String>) {
-    let startup_clock=Instant::now();
-    install_files_ui_stall_probe();
-    melania_config::gtk_font::apply_default("Files");
-    setup_melania_icon_theme();
+fn install_files_styles(){
+    thread_local!{static INSTALLED:Cell<bool>=const{Cell::new(false)};}
+    if gdk::Display::default().is_none()||INSTALLED.with(|installed|installed.replace(true)){return;}
     let css = gtk::CssProvider::new();
     #[allow(deprecated)]
     css.load_from_data(include_str!("../assets/style.css"));
@@ -4036,6 +4272,14 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
     if let Some(display) = gtk::gdk::Display::default() {
         gtk::style_context_add_provider_for_display(&display, &chrome_css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
     }
+}
+
+fn create_files_window(app: &Application, explicitly_requested: Option<String>) {
+    let startup_clock=Instant::now();
+    install_files_ui_stall_probe();
+    melania_config::gtk_font::apply_default("Files");
+    setup_melania_icon_theme();
+    install_files_styles();
     let screen = gdk::Display::default()
         .and_then(|display| display.monitors().item(0))
         .and_then(|object| object.downcast::<gdk::Monitor>().ok())
@@ -4159,6 +4403,7 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
         closed_flag.set(true);
         if let (Some(tabs),Some(headers))=(closed_tabs.upgrade(),closed_headers.upgrade()){
             files_session::Controller::shared().closed(&tabs,&headers.borrow());
+            for (_,heading,_) in headers.borrow().iter(){detach_child_popovers(heading);}
         }
         glib::Propagation::Proceed
     });
@@ -4598,6 +4843,36 @@ mod nautilus_tab_reorder_tests {
         assert_eq!(tab_drop_destination(0,0,false),0);
         assert_eq!(tab_drop_destination(0,0,true),0);
         assert_eq!(tab_drop_destination(9,0,false),0);
+    }
+}
+
+#[cfg(test)]
+mod monitor_tile_layout_tests {
+    use super::*;
+    fn entry(name:&str,size:u64)->model::Entry{
+        model::Entry{path:PathBuf::from("/fixture").join(name),name:name.into(),
+            is_directory:false,is_picture:name.ends_with(".png"),is_symlink:false,size,
+            modified:Some(std::time::UNIX_EPOCH+Duration::from_secs(size))}
+    }
+    #[test]
+    fn continuously_written_log_preserves_widgets_in_all_modes() {
+        let before=[entry("log.txt",1),entry("image.png",10)];
+        let after=[entry("log.txt",2),entry("image.png",10)];
+        for mode in [FilesViewMode::SmallIcons,FilesViewMode::MediumIcons,FilesViewMode::LargeIcons,FilesViewMode::List,FilesViewMode::Details]{
+            assert!(same_tile_layout(&before,&after,mode));
+        }
+    }
+    #[test]
+    fn changed_membership_order_type_and_thumbnail_are_not_ignored(){
+        let a=entry("a.txt",1);let b=entry("b.txt",2);
+        let before=[a.clone(),b.clone()];
+        assert!(!same_tile_layout(&before,&[b.clone(),a.clone()],FilesViewMode::Details));
+        assert!(!same_tile_layout(&before,&[a.clone()],FilesViewMode::MediumIcons));
+        let mut folder=a.clone();folder.is_directory=true;
+        assert!(!same_tile_layout(&before,&[folder,b],FilesViewMode::SmallIcons));
+        let p=[entry("image.png",1)];let n=[entry("image.png",2)];
+        assert!(!same_tile_layout(&p,&n,FilesViewMode::MediumIcons));
+        assert!(same_tile_layout(&p,&n,FilesViewMode::Details));
     }
 }
 
