@@ -6,6 +6,7 @@ mod session_actions;
 mod start_history;
 mod start_favorites;
 mod start_search;
+mod start_layout;
 mod file_index;
 mod start_file_search;
 mod battery_indicator;
@@ -85,6 +86,7 @@ fn hide_start_surface(w:&ApplicationWindow) {
     if let Some(entry)=start_search_entry(w) { entry.set_text(""); }
 }
 fn present_start_surface(w:&ApplicationWindow) {
+    fit_start_surface(w);
     let was_hidden=w.has_css_class("melania-start-concealed");
     w.remove_css_class("melania-start-concealed");
     w.set_margin(Edge::Left,START_LEFT_MARGIN);
@@ -302,15 +304,14 @@ fn icon_row(text: &str, icon_name: &str, class: &str) -> Button {
     {
         packaged_core_app_icon(icon_name).unwrap_or_else(||icon_with_fallback(icon_name,fallback))
     }else{icon_with_fallback(icon_name,fallback)};
-    icon.set_pixel_size(if class == "melania-shortcut" || is_category {18} else {27});
+    icon.set_pixel_size(if is_category {24}else if class=="melania-shortcut" {22}else{28});
     icon.add_css_class("melania-menu-app-icon");
     row.append(&icon);
     let caption = label(text, "melania-row-text");
-    if is_category {
-        caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        caption.set_max_width_chars(23);
-        button.set_tooltip_text(Some(text));
-    }
+    caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    caption.set_width_chars(1);
+    caption.set_max_width_chars(if is_category {23}else{36});
+    button.set_tooltip_text(Some(text));
     caption.set_hexpand(true);
     row.append(&caption);
     button.set_child(Some(&row));
@@ -487,12 +488,14 @@ fn start_app_button(app:&StartApp,window:&ApplicationWindow,tile:bool)->Button{
     btn.set_tooltip_text(Some(&name));
     let row=GtkBox::new(if tile {Orientation::Vertical}else{Orientation::Horizontal},if tile {5}else{10});
     let icon=app.icon();
-    icon.set_pixel_size(if tile {48}else{32});
+    icon.set_pixel_size(if tile {40}else{28});
     if tile{icon.set_halign(gtk::Align::Center);}
     row.append(&icon);
     let caption=label(&name,"melania-row-text");
     caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    caption.set_max_width_chars(if tile{10}else{32});
+    caption.set_width_chars(1);
+    caption.set_max_width_chars(if tile{12}else{36});
+    caption.set_hexpand(true);
     if tile{caption.set_xalign(0.5);}
     row.append(&caption);
     btn.set_child(Some(&row));
@@ -568,18 +571,47 @@ fn start_profile_avatar()->gtk::Widget {
                 let picture=Picture::for_paintable(&texture);
                 picture.set_content_fit(gtk::ContentFit::Cover);
                 picture.set_can_shrink(true);
-                picture.set_size_request(54,54);
+                picture.set_size_request(46,46);
                 return picture.upcast();
             }
         }
     }
     let fallback=Image::from_icon_name("avatar-default-symbolic");
-    fallback.set_pixel_size(38);
+    fallback.set_pixel_size(34);
     fallback.upcast()
 }
 
+/// GDK reports logical output dimensions, so HiDPI/fractional scaling must
+/// not be applied a second time. Re-evaluate the menu when opened or mapped,
+/// since the compositor can reassign it after changing resolution/outputs.
+fn fit_start_surface(w:&ApplicationWindow) {
+    let Some(display)=gdk::Display::default() else{return;};
+    let monitor=w.surface().and_then(|surface|display.monitor_at_surface(&surface))
+        .filter(|monitor|monitor.is_valid())
+        .or_else(|| {
+            let monitors=display.monitors();
+            (0..monitors.n_items()).filter_map(|index|monitors.item(index))
+                .filter_map(|item|item.downcast::<gdk::Monitor>().ok()).find(|monitor|monitor.is_valid())
+        });
+    let Some(monitor)=monitor else{return;};
+    let geometry=monitor.geometry();
+    let panel_height=i32::from(melania_config::load().unwrap_or_default().panel_height);
+    let fit=start_layout::fit(geometry.width(),geometry.height(),panel_height);
+    if fit.narrow {w.add_css_class("melania-launcher-narrow");}
+    else {w.remove_css_class("melania-launcher-narrow");}
+    if fit.compact {w.add_css_class("melania-launcher-compact");}
+    else {w.remove_css_class("melania-launcher-compact");}
+    if w.default_width()!=fit.width || w.default_height()!=fit.height {
+        w.set_default_size(fit.width,fit.height);
+        if std::env::var_os("MELANIA_SMOKE_START_LAYOUT").is_some(){
+            eprintln!("MELANIA_START_LAYOUT output={}x{} requested={}x{} compact={} narrow={}",
+                geometry.width(),geometry.height(),fit.width,fit.height,fit.compact,fit.narrow);
+        }
+    }
+}
+
 fn start_window(app:&Application)->ApplicationWindow {
-    let w=make_surface(app,Layer::Overlay,&[Edge::Left,Edge::Bottom],486,484,0,"melania-start",0);
+    let w=make_surface(app,Layer::Overlay,&[Edge::Left,Edge::Bottom],570,530,0,"melania-start",0);
     w.set_margin(Edge::Left,START_LEFT_MARGIN);
     w.set_margin(Edge::Bottom,6);
     w.add_css_class("melania-start-surface");
@@ -589,23 +621,23 @@ fn start_window(app:&Application)->ApplicationWindow {
     root.add_css_class("melania-panel");
     root.add_css_class("melania-start-panel");
     root.add_css_class("melania-launcher");
-    root.set_margin_top(34);
+    root.set_margin_top(30);
     let prefs=melania_config::load().unwrap_or_default();
     if prefs.high_contrast {root.add_css_class("high-contrast");}
     let light_controls=prefs.appearance_theme()=="light";
     let query=Entry::builder().placeholder_text("Cerca app, cartelle o impostazioni…").build();
     query.add_css_class("melania-entry");
-    // Keep search slightly over half the launcher width. The profile tile
-    // uses the remaining header space, without widening the menu itself.
-    query.set_halign(gtk::Align::Start);
-    query.set_hexpand(false);
-    query.set_width_chars(20);
-    query.set_max_width_chars(26);
-    query.set_size_request(278,-1);
+    // The full remaining header width belongs to search, while a reserved
+    // trailing strip keeps the protruding profile tile out of the input.
+    query.set_halign(gtk::Align::Fill);
+    query.set_hexpand(true);
+    query.set_width_chars(12);
+    query.set_max_width_chars(36);
+    query.set_margin_end(90);
     query.set_icon_from_icon_name(gtk::EntryIconPosition::Primary,Some("system-search-symbolic"));
     root.append(&query);
     let mapped_search=query.clone();
-    w.connect_map(move |_| { let _=mapped_search.grab_focus(); });
+    w.connect_map(move |surface| { fit_start_surface(surface); let _=mapped_search.grab_focus(); });
     let escape=gtk::EventControllerKey::new();
     let escape_owner=w.clone();
     escape.connect_key_pressed(move |_,key,_,_|{
@@ -617,7 +649,7 @@ fn start_window(app:&Application)->ApplicationWindow {
     let layout=GtkBox::new(Orientation::Horizontal,12);
     layout.add_css_class("melania-launcher-layout");
     layout.set_vexpand(true);
-    let nav=GtkBox::new(Orientation::Vertical,5);
+    let nav=GtkBox::new(Orientation::Vertical,4);
     nav.add_css_class("melania-launcher-nav");
     let browse=icon_row("Tutte le app","view-grid-symbolic","melania-launcher-nav-item");
     let back=icon_row("Preferiti","melania-start-favorites","melania-launcher-nav-item");
@@ -634,7 +666,10 @@ fn start_window(app:&Application)->ApplicationWindow {
     let category_buttons=Rc::new(category_buttons);
     let category_scroll=gtk::ScrolledWindow::new();
     category_scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
-    category_scroll.set_max_content_height(260);
+    category_scroll.add_css_class("melania-launcher-scroll");
+    category_scroll.set_overlay_scrolling(false);
+    category_scroll.set_min_content_height(48);
+    category_scroll.set_propagate_natural_height(false);
     category_scroll.set_vexpand(true);
     category_scroll.set_child(Some(&category_list));
     nav.append(&category_scroll);
@@ -651,7 +686,15 @@ fn start_window(app:&Application)->ApplicationWindow {
     grid.set_row_spacing(7);
     grid.set_column_homogeneous(true);
     grid.add_css_class("melania-favorite-grid");
-    home.append(&grid);
+    let favorites_scroll=gtk::ScrolledWindow::new();
+    favorites_scroll.add_css_class("melania-launcher-scroll");
+    favorites_scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
+    favorites_scroll.set_overlay_scrolling(false);
+    favorites_scroll.set_min_content_height(48);
+    favorites_scroll.set_propagate_natural_height(false);
+    favorites_scroll.set_vexpand(true);
+    favorites_scroll.set_child(Some(&grid));
+    home.append(&favorites_scroll);
     let status=label("","melania-launcher-hint");
     status.set_wrap(true);
     home.append(&status);
@@ -666,8 +709,9 @@ fn start_window(app:&Application)->ApplicationWindow {
     catalog.append(&catalog_head);
     let scroll=gtk::ScrolledWindow::new();
     scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
-    scroll.set_min_content_height(220);
-    scroll.set_max_content_height(290);
+    scroll.add_css_class("melania-launcher-scroll");
+    scroll.set_overlay_scrolling(false);
+    scroll.set_min_content_height(48);
     scroll.set_vexpand(true);
     scroll.set_propagate_natural_height(false);
     let apps_box=GtkBox::new(Orientation::Vertical,2);
@@ -787,9 +831,11 @@ fn start_window(app:&Application)->ApplicationWindow {
     for (index,button) in std::iter::once((0,&browse)).chain(category_buttons.iter().map(|(index,button)|(*index,button))){
         let target=body.clone();let query=query.clone();let category=category.clone();
         let selected_favorites=selected_favorites.clone();let filter=apply_filter.clone();
+        let scroll=scroll.clone();
         button.connect_clicked(move |_|{
             selected_favorites.set(false);category.set(index);query.set_text("");
             target.set_visible_child_name("catalog");filter();
+            scroll.vadjustment().set_value(0.0);
         });
     }
     let home_body=body.clone();let home_query=query.clone();
@@ -800,7 +846,9 @@ fn start_window(app:&Application)->ApplicationWindow {
     });
     let filter=apply_filter.clone();let target=body.clone();
     let search_pref=selected_favorites.clone();
+    let search_scroll=scroll.clone();
     query.connect_changed(move |q|{
+        search_scroll.vadjustment().set_value(0.0);
         let typed=!q.text().trim().is_empty();
         if typed && std::env::var("MELANIA_QEMU_GTK_SEARCH_INPUT").as_deref()==Ok("YES_DISPOSABLE_QEMU"){
             eprintln!("MELANIA_QEMU_GTK_START_REAL_SEARCH_TYPED=true");
@@ -829,12 +877,16 @@ fn start_window(app:&Application)->ApplicationWindow {
     });
     let reopened=body.clone();let reset_category=category.clone();
     let reopen_filter=apply_filter.clone();
+    let reopen_scroll=scroll.clone();
+    let reopen_categories=category_scroll.clone();
     w.connect_notify_local(Some("opacity"),move |surface,_|{
         if surface.opacity()>0.5{
             selected_favorites.set(false);
             reopened.set_visible_child_name("catalog");
             reset_category.set(0);
             reopen_filter();
+            reopen_scroll.vadjustment().set_value(0.0);
+            reopen_categories.vadjustment().set_value(0.0);
         }
     });
 
@@ -996,8 +1048,8 @@ fn start_window(app:&Application)->ApplicationWindow {
     account.add_css_class("melania-start-profile");
     account.set_halign(gtk::Align::End);
     account.set_valign(gtk::Align::Start);
-    account.set_margin_end(36);
-    account.set_size_request(68,68);
+    account.set_margin_end(22);
+    account.set_size_request(60,60);
     account.set_tooltip_text(Some("Impostazioni utente"));
     account.set_child(Some(&start_profile_avatar()));
     let owner=w.downgrade();
@@ -1011,7 +1063,46 @@ fn start_window(app:&Application)->ApplicationWindow {
     if std::env::var_os("MELANIA_SMOKE_APPROVED_ICONS").as_deref()==Some(std::ffi::OsStr::new("1")) {
         w.connect_map(move |_| eprintln!("MELANIA_APPROVED_START_LAYOUT=two-columns"));
     }
-    w.set_child(Some(&overlay));w
+    w.set_child(Some(&overlay));
+    fit_start_surface(&w);
+    if std::env::var_os("MELANIA_SMOKE_START_LAYOUT").is_some(){
+        let weak=w.downgrade();
+        let categories=category_scroll.clone();let programs=scroll.clone();
+        let footer=footer.clone();let header=query.clone();
+        let mut last=None;
+        glib::timeout_add_local(Duration::from_millis(450),move ||{
+            let Some(surface)=weak.upgrade() else{return glib::ControlFlow::Break;};
+            if surface.is_visible() && !surface.has_css_class("melania-start-concealed") &&
+                categories.height()>0 && programs.height()>0 && footer.height()>0 {
+                let allocation=(surface.width(),surface.height(),header.width(),categories.height(),
+                    programs.height(),footer.height());
+                if last!=Some(allocation){
+                    eprintln!("MELANIA_START_LAYOUT_ALLOC menu={}x{} search={} categories={} programs={} footer={}",
+                        allocation.0,allocation.1,allocation.2,allocation.3,allocation.4,allocation.5);
+                    last=Some(allocation);
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+    if let Some(display)=gdk::Display::default(){
+        let weak=w.downgrade();
+        display.monitors().connect_items_changed(move |_,_,_,_|{
+            if let Some(surface)=weak.upgrade(){fit_start_surface(&surface);}
+        });
+    }
+    // A monitor's geometry can change without altering the monitor list.
+    // The mapped layer keeps its role; the lightweight poll runs only while
+    // Start is actually open and avoids reallocating an unchanged surface.
+    let weak=w.downgrade();
+    glib::timeout_add_local(Duration::from_millis(700),move ||{
+        let Some(surface)=weak.upgrade() else{return glib::ControlFlow::Break;};
+        if surface.is_visible() && !surface.has_css_class("melania-start-concealed"){
+            fit_start_surface(&surface);
+        }
+        glib::ControlFlow::Continue
+    });
+    w
 }
 
 /// Work on D-Bus-based system services is never performed in a GTK
@@ -2392,11 +2483,14 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
     menu.set_size_request(43,43); // only Start is circular; other task buttons stay rectangular.
     let sm=start.clone();let qs=quick.clone();let nt=notifications.clone();
     menu.connect_clicked(move |_|{hide_popup_surface(&nt);toggle_surface(&sm,&qs);});
-    let start_button=menu.clone();
-    start.connect_notify_local(Some("visible"),move |surface,_| {
-        if surface.is_visible(){start_button.add_css_class("melania-start-open");}
-        else{start_button.remove_css_class("melania-start-open");}
-    });
+    for property in ["visible","opacity"] {
+        let start_button=menu.clone();
+        start.connect_notify_local(Some(property),move |surface,_| {
+            if surface.is_visible() && !surface.has_css_class("melania-start-concealed"){
+                start_button.add_css_class("melania-start-open");
+            }else{start_button.remove_css_class("melania-start-open");}
+        });
+    }
     bar.append(&menu);
     // All installed .desktop applications are pinnable. Changes from Start
     // appear automatically in the taskbar without restarting the session.

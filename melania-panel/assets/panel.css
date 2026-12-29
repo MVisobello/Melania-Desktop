@@ -1648,3 +1648,126 @@ window.melania-theme-light .melania-task-preview-state { color: #4a637c; }
 window.melania-high-contrast .melania-task-preview-layer {
   background: #101010; border: 2px solid #fff; color: #fff;
 }
+
+/* Start proportions: preserve the approved two-column Aero identity while
+ * fitting logical output sizes. Navigation, search and results share the
+ * same text scale and row rhythm; actual overflow remains visibly scrollable. */
+window .melania-start-panel.melania-launcher {
+  padding: 14px;
+}
+window .melania-launcher .melania-launcher-nav {
+  min-width: 190px;
+  padding: 6px;
+}
+window .melania-launcher .melania-launcher-nav button.melania-launcher-nav-item,
+window .melania-start-panel.melania-launcher .melania-start-apps button.melania-action {
+  min-height: 36px;
+  font-size: 1em;
+  padding: 3px 7px;
+  border-radius: 7px;
+}
+window .melania-launcher .melania-row-text {
+  font-size: 1.04em;
+  font-weight: 500;
+}
+window .melania-launcher .melania-launcher-heading {
+  font-size: 1.12em;
+  font-weight: 700;
+}
+window .melania-launcher .melania-launcher-hint,
+window .melania-launcher .melania-launcher-category-heading {
+  font-size: .92em;
+}
+window .melania-launcher .melania-launcher-nav .melania-menu-app-icon {
+  min-width: 24px;
+  min-height: 24px;
+}
+window .melania-launcher .melania-start-apps .melania-menu-app-icon {
+  min-width: 28px;
+  min-height: 28px;
+}
+window .melania-start-panel.melania-launcher > entry.melania-entry {
+  min-height: 36px;
+  font-size: 1.04em;
+  padding: 3px 10px;
+  margin-bottom: 12px;
+}
+window:not(.melania-theme-light):not(.melania-high-contrast) .melania-launcher entry.melania-entry {
+  /* Do not inherit the host GTK theme's dark placeholder on dark glass. */
+  background: #254768;
+  color: #f5f9ff;
+  border-color: #9ab8d5;
+}
+window.melania-theme-dark:not(.melania-high-contrast) .melania-launcher entry.melania-entry {
+  background: #39434f;
+  border-color: #9aa8b7;
+}
+window:not(.melania-theme-light):not(.melania-high-contrast) .melania-launcher entry.melania-entry text,
+window:not(.melania-theme-light):not(.melania-high-contrast) .melania-launcher entry.melania-entry image {
+  color: #f5f9ff;
+}
+window:not(.melania-theme-light):not(.melania-high-contrast) .melania-launcher entry.melania-entry placeholder {
+  color: #d3e2f1;
+  opacity: 1;
+}
+window.melania-theme-light:not(.melania-high-contrast) .melania-launcher entry.melania-entry placeholder {
+  color: #49627c;
+  opacity: 1;
+}
+window.melania-high-contrast .melania-launcher entry.melania-entry placeholder {
+  color: #fff;
+  opacity: 1;
+}
+window .melania-launcher .melania-launcher-scroll scrollbar {
+  min-width: 8px;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+}
+window .melania-launcher .melania-launcher-scroll scrollbar slider {
+  min-width: 5px;
+  min-height: 25px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: #9db8d1;
+}
+window .melania-launcher .melania-launcher-scroll scrollbar slider:hover {
+  background: #cbe6ff;
+}
+window.melania-theme-light .melania-launcher .melania-launcher-scroll scrollbar slider {
+  background: #8096ae;
+}
+window.melania-high-contrast .melania-launcher .melania-launcher-scroll scrollbar slider {
+  background: #fff;
+}
+window .melania-start-panel.melania-launcher .melania-start-footer {
+  margin-top: 6px;
+  padding: 7px 3px 0;
+}
+window .melania-start-panel.melania-launcher .melania-start-footer button.melania-start-settings-button,
+window .melania-start-panel.melania-launcher .melania-start-footer menubutton.melania-power-icon-button > button {
+  min-width: 36px;
+  min-height: 34px;
+  padding: 2px;
+}
+
+/* On short displays reclaim decorative space, not font legibility or app
+ * artwork. The footer/profile and both independently scrollable rails remain. */
+window.melania-launcher-compact .melania-start-panel.melania-launcher { padding: 10px; }
+window.melania-launcher-compact .melania-launcher .melania-launcher-nav { padding: 4px; }
+window.melania-launcher-compact .melania-launcher .melania-launcher-nav button.melania-launcher-nav-item,
+window.melania-launcher-compact .melania-start-panel.melania-launcher .melania-start-apps button.melania-action {
+  min-height: 32px;
+  padding: 1px 5px;
+}
+window.melania-launcher-compact .melania-start-panel.melania-launcher > entry.melania-entry {
+  min-height: 34px;
+  margin-bottom: 7px;
+}
+window.melania-launcher-narrow .melania-start-panel.melania-launcher {
+  padding: 8px;
+}
+window.melania-launcher-narrow .melania-launcher .melania-launcher-nav {
+  min-width: 134px;
+  padding: 3px;
+}
