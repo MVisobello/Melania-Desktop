@@ -9,35 +9,25 @@ fn label(value: &str, class: &str) -> Label {
     let label = Label::new(Some(value));
     label.set_xalign(0.0);
     label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     label.add_css_class(class);
     label
 }
 fn page(title: &str, icon: &str) -> GtkBox {
-    let page = GtkBox::new(Orientation::Vertical, 7);
-    page.add_css_class("settings-body");
-    let heading = GtkBox::new(Orientation::Horizontal, 11);
-    heading.add_css_class("settings-page-heading");
-    let image = symbols::icon(icon, 32);
-    image.add_css_class("settings-page-icon");
-    heading.append(&image);
-    let words = GtkBox::new(Orientation::Vertical, 2);
-    words.append(&label(title, "settings-heading"));
-    heading.append(&words);
-    page.append(&heading);
-    page
+    crate::layout::page(title, icon)
 }
 fn group(page: &GtkBox, title: &str) {
     let heading = label(title, "settings-group-label");
     page.append(&heading);
 }
 pub fn info_row(icon: &str, title: &str, description: &str) -> GtkBox {
-    let row = GtkBox::new(Orientation::Horizontal, 11);
+    let row = GtkBox::new(Orientation::Horizontal, crate::layout::ROW_SPACING);
     row.add_css_class("settings-info-row");
     row.set_valign(Align::Center);
-    let image = symbols::icon(icon, 20);
+    let image = symbols::icon(icon, crate::layout::ROW_ICON_SIZE);
     image.add_css_class("settings-row-icon");
     row.append(&image);
-    let words = GtkBox::new(Orientation::Vertical, 4);
+    let words = GtkBox::new(Orientation::Vertical, crate::layout::DESCRIPTION_SPACING);
     words.set_hexpand(true);
     words.append(&label(title, "settings-row-title"));
     words.append(&label(description, "settings-row-description"));
@@ -48,12 +38,12 @@ pub fn linked_row(stack: &Stack, target: &str, icon: &str, title: &str, descript
     let button = Button::new();
     button.add_css_class("settings-linked-row");
     button.set_hexpand(true);
-    let layout = GtkBox::new(Orientation::Horizontal, 11);
+    let layout = GtkBox::new(Orientation::Horizontal, crate::layout::ROW_SPACING);
     layout.set_valign(Align::Center);
-    let image = symbols::icon(icon, 21);
+    let image = symbols::icon(icon, crate::layout::ROW_ICON_SIZE);
     image.add_css_class("settings-row-icon");
     layout.append(&image);
-    let words = GtkBox::new(Orientation::Vertical, 4);
+    let words = GtkBox::new(Orientation::Vertical, crate::layout::DESCRIPTION_SPACING);
     words.set_hexpand(true);
     words.append(&label(title, "settings-row-title"));
     words.append(&label(description, "settings-row-description"));

@@ -27,7 +27,11 @@ class AeroContinuity(unittest.TestCase):
         rust = self.source("melania-settings/src/main.rs")
         self.assertIn("settings-titlebar", css)
         self.assertIn("settings-switch > slider", css)
-        self.assertIn('toggle.set_valign(gtk::Align::Center)', rust)
+        self.assertIn('layout::prepare_switch(&toggle)', rust)
+        layout = self.source("melania-settings/src/layout.rs")
+        self.assertIn('align_control(toggle)', layout)
+        self.assertIn('control.set_valign(Align::Center)', layout)
+        self.assertIn('control.set_vexpand(false)', layout)
         self.assertIn('gtk-enable-animations', rust)
 
     def test_classic_start_files_and_quick_settings_remain(self):

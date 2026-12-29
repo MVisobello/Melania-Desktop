@@ -1,19 +1,15 @@
 /* Additional GNOME-style system overview rows on top of the existing Melania Settings theme. */
-.settings-page-heading { margin: 0 0 5px; border-spacing: 10px; }
-.settings-page-icon { margin: 0 5px 0 0; }
-.settings-group-label { margin: 9px 2px 2px; color: #576c85; font-size: 12px; font-weight: 700; }
+.settings-group-label { margin: 7px 2px 1px; color: #526275; font-size: 1em; font-weight: 700; }
 button.settings-linked-row, .settings-info-row {
   background: #ffffff; color: #283c52;
-  border: 1px solid #dfe6ef; border-radius: 12px;
-  min-height: 54px; padding: 8px 13px;
+  border: 1px solid #dfe6ef; border-radius: 10px;
+  min-height: 40px; padding: 8px 12px;
   box-shadow: 0 1px 2px rgba(21,47,74,.05);
   border-spacing: 11px;
 }
 button.settings-linked-row:hover { background: #f2f8ff; border-color: #b5d4f3; }
 button.settings-linked-row:focus-visible { outline: 2px solid #2389eb; outline-offset: 1px; }
-.settings-row-icon { min-width: 21px; }
-.settings-row-title { font-size: 14px; font-weight: 650; }
-.settings-row-description { font-size: 11px; color: #72849a; }
+.settings-row-icon { min-width: 22px; }
 .settings-chevron { color: #6783a0; }
 .settings-root.settings-dark .settings-info-row,
 .settings-root.settings-dark button.settings-linked-row {
@@ -21,7 +17,6 @@ button.settings-linked-row:focus-visible { outline: 2px solid #2389eb; outline-o
 }
 .settings-root.settings-dark button.settings-linked-row:hover { background: #2f4b65; }
 .settings-root.settings-dark .settings-group-label { color: #c6d7e8; }
-.settings-root.settings-dark .settings-row-description { color: #a7bfd3; }
 .settings-root.high-contrast .settings-info-row,
 .settings-root.high-contrast button.settings-linked-row {
   background: #ffffff; color: #091d32; border: 2px solid #1b4267;
@@ -29,28 +24,27 @@ button.settings-linked-row:focus-visible { outline: 2px solid #2389eb; outline-o
 
 /* Navigation and category icons: compact GNOME-like grouping, Melania Fluent palette. */
 .settings-nav-group {
-  color: #6a788c;
-  font-size: 10px;
+  color: #526275;
+  font-size: 0.9em;
   font-weight: 700;
-  letter-spacing: 0.7px;
-  margin: 8px 9px 2px;
+  letter-spacing: 0.4px;
+  margin: 7px 9px 2px;
 }
 .settings-navigation-list .settings-nav-group:first-child { margin-top: 2px; }
 .settings-semantic-icon { min-width: 20px; min-height: 20px; }
 .settings-root.settings-dark .settings-nav-group { color: #b1c4d7; }
 .settings-root.high-contrast .settings-nav-group { color: #173e64; }
-.settings-action-row { padding: 12px; border-spacing: 12px; }
-.settings-action-row scale { min-width: 170px; }
-.settings-action-feedback { font-size: 12px; color: #637a94; }
+.settings-action-row { padding: 3px 0; border-spacing: 8px; }
+.settings-action-row scale { min-width: 120px; }
+.settings-action-feedback { font-size: 0.96em; color: #526275; }
 .settings-root.settings-dark .settings-action-feedback { color: #b7c9dd; }
 
 /* Responsive Settings: user-controlled navigation collapses without changing
    the user's global GTK theme or the approved Fluent icon assets. */
 headerbar.settings-titlebar button.settings-sidebar-toggle {
-  min-width: 35px;
-  min-height: 29px;
-  padding: 0 8px;
-  font-size: 18px;
+  min-width: 32px;
+  min-height: 26px;
+  padding: 0 6px;
   border-radius: 7px;
   color: #1f537e;
   border: 1px solid rgba(82,142,192,.35);
@@ -68,16 +62,10 @@ headerbar.settings-titlebar.settings-dark button.settings-sidebar-toggle {
 .settings-root .settings-sidebar {
   min-width: 0;
 }
-.settings-root .settings-body {
-  padding: 22px 25px 26px;
-}
 .settings-root .settings-main {
   min-width: 0;
 }
-.settings-root .settings-page-heading {
-  border-spacing: 12px;
-}
-.settings-refresh-button { min-height: 34px; padding: 6px 15px; }
+.settings-refresh-button { min-height: 28px; padding: 4px 12px; }
 .settings-status-refresh { margin: 0 3px 12px; }
 
 /* GNOME-like grouped preferences: a single rounded surface per category,
@@ -88,13 +76,13 @@ headerbar.settings-titlebar.settings-dark button.settings-sidebar-toggle {
   border-radius: 11px;
 }
 .settings-group-card button.settings-linked-row {
-  min-height: 49px;
+  min-height: 38px;
   margin: 0;
   border: 0;
   border-radius: 0;
   background: transparent;
   box-shadow: none;
-  padding: 7px 13px;
+  padding: 7px 12px;
 }
 .settings-group-card button.settings-linked-row:not(:last-child) {
   border-bottom: 1px solid #e8edf3;

@@ -84,9 +84,7 @@ fn association_row(label:&str,description:&str,mime:&str,also_https:bool)->GtkBo
 }
 
 pub fn preferred_apps_page() -> GtkBox {
-    let body=GtkBox::new(Orientation::Vertical,12);
-    body.add_css_class("settings-body");
-    body.append(&message("Applicazioni preferite","settings-heading"));
+    let body=crate::layout::page("Applicazioni preferite","applications-default");
     body.append(&association_row("Browser web",
         "Per i collegamenti http e https.","x-scheme-handler/http",true));
     body.append(&association_row("Posta elettronica",
@@ -98,9 +96,7 @@ pub fn preferred_apps_page() -> GtkBox {
 }
 
 pub fn mime_page() -> GtkBox {
-    let body=GtkBox::new(Orientation::Vertical,12);
-    body.add_css_class("settings-body");
-    body.append(&message("Associazioni MIME","settings-heading"));
+    let body=crate::layout::page("Associazioni MIME","text-x-generic");
     for (title,mime) in [
         ("Testi semplici","text/plain"),("Documenti PDF","application/pdf"),
         ("Immagini PNG","image/png"),("Immagini JPEG","image/jpeg"),

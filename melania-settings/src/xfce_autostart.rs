@@ -331,9 +331,7 @@ fn make_label(text:&str,class:&str)->Label{
     label
 }
 pub fn session_page()->GtkBox {
-    let body=GtkBox::new(Orientation::Vertical,12);
-    body.add_css_class("settings-body");
-    body.append(&make_label("Sessione e avvio","settings-heading"));
+    let body=crate::layout::page("Sessione e avvio","system-run");
     let Some(dir)=autostart_dir() else {
         body.append(&make_label("Directory utente XDG non disponibile.","settings-row-description"));
         return body;
@@ -382,7 +380,7 @@ pub fn session_page()->GtkBox {
         words.append(&feedback);
         row.append(&words);
         let toggle=Switch::builder().active(item.enabled).build();
-        toggle.set_valign(gtk::Align::Center);
+        crate::layout::prepare_switch(&toggle);
         let guard=Rc::new(Cell::new(false));
         let in_transition=guard.clone();
         let local_dir=dir.clone();
@@ -422,7 +420,7 @@ pub fn session_page()->GtkBox {
         words.append(&feedback);
         row.append(&words);
         let toggle=Switch::builder().active(item.enabled).build();
-        toggle.set_valign(gtk::Align::Center);
+        crate::layout::prepare_switch(&toggle);
         let in_transition=Rc::new(Cell::new(false));
         let id=item.file_name.clone();
         let directory=dir.clone();
